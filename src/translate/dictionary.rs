@@ -33,15 +33,25 @@ fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut 
         .comment(Some(b'#'))
         .flexible(true)
         .from_reader(reader);
+    let mut translation_column = None;
     for record in csv_reader.records().flatten() {
         let word = record.get(0).unwrap_or("").trim();
-        if word.is_empty() || word.eq_ignore_ascii_case("word") {
+        if word.eq_ignore_ascii_case("word") {
+            translation_column = record
+                .iter()
+                .position(|s| s.trim().eq_ignore_ascii_case("translation"));
+            continue;
+        }
+        if word.is_empty() {
             continue;
         }
         let (raw_phonetic, raw_meanings) = if record.len() >= 3 {
             (
                 record.get(1).unwrap_or("").trim(),
-                record.get(2).unwrap_or("").trim(),
+                record
+                    .get(translation_column.unwrap_or(2))
+                    .unwrap_or("")
+                    .trim(),
             )
         } else {
             ("", record.get(1).unwrap_or("").trim())
@@ -163,7 +173,9 @@ pub fn is_short_cjk_word_query(raw: &str) -> bool {
 }
 
 pub fn allows_english_lookup(req: &Request) -> bool {
-    if !(req.source_lang.is_empty() || req.source_lang == "auto" || req.source_lang == "en") {
+    if crate::languages::canonical(&req.target_lang) != crate::languages::ZH_HANS
+        || !(req.source_lang.is_empty() || req.source_lang == "auto" || req.source_lang == "en")
+    {
         return false;
     }
     is_english_word_query(&req.text)
@@ -670,7 +682,11 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
             dictionary: Some(entry),
         });
     }
-    if is_short_cjk_word_query(&req.text) && req.target_lang == "en" {
+    if is_short_cjk_word_query(&req.text)
+        && req.target_lang == "en"
+        && (matches!(req.source_lang.as_str(), "" | "auto")
+            || crate::languages::canonical(&req.source_lang) == crate::languages::ZH_HANS)
+    {
         let entry = lookup_cjk_pos(&req.text).ok_or(TranslateError::Skip)?;
         return Ok(super::ProviderResult {
             text: entry.display_text(),
@@ -684,6 +700,21 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_ecdict_uses_translation_column_and_respects_target_language() {
+        let csv = "word,phonetic,definition,translation,pos\nhello,,a greeting,你好,int.\n";
+        let mut map = DictMap::new();
+        parse_csv_into(csv.as_bytes(), b',', false, &mut map);
+        assert_eq!(map["hello"].meanings, "你好");
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "fr".into(),
+            translation_only: true,
+        };
+        assert!(matches!(translate(&req), Err(TranslateError::Skip)));
+    }
 
     #[test]
     fn minimal_mode_returns_offline_hits() {

@@ -511,7 +511,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                         ctx.copy_text(text);
                     }
                     if let Some((target_id, text, accent)) = speak_request {
-                        toggle_speak(&target_id, text, accent, ctx);
+                        toggle_speak(&target_id, text, accent, &app.settings, ctx);
                     }
                     if let Some(service) = stop_request {
                         app.stop_card(service);
@@ -1118,7 +1118,13 @@ fn draw_composer(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if has_text {
                     if speaker_button(ui, "source", p, "朗读原文").clicked() {
-                        toggle_speak("source", app.bubble.source.clone(), VoiceAccent::Auto, ctx);
+                        toggle_speak(
+                            "source",
+                            app.bubble.source.clone(),
+                            VoiceAccent::Auto,
+                            &app.settings,
+                            ctx,
+                        );
                     }
                     let copy_icon = if source_copied_full {
                         Icon::Check
@@ -1661,16 +1667,13 @@ fn draw_history_drawer(
         });
 
     if let Some((src, tgt)) = toggle_star_key {
-        app.history.toggle_star(&src, &tgt, None);
-        let _ = app.history.save();
+        app.edit_history(|h| h.toggle_star(&src, &tgt, None));
     }
     if let Some((src, tgt)) = remove_key {
-        app.history.remove(&src, &tgt);
-        let _ = app.history.save();
+        app.edit_history(|h| h.remove(&src, &tgt));
     }
     if do_clear {
-        app.history.clear_unstarred();
-        let _ = app.history.save();
+        app.edit_history(|h| h.clear_unstarred());
     }
     if do_export {
         match app.history.export_starred_markdown() {

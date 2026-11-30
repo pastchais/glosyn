@@ -541,6 +541,7 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                                                 starred_count,
                                                 unstarred_count,
                                                 &mut clear_history_clicked,
+                                                error,
                                                 card_radius,
                                                 &p,
                                             ) {
@@ -603,9 +604,7 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
     if let Some(tag) = skip_update_tag {
         app.skip_update_version(&tag);
     }
-    if clear_history_clicked {
-        app.history.clear_unstarred();
-        let _ = app.history.save();
+    if clear_history_clicked && app.edit_history(|h| h.clear_unstarred()).is_some() {
         app.notify("已清空未收藏的本地翻译记录".into(), false);
     }
     if let Some((dark_opt, ui_scale)) = preview_appearance_change {
@@ -1104,6 +1103,7 @@ fn general_tab(
     starred_count: usize,
     unstarred_count: usize,
     clear_history_clicked: &mut bool,
+    error: &mut Option<String>,
     card_radius: u8,
     p: &Palette,
 ) -> bool {
@@ -1161,6 +1161,8 @@ fn general_tab(
                 segmented_sense_limit_picker(ui, &mut draft.dict_sense_limit, p);
             },
         );
+        paint_hairline(ui, p);
+        toggle_row(ui, "有道在线发音", &mut draft.online_pronunciation, p);
 
         paint_hairline(ui, p);
         let mut selection_minimal = draft.minimal_translation;
@@ -1283,11 +1285,16 @@ fn general_tab(
                                 "选择本地配置与数据目录",
                             )
                         {
-                            storage_draft.data_dir = picked.to_string_lossy().to_string();
-                            let existing_cfg = picked.join("settings.json");
-                            if existing_cfg.is_file() {
-                                *draft = config::load_from(&existing_cfg);
-                                appearance_changed = true;
+                            match config::load_from(&picked.join("settings.json")) {
+                                Ok(existing) => {
+                                    storage_draft.data_dir = picked.to_string_lossy().to_string();
+                                    if let Some(settings) = existing {
+                                        *draft = settings;
+                                        appearance_changed = true;
+                                    }
+                                    *error = None;
+                                }
+                                Err(err) => *error = Some(err),
                             }
                         }
                         if compact_action_button(ui, "打开", p.fg, p.pill, p).clicked() {

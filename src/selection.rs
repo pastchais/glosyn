@@ -118,47 +118,43 @@ fn selection_from_element(elem: &IUIAutomationElement) -> Option<String> {
     None
 }
 
-fn selection_walking_ancestors(uia: &IUIAutomation, start: IUIAutomationElement) -> Option<String> {
-    if let Some(text) = selection_from_element(&start) {
-        return Some(text);
-    }
-    let walker = unsafe { uia.ControlViewWalker().ok()? };
-    let mut current = start;
-    for _ in 0..UIA_MAX_ANCESTORS {
-        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
-            break;
-        };
-        if let Some(text) = selection_from_element(&parent) {
-            return Some(text);
-        }
-        current = parent;
-    }
-    None
-}
-
 fn try_capture_via_uia(target: isize) -> Option<String> {
+    if target == 0
+        || target != crate::platform::foreground_window()
+        || crate::platform::window_process_id(target) == std::process::id()
+    {
+        return None;
+    }
     let _com = ComGuard::init_mta()?;
     let uia: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-    let own_pid = std::process::id() as i32;
-
-    if let Ok(focused) = unsafe { uia.GetFocusedElement() }
-        && unsafe { focused.CurrentProcessId().ok() } != Some(own_pid)
-        && let Some(text) = selection_walking_ancestors(&uia, focused)
+    let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok()? };
+    let mut candidates = Vec::new();
+    if let (Ok(mut element), Ok(walker)) = unsafe { (uia.GetFocusedElement(), uia.RawViewWalker()) }
     {
-        return Some(text);
-    }
-
-    if target != 0 && crate::platform::window_process_id(target) != std::process::id() {
-        let hwnd = HWND(target as *mut core::ffi::c_void);
-        if let Ok(root) = unsafe { uia.ElementFromHandle(hwnd) }
-            && let Some(text) = selection_walking_ancestors(&uia, root)
-        {
-            return Some(text);
+        // UIA children may live in another process. Verify ancestry up to the captured HWND.
+        loop {
+            if unsafe { uia.CompareElements(&element, &root) }
+                .ok()?
+                .as_bool()
+            {
+                break;
+            }
+            if candidates.len() < UIA_MAX_ANCESTORS {
+                candidates.push(element.clone());
+            }
+            match unsafe { walker.GetParentElement(&element) } {
+                Ok(parent) => element = parent,
+                Err(_) => {
+                    candidates.clear();
+                    break;
+                }
+            }
         }
     }
-
-    None
+    candidates.push(root);
+    let text = candidates.iter().find_map(selection_from_element)?;
+    (target == crate::platform::foreground_window()).then_some(text)
 }
 
 /// Pure UIA selection query used by the passive hover-badge trigger: never
@@ -167,9 +163,9 @@ pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
     try_capture_via_uia(target)
 }
 
-enum SavedFormat {
-    Global { format: u32, bytes: Vec<u8> },
-    Bitmap { format: u32, handle: HANDLE },
+struct SavedFormat {
+    format: u32,
+    handle: HANDLE,
 }
 
 struct Backup {
@@ -177,15 +173,13 @@ struct Backup {
     sequence: u32,
 }
 
-impl Drop for Backup {
+impl Drop for SavedFormat {
     fn drop(&mut self) {
-        // Any Bitmap handles still inside `formats` have not been transferred to
-        // Windows via `SetClipboardData`, so we own them and must free them.
-        for item in self.formats.drain(..) {
-            if let SavedFormat::Bitmap { handle, .. } = item {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(handle.0));
-                }
+        unsafe {
+            if self.format == CF_BITMAP {
+                let _ = DeleteObject(HGDIOBJ(self.handle.0));
+            } else {
+                let _ = GlobalFree(Some(HGLOBAL(self.handle.0)));
             }
         }
     }
@@ -214,7 +208,7 @@ fn read_clipboard() -> std::result::Result<Backup, String> {
             if format == CF_BITMAP {
                 let copy = CopyImage(data, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0));
                 match copy {
-                    Ok(handle) => backup.formats.push(SavedFormat::Bitmap { format, handle }),
+                    Ok(handle) => backup.formats.push(SavedFormat { format, handle }),
                     Err(err) => {
                         let _ = CloseClipboard();
                         return Err(format!("无法备份剪贴板图片：{err}"));
@@ -232,14 +226,32 @@ fn read_clipboard() -> std::result::Result<Backup, String> {
                     "剪贴板包含无法备份的格式（{format}），为避免丢失内容已取消本次划词。"
                 ));
             }
+            let copy = match GlobalAlloc(GMEM_MOVEABLE, size) {
+                Ok(copy) => copy,
+                Err(err) => {
+                    let _ = CloseClipboard();
+                    return Err(format!("无法备份剪贴板内存：{err}"));
+                }
+            };
+            let saved = SavedFormat {
+                format,
+                handle: HANDLE(copy.0),
+            };
             let ptr = GlobalLock(global);
             if ptr.is_null() {
                 let _ = CloseClipboard();
                 return Err(format!("无法读取剪贴板格式 {format}"));
             }
-            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+            let dst = GlobalLock(copy);
+            if dst.is_null() {
+                let _ = GlobalUnlock(global);
+                let _ = CloseClipboard();
+                return Err(format!("无法备份剪贴板格式 {format}"));
+            }
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst.cast::<u8>(), size);
+            let _ = GlobalUnlock(copy);
             let _ = GlobalUnlock(global);
-            backup.formats.push(SavedFormat::Global { format, bytes });
+            backup.formats.push(saved);
         }
         backup.sequence = GetClipboardSequenceNumber();
         let _ = CloseClipboard();
@@ -270,12 +282,18 @@ impl ClipboardStamp {
 }
 
 fn restore_clipboard(
-    mut backup: Backup,
+    backup: Backup,
     captured: ClipboardStamp,
     own_window: HWND,
 ) -> std::result::Result<(), String> {
     unsafe {
-        OpenClipboard(Some(own_window)).map_err(|err| format!("无法打开剪贴板：{err}"))?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Err(err) = OpenClipboard(Some(own_window)) {
+            if Instant::now() >= deadline {
+                return Err(format!("剪贴板仍被占用，无法恢复原内容：{err}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         // Compare while holding the clipboard open, immediately before replacing its contents.
         if ClipboardStamp::current() != captured {
             let _ = CloseClipboard();
@@ -285,42 +303,15 @@ fn restore_clipboard(
             let _ = CloseClipboard();
             return Err(format!("无法清空剪贴板：{err}"));
         }
-        backup.formats.reverse();
-        while let Some(saved) = backup.formats.pop() {
-            match saved {
-                SavedFormat::Global { format, bytes } => {
-                    let global = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
-                        Ok(global) => global,
-                        Err(err) => {
-                            let _ = CloseClipboard();
-                            return Err(format!("无法恢复剪贴板内存：{err}"));
-                        }
-                    };
-                    let ptr = GlobalLock(global);
-                    if ptr.is_null() {
-                        let _ = GlobalFree(Some(global));
-                        let _ = CloseClipboard();
-                        return Err("无法恢复剪贴板内存".to_owned());
-                    }
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-                    let _ = GlobalUnlock(global);
-                    if let Err(err) = SetClipboardData(format, Some(HANDLE(global.0))) {
-                        let _ = GlobalFree(Some(global));
-                        let _ = CloseClipboard();
-                        return Err(format!("无法恢复剪贴板格式 {format}：{err}"));
-                    }
-                }
-                SavedFormat::Bitmap { format, handle } => {
-                    if let Err(err) = SetClipboardData(format, Some(handle)) {
-                        let _ = DeleteObject(HGDIOBJ(handle.0));
-                        let _ = CloseClipboard();
-                        return Err(format!("无法恢复剪贴板图片：{err}"));
-                    }
-                }
+        let mut failure = None;
+        for saved in backup.formats {
+            match SetClipboardData(saved.format, Some(saved.handle)) {
+                Ok(_) => std::mem::forget(saved), // Windows now owns this handle.
+                Err(err) => failure = Some(format!("无法恢复剪贴板格式 {}：{err}", saved.format)),
             }
         }
         let _ = CloseClipboard();
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -387,6 +378,16 @@ fn send_ctrl_c() -> bool {
 /// touching the clipboard, then falls back to simulated Ctrl+C + clipboard
 /// backup/restore for apps that do not expose TextPattern selections.
 pub fn capture_selected_text(target: isize) -> std::result::Result<String, String> {
+    let foreground_changed = || {
+        let current = crate::platform::foreground_window();
+        target != 0
+            && current != 0
+            && current != target
+            && crate::platform::window_process_id(current) != std::process::id()
+    };
+    if foreground_changed() {
+        return Err("划词目标窗口已改变，请重新划词。".into());
+    }
     if let Some(text) = try_capture_via_uia(target) {
         return Ok(text);
     }
@@ -413,7 +414,7 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
         && crate::platform::window_process_id(target) != std::process::id()
         && crate::platform::foreground_window() != target
     {
-        if !crate::platform::focus_window(target) {
+        if foreground_changed() || !crate::platform::focus_window(target) {
             return Err("无法激活目标窗口，请手动复制后重试。".to_owned());
         }
         thread::sleep(Duration::from_millis(80));
@@ -436,7 +437,7 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
         && crate::platform::window_process_id(target) != std::process::id()
         && crate::platform::foreground_window() != target
     {
-        if !crate::platform::focus_window(target) {
+        if foreground_changed() || !crate::platform::focus_window(target) {
             return Err("无法激活目标窗口，请手动复制后重试。".to_owned());
         }
         thread::sleep(Duration::from_millis(80));

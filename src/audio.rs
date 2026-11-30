@@ -23,6 +23,7 @@ struct SpeakJob {
     target_id: String,
     text: String,
     accent: VoiceAccent,
+    allow_youdao_audio: bool,
     ctx: egui::Context,
 }
 
@@ -57,7 +58,13 @@ pub fn stop(ctx: Option<&egui::Context>) {
 
 /// Toggle playback for `target_id`: if `target_id` is already speaking, stops it;
 /// otherwise cancels any other active speech and plays `text`.
-pub fn toggle_speak(target_id: &str, text: String, accent: VoiceAccent, ctx: egui::Context) {
+pub fn toggle_speak(
+    target_id: &str,
+    text: String,
+    accent: VoiceAccent,
+    allow_youdao_audio: bool,
+    ctx: egui::Context,
+) {
     if is_playing(target_id) {
         stop(Some(&ctx));
         return;
@@ -82,6 +89,7 @@ pub fn toggle_speak(target_id: &str, text: String, accent: VoiceAccent, ctx: egu
         target_id: target_id.to_owned(),
         text: trimmed,
         accent,
+        allow_youdao_audio,
         ctx,
     });
 }
@@ -239,7 +247,8 @@ fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
         }
 
         let mut played_online = false;
-        if is_english_pronounceable(&job.text)
+        if job.allow_youdao_audio
+            && is_english_pronounceable(&job.text)
             && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
         {
             if CURRENT_GEN.load(Ordering::SeqCst) == job.seq {

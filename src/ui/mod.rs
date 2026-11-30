@@ -635,9 +635,16 @@ pub(super) fn toggle_speak(
     target_id: &str,
     text: String,
     accent: VoiceAccent,
+    settings: &crate::config::Settings,
     ctx: &egui::Context,
 ) {
-    audio::toggle_speak(target_id, text, accent, ctx.clone());
+    audio::toggle_speak(
+        target_id,
+        text,
+        accent,
+        settings.online_pronunciation,
+        ctx.clone(),
+    );
 }
 
 /// Draw the non-activating floating micro-badge next to selected text.
@@ -717,9 +724,11 @@ pub(super) fn keep_window_in_work_area(ctx: &egui::Context, width: f32, height: 
         let next_x = cur_lx.clamp(min_lx, max_lx);
         let next_y = cur_ly.clamp(min_ly, max_ly);
         if (next_x - cur_lx).abs() > 0.5 || (next_y - cur_ly).abs() > 0.5 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
-                next_x, next_y,
-            )));
+            crate::screen::place_viewport(
+                ctx,
+                info.physical_position(Pos2::new(next_x, next_y)),
+                None,
+            );
         }
     }
 }
@@ -1849,9 +1858,9 @@ fn phonetic_audio_pill(ui: &mut Ui, target_id: &str, text: &str, p: &Palette) ->
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if playing {
-            "正在播放词典真人发音（点击停止）"
+            "正在朗读（点击停止）"
         } else {
-            "点击播放词典真人发音"
+            "朗读单词"
         })
 }
 

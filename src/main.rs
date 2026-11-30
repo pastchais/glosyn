@@ -56,6 +56,29 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     updater::cleanup_old_binary();
+    let settings = loop {
+        match config::load() {
+            Ok(settings) => break settings,
+            Err(err) => {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    IDRETRY, MB_ICONERROR, MB_RETRYCANCEL, MessageBoxW,
+                };
+                use windows::core::{HSTRING, w};
+                let message = HSTRING::from(format!("{err}\n\n修复或解锁文件后可以重试。"));
+                if unsafe {
+                    MessageBoxW(
+                        None,
+                        &message,
+                        w!("Glosyn · 无法加载配置"),
+                        MB_RETRYCANCEL | MB_ICONERROR,
+                    )
+                } != IDRETRY
+                {
+                    return Ok(());
+                }
+            }
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Glosyn")
@@ -78,6 +101,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Glosyn",
         options,
-        Box::new(|cc| Ok(Box::new(GlosynApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(GlosynApp::new(cc, settings)))),
     )
 }

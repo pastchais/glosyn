@@ -293,6 +293,7 @@ pub fn draw_minimal(app: &mut GlosynApp, ctx: &egui::Context) {
                                         "minimal",
                                         app.minimal.text.clone(),
                                         VoiceAccent::Auto,
+                                        &app.settings,
                                         ctx,
                                     );
                                 }
@@ -460,7 +461,7 @@ pub fn draw_minimal(app: &mut GlosynApp, ctx: &egui::Context) {
     paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
 
     if let Some((id, word, accent)) = speak_request {
-        toggle_speak(&id, word, accent, ctx);
+        toggle_speak(&id, word, accent, &app.settings, ctx);
     }
     if let Some((style, formatted)) = naming_copy {
         ctx.copy_text(formatted);

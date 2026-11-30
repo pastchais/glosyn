@@ -157,8 +157,6 @@ pub struct MinimalState {
     pub loading: bool,
     pub recognizing: bool,
     pub streaming: bool,
-    pub best_rank: Option<usize>,
-    pub best_finalized: bool,
     pub pinned: bool,
     pub copied_at: Option<Instant>,
     pub copied_style: Option<String>,
@@ -419,8 +417,7 @@ impl Drop for GlosynApp {
 }
 
 impl GlosynApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = config::load();
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
         theme::install_scaled(&cc.egui_ctx, dark, settings.ui_scale);
         let credentials = Credentials::load(&settings.services);
@@ -595,7 +592,9 @@ impl GlosynApp {
         if app.settings.service_enabled("dictionary") {
             translate::dictionary::warm_up();
         }
-        if let Some(warning) = app.hotkey_errors.first() {
+        if let Some(err) = app.history.load_error() {
+            app.notify(err.to_owned(), true);
+        } else if let Some(warning) = app.hotkey_errors.first() {
             app.notify(warning.clone(), true);
         } else if !hidden && std::env::args().any(|arg| arg == "--updated-from") {
             app.notify(
@@ -693,8 +692,7 @@ impl GlosynApp {
 
     pub fn active_ui_scale(&self) -> f32 {
         let raw = self
-            .settings_ui
-            .as_ref()
+            .visible_settings()
             .map(|s| s.draft.ui_scale)
             .unwrap_or(self.settings.ui_scale);
         theme::clamp_scale(raw)
@@ -832,8 +830,21 @@ impl GlosynApp {
         }
     }
 
-    fn cleanup_settings_overlay(&mut self, ctx: &egui::Context) {
-        if self.settings_ui.take().is_some() {
+    fn visible_settings(&self) -> Option<&SettingsUi> {
+        self.settings_ui
+            .as_ref()
+            .filter(|_| self.mode == Mode::Settings)
+    }
+
+    fn suspend_settings(&mut self, ctx: &egui::Context) {
+        if self.mode == Mode::Settings
+            && let Some(ui) = &mut self.settings_ui
+        {
+            ui.recording = None;
+            ui.confirm_discard = false;
+            if !ui.has_unsaved_changes() {
+                self.settings_ui = None;
+            }
             self.settings_refocus_at = None;
             self.dark = self
                 .settings
@@ -984,11 +995,9 @@ impl GlosynApp {
                     ..Default::default()
                 })
             });
-        let starred = self.history.toggle_star(&src, &target, fallback);
-        if let Err(err) = self.history.save() {
-            self.notify(err, true);
+        let Some(starred) = self.edit_history(|h| h.toggle_star(&src, &target, fallback)) else {
             return;
-        }
+        };
         if starred {
             self.notify("已收藏至生词本".into(), false);
         } else {
@@ -1013,8 +1022,7 @@ impl GlosynApp {
         let (lx, ly) = info.physical_to_logical(cursor_phys.0, cursor_phys.1);
         let placed = clamp_in_monitor(&info, lx + 10.0, ly + 12.0, badge_sz, badge_sz);
         let scale = info.scale.max(0.5);
-        let bx = info.x + ((placed.x - info.logical_x()) * scale).round() as i32;
-        let by = info.y + ((placed.y - info.logical_y()) * scale).round() as i32;
+        let (bx, by) = info.physical_position(placed);
         let bpx = (badge_sz * scale).round() as i32;
 
         self.previous_foreground = source_hwnd;
@@ -1029,7 +1037,7 @@ impl GlosynApp {
         if let Some(trig) = &self.trigger_handle {
             trig.set_badge_visible(true);
         }
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(placed));
+        screen::place_viewport(ctx, (bx, by), None);
         self.set_mode(ctx, Mode::Badge);
     }
 
@@ -1049,6 +1057,7 @@ impl GlosynApp {
     }
 
     pub fn clear_bubble(&mut self) {
+        self.invalidate_capture();
         audio::stop(Some(&self.ctx));
         self.abort_translations();
         self.minimal = MinimalState::default();
@@ -1069,6 +1078,7 @@ impl GlosynApp {
     }
 
     pub fn on_source_edited(&mut self) {
+        self.invalidate_capture();
         self.abort_translations();
         self.bubble.cards.clear();
         self.bubble.lexical = None;
@@ -1127,6 +1137,17 @@ impl GlosynApp {
     fn next_capture_seq(&mut self) -> u64 {
         self.capture_seq = self.capture_seq.wrapping_add(1);
         self.capture_seq
+    }
+
+    fn invalidate_capture(&mut self) {
+        self.next_capture_seq();
+        self.snip.busy = false;
+        self.snip.anchor_in_place = false;
+        self.bubble.recognizing = false;
+        if self.minimal.recognizing {
+            self.minimal.loading = false;
+        }
+        self.minimal.recognizing = false;
     }
 
     fn sync_system_theme(&mut self, ctx: &egui::Context) {
@@ -1271,6 +1292,7 @@ impl GlosynApp {
     /// then shrink the viewport. Shrinking in the same frame leaves the last
     /// opaque swap-chain buffer on screen as a black rectangle.
     pub(crate) fn request_hide(&mut self, ctx: &egui::Context) {
+        self.invalidate_capture();
         if self.mode == Mode::Hidden {
             return;
         }
@@ -1405,7 +1427,7 @@ impl GlosynApp {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                 if let Some(pos) = pos {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                    screen::place_viewport(ctx, pos, None);
                 }
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1425,11 +1447,7 @@ impl GlosynApp {
                     ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                     ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
                     ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                        info.logical_x(),
-                        info.logical_y(),
-                    )));
+                    screen::place_viewport(ctx, (info.x, info.y), Some((info.width, info.height)));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,
                     ));
@@ -1441,11 +1459,10 @@ impl GlosynApp {
     }
 
     pub fn show_bubble(&mut self, ctx: &egui::Context, text: Option<String>) {
-        self.cleanup_settings_overlay(ctx);
+        self.suspend_settings(ctx);
         self.sync_system_theme(ctx);
         self.remember_foreground();
-        self.next_capture_seq();
-        self.snip.anchor_in_place = false;
+        self.invalidate_capture();
         self.bubble.pinned = false;
         self.bubble.show_services = false;
         self.bubble.show_history = false;
@@ -1524,26 +1541,7 @@ impl GlosynApp {
             height_anim_gen: next_gen,
             ..Default::default()
         };
-        if let Some((idx, card)) = self
-            .bubble
-            .cards
-            .iter()
-            .enumerate()
-            .find(|(_, c)| !c.is_suppressed() && (!c.text.is_empty() || c.streaming))
-        {
-            min_state.text = card.text.clone();
-            min_state.service = Some(card.service);
-            min_state.elapsed = card.elapsed;
-            min_state.streaming = card.streaming;
-            min_state.loading = card.streaming && card.text.is_empty();
-            min_state.best_rank = Some(idx);
-            min_state.best_finalized = card.finished && !card.streaming;
-        } else if let Some(err_card) = self.bubble.cards.iter().find(|c| c.error.is_some()) {
-            min_state.error = err_card.error.clone();
-            min_state.service = Some(err_card.service);
-        } else if self.bubble.recognizing {
-            min_state.loading = true;
-        }
+        min_state.select_result(&self.bubble.cards);
         self.minimal_height = 112.0;
         self.minimal = min_state;
         self.minimal_scroll_generation = self.minimal_scroll_generation.wrapping_add(1);
@@ -1559,7 +1557,7 @@ impl GlosynApp {
     }
 
     pub fn open_with_text(&mut self, ctx: &egui::Context, text: String, minimal: bool) {
-        self.cleanup_settings_overlay(ctx);
+        self.suspend_settings(ctx);
         self.sync_system_theme(ctx);
         self.remember_foreground();
         let trimmed = text.trim().to_owned();
@@ -1612,6 +1610,7 @@ impl GlosynApp {
         source_lang: String,
         target_lang: String,
     ) {
+        self.invalidate_capture();
         audio::stop(Some(&self.ctx));
         self.active_is_minimal = self.mode == Mode::Minimal;
         let prepared = translate::prepare_source(&raw_text, &self.settings);
@@ -1700,8 +1699,6 @@ impl GlosynApp {
             self.minimal.loading = true;
             self.minimal.recognizing = false;
             self.minimal.streaming = false;
-            self.minimal.best_rank = None;
-            self.minimal.best_finalized = false;
             self.minimal.service = None;
             self.minimal.elapsed = None;
         }
@@ -1828,7 +1825,7 @@ impl GlosynApp {
             if let Some(start) = card.started_at {
                 card.elapsed = Some(start.elapsed());
             }
-            if card.text.is_empty() && card.error.is_none() {
+            if card.error.is_none() {
                 card.error = Some("已停止生成".into());
             }
         }
@@ -1884,8 +1881,7 @@ impl GlosynApp {
             .cards
             .iter()
             .position(|card| card.service == service && card.run_id == run_id);
-        let rank = card_index.unwrap_or(usize::MAX);
-        if card_index.is_none() && !minimal_run {
+        if card_index.is_none_or(|i| self.bubble.cards[i].is_terminal()) {
             return;
         }
 
@@ -1901,27 +1897,9 @@ impl GlosynApp {
             RunEvent::Streaming { text, .. } => {
                 if let Some(index) = card_index {
                     let card = &mut self.bubble.cards[index];
-                    card.text = text.clone();
+                    card.text = text;
                     card.streaming = true;
                     card.finished = false;
-                }
-                if minimal_run
-                    && !text.is_empty()
-                    && minimal_prefers(
-                        self.minimal.best_rank,
-                        self.minimal.best_finalized,
-                        rank,
-                        false,
-                    )
-                {
-                    self.minimal.text = text;
-                    self.minimal.best_rank = Some(rank);
-                    self.minimal.best_finalized = false;
-                    self.minimal.streaming = true;
-                    self.minimal.error = None;
-                    self.minimal.loading = false;
-                    self.minimal.service = Some(service);
-                    self.minimal.elapsed = None;
                 }
             }
             RunEvent::Done { result, .. } => {
@@ -1957,24 +1935,6 @@ impl GlosynApp {
                         self.bubble.lexical = Some(reverse_hit);
                     }
                 }
-                if minimal_run
-                    && !text.is_empty()
-                    && minimal_prefers(
-                        self.minimal.best_rank,
-                        self.minimal.best_finalized,
-                        rank,
-                        true,
-                    )
-                {
-                    self.minimal.text = text;
-                    self.minimal.best_rank = Some(rank);
-                    self.minimal.best_finalized = true;
-                    self.minimal.streaming = false;
-                    self.minimal.error = None;
-                    self.minimal.loading = false;
-                    self.minimal.service = Some(service);
-                    self.minimal.elapsed = card_index.and_then(|i| self.bubble.cards[i].elapsed);
-                }
                 if self.settings.history_enabled && (is_active || card_index.is_some()) {
                     self.sync_active_run_history();
                 }
@@ -1984,7 +1944,9 @@ impl GlosynApp {
             } => {
                 if let Some(index) = card_index {
                     let card = &mut self.bubble.cards[index];
-                    card.text = partial;
+                    if card.text.is_empty() {
+                        card.text = partial;
+                    }
                     card.streaming = false;
                     card.finished = true;
                     card.elapsed = card.started_at.map(|s| s.elapsed());
@@ -1994,31 +1956,10 @@ impl GlosynApp {
                         Some(message.clone())
                     };
                 }
-                if minimal_run && self.minimal.service == Some(service) {
-                    self.minimal.streaming = false;
-                }
             }
         }
-        let all_done =
-            !self.bubble.cards.is_empty() && self.bubble.cards.iter().all(|c| c.is_terminal());
-        if all_done {
-            self.minimal.loading = false;
-            self.minimal.streaming = false;
-            if minimal_run && self.minimal.text.is_empty() && self.minimal.error.is_none() {
-                // Only surface an error in Minimal once every concurrent service
-                // has finished without producing a translation, avoiding red flashes
-                // when an earlier unconfigured provider fails before a working one finishes.
-                let preferred_err = self
-                    .bubble
-                    .cards
-                    .iter()
-                    .filter_map(|c| c.error.as_deref())
-                    .find(|msg| !msg.starts_with("未配置"))
-                    .or_else(|| self.bubble.cards.iter().find_map(|c| c.error.as_deref()));
-                if let Some(err) = preferred_err {
-                    self.minimal.error = Some(err.to_owned());
-                }
-            }
+        if minimal_run {
+            self.minimal.select_result(&self.bubble.cards);
         }
     }
 
@@ -2048,14 +1989,14 @@ impl GlosynApp {
             .find(|c| {
                 c.finished
                     && !c.streaming
+                    && c.error.is_none()
                     && !c.text.trim().is_empty()
                     && c.service != Service::Dictionary
             })
             .or_else(|| {
-                self.bubble
-                    .cards
-                    .iter()
-                    .find(|c| c.finished && !c.streaming && !c.text.trim().is_empty())
+                self.bubble.cards.iter().find(|c| {
+                    c.finished && !c.streaming && c.error.is_none() && !c.text.trim().is_empty()
+                })
             })
         else {
             return;
@@ -2079,7 +2020,7 @@ impl GlosynApp {
                 }
             })
             .unwrap_or_default();
-        self.history.record(HistoryEntry {
+        let entry = HistoryEntry {
             source: run.source.clone(),
             translation: best.text.clone(),
             phonetic,
@@ -2088,9 +2029,23 @@ impl GlosynApp {
             service: best.service.name(),
             starred: false,
             ..Default::default()
-        });
-        if let Err(err) = self.history.save() {
-            self.notify(err, true);
+        };
+        self.edit_history(|h| h.record(entry));
+    }
+
+    pub(crate) fn edit_history<T>(
+        &mut self,
+        change: impl FnOnce(&mut HistoryStore) -> T,
+    ) -> Option<T> {
+        match self.history.edit(&crate::history::history_path(), change) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                if let Some(ui) = &mut self.settings_ui {
+                    ui.error = Some(err.clone());
+                }
+                self.notify(err, true);
+                None
+            }
         }
     }
 
@@ -2141,8 +2096,8 @@ impl GlosynApp {
                         };
                     } else {
                         let effective_auto_update = self
-                            .settings_ui
-                            .as_ref()
+                            .visible_settings()
+                            .filter(|_| manual)
                             .map(|u| u.draft.update.auto_update)
                             .unwrap_or(self.settings.update.auto_update);
                         let should_auto_dl = effective_auto_update && info.asset_url.is_some();
@@ -2369,8 +2324,7 @@ impl GlosynApp {
     }
 
     fn begin_snip(&mut self, ctx: &egui::Context) {
-        self.cleanup_settings_overlay(ctx);
-        let seq = self.next_capture_seq();
+        self.suspend_settings(ctx);
         let was_visible = self.mode != Mode::Hidden;
         self.snip.return_mode = if self.mode == Mode::Bubble {
             Mode::Bubble
@@ -2385,6 +2339,7 @@ impl GlosynApp {
             self.suppress_focus_restore_once = true;
             self.request_hide(ctx);
         }
+        let seq = self.next_capture_seq();
         let tx = self.event_tx.clone();
         let wake_ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -2406,7 +2361,7 @@ impl GlosynApp {
             self.activate_selection_badge(ctx);
             return;
         }
-        self.cleanup_settings_overlay(ctx);
+        self.suspend_settings(ctx);
         let seq = self.next_capture_seq();
         // Resolve the target before hiding: hiding our foreground window leaves
         // Windows with no foreground window to query.
@@ -2454,6 +2409,11 @@ impl GlosynApp {
     }
 
     pub fn open_settings(&mut self, ctx: &egui::Context) {
+        self.invalidate_capture();
+        if self.mode == Mode::Settings && self.settings_ui.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            return;
+        }
         audio::stop(Some(ctx));
         let return_mode = if self.mode == Mode::Bubble {
             Mode::Bubble
@@ -2462,11 +2422,12 @@ impl GlosynApp {
         };
         self.sync_system_theme(ctx);
         self.remember_foreground();
-        self.settings_ui = Some(SettingsUi::new(
-            &self.settings,
-            &self.credentials,
-            return_mode,
-        ));
+        let ui = self
+            .settings_ui
+            .get_or_insert_with(|| SettingsUi::new(&self.settings, &self.credentials, return_mode));
+        ui.return_mode = return_mode;
+        self.dark = ui.draft.dark_mode.unwrap_or_else(platform::is_dark_mode);
+        theme::install_scaled(ctx, self.dark, ui.draft.ui_scale);
         self.settings_refocus_at = Some(Instant::now() + Duration::from_millis(160));
         self.set_mode(ctx, Mode::Settings);
     }
@@ -2500,13 +2461,13 @@ impl GlosynApp {
         self.refresh_tray_state();
 
         let include_pre = self
-            .settings_ui
-            .as_ref()
+            .visible_settings()
+            .filter(|_| manual)
             .map(|u| u.draft.update.include_prerelease)
             .unwrap_or(self.settings.update.include_prerelease);
         let mirror = self
-            .settings_ui
-            .as_ref()
+            .visible_settings()
+            .filter(|_| manual)
             .map(|u| u.draft.update.mirror.clone())
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
@@ -2534,8 +2495,8 @@ impl GlosynApp {
         self.refresh_tray_state();
 
         let mirror = self
-            .settings_ui
-            .as_ref()
+            .visible_settings()
+            .filter(|_| manual)
             .map(|u| u.draft.update.mirror.clone())
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
@@ -2609,7 +2570,8 @@ impl GlosynApp {
             .as_ref()
             .map(|ui| ui.return_mode)
             .unwrap_or(Mode::Hidden);
-        self.cleanup_settings_overlay(ctx);
+        self.suspend_settings(ctx);
+        self.settings_ui = None;
         if return_mode == Mode::Bubble {
             let w = self.bubble_width();
             let max_h = self.max_bubble_height();
@@ -2644,31 +2606,8 @@ impl GlosynApp {
 
         let next_storage = ui.storage_draft.normalized();
         let storage_changed = next_storage != ui.original_storage;
-        let old_data_dir = config::data_dir();
         let old_dict_dir = config::dictionary_dir();
-        let new_data_dir = next_storage.effective_data_dir();
         let mut migrated_history = None;
-        if storage_changed {
-            let new_dict_dir = next_storage.effective_dictionary_dir();
-            if let Err(err) = config::ensure_writable_dir(&new_data_dir)
-                .and_then(|()| config::ensure_writable_dir(&new_dict_dir))
-                .and_then(|()| config::migrate_storage_files(&ui.original_storage, &next_storage))
-                .and_then(|()| {
-                    if new_data_dir != old_data_dir {
-                        let path = new_data_dir.join("history.json");
-                        let mut history = HistoryStore::try_load_from(&path)?;
-                        history.merge_missing_from(&self.history);
-                        history.save_to(&path)?;
-                        migrated_history = Some(history);
-                    }
-                    Ok(())
-                })
-            {
-                ui.error = Some(err);
-                ui.saved_at = None;
-                return;
-            }
-        }
 
         let global_keys_changed = GLOBAL_SHORTCUTS.iter().any(|(id, _, _)| {
             self.settings.hotkeys.active_combo(id) != draft.hotkeys.active_combo(id)
@@ -2690,9 +2629,15 @@ impl GlosynApp {
             }
         }
         let persist = || -> Result<(), String> {
-            config::save_to(&draft, &new_data_dir.join("settings.json"))?;
             if storage_changed {
-                config::save_storage_paths(&next_storage)?;
+                migrated_history = config::save_migrated_settings(
+                    &ui.original_storage,
+                    &next_storage,
+                    &draft,
+                    &self.history,
+                )?;
+            } else {
+                config::save(&draft)?;
             }
             Ok(())
         };
@@ -3533,10 +3478,10 @@ pub fn position_in_monitor(
     height: f32,
 ) {
     let pos = clamp_in_monitor(info, desired_x, desired_y, width, height);
-    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+    screen::place_viewport(ctx, info.physical_position(pos), None);
 }
 
-fn settings_window_geometry(ui_scale: f32) -> (Vec2, Vec2, Option<Pos2>) {
+fn settings_window_geometry(ui_scale: f32) -> (Vec2, Vec2, Option<(i32, i32)>) {
     let scale = theme::clamp_scale(ui_scale);
     let desired_w = (780.0 * scale.max(1.0)).round();
     let desired_h = (620.0 * scale.max(1.0)).round();
@@ -3556,7 +3501,11 @@ fn settings_window_geometry(ui_scale: f32) -> (Vec2, Vec2, Option<Pos2>) {
     let min_size = Vec2::new(width.min(base_min_w), height.min(base_min_h));
     let x = info.logical_work_x() + (info.logical_work_width() - width).max(0.0) * 0.5;
     let y = info.logical_work_y() + (info.logical_work_height() - height).max(0.0) * 0.5;
-    (Vec2::new(width, height), min_size, Some(Pos2::new(x, y)))
+    (
+        Vec2::new(width, height),
+        min_size,
+        Some(info.physical_position(Pos2::new(x, y))),
+    )
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -3567,17 +3516,29 @@ fn truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn minimal_prefers(
-    current: Option<usize>,
-    current_finalized: bool,
-    candidate: usize,
-    final_result: bool,
-) -> bool {
-    match current {
-        None => true,
-        Some(best) if candidate < best => true,
-        Some(best) if candidate == best => final_result || !current_finalized,
-        Some(_) => false,
+impl MinimalState {
+    fn select_result(&mut self, cards: &[CardState]) {
+        let best = cards
+            .iter()
+            .find(|c| c.error.is_none() && !c.text.is_empty());
+        self.service = best.map(|c| c.service);
+        self.elapsed = best.and_then(|c| c.elapsed);
+        self.streaming = best.is_some_and(|c| c.streaming);
+        self.text.clear();
+        self.error = None;
+        self.loading = false;
+        if let Some(card) = best {
+            self.text.push_str(&card.text);
+        } else if self.recognizing || cards.iter().any(|c| !c.is_terminal()) {
+            self.loading = true;
+        } else {
+            let mut errors = cards.iter().filter_map(|c| c.error.as_ref());
+            self.error = errors
+                .clone()
+                .find(|msg| !msg.starts_with("未配置"))
+                .or_else(|| errors.next())
+                .cloned();
+        }
     }
 }
 
@@ -3891,7 +3852,7 @@ mod tests {
                 "https://github.com/pastchais/glosyn/releases/download/v0.1.1/glosyn.exe".into(),
             ),
             asset_name: "glosyn.exe".into(),
-            sums_url: None,
+            sums_name: None,
             inline_asset_sha256: None,
             inline_exe_sha256: None,
         });
@@ -4007,18 +3968,23 @@ mod tests {
 
     #[test]
     fn minimal_result_prefers_earlier_service() {
-        assert!(minimal_prefers(None, false, 3, true));
-        assert!(minimal_prefers(Some(2), false, 1, false));
-        assert!(!minimal_prefers(Some(1), false, 2, false));
-        assert!(!minimal_prefers(Some(1), false, 2, true));
-        // The winning streaming service must keep updating on subsequent chunks
-        // until it finalizes.
-        assert!(minimal_prefers(Some(1), false, 1, false));
-        assert!(minimal_prefers(Some(1), false, 1, true));
-        // Once finalized, stale non-final chunks from the same rank cannot overwrite.
-        assert!(!minimal_prefers(Some(1), true, 1, false));
-        // A higher-priority service (lower rank) can still preempt a finalized lower one.
-        assert!(minimal_prefers(Some(1), true, 0, false));
+        let mut state = MinimalState::default();
+        let mut cards = [
+            CardState::new(Service::OpenAI),
+            CardState::new(Service::Google),
+        ];
+        cards[0].text = "partial".into();
+        cards[0].streaming = true;
+        cards[1].text = "complete".into();
+        cards[1].finished = true;
+        state.select_result(&cards);
+        assert_eq!(state.text, "partial");
+        cards[0].error = Some("interrupted".into());
+        cards[0].streaming = false;
+        cards[0].finished = true;
+        state.select_result(&cards);
+        assert_eq!(state.text, "complete");
+        assert_eq!(state.service, Some(Service::Google));
     }
 
     #[test]

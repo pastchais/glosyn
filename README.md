@@ -69,10 +69,10 @@ Every binding can be re-recorded or toggled under **Settings → Shortcuts** (to
 
 ## Data & Privacy
 
-- **Local-first**: Screenshot OCR executes on-device via Windows Media OCR. Text is sent only to the online services you explicitly enable; keep only the offline dictionary enabled for 100% offline lookups.
+- **Local-first**: Screenshot OCR and speech run on Windows by default. Online translation sends text to the enabled providers. Enabling Youdao online pronunciation in General settings sends an English word or short phrase to Youdao when you play it.
 - **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`.
 - **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`). You can disable history, migrate the data or custom dictionary directory in Settings, or export starred words to `vocabulary.md`.
-- **Verified updates**: Update checks are manual by default, automatically route through built-in acceleration mirrors (or your custom mirror / direct GitHub) with failover, and strictly verify SHA-256 digests before replacing `glosyn.exe`.
+- **Verified updates**: Update checks are manual by default. Built-in mirrors, custom mirrors, or GitHub can deliver the binary. Glosyn verifies its SHA-256 against official GitHub release metadata or the official checksum manifest before installation. If verification is unavailable, you can retry the update.
 
 ## Build from Source
 

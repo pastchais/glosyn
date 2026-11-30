@@ -208,9 +208,11 @@ fn process_sse_line(
     if data == "[DONE]" {
         return Ok(true);
     }
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
+    if data.is_empty() {
         return Ok(false);
-    };
+    }
+    let value: Value = serde_json::from_str(data)
+        .map_err(|e| TranslateError::Message(format!("{provider}: 流式响应格式无效（{e}）")))?;
     if let Some(err) = value.get("error") {
         return Err(TranslateError::Message(format!(
             "{provider}: {}",
@@ -342,7 +344,12 @@ async fn chat_completion(
         let tail = String::from_utf8_lossy(&buffer)
             .trim_end_matches('\r')
             .to_string();
-        let _ = process_sse_line(provider, &tail, &mut text, &mut finish, emit)?;
+        done = process_sse_line(provider, &tail, &mut text, &mut finish, emit)?;
+    }
+    if sse == Some(true) && !done && finish.as_deref().is_none_or(str::is_empty) {
+        return Err(TranslateError::Message(format!(
+            "{provider}: 译文传输未完成，请重试。"
+        )));
     }
 
     if sse != Some(true) {
@@ -626,7 +633,7 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
     })
 }
 
-async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateError> {
+fn deepl_request(req: &Request, key: &str) -> reqwest::RequestBuilder {
     let host = if key.trim_end().ends_with(":fx") {
         "https://api-free.deepl.com"
     } else {
@@ -649,16 +656,20 @@ async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateErro
         form.push(("source_lang".to_string(), source));
     }
 
-    let url = format!("{host}/v2/translate");
+    client()
+        .post(format!("{host}/v2/translate"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            ["DeepL-Auth-Key", key].join(" "),
+        )
+        .form(&form)
+        .timeout(Duration::from_secs(20))
+}
+
+async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateError> {
     let mut last_error = None;
     for attempt in 0..3 {
-        let response = client()
-            .post(&url)
-            .header("DeepL-Auth-Key", key)
-            .form(&form)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await;
+        let response = deepl_request(req, key).send().await;
         let response = match response {
             Ok(r) => r,
             Err(e) => {
@@ -846,22 +857,18 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
 }
 
-async fn tencent(
-    req: &Request,
-    secret_id: &str,
-    secret_key: &str,
-) -> Result<ProviderResult, TranslateError> {
+fn tencent_request(req: &Request, secret_id: &str, secret_key: &str) -> reqwest::RequestBuilder {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let (year, month, day, hour, minute, second) = utc_parts(timestamp as i64);
+    let (year, month, day, ..) = utc_parts(timestamp as i64);
     let date = format!("{year:04}-{month:02}-{day:02}");
     let payload = json!({
         "Source": languages::source_for_provider("tencent", &req.source_lang),
         "Target": languages::for_provider("tencent", &req.target_lang),
         "ProjectId": 0,
-        "Text": req.text
+        "SourceText": req.text
     });
     let body = serde_json::to_string(&payload).unwrap();
     let canonical = format!(
@@ -880,9 +887,7 @@ async fn tencent(
     let authorization = format!(
         "TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders=content-type;host;x-tc-action, Signature={signature}"
     );
-    let _ = (hour, minute, second);
-
-    let response = client()
+    client()
         .post("https://tmt.tencentcloudapi.com")
         .header("Content-Type", "application/json; charset=utf-8")
         .header("X-TC-Action", "TextTranslate")
@@ -892,6 +897,14 @@ async fn tencent(
         .header("Authorization", authorization)
         .timeout(Duration::from_secs(20))
         .body(body)
+}
+
+async fn tencent(
+    req: &Request,
+    secret_id: &str,
+    secret_key: &str,
+) -> Result<ProviderResult, TranslateError> {
+    let response = tencent_request(req, secret_id, secret_key)
         .send()
         .await
         .map_err(|e| TranslateError::Message(format!("腾讯云: 网络请求失败（{e}）")))?;
@@ -904,6 +917,10 @@ async fn tencent(
         .json()
         .await
         .map_err(|e| TranslateError::Message(format!("腾讯云: 无法解析响应（{e}）")))?;
+    parse_tencent_response(&value)
+}
+
+fn parse_tencent_response(value: &Value) -> Result<ProviderResult, TranslateError> {
     if let Some(error) = value
         .pointer("/Response/Error/Code")
         .and_then(Value::as_str)
@@ -917,7 +934,7 @@ async fn tencent(
         });
     }
     let text = value
-        .pointer("/Response/Translation")
+        .pointer("/Response/TargetText")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
@@ -1896,6 +1913,31 @@ async fn volcengine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepl_and_tencent_use_the_official_wire_formats() {
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: true,
+        };
+        for (key, host) in [("test:fx", "api-free.deepl.com"), ("test", "api.deepl.com")] {
+            let built = deepl_request(&req, key).build().unwrap();
+            assert_eq!(built.url().host_str(), Some(host));
+            let auth = built.headers()[reqwest::header::AUTHORIZATION]
+                .to_str()
+                .unwrap();
+            assert_eq!(auth.split_once(' '), Some(("DeepL-Auth-Key", key)));
+        }
+        let built = tencent_request(&req, "id", "test").build().unwrap();
+        let fields: Value =
+            serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(fields["SourceText"], "hello");
+        assert!(fields.get("Text").is_none());
+        let response = json!({"Response": {"Source":"en", "Target":"zh", "TargetText":"你好", "RequestId":"example"}});
+        assert_eq!(parse_tencent_response(&response).unwrap().text, "你好");
+    }
 
     #[test]
     fn youdao_web_is_zero_key_with_optional_overrides() {

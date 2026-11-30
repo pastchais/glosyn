@@ -165,6 +165,7 @@ pub struct Settings {
     pub dark_mode: Option<bool>,
     pub open_at_login: bool,
     pub history_enabled: bool,
+    pub online_pronunciation: bool,
     pub llm_profile: String,
     pub glossary: String,
     pub fullscreen_dnd: bool,
@@ -449,6 +450,7 @@ impl Default for Settings {
             dark_mode: None,
             open_at_login: false,
             history_enabled: true,
+            online_pronunciation: false,
             llm_profile: "standard".into(),
             glossary: String::new(),
             fullscreen_dnd: true,
@@ -538,24 +540,26 @@ pub fn bootstrap_path() -> PathBuf {
     default_data_dir().join("bootstrap.json")
 }
 
-fn load_bootstrap_from(path: &Path) -> StoragePaths {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<StoragePaths>(&raw).ok())
-        .map(|p| p.normalized())
-        .unwrap_or_default()
+fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("无法解析 {}：{e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法读取 {}：{e}", path.display())),
+    }
 }
 
 fn active_paths_slot() -> &'static RwLock<StoragePaths> {
     static ACTIVE: OnceLock<RwLock<StoragePaths>> = OnceLock::new();
-    ACTIVE.get_or_init(|| RwLock::new(load_bootstrap_from(&bootstrap_path())))
+    ACTIVE.get_or_init(|| RwLock::new(StoragePaths::default()))
 }
 
 pub fn storage_paths() -> StoragePaths {
     active_paths_slot()
         .read()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn data_dir() -> PathBuf {
@@ -578,11 +582,49 @@ pub fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn migrate_storage_files(old: &StoragePaths, new: &StoragePaths) -> Result<(), String> {
+#[derive(Default)]
+struct FileChanges(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl FileChanges {
+    fn replace(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let original = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("无法备份 {}：{e}", path.display())),
+        };
+        write()?;
+        self.0.push((path.to_owned(), original));
+        Ok(())
+    }
+
+    fn rollback(self, mut error: String) -> String {
+        for (path, original) in self.0.into_iter().rev() {
+            let result = match original {
+                Some(bytes) => atomic_write_bytes(&path, &bytes, "restore", "原文件"),
+                None => fs::remove_file(&path).map_err(|e| e.to_string()),
+            };
+            if let Err(err) = result {
+                error.push_str(&format!("；还原 {} 失败：{err}", path.display()));
+            }
+        }
+        error
+    }
+}
+
+fn migrate_storage_files(
+    old: &StoragePaths,
+    new: &StoragePaths,
+    changes: &mut FileChanges,
+) -> Result<(), String> {
     migrate_files(
         &old.effective_data_dir(),
         &new.effective_data_dir(),
-        &["history.json", "vocabulary.md"],
+        &["vocabulary.md"],
+        changes,
     )?;
     migrate_files(
         &old.effective_dictionary_dir(),
@@ -594,10 +636,16 @@ pub fn migrate_storage_files(old: &StoragePaths, new: &StoragePaths) -> Result<(
             "ecdict.csv",
             "ecdict.csv.gz",
         ],
+        changes,
     )
 }
 
-fn migrate_files(old_dir: &Path, new_dir: &Path, names: &[&str]) -> Result<(), String> {
+fn migrate_files(
+    old_dir: &Path,
+    new_dir: &Path,
+    names: &[&str],
+    changes: &mut FileChanges,
+) -> Result<(), String> {
     if same_win_path(old_dir, new_dir) {
         return Ok(());
     }
@@ -618,7 +666,10 @@ fn migrate_files(old_dir: &Path, new_dir: &Path, names: &[&str]) -> Result<(), S
             std::io::copy(&mut source, &mut temp)?;
             temp.as_file().sync_all()?;
             match temp.persist_noclobber(&dst) {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    changes.0.push((dst.clone(), None));
+                    Ok(())
+                }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && dst.is_file() => {
                     Ok(())
                 }
@@ -630,27 +681,50 @@ fn migrate_files(old_dir: &Path, new_dir: &Path, names: &[&str]) -> Result<(), S
     Ok(())
 }
 
-/// Persist updated storage paths to `bootstrap.json` and refresh in-memory routing.
-pub fn save_storage_paths(paths: &StoragePaths) -> Result<StoragePaths, String> {
-    let normalized = paths.normalized();
-    ensure_writable_dir(&normalized.effective_data_dir())?;
-    ensure_writable_dir(&normalized.effective_dictionary_dir())?;
+pub fn save_migrated_settings(
+    old: &StoragePaths,
+    new: &StoragePaths,
+    settings: &Settings,
+    history: &crate::history::HistoryStore,
+) -> Result<Option<crate::history::HistoryStore>, String> {
+    let migrated = persist_migration(old, new, settings, history, &bootstrap_path())?;
+    *active_paths_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = new.clone();
+    Ok(migrated)
+}
 
-    let boot = bootstrap_path();
-    if normalized.data_dir.is_empty() && normalized.dictionary_dir.is_empty() {
-        if let Err(e) = fs::remove_file(&boot)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!("清除路径引导配置失败: {e}"));
+fn persist_migration(
+    old: &StoragePaths,
+    new: &StoragePaths,
+    settings: &Settings,
+    history: &crate::history::HistoryStore,
+    bootstrap: &Path,
+) -> Result<Option<crate::history::HistoryStore>, String> {
+    let old_dir = old.effective_data_dir();
+    let new_dir = new.effective_data_dir();
+    ensure_writable_dir(&new_dir)?;
+    ensure_writable_dir(&new.effective_dictionary_dir())?;
+    let history_path = new_dir.join("history.json");
+    let mut migrated = None;
+    if !same_win_path(&old_dir, &new_dir) {
+        let mut merged = crate::history::HistoryStore::try_load_from(&history_path)?;
+        merged.merge_missing_from(&history.snapshot(&old_dir.join("history.json"))?);
+        migrated = Some(merged);
+    }
+    let mut changes = FileChanges::default();
+    let result = (|| {
+        migrate_storage_files(old, new, &mut changes)?;
+        if let Some(merged) = &migrated {
+            changes.replace(&history_path, || merged.save_to(&history_path))?;
         }
-    } else {
-        let json = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
-        atomic_write_str(&boot, &json, "bootstrap", "路径引导配置")?;
-    }
-    if let Ok(mut guard) = active_paths_slot().write() {
-        *guard = normalized.clone();
-    }
-    Ok(normalized)
+        let settings_path = new_dir.join("settings.json");
+        changes.replace(&settings_path, || save_to(settings, &settings_path))?;
+        let json = serde_json::to_string_pretty(new).map_err(|e| e.to_string())?;
+        atomic_write_str(bootstrap, &json, "bootstrap", "路径引导配置")
+    })();
+    result.map_err(|err| changes.rollback(err))?;
+    Ok(migrated)
 }
 
 pub fn atomic_write_str(
@@ -659,6 +733,14 @@ pub fn atomic_write_str(
     prefix: &str,
     label: &str,
 ) -> Result<(), String> {
+    let mut bytes = content.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    atomic_write_bytes(path, &bytes, prefix, label)
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8], prefix: &str, label: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建{label}目录失败: {e}"))?;
     }
@@ -669,12 +751,8 @@ pub fn atomic_write_str(
     let tmp = path.with_file_name(format!("{prefix}-{}-{nanos}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        if !content.ends_with('\n') {
-            f.write_all(b"\n")?;
-        }
-        let _ = f.sync_all();
-        Ok(())
+        f.write_all(bytes)?;
+        f.sync_all()
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -692,10 +770,6 @@ pub fn atomic_write_str(
             Err(e) => last_err = Some(e),
         }
     }
-    if fs::copy(&tmp, path).is_ok() {
-        let _ = fs::remove_file(&tmp);
-        return Ok(());
-    }
     let _ = fs::remove_file(&tmp);
     Err(format!(
         "保存{label}失败: {}",
@@ -703,31 +777,37 @@ pub fn atomic_write_str(
     ))
 }
 
-pub fn load() -> Settings {
-    load_from(&settings_path())
+pub fn load() -> Result<Settings, String> {
+    let paths = read_optional_json::<StoragePaths>(&bootstrap_path())?
+        .unwrap_or_default()
+        .normalized();
+    let path = paths.effective_data_dir().join("settings.json");
+    let settings = match load_from(&path)? {
+        Some(settings) => settings,
+        None if paths.data_dir.is_empty() => {
+            let settings = Settings::default();
+            save_to(&settings, &path)?;
+            settings
+        }
+        None => {
+            return Err(format!(
+                "找不到已配置的数据文件 {}，请检查数据目录。",
+                path.display()
+            ));
+        }
+    };
+    *active_paths_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = paths;
+    Ok(settings)
 }
 
-pub fn load_from(path: &Path) -> Settings {
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Settings>(&text) {
-            Ok(mut s) => {
-                s.normalize();
-                s
-            }
-            Err(_) => {
-                let backup = path.with_extension("json.bak");
-                let _ = fs::copy(path, backup);
-                let s = Settings::default();
-                let _ = save_to(&s, path);
-                s
-            }
-        },
-        Err(_) => {
-            let s = Settings::default();
-            let _ = save_to(&s, path);
-            s
-        }
+pub fn load_from(path: &Path) -> Result<Option<Settings>, String> {
+    let mut settings = read_optional_json::<Settings>(path)?;
+    if let Some(settings) = &mut settings {
+        settings.normalize();
     }
+    Ok(settings)
 }
 
 pub fn save(settings: &Settings) -> Result<(), String> {
@@ -857,6 +937,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn locked_or_malformed_settings_are_preserved_and_missing_is_distinct() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(load_from(&path).unwrap().is_none());
+        let offline = br#"{"historyEnabled":false,"services":{"enabled":["dictionary"]}}"#;
+        fs::write(&path, offline).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(load_from(&path).is_err());
+        drop(lock);
+        let restored = load_from(&path).unwrap().unwrap();
+        assert!(!restored.history_enabled && !restored.service_enabled("index-translate"));
+        assert!(!restored.online_pronunciation);
+        fs::write(&path, b"broken JSON").unwrap();
+        assert!(load_from(&path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"broken JSON");
+    }
+
+    #[test]
+    fn failed_bootstrap_rolls_back_destination_settings_history_and_copied_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| StoragePaths {
+            data_dir: dir.path().join(name).display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        let old = path("old");
+        let new = path("new");
+        let source = old.effective_data_dir();
+        let target = new.effective_data_dir();
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("vocabulary.md"), "personal notes").unwrap();
+        fs::write(target.join("settings.json"), "original settings").unwrap();
+        fs::write(target.join("history.json"), "{\"entries\":[]}").unwrap();
+        let blocked = dir.path().join("bootstrap.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(
+            persist_migration(
+                &old,
+                &new,
+                &Settings::default(),
+                &crate::history::HistoryStore::default(),
+                &blocked
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("settings.json")).unwrap(),
+            "original settings"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("history.json")).unwrap(),
+            "{\"entries\":[]}"
+        );
+        assert!(!target.join("vocabulary.md").exists());
+    }
+
+    #[test]
     fn model_urls_with_credentials_are_never_written_to_settings() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("settings.json");
@@ -975,7 +1117,7 @@ mod tests {
             data_dir: new_dir.display().to_string(),
             dictionary_dir: String::new(),
         };
-        migrate_storage_files(&old, &new).unwrap();
+        migrate_storage_files(&old, &new, &mut FileChanges::default()).unwrap();
         assert!(new_dir.join("vocabulary.md").is_file());
     }
 
@@ -998,18 +1140,18 @@ mod tests {
         };
         fs::create_dir_all(dict.join("custom_dict.csv")).unwrap();
         assert!(
-            migrate_storage_files(&old, &new)
+            migrate_storage_files(&old, &new, &mut FileChanges::default())
                 .unwrap_err()
                 .contains("custom_dict.csv")
         );
         fs::remove_dir(dict.join("custom_dict.csv")).unwrap();
-        migrate_storage_files(&old, &new).unwrap();
+        migrate_storage_files(&old, &new, &mut FileChanges::default()).unwrap();
         assert_eq!(
             fs::read_to_string(dict.join("custom_dict.csv")).unwrap(),
             "custom_dict.csv"
         );
         fs::write(dict.join("custom_dict.csv"), "user overlay").unwrap();
-        migrate_storage_files(&old, &new).unwrap();
+        migrate_storage_files(&old, &new, &mut FileChanges::default()).unwrap();
         assert_eq!(
             fs::read_to_string(dict.join("custom_dict.csv")).unwrap(),
             "user overlay"

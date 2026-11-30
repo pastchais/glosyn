@@ -52,7 +52,7 @@ pub struct ReleaseInfo {
     pub notes: String,
     pub asset_url: Option<String>,
     pub asset_name: String,
-    pub sums_url: Option<String>,
+    pub sums_name: Option<String>,
     pub inline_asset_sha256: Option<String>,
     pub inline_exe_sha256: Option<String>,
 }
@@ -182,20 +182,37 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    http_client_with_timeouts(10, 30, timeout_secs)
+fn github_client() -> Result<reqwest::Client, String> {
+    build_client(6, 10, 12, true)
 }
 
-fn http_client_with_timeouts(
+fn build_client(
     connect_secs: u64,
     read_secs: u64,
     total_secs: u64,
+    official_only: bool,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(connect_secs))
         .read_timeout(Duration::from_secs(read_secs))
         .timeout(Duration::from_secs(total_secs))
         .user_agent(format!("Glosyn/{}", current_version()));
+    if official_only {
+        builder = builder
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let host = attempt.url().host_str().unwrap_or_default();
+                if attempt.previous().len() < 10
+                    && attempt.url().scheme() == "https"
+                    && (matches!(host, "github.com" | "api.github.com")
+                        || host.ends_with(".githubusercontent.com"))
+                {
+                    attempt.follow()
+                } else {
+                    attempt.error("官方发布信息重定向无效")
+                }
+            }));
+    }
     if let Some(proxy_url) = platform::system_proxy_url()
         && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
     {
@@ -384,7 +401,7 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
 
     let mut exe_asset: Option<(String, String, Option<String>)> = None;
     let mut zip_asset: Option<(String, String, Option<String>)> = None;
-    let mut sums_url = None;
+    let mut sums_name = None;
 
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
         for asset in assets {
@@ -399,7 +416,7 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
             let lower = name.to_ascii_lowercase();
             let digest = parse_github_asset_digest(asset);
             if lower == "sha256sums.txt" {
-                sums_url = Some(url.to_owned());
+                sums_name = Some(name.to_owned());
             } else if lower.ends_with(".exe") {
                 let exact = lower == "glosyn.exe";
                 let preferred = exact
@@ -442,7 +459,7 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         notes,
         asset_url,
         asset_name,
-        sums_url,
+        sums_name,
         inline_asset_sha256,
         inline_exe_sha256,
     })
@@ -473,48 +490,47 @@ fn clean_release_notes(raw: &str) -> String {
     }
 }
 
-async fn fetch_sums_hash(
-    client: &reqwest::Client,
-    sums_url: &str,
-    asset_name: &str,
-    mirror: &str,
-) -> Result<String, String> {
-    let has_proxy = platform::system_proxy_url().is_some();
-    let candidates = download_candidates(sums_url, mirror, has_proxy);
-    let mut last_err = "无法获取校验文件".to_owned();
-    for (source, url) in candidates {
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(sums) => {
-                    if let Some(hash) = find_sha256_for_name(&sums, asset_name)
-                        .or_else(|| find_sha256_for_name(&sums, "glosyn.exe"))
-                    {
-                        return Ok(hash);
-                    }
-                    last_err = format!("{source} 返回的 SHA256SUMS.txt 内容无效");
-                }
-                Err(e) => last_err = format!("{source}：{e}"),
-            },
-            Ok(resp) => last_err = format!("{source}（HTTP {}）", resp.status()),
-            Err(e) => last_err = format!("{source}：{e}"),
-        }
+fn official_sums_url(tag: &str, name: &str) -> Result<String, String> {
+    if tag.len() > 128
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        || parse_semver(tag).is_none()
+    {
+        return Err("发布版本标签无效".into());
     }
-    Err(format!("下载发布校验清单失败（{last_err}）"))
+    if !name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+        return Err("发布校验清单名称无效".into());
+    }
+    Ok(format!("{REPO_DOWNLOAD_BASE}/{tag}/{name}"))
 }
 
-pub(super) async fn build_tag_release_from_mirrors(
+async fn official_sums(client: &reqwest::Client, tag: &str, name: &str) -> Result<String, String> {
+    let response = client
+        .get(official_sums_url(tag, name)?)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("无法获取 {tag} 的 GitHub 官方校验清单：{e}"))?;
+    response
+        .text()
+        .await
+        .map_err(|e| format!("无法读取 {tag} 的官方校验清单：{e}"))
+}
+
+async fn release_from_official_sums(
+    client: &reqwest::Client,
     tag: &str,
-    mirror: &str,
 ) -> Result<ReleaseInfo, String> {
     let semver = parse_semver(tag).ok_or_else(|| "发布版本标签无效".to_owned())?;
     let version = match &semver.pre {
         Some(pre) => format!("{}.{}.{}-{pre}", semver.major, semver.minor, semver.patch),
         None => format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
     };
-    let sums_url = format!("{REPO_DOWNLOAD_BASE}/{tag}/SHA256SUMS.txt");
     let exe_url = format!("{REPO_DOWNLOAD_BASE}/{tag}/glosyn.exe");
-    let client = http_client_with_timeouts(6, 10, 12)?;
-    let sha256 = fetch_sums_hash(&client, &sums_url, "glosyn.exe", mirror).await?;
+    let sums = official_sums(client, tag, "SHA256SUMS.txt").await?;
+    let sha256 = find_sha256_for_name(&sums, "glosyn.exe")
+        .ok_or_else(|| format!("{tag} 官方清单缺少 glosyn.exe 的 SHA-256"))?;
     Ok(ReleaseInfo {
         tag: tag.to_owned(),
         version,
@@ -524,7 +540,7 @@ pub(super) async fn build_tag_release_from_mirrors(
         notes: "已通过加速镜像检测到新版本，点击即可在应用内完成 SHA-256 校验并自动更新。".into(),
         asset_url: Some(exe_url),
         asset_name: "glosyn.exe".into(),
-        sums_url: Some(sums_url),
+        sums_name: Some("SHA256SUMS.txt".into()),
         inline_asset_sha256: Some(sha256.clone()),
         inline_exe_sha256: Some(sha256),
     })
@@ -535,7 +551,7 @@ async fn discover_latest_tag_fallback(
     mirror: &str,
     direct_only: bool,
 ) -> Option<String> {
-    let client = http_client_with_timeouts(5, 8, 10).ok()?;
+    let client = build_client(5, 8, 10, false).ok()?;
     let mut best: Option<(SemVer, String)> = None;
     let mut consider = |tag: String| {
         if let Some(sv) = parse_semver(&tag) {
@@ -607,62 +623,67 @@ async fn discover_latest_tag_fallback(
     best.map(|(_, tag)| tag)
 }
 
-/// Query GitHub Releases (with automatic China mirror fallback) for a version
-/// newer than `current_version()`.
+async fn query_release_api(
+    client: &reqwest::Client,
+    url: &str,
+    include_prerelease: bool,
+) -> Result<Option<ReleaseInfo>, String> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("网络不可达：{e}"))?;
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(None);
+    }
+    if status.is_success() {
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析版本信息失败：{e}"))?;
+        let candidate = if include_prerelease {
+            json.as_array()
+                .ok_or("版本列表格式无效")?
+                .iter()
+                .filter_map(parse_release_json)
+                .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+        } else {
+            Some(parse_release_json(&json).ok_or("版本信息格式无效")?)
+        };
+        let Some(info) = candidate else {
+            return Ok(None);
+        };
+        return if is_newer_version(current_version(), &info.version) {
+            Ok(Some(info))
+        } else {
+            Ok(None)
+        };
+    }
+    Err(if status.as_u16() == 403 || status.as_u16() == 429 {
+        "GitHub API 请求频率受限".to_owned()
+    } else {
+        format!("HTTP {status}")
+    })
+}
+
+/// Mirrors may discover a tag or transport a payload. Only official GitHub data authenticates it.
 pub async fn check_for_updates(
     include_prerelease: bool,
     mirror: &str,
 ) -> Result<Option<ReleaseInfo>, String> {
     let mirror_setting = mirror.trim();
     let direct_only = mirror_setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_DIRECT);
-    let client = http_client_with_timeouts(6, 8, 10)?;
+    let client = github_client()?;
     let url = if include_prerelease {
         REPO_RELEASES_API
     } else {
         REPO_LATEST_API
     };
-
-    let primary_err = match client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            if status.as_u16() == 404 {
-                return Ok(None);
-            }
-            if status.is_success() {
-                let json: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("解析版本信息失败：{e}"))?;
-                let candidate = if include_prerelease {
-                    json.as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(parse_release_json)
-                        .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
-                } else {
-                    parse_release_json(&json)
-                };
-                let Some(info) = candidate else {
-                    return Ok(None);
-                };
-                return if is_newer_version(current_version(), &info.version) {
-                    Ok(Some(info))
-                } else {
-                    Ok(None)
-                };
-            }
-            if status.as_u16() == 403 || status.as_u16() == 429 {
-                "GitHub API 请求频率受限".to_owned()
-            } else {
-                format!("HTTP {status}")
-            }
-        }
-        Err(e) => format!("网络不可达：{e}"),
+    let primary_err = match query_release_api(&client, url, include_prerelease).await {
+        Ok(result) => return Ok(result),
+        Err(err) => err,
     };
 
     if let Some(tag) =
@@ -671,11 +692,10 @@ pub async fn check_for_updates(
         if !is_newer_version(current_version(), &tag) {
             return Ok(None);
         }
-        return match build_tag_release_from_mirrors(&tag, mirror_setting).await {
-            Ok(info) => Ok(Some(info)),
-            // Release tag may exist before Actions finishes uploading binaries; avoid surfacing broken updates.
-            Err(_) => Ok(None),
-        };
+        return release_from_official_sums(&client, &tag)
+            .await
+            .map(Some)
+            .map_err(|e| format!("检测到 {tag}，暂时无法验证该版本，请重试。{e}"));
     }
 
     Err(format!(
@@ -750,21 +770,24 @@ pub async fn download_and_stage(
         return Err("加速镜像地址无效，请在「关于」页检查镜像配置。".into());
     }
 
-    let client = http_client_with_timeouts(8, 20, 300)?;
+    let (asset_hash, exe_hash) = release_hashes(&github_client()?, info).await?;
+    let client = build_client(8, 20, 300, false)?;
     let mut last_err = String::new();
     let mut verified_pair: Option<(Vec<u8>, String)> = None;
 
     for (source, url) in candidates {
         match download_once(&client, &url, &info.asset_name, &source, &on_progress).await {
-            Ok(payload) => match release_executable_hash(&client, info, mirror, &payload).await {
-                Ok(expected) => {
-                    verified_pair = Some((payload, expected));
-                    break;
+            Ok(payload) => {
+                match verified_hash(&payload, asset_hash.as_deref(), exe_hash.as_deref()) {
+                    Ok(expected) => {
+                        verified_pair = Some((payload, expected));
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("{source}：{e}");
+                    }
                 }
-                Err(e) => {
-                    last_err = format!("{source}：{e}");
-                }
-            },
+            }
             Err(e) => {
                 last_err = format!("{source}：{e}");
             }
@@ -794,24 +817,27 @@ pub async fn download_and_stage(
     })
 }
 
-async fn release_executable_hash(
+async fn release_hashes(
     client: &reqwest::Client,
     info: &ReleaseInfo,
-    mirror: &str,
-    payload: &[u8],
-) -> Result<String, String> {
-    let mut asset_hash = info.inline_asset_sha256.clone();
-    if asset_hash.is_none()
-        && info.inline_exe_sha256.is_none()
-        && let Some(url) = &info.sums_url
-    {
-        asset_hash = Some(fetch_sums_hash(client, url, &info.asset_name, mirror).await?);
+) -> Result<(Option<String>, Option<String>), String> {
+    if info.inline_asset_sha256.is_some() || info.inline_exe_sha256.is_some() {
+        return Ok((
+            info.inline_asset_sha256.clone(),
+            info.inline_exe_sha256.clone(),
+        ));
     }
-    verified_hash(
-        payload,
-        asset_hash.as_deref(),
-        info.inline_exe_sha256.as_deref(),
-    )
+    let name = info
+        .sums_name
+        .as_deref()
+        .ok_or("GitHub 发布记录缺少 SHA-256 校验值或校验清单")?;
+    let sums = official_sums(client, &info.tag, name).await?;
+    let asset = find_sha256_for_name(&sums, &info.asset_name);
+    let exe = find_sha256_for_name(&sums, "glosyn.exe");
+    if asset.is_none() && exe.is_none() {
+        return Err("官方清单缺少该程序的 SHA-256".into());
+    }
+    Ok((asset, exe))
 }
 
 pub(crate) fn extract_executable_bytes(payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -1077,6 +1103,44 @@ pub fn extract_file_from_zip(zip: &[u8], target_basename: &str) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_api_response_and_missing_official_hash_are_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+            }
+            let mut socket = reader.into_inner();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n<html>")
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        assert!(
+            query_release_api(&client, &url, false)
+                .await
+                .unwrap_err()
+                .contains("解析版本信息失败")
+        );
+        server.await.unwrap();
+        let release = parse_release_json(&serde_json::json!({"tag_name":"v1.2.3"})).unwrap();
+        assert!(release_hashes(&client, &release).await.is_err());
+        assert_eq!(
+            official_sums_url(&release.tag, "SHA256SUMS.txt").unwrap(),
+            "https://github.com/pastchais/glosyn/releases/download/v1.2.3/SHA256SUMS.txt"
+        );
+    }
     use flate2::Compression;
     use flate2::write::DeflateEncoder;
 

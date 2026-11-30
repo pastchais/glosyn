@@ -47,6 +47,8 @@ impl Default for HistoryEntry {
 #[serde(default)]
 pub struct HistoryStore {
     pub entries: Vec<HistoryEntry>,
+    #[serde(skip)]
+    load_error: Option<String>,
 }
 
 fn now_secs() -> u64 {
@@ -107,7 +109,22 @@ impl HistoryStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        Self::try_load_from(path).unwrap_or_default()
+        Self::try_load_from(path).unwrap_or_else(|err| Self {
+            entries: Vec::new(),
+            load_error: Some(err),
+        })
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    pub fn snapshot(&self, path: &Path) -> Result<Self, String> {
+        if self.load_error.is_some() {
+            Self::try_load_from(path)
+        } else {
+            Ok(self.clone())
+        }
     }
 
     pub fn try_load_from(path: &Path) -> Result<Self, String> {
@@ -119,8 +136,16 @@ impl HistoryStore {
         serde_json::from_str(&raw).map_err(|e| format!("解析历史记录失败: {e}"))
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.save_to(&history_path())
+    pub fn edit<T>(
+        &mut self,
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, String> {
+        let mut next = self.snapshot(path)?;
+        let result = change(&mut next);
+        next.save_to(path)?;
+        *self = next;
+        Ok(result)
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -271,7 +296,7 @@ impl HistoryStore {
     }
 
     pub fn export_starred_markdown(&self) -> Result<(PathBuf, String), String> {
-        let md = self.render_starred_markdown();
+        let md = self.snapshot(&history_path())?.render_starred_markdown();
         let path = vocabulary_export_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
@@ -296,6 +321,46 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_load_retries_before_edit_and_failed_writes_preserve_visible_records() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let entry = |source: &str, starred| HistoryEntry {
+            source: source.into(),
+            translation: "result".into(),
+            starred,
+            ..Default::default()
+        };
+        let mut original = HistoryStore::default();
+        original
+            .edit(&path, |s| s.record(entry("old", true)))
+            .unwrap();
+        let lock = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        let guard = lock();
+        let mut live = HistoryStore::load_from(&path);
+        assert!(live.load_error().is_some());
+        assert!(
+            live.edit(&path, |s| s.record(entry("early", false)))
+                .is_err()
+        );
+        drop(guard);
+        live.edit(&path, |s| s.record(entry("new", false))).unwrap();
+        let guard = lock();
+        assert!(live.edit(&path, HistoryStore::clear_unstarred).is_err());
+        assert_eq!(live.entries.len(), 2);
+        drop(guard);
+        let disk = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(disk.entries.len(), 2);
+        assert!(disk.is_starred("old", "zh-HANS"));
+    }
 
     #[test]
     fn deduplicates_preserves_star_and_caps_unstarred_ring_buffer() {
