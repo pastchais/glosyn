@@ -111,6 +111,12 @@ pub struct BubbleSettings {
     pub auto_hide: bool,
 }
 
+pub const DEFAULT_DICT_SENSE_LIMIT: usize = 3;
+
+fn default_dict_sense_limit() -> usize {
+    DEFAULT_DICT_SENSE_LIMIT
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -134,6 +140,9 @@ pub struct Settings {
     pub glossary: String,
     pub fullscreen_dnd: bool,
     pub ui_scale: f32,
+    /// Default number of senses displayed per POS before collapsing (`0` = all).
+    #[serde(default = "default_dict_sense_limit")]
+    pub dict_sense_limit: usize,
 }
 
 impl Default for ServiceSettings {
@@ -415,6 +424,7 @@ impl Default for Settings {
             glossary: String::new(),
             fullscreen_dnd: true,
             ui_scale: 1.0,
+            dict_sense_limit: DEFAULT_DICT_SENSE_LIMIT,
         }
     }
 }
@@ -798,6 +808,9 @@ impl Settings {
         if !self.ui_scale.is_finite() || !(0.85..=1.35).contains(&self.ui_scale) {
             self.ui_scale = 1.0;
         }
+        if self.dict_sense_limit > 10 {
+            self.dict_sense_limit = 10;
+        }
     }
 
     pub fn service_enabled(&self, name: &str) -> bool {
@@ -987,5 +1000,23 @@ mod tests {
             restored.hotkeys.active_combo(HK_APP_COPY_PRIMARY),
             Some("Alt+C")
         );
+    }
+
+    #[test]
+    fn dict_sense_limit_defaults_to_three_and_normalizes_bounds() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.dict_sense_limit, 3);
+
+        let mut from_legacy: Settings = serde_json::from_str("{}").unwrap();
+        from_legacy.normalize();
+        assert_eq!(from_legacy.dict_sense_limit, 3);
+
+        let mut unlimited: Settings = serde_json::from_str(r#"{"dictSenseLimit":0}"#).unwrap();
+        unlimited.normalize();
+        assert_eq!(unlimited.dict_sense_limit, 0);
+
+        let mut huge: Settings = serde_json::from_str(r#"{"dictSenseLimit":99}"#).unwrap();
+        huge.normalize();
+        assert_eq!(huge.dict_sense_limit, 10);
     }
 }

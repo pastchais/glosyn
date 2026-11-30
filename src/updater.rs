@@ -1,5 +1,5 @@
-//! GitHub Release update checker, SHA-256 verifier, pure-Rust ZIP extractor,
-//! and atomic Windows self-replacement with single-instance handoff.
+//! GitHub Release update checker, SHA-256 verifier, standalone `.exe` / ZIP
+//! payload loader, and atomic Windows self-replacement with single-instance handoff.
 
 use std::fs;
 use std::io::{Read, Seek, Write};
@@ -36,10 +36,10 @@ pub struct ReleaseInfo {
     pub published_at: String,
     pub html_url: String,
     pub notes: String,
-    pub zip_url: Option<String>,
-    pub zip_name: String,
+    pub asset_url: Option<String>,
+    pub asset_name: String,
     pub sums_url: Option<String>,
-    pub inline_zip_sha256: Option<String>,
+    pub inline_asset_sha256: Option<String>,
     pub inline_exe_sha256: Option<String>,
 }
 
@@ -232,8 +232,8 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         .to_owned();
     let raw_body = v.get("body").and_then(Value::as_str).unwrap_or("");
 
-    let mut zip_url = None;
-    let mut zip_name = String::new();
+    let mut exe_asset: Option<(String, String)> = None;
+    let mut zip_asset: Option<(String, String)> = None;
     let mut sums_url = None;
 
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
@@ -249,18 +249,33 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
             let lower = name.to_ascii_lowercase();
             if lower == "sha256sums.txt" {
                 sums_url = Some(url.to_owned());
-            } else if lower.ends_with(".zip") {
-                let preferred = lower.contains("windows") || zip_url.is_none();
+            } else if lower.ends_with(".exe") {
+                let exact = lower == "glosyn.exe";
+                let preferred = exact
+                    || exe_asset.is_none()
+                    || (lower.contains("glosyn")
+                        && exe_asset
+                            .as_ref()
+                            .is_some_and(|(_, cur)| !cur.eq_ignore_ascii_case("glosyn.exe")));
                 if preferred {
-                    zip_url = Some(url.to_owned());
-                    zip_name = name.to_owned();
+                    exe_asset = Some((url.to_owned(), name.to_owned()));
+                }
+            } else if lower.ends_with(".zip") {
+                let preferred = lower.contains("windows") || zip_asset.is_none();
+                if preferred {
+                    zip_asset = Some((url.to_owned(), name.to_owned()));
                 }
             }
         }
     }
 
-    let inline_zip_sha256 = (!zip_name.is_empty())
-        .then(|| find_sha256_for_name(raw_body, &zip_name))
+    let (asset_url, asset_name) = match exe_asset.or(zip_asset) {
+        Some((url, name)) => (Some(url), name),
+        None => (None, String::new()),
+    };
+
+    let inline_asset_sha256 = (!asset_name.is_empty())
+        .then(|| find_sha256_for_name(raw_body, &asset_name))
         .flatten();
     let inline_exe_sha256 = find_sha256_for_name(raw_body, "glosyn.exe");
     let notes = clean_release_notes(raw_body);
@@ -272,10 +287,10 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         published_at,
         html_url,
         notes,
-        zip_url,
-        zip_name,
+        asset_url,
+        asset_name,
         sums_url,
-        inline_zip_sha256,
+        inline_asset_sha256,
         inline_exe_sha256,
     })
 }
@@ -356,48 +371,49 @@ pub async fn check_for_updates(include_prerelease: bool) -> Result<Option<Releas
     }
 }
 
-/// Keep the verified archive alive until installation or cancellation.
+/// Keep the verified update payload alive until installation or cancellation.
 pub async fn download_and_stage(
     info: &ReleaseInfo,
     on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
 ) -> Result<StagedUpdate, String> {
-    let zip_url = info.zip_url.as_deref().ok_or_else(|| {
-        "该版本未附带 Windows x64 便携更新包，请前往 GitHub 手动下载。".to_owned()
-    })?;
+    let asset_url = info
+        .asset_url
+        .as_deref()
+        .ok_or_else(|| "该版本未附带 Windows x64 程序，请前往 GitHub 手动下载。".to_owned())?;
 
     let client = http_client(180)?;
 
     let resp = client
-        .get(zip_url)
+        .get(asset_url)
         .send()
         .await
-        .map_err(|e| format!("下载更新包失败：{e}"))?;
+        .map_err(|e| format!("下载更新失败：{e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("下载更新包失败（HTTP {}）", resp.status()));
+        return Err(format!("下载更新失败（HTTP {}）", resp.status()));
     }
     let total = resp.content_length();
     if total.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
-        return Err("更新包体积异常，已取消下载。".into());
+        return Err("更新文件体积异常，已取消下载。".into());
     }
 
-    let mut zip_bytes = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
+    let mut payload = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
     let mut stream = resp.bytes_stream();
     let mut last_emit = Instant::now() - Duration::from_millis(200);
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
-        if zip_bytes.len() + bytes.len() > MAX_ZIP_BYTES {
-            return Err("更新包超过安全大小限制，已中止。".into());
+        if payload.len() + bytes.len() > MAX_ZIP_BYTES {
+            return Err("更新文件超过安全大小限制，已中止。".into());
         }
-        zip_bytes.extend_from_slice(&bytes);
+        payload.extend_from_slice(&bytes);
         if last_emit.elapsed() >= Duration::from_millis(60) {
-            on_progress(zip_bytes.len() as u64, total);
+            on_progress(payload.len() as u64, total);
             last_emit = Instant::now();
         }
     }
-    on_progress(zip_bytes.len() as u64, total);
+    on_progress(payload.len() as u64, total);
 
-    let expected = release_executable_hash(&client, info, &zip_bytes).await?;
+    let expected = release_executable_hash(&client, info, &payload).await?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let needs_elevation =
         config::ensure_writable_dir(exe.parent().ok_or("无法定位安装目录")?).is_err();
@@ -405,7 +421,7 @@ pub async fn download_and_stage(
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let mut archive = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
     archive
-        .write_all(&zip_bytes)
+        .write_all(&payload)
         .and_then(|()| archive.as_file().sync_all())
         .map_err(|e| e.to_string())?;
     Ok(StagedUpdate {
@@ -418,10 +434,10 @@ pub async fn download_and_stage(
 async fn release_executable_hash(
     client: &reqwest::Client,
     info: &ReleaseInfo,
-    zip: &[u8],
+    payload: &[u8],
 ) -> Result<String, String> {
-    let mut zip_hash = info.inline_zip_sha256.clone();
-    if zip_hash.is_none()
+    let mut asset_hash = info.inline_asset_sha256.clone();
+    if asset_hash.is_none()
         && info.inline_exe_sha256.is_none()
         && let Some(url) = &info.sums_url
     {
@@ -432,23 +448,36 @@ async fn release_executable_hash(
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("下载发布校验清单失败：{e}"))?;
         let sums = resp.text().await.map_err(|e| e.to_string())?;
-        zip_hash = find_sha256_for_name(&sums, &info.zip_name);
+        asset_hash = find_sha256_for_name(&sums, &info.asset_name)
+            .or_else(|| find_sha256_for_name(&sums, "glosyn.exe"));
     }
-    verified_hash(zip, zip_hash.as_deref(), info.inline_exe_sha256.as_deref())
+    verified_hash(
+        payload,
+        asset_hash.as_deref(),
+        info.inline_exe_sha256.as_deref(),
+    )
+}
+
+pub(crate) fn extract_executable_bytes(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.starts_with(b"MZ") {
+        Ok(payload.to_vec())
+    } else {
+        extract_file_from_zip(payload, "glosyn.exe")
+    }
 }
 
 fn verified_hash(
-    zip: &[u8],
-    zip_hash: Option<&str>,
+    payload: &[u8],
+    asset_hash: Option<&str>,
     exe_hash: Option<&str>,
 ) -> Result<String, String> {
-    if zip_hash.is_none() && exe_hash.is_none() {
+    if asset_hash.is_none() && exe_hash.is_none() {
         return Err("发布方未提供独立的 SHA-256 校验值。".into());
     }
-    if zip_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256_hex(zip))) {
-        return Err("更新包 SHA-256 校验不匹配。".into());
+    if asset_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256_hex(payload))) {
+        return Err("更新文件 SHA-256 校验不匹配。".into());
     }
-    let bytes = extract_file_from_zip(zip, "glosyn.exe")?;
+    let bytes = extract_executable_bytes(payload)?;
     let digest = sha256_hex(&bytes);
     if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
         return Err("程序 SHA-256 校验不匹配。".into());
@@ -489,7 +518,7 @@ pub fn apply_staged_and_restart(
     if staged.needs_elevation {
         return handoff::install_elevated(&cur_exe, tag, &staged.archive, launch);
     }
-    let bytes = extract_file_from_zip(&read_archive(&staged.archive)?, "glosyn.exe")?;
+    let bytes = extract_executable_bytes(&read_archive(&staged.archive)?)?;
     install_verified(&cur_exe, &bytes, &staged.exe_hash, launch)
 }
 
@@ -800,6 +829,42 @@ mod tests {
             digest
         );
         assert_eq!(verified_hash(&zip, None, Some(&digest)).unwrap(), digest);
+    }
+
+    #[test]
+    fn verifies_standalone_exe_asset_and_prefers_exe_in_release_json() {
+        let mut exe = vec![0; 128 * 1024];
+        exe[..2].copy_from_slice(b"MZ");
+        let digest = sha256_hex(&exe);
+        assert!(verified_hash(&exe, None, None).is_err());
+        assert_eq!(verified_hash(&exe, Some(&digest), None).unwrap(), digest);
+        assert_eq!(verified_hash(&exe, None, Some(&digest)).unwrap(), digest);
+        assert!(verified_hash(b"MZshort", Some(&sha256_hex(b"MZshort")), None).is_err());
+
+        let json = serde_json::json!({
+            "tag_name": "v0.1.1",
+            "html_url": "https://github.com/pastchais/glosyn/releases/tag/v0.1.1",
+            "published_at": "2026-11-30T12:00:00Z",
+            "body": format!("- `glosyn.exe`: `{digest}`"),
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://example.invalid/SHA256SUMS.txt"
+                },
+                {
+                    "name": "glosyn.exe",
+                    "browser_download_url": "https://example.invalid/glosyn.exe"
+                }
+            ]
+        });
+        let info = parse_release_json(&json).unwrap();
+        assert_eq!(info.asset_name, "glosyn.exe");
+        assert_eq!(
+            info.asset_url.as_deref(),
+            Some("https://example.invalid/glosyn.exe")
+        );
+        assert_eq!(info.inline_asset_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(info.inline_exe_sha256.as_deref(), Some(digest.as_str()));
     }
 
     #[test]

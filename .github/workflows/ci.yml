@@ -51,27 +51,19 @@ jobs:
         shell: pwsh
         run: ./scripts/build-release.ps1
 
-      - name: Package preview bundle
+      - name: Prepare preview artifact
         shell: pwsh
         run: |
-          $pkgName = "Glosyn-preview-${{ github.ref_name }}-windows-x64"
-          $pkgDir = "dist/$pkgName"
-          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-          Copy-Item "target/release/glosyn.exe" "$pkgDir/glosyn.exe" -Force
-          Copy-Item "LICENSE" "$pkgDir/LICENSE" -Force
-          Copy-Item "README.md" "$pkgDir/README.md" -Force
-          Copy-Item "README.zh-CN.md" "$pkgDir/README.zh-CN.md" -Force
-          @(
-            '@echo off'
-            'start "" "%~dp0glosyn.exe" --settings'
-          ) | Set-Content -Path "$pkgDir/open-settings.cmd" -Encoding Ascii
-          $hash = (Get-FileHash "$pkgDir/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  glosyn.exe" | Set-Content -Path "$pkgDir/SHA256SUMS.txt" -Encoding Ascii
-          Compress-Archive -Path $pkgDir -DestinationPath "dist/$pkgName.zip" -Force
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/glosyn.exe" "dist/glosyn.exe" -Force
+          $hash = (Get-FileHash "dist/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  glosyn.exe" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding Ascii
 
       - name: Upload preview artifact
         uses: actions/upload-artifact@v4
         with:
           name: Glosyn-${{ github.ref_name }}-windows-x64
-          path: dist/Glosyn-preview-${{ github.ref_name }}-windows-x64.zip
+          path: |
+            dist/glosyn.exe
+            dist/SHA256SUMS.txt
           retention-days: 14

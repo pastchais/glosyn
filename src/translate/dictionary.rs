@@ -468,7 +468,7 @@ fn discover_offline_derivatives(lemma: &str, map: &DictMap) -> Vec<(String, Stri
                 .collect::<Vec<_>>()
                 .join("，");
             if !brief.is_empty() {
-                out.push((first_pos.pos.clone(), format!("{cand}  {brief}")));
+                out.push((first_pos.pos.clone(), format!("{cand} {brief}")));
             }
         }
         if out.len() >= 4 {
@@ -647,10 +647,7 @@ pub fn lookup_cjk_pos(cjk_word: &str) -> Option<DictionaryEntry> {
             words.truncate(5);
             let joined = words.join(" / ");
             lines.push(format!("{pos_key} {joined}"));
-            pos_items.push(PosItem {
-                pos: pos_key.to_owned(),
-                meaning: joined,
-            });
+            pos_items.push(PosItem::simple(pos_key, joined));
         }
     }
     if pos_items.is_empty() {

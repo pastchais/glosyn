@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ChatMessage, DictionaryEntry, PosItem, ProviderResult, Request, Service, TranslateError,
-    dictionary, hunyuan_prompt, normalize_pos_tag, parse_pos_items, translation_messages,
+    ChatMessage, DictionaryEntry, PosItem, ProviderResult, Request, SenseItem, Service,
+    TranslateError, dictionary, hunyuan_prompt, index_translate_prompt, normalize_pos_tag,
+    parse_pos_items, short_detail_pos, translation_messages,
 };
 use crate::config::Settings;
 use crate::keys::{self, Credentials};
@@ -30,7 +31,7 @@ pub async fn translate(
     emit: &(dyn Fn(String) + Send + Sync),
 ) -> Result<ProviderResult, TranslateError> {
     match service {
-        Service::IndexTranslate => index_translate(req, emit).await,
+        Service::IndexTranslate => index_translate(req, settings, emit).await,
         Service::Google => google(req).await,
         Service::SiliconFlow => {
             creds.require(&[keys::SILICONFLOW_KEY])?;
@@ -82,13 +83,11 @@ pub async fn translate(
             .await
         }
         Service::YoudaoWeb => {
-            creds.require(service.required_keys())?;
-            youdao_web(
-                req,
-                &creds.get(keys::YOUDAO_WEB_KEY),
-                &creds.get(keys::YOUDAO_WEB_DICT_KEY),
-            )
-            .await
+            let web_key = creds.get(keys::YOUDAO_WEB_KEY);
+            let dict_key = creds.get(keys::YOUDAO_WEB_DICT_KEY);
+            let (effective_web_key, effective_dict_key) =
+                resolve_youdao_web_keys(&web_key, &dict_key);
+            youdao_web(req, effective_web_key, effective_dict_key).await
         }
         Service::Azure => {
             creds.require(&[keys::AZURE_KEY])?;
@@ -396,18 +395,10 @@ async fn chat_completion(
 
 async fn index_translate(
     req: &Request,
+    settings: &Settings,
     emit: &(dyn Fn(String) + Send + Sync),
 ) -> Result<ProviderResult, TranslateError> {
-    let target = languages::english_name(&req.target_lang);
-    let from = if req.source_lang.is_empty() || req.source_lang == "auto" {
-        String::new()
-    } else {
-        format!("from {} ", languages::english_name(&req.source_lang))
-    };
-    let prompt = format!(
-        "Translate the following text {from}into {target}. Output only the translation, with no explanation.\n\n{}",
-        req.text
-    );
+    let prompt = index_translate_prompt(req, settings);
     let payload = json!({
         "model": "Index-Translate-35B-A3B",
         "messages": [{"role":"user","content":prompt}],
@@ -601,16 +592,13 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
             if let Some(terms) = group.get(1).and_then(Value::as_array) {
                 let words: Vec<&str> = terms.iter().filter_map(Value::as_str).take(6).collect();
                 if !words.is_empty() {
-                    let joined = words.join("；");
+                    let joined = words.join("，");
                     lines.push(if pos.is_empty() {
                         joined.clone()
                     } else {
                         format!("{pos} {joined}")
                     });
-                    pos_items.push(PosItem {
-                        pos,
-                        meaning: joined,
-                    });
+                    pos_items.push(PosItem::simple(pos, joined));
                 }
             }
         }
@@ -1096,6 +1084,26 @@ async fn youdao(
     })
 }
 
+/// Public web-frontend signing parameters used by `fanyi.youdao.com` and `dict.youdao.com`.
+/// Users may optionally override either value in Settings without waiting for a release.
+const DEFAULT_YOUDAO_WEB_KEY: &str = "asdjnjfenknafdfsdfsd";
+const DEFAULT_YOUDAO_WEB_DICT_KEY: &str = "Mk6hqtUp33DGGtoS63tTJbMUYjRrG1Lu";
+
+fn resolve_youdao_web_keys<'a>(
+    configured_web_key: &'a str,
+    configured_dict_key: &'a str,
+) -> (&'a str, &'a str) {
+    let web_key = match configured_web_key.trim() {
+        "" => DEFAULT_YOUDAO_WEB_KEY,
+        custom => custom,
+    };
+    let dict_key = match configured_dict_key.trim() {
+        "" => DEFAULT_YOUDAO_WEB_DICT_KEY,
+        custom => custom,
+    };
+    (web_key, dict_key)
+}
+
 fn youdao_web_base_params(key_id: &str, key: &str) -> Vec<(String, String)> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1401,6 +1409,152 @@ async fn youdao_jsonapi(
         .map_err(|e| TranslateError::Message(format!("有道词典: 响应解析失败（{e}）")))
 }
 
+fn collapse_inline_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn brief_derivative_gloss(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return String::new();
+    }
+    first_line
+        .split(['；', ';', '，', ','])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// Extract structured per-sense definitions, granular `detailPos`, and a primary
+/// bilingual example from Youdao `jsonapi_s`'s `/expand_ec/word` payload.
+fn parse_youdao_expand_ec(value: &Value) -> (Vec<PosItem>, Vec<String>) {
+    let mut pos_items = Vec::new();
+    let mut lines = Vec::new();
+    let Some(blocks) = value.pointer("/expand_ec/word").and_then(Value::as_array) else {
+        return (pos_items, lines);
+    };
+    for block in blocks {
+        let raw_pos = block
+            .get("pos")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let Some(trans_list) = block.get("transList").and_then(Value::as_array) else {
+            continue;
+        };
+        let is_note_pos = raw_pos.starts_with('【');
+        let pos = if raw_pos.is_empty() || is_note_pos {
+            String::new()
+        } else {
+            normalize_pos_tag(raw_pos)
+        };
+        let mut senses = Vec::new();
+        let mut summary_parts = Vec::new();
+        for tr in trans_list {
+            let trans = tr.get("trans").and_then(Value::as_str).unwrap_or("").trim();
+            if trans.is_empty() {
+                continue;
+            }
+            let meaning = if is_note_pos {
+                format!("{raw_pos} {trans}")
+            } else {
+                trans.to_owned()
+            };
+            let content = tr.get("content");
+            let detail_pos = content
+                .and_then(|c| c.get("detailPos"))
+                .and_then(Value::as_str)
+                .map(|raw| short_detail_pos(raw, &pos))
+                .unwrap_or_default();
+            let (example_en, example_zh) = content
+                .and_then(|c| c.get("sents"))
+                .and_then(Value::as_array)
+                .and_then(|sents| {
+                    sents
+                        .iter()
+                        .find_map(|s| {
+                            let en = collapse_inline_whitespace(
+                                s.get("sentOrig").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            let zh = collapse_inline_whitespace(
+                                s.get("sentTrans").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            (!en.is_empty() && !zh.is_empty()).then_some((en, zh))
+                        })
+                        .or_else(|| {
+                            sents.iter().find_map(|s| {
+                                let en = collapse_inline_whitespace(
+                                    s.get("sentOrig").and_then(Value::as_str).unwrap_or(""),
+                                );
+                                (!en.is_empty()).then_some((en, String::new()))
+                            })
+                        })
+                })
+                .unwrap_or_default();
+            summary_parts.push(meaning.clone());
+            senses.push(SenseItem {
+                meaning,
+                detail_pos,
+                example_en,
+                example_zh,
+            });
+        }
+        if senses.is_empty() {
+            continue;
+        }
+        let joined = summary_parts.join("；");
+        lines.push(if pos.is_empty() {
+            joined.clone()
+        } else {
+            format!("{pos} {joined}")
+        });
+        pos_items.push(PosItem {
+            pos,
+            meaning: joined,
+            senses,
+        });
+    }
+    (pos_items, lines)
+}
+
+fn parse_youdao_derivatives(value: &Value, headword: &str) -> Vec<(String, String)> {
+    let mut derivatives = Vec::new();
+    let Some(rels) = value.pointer("/rel_word/rels").and_then(Value::as_array) else {
+        return derivatives;
+    };
+    'outer: for rel_wrap in rels {
+        let rel = rel_wrap.get("rel").unwrap_or(rel_wrap);
+        let pos = normalize_pos_tag(rel.get("pos").and_then(Value::as_str).unwrap_or(""));
+        let Some(words) = rel.get("words").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut added_for_pos = 0usize;
+        for w in words {
+            let wd = w.get("word").and_then(Value::as_str).unwrap_or("").trim();
+            if wd.is_empty() || wd.eq_ignore_ascii_case(headword.trim()) {
+                continue;
+            }
+            let brief = brief_derivative_gloss(w.get("tran").and_then(Value::as_str).unwrap_or(""));
+            let desc = if brief.is_empty() {
+                wd.to_owned()
+            } else {
+                format!("{wd} {brief}")
+            };
+            derivatives.push((pos.clone(), desc));
+            added_for_pos += 1;
+            if derivatives.len() >= 6 {
+                break 'outer;
+            }
+            if added_for_pos >= 2 {
+                break;
+            }
+        }
+    }
+    derivatives
+}
+
 async fn youdao_lookup(
     http: &reqwest::Client,
     word: &str,
@@ -1412,9 +1566,10 @@ async fn youdao_lookup(
         .or_else(|| value.pointer("/ec/word"))
         .ok_or_else(|| TranslateError::Message("有道词典未找到该词条".into()))?;
 
-    let mut pos_items = Vec::new();
-    let mut lines = Vec::new();
-    if let Some(items) = word_data.get("trs").and_then(Value::as_array) {
+    let (mut pos_items, mut lines) = parse_youdao_expand_ec(&value);
+    if pos_items.is_empty()
+        && let Some(items) = word_data.get("trs").and_then(Value::as_array)
+    {
         for item in items {
             let raw_pos = item.get("pos").and_then(Value::as_str).unwrap_or("").trim();
             let tran = item
@@ -1429,19 +1584,13 @@ async fn youdao_lookup(
             if !raw_pos.is_empty() {
                 let pos = normalize_pos_tag(raw_pos);
                 lines.push(format!("{pos} {tran}"));
-                pos_items.push(PosItem {
-                    pos,
-                    meaning: tran.to_owned(),
-                });
+                pos_items.push(PosItem::simple(pos, tran));
             } else if let Some((pos, rest)) = super::split_pos_line(tran) {
                 lines.push(format!("{pos} {rest}"));
-                pos_items.push(PosItem { pos, meaning: rest });
+                pos_items.push(PosItem::simple(pos, rest));
             } else {
                 lines.push(tran.to_owned());
-                pos_items.push(PosItem {
-                    pos: String::new(),
-                    meaning: tran.to_owned(),
-                });
+                pos_items.push(PosItem::simple(String::new(), tran));
             }
         }
     }
@@ -1469,40 +1618,7 @@ async fn youdao_lookup(
         }
     }
 
-    let mut derivatives = Vec::new();
-    if let Some(rels) = value.pointer("/rel_word/rels").and_then(Value::as_array) {
-        for rel_wrap in rels {
-            let rel = rel_wrap.get("rel").unwrap_or(rel_wrap);
-            let pos = normalize_pos_tag(rel.get("pos").and_then(Value::as_str).unwrap_or(""));
-            if let Some(words) = rel.get("words").and_then(Value::as_array) {
-                let mut pairs = Vec::new();
-                for w in words.iter().take(2) {
-                    let wd = w.get("word").and_then(Value::as_str).unwrap_or("").trim();
-                    let tr = w
-                        .get("tran")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if !wd.is_empty() && !wd.eq_ignore_ascii_case(word.trim()) {
-                        if tr.is_empty() {
-                            pairs.push(wd.to_owned());
-                        } else {
-                            pairs.push(format!("{wd} {tr}"));
-                        }
-                    }
-                }
-                if !pairs.is_empty() {
-                    derivatives.push((pos, pairs.join("；")));
-                }
-            }
-            if derivatives.len() >= 4 {
-                break;
-            }
-        }
-    }
+    let derivatives = parse_youdao_derivatives(&value, word);
 
     let base_lemma = word_data
         .get("prototype")
@@ -1596,10 +1712,7 @@ async fn youdao_lookup_cjk(
         } else {
             format!("{pos} {joined}")
         });
-        pos_items.push(PosItem {
-            pos,
-            meaning: joined,
-        });
+        pos_items.push(PosItem::simple(pos, joined));
     }
     let phonetic = ce_word
         .get("phone")
@@ -1784,25 +1897,17 @@ async fn volcengine(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn youdao_web_requires_a_configured_key_and_is_opt_in() {
-        let settings = Settings::default();
-        assert!(!settings.service_enabled("youdaoweb"));
-        let req = Request {
-            text: "hello".into(),
-            source_lang: "en".into(),
-            target_lang: "zh-HANS".into(),
-            translation_only: true,
-        };
-        let result = translate(
-            Service::YoudaoWeb,
-            &req,
-            &settings,
-            &Credentials::default(),
-            &|_| {},
-        )
-        .await;
-        assert!(matches!(result, Err(TranslateError::NotConfigured)));
+    #[test]
+    fn youdao_web_is_zero_key_with_optional_overrides() {
+        assert!(Service::YoudaoWeb.required_keys().is_empty());
+        assert_eq!(
+            resolve_youdao_web_keys("", "  "),
+            (DEFAULT_YOUDAO_WEB_KEY, DEFAULT_YOUDAO_WEB_DICT_KEY)
+        );
+        assert_eq!(
+            resolve_youdao_web_keys(" custom-web ", "custom-dict"),
+            ("custom-web", "custom-dict")
+        );
     }
 
     #[test]
@@ -1834,5 +1939,62 @@ mod tests {
         assert_eq!(lines[0], "HMAC-SHA256");
         assert_eq!(lines[1], "20261129T050000Z");
         assert_eq!(lines[2], scope);
+    }
+
+    #[test]
+    fn parses_youdao_expand_ec_senses_and_structured_derivatives() {
+        let payload = json!({
+            "expand_ec": {
+                "word": [{
+                    "pos": "v.",
+                    "transList": [
+                        {
+                            "trans": "充电",
+                            "content": {
+                                "detailPos": "vt.&vi.",
+                                "sents": [{
+                                    "sentOrig": "Forgot to <b>charge</b> the battery.",
+                                    "sentTrans": "忘了给电池充电。"
+                                }]
+                            }
+                        },
+                        {
+                            "trans": "控告",
+                            "content": {
+                                "detailPos": "vt.",
+                                "sents": []
+                            }
+                        }
+                    ]
+                }]
+            },
+            "rel_word": {
+                "rels": [{
+                    "rel": {
+                        "pos": "n.",
+                        "words": [
+                            { "word": "charger", "tran": "充电器；军马；袭击者；控诉者" },
+                            { "word": "charge", "tran": "费用" }
+                        ]
+                    }
+                }]
+            }
+        });
+
+        let (pos_items, lines) = parse_youdao_expand_ec(&payload);
+        assert_eq!(pos_items.len(), 1);
+        assert_eq!(pos_items[0].pos, "v.");
+        assert_eq!(pos_items[0].senses.len(), 2);
+        assert_eq!(pos_items[0].senses[0].detail_pos, "vt.&vi.");
+        assert_eq!(
+            pos_items[0].senses[0].example_en,
+            "Forgot to <b>charge</b> the battery."
+        );
+        assert_eq!(pos_items[0].senses[0].example_zh, "忘了给电池充电。");
+        assert_eq!(pos_items[0].senses[1].detail_pos, "vt.");
+        assert_eq!(lines, vec!["v. 充电；控告"]);
+
+        let derivs = parse_youdao_derivatives(&payload, "charge");
+        assert_eq!(derivs, vec![("n.".into(), "charger 充电器；军马".into())]);
     }
 }

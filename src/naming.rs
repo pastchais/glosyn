@@ -234,6 +234,16 @@ pub fn is_convertible_source(text: &str) -> bool {
     is_identifier_like(text)
 }
 
+/// Whether two identifier/phrase strings resolve to the exact same case-insensitive
+/// word sequence, meaning their naming conversion outputs would be identical.
+pub fn same_words(a: &str, b: &str) -> bool {
+    let wa = split_words(a);
+    let wb = split_words(b);
+    !wa.is_empty()
+        && wa.len() == wb.len()
+        && wa.iter().zip(&wb).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
 fn capitalize(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
@@ -354,5 +364,11 @@ mod tests {
 
         assert!(!is_identifier_like("Hello, how are you?"));
         assert!(!is_identifier_like("How are you?"));
+
+        assert!(same_words("Glosyn", "glosyn"));
+        assert!(same_words("userConfig", "user_config"));
+        assert!(same_words("get_user_config", "Get user config"));
+        assert!(!same_words("Glosyn", "Gloss"));
+        assert!(!same_words("获取用户配置", "get user config"));
     }
 }

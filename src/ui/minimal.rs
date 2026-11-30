@@ -120,15 +120,18 @@ pub fn draw_minimal(app: &mut GlosynApp, ctx: &egui::Context) {
         .show_separator_line(false)
         .show(ctx, |ui| {
             ui.set_opacity(reveal);
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             paint_hairline(ui, &p);
             Frame::NONE
                 .inner_margin(Margin {
                     left: 14,
                     right: 10,
-                    top: 6,
+                    top: 7,
                     bottom: 7,
                 })
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
                     let mut left_end_x = ui.min_rect().left();
                     let mut right_start_x = ui.min_rect().right();
                     let s_meta = sz(ui, 11.5);
@@ -418,22 +421,24 @@ pub fn draw_minimal(app: &mut GlosynApp, ctx: &egui::Context) {
                                 // Compact verb/noun POS, phonetics, word forms & derivatives
                                 if let Some(dict) = &app.minimal.dictionary {
                                     if show_text {
-                                        ui.add_space(7.0);
                                         paint_hairline(ui, &p);
-                                        ui.add_space(6.0);
                                     }
-                                    if let Some((id, accent)) =
-                                        draw_dictionary_entry(ui, dict, "min:dict", true, &p)
-                                    {
+                                    let dict_act = draw_dictionary_entry(
+                                        ui,
+                                        dict,
+                                        "min:dict",
+                                        true,
+                                        app.settings.dict_sense_limit,
+                                        &p,
+                                    );
+                                    if let Some((id, accent)) = dict_act.speak {
                                         speak_request =
                                             Some((id, source_word_for_audio.clone(), accent));
                                     }
                                 }
 
                                 if let Some(cand) = &naming_candidate {
-                                    ui.add_space(7.0);
                                     paint_hairline(ui, &p);
-                                    ui.add_space(6.0);
                                     if let Some(res) = draw_naming_pills(
                                         ui,
                                         cand,
@@ -452,7 +457,7 @@ pub fn draw_minimal(app: &mut GlosynApp, ctx: &egui::Context) {
             scroll_content_h = scroll.content_size.y;
         });
 
-    paint_window_frame(ctx, screen_rect, &p, radius, reveal);
+    paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
 
     if let Some((id, word, accent)) = speak_request {
         toggle_speak(&id, word, accent, ctx);

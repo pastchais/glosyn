@@ -123,6 +123,8 @@ pub struct BubbleState {
     pub source_copied_at: Option<Instant>,
     pub source_copied_style: Option<String>,
     pub lexical: Option<translate::DictionaryEntry>,
+    /// Temporary translation style override for the active Bubble session (`None` uses Settings default).
+    pub llm_profile_override: Option<String>,
     pub height_anim_gen: u64,
 }
 
@@ -714,17 +716,19 @@ impl GlosynApp {
             .unwrap_or(cap)
     }
 
-    /// Corner radius harmonized with Windows 11 DWM (`DWMWCP_ROUND` = 8px) when
-    /// hardware elevation shadow is active, falling back to `fallback` on Win10.
+    /// Software corner radius for outer window backgrounds and borders.
+    /// When Windows 11 DWM (`DWMWCP_ROUND`) is active, DWM already clips the
+    /// rounded perimeter and renders the native border, so egui paints flush
+    /// (`0`) to avoid double borders and mismatched corner curves.
     pub fn panel_corner_radius(&self, fallback: u8) -> u8 {
-        if self.dwm_rounded { 8 } else { fallback }
+        if self.dwm_rounded { 0 } else { fallback }
     }
 
     /// Inner container corner radius kept concentric with the outer panel frame
     /// (`R_inner <= R_outer`) so cards never appear rounder than a Win11 8pt window.
     pub fn card_corner_radius(&self, fallback: u8) -> u8 {
         if self.dwm_rounded {
-            fallback.min(9)
+            fallback.min(8)
         } else {
             fallback
         }
@@ -834,11 +838,27 @@ impl GlosynApp {
         }
     }
 
-    pub fn set_llm_profile(&mut self, code: &str) {
-        if self.settings.llm_profile != code {
-            self.settings.llm_profile = code.to_owned();
-            let _ = config::save(&self.settings);
+    /// Active translation style for the Bubble panel: temporary session override
+    /// when set, otherwise the persisted default from Settings.
+    pub fn active_llm_profile(&self) -> &str {
+        self.bubble
+            .llm_profile_override
+            .as_deref()
+            .unwrap_or(self.settings.llm_profile.as_str())
+    }
+
+    /// Temporarily adjust the translation style for the active Bubble session
+    /// without mutating or overwriting the saved default in `settings.json`.
+    pub fn set_temp_llm_profile(&mut self, code: &str) {
+        if code == self.settings.llm_profile {
+            self.bubble.llm_profile_override = None;
+        } else {
+            self.bubble.llm_profile_override = Some(code.to_owned());
         }
+    }
+
+    pub fn reset_temp_llm_profile(&mut self) {
+        self.bubble.llm_profile_override = None;
     }
 
     pub fn swap_languages(&mut self) -> bool {
@@ -1254,6 +1274,7 @@ impl GlosynApp {
             self.remember_foreground();
         }
         self.mode = Mode::Hidden;
+        self.bubble.llm_profile_override = None;
         self.reveal_pending = false;
         self.reveal_started = None;
         self.pending_resize_frames = 0;
@@ -1673,10 +1694,14 @@ impl GlosynApp {
             return;
         };
         let _guard = runtime.enter();
+        let mut run_settings = self.settings.clone();
+        if !(self.active_is_minimal || self.mode == Mode::Minimal) {
+            run_settings.llm_profile = self.active_llm_profile().to_owned();
+        }
         let handles = translate::run(
             run_id,
             req,
-            self.settings.clone(),
+            run_settings,
             self.credentials.clone(),
             self.run_tx.clone(),
             wake,
@@ -1755,6 +1780,7 @@ impl GlosynApp {
         }
 
         let mut settings = self.settings.clone();
+        settings.llm_profile = self.active_llm_profile().to_owned();
         settings.services.order = vec![service.name()];
         settings.services.enabled = vec![service.name()];
         let wake = self.wake_callback();
@@ -2641,6 +2667,7 @@ impl GlosynApp {
         ui.storage_draft = next_storage;
         ui.draft = draft.clone();
         self.settings = draft;
+        self.bubble.llm_profile_override = None;
 
         if storage_changed {
             if let Some(history) = migrated_history {
@@ -3739,14 +3766,8 @@ mod tests {
             uk_phonetic: "kənˈfɪɡəd".into(),
             us_phonetic: "kənˈfɪɡjərd".into(),
             pos_items: vec![
-                translate::PosItem {
-                    pos: "vt.".into(),
-                    meaning: "配置；设定".into(),
-                },
-                translate::PosItem {
-                    pos: "n.".into(),
-                    meaning: "配置项".into(),
-                },
+                translate::PosItem::simple("vt.", "配置；设定"),
+                translate::PosItem::simple("n.", "配置项"),
             ],
             word_forms: vec![("过去式".into(), "configured".into())],
             derivatives: vec![("n.".into(), "configuration 配置".into())],
@@ -3791,12 +3812,12 @@ mod tests {
             published_at: "2026-11-30".into(),
             html_url: "https://github.com/pastchais/glosyn/releases/tag/v0.1.0".into(),
             notes: "- 新增词性与词形展示\n- 支持自动与手动更新".into(),
-            zip_url: Some(
-                "https://github.com/pastchais/glosyn/releases/download/v0.1.0/glosyn.zip".into(),
+            asset_url: Some(
+                "https://github.com/pastchais/glosyn/releases/download/v0.1.1/glosyn.exe".into(),
             ),
-            zip_name: "glosyn.zip".into(),
+            asset_name: "glosyn.exe".into(),
             sums_url: None,
-            inline_zip_sha256: None,
+            inline_asset_sha256: None,
             inline_exe_sha256: None,
         });
         app.settings_ui = Some(SettingsUi::new(
@@ -3953,7 +3974,7 @@ mod tests {
         }
         let settled = app.bubble_height;
         assert!(
-            (110.0..=195.0).contains(&settled),
+            (110.0..=230.0).contains(&settled),
             "unexpected empty bubble height: {settled}"
         );
 
@@ -3983,5 +4004,32 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |c| {
             crate::ui::draw_bubble(&mut app, c);
         });
+    }
+
+    #[test]
+    fn bubble_temp_llm_profile_overrides_without_mutating_saved_default() {
+        let ctx = egui::Context::default();
+        let mut app = GlosynApp::for_test(ctx.clone());
+        assert_eq!(app.settings.llm_profile, "standard");
+        assert_eq!(app.active_llm_profile(), "standard");
+        assert!(app.bubble.llm_profile_override.is_none());
+
+        app.set_temp_llm_profile("academic");
+        assert_eq!(app.active_llm_profile(), "academic");
+        assert_eq!(app.settings.llm_profile, "standard");
+        assert_eq!(app.bubble.llm_profile_override.as_deref(), Some("academic"));
+
+        // Selecting the saved default clears the temporary override flag cleanly.
+        app.set_temp_llm_profile("standard");
+        assert_eq!(app.active_llm_profile(), "standard");
+        assert!(app.bubble.llm_profile_override.is_none());
+
+        // Hiding the Bubble resets any active temporary style override.
+        app.mode = Mode::Bubble;
+        app.set_temp_llm_profile("natural");
+        assert_eq!(app.active_llm_profile(), "natural");
+        app.request_hide(&ctx);
+        assert_eq!(app.active_llm_profile(), "standard");
+        assert!(app.bubble.llm_profile_override.is_none());
     }
 }

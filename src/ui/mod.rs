@@ -67,15 +67,20 @@ pub(super) fn paint_window_shell(
 }
 
 /// Crisp 1px perimeter bezel and top-edge specular highlight painted above child
-/// panels (`SidePanel` / `TopBottomPanel` / `CentralPanel`) so recessed sidebars
-/// and footers never overwrite the window border at corners or seams.
+/// panels (`SidePanel` / `TopBottomPanel` / `CentralPanel`) on systems without
+/// Windows 11 DWM rounded borders. When `dwm_rounded` is true, DWM already
+/// renders the hardware-composited 1px border along the exact rounded contour.
 pub(super) fn paint_window_frame(
     ctx: &egui::Context,
     rect: Rect,
     p: &Palette,
     radius: u8,
     opacity: f32,
+    dwm_rounded: bool,
 ) {
+    if dwm_rounded {
+        return;
+    }
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::new("glosyn-window-bezel"),
@@ -674,7 +679,7 @@ pub fn draw_badge(app: &mut crate::app::GlosynApp, ctx: &egui::Context) {
                 clicked = true;
             }
         });
-    paint_window_frame(ctx, rect, &p, radius, ease);
+    paint_window_frame(ctx, rect, &p, radius, ease, app.dwm_rounded);
     if clicked {
         app.activate_selection_badge(ctx);
     }
@@ -938,18 +943,16 @@ pub(super) fn draw_naming_pills(
     triggered
 }
 
-fn pos_badge_style(pos: &str, compact: bool, p: &Palette) -> (String, Color32, Color32) {
-    let zh = crate::translate::pos_chinese_label(pos);
-    let text = if zh.is_empty() || compact {
-        if zh.is_empty() {
-            pos.to_owned()
-        } else {
-            format!("{pos} {zh}")
-        }
-    } else {
-        format!("{pos} {zh}")
-    };
-    let (fg, bg) = if pos.starts_with('v') || pos == "aux." {
+#[derive(Default)]
+pub(super) struct DictAction {
+    pub speak: Option<(String, VoiceAccent)>,
+    pub lookup: Option<String>,
+}
+
+fn pos_colors(pos: &str, p: &Palette) -> (Color32, Color32) {
+    if pos.starts_with('[') && pos.ends_with(']') {
+        (p.muted, p.pill)
+    } else if pos.starts_with('v') || pos == "aux." {
         (p.green, p.green_soft)
     } else if pos.starts_with('n') || pos == "pl." {
         (p.accent_text, p.accent_soft)
@@ -957,20 +960,514 @@ fn pos_badge_style(pos: &str, compact: bool, p: &Palette) -> (String, Color32, C
         (p.amber, p.amber.gamma_multiply(0.16))
     } else {
         (p.muted, p.pill)
+    }
+}
+
+fn pos_badge_style(pos: &str, _compact: bool, p: &Palette) -> (String, Color32, Color32) {
+    let zh = crate::translate::pos_chinese_label(pos);
+    let text = if pos.starts_with('[') && pos.ends_with(']') {
+        if zh.is_empty() {
+            pos.trim_matches(['[', ']']).to_owned()
+        } else {
+            zh.to_owned()
+        }
+    } else if zh.is_empty() {
+        pos.to_owned()
+    } else {
+        format!("{pos} {zh}")
     };
+    let (fg, bg) = pos_colors(pos, p);
     (text, fg, bg)
 }
 
+fn short_word_form_label(rel: &str) -> &str {
+    match rel.trim() {
+        "第三人称单数" => "三单",
+        "过去式/分词" => "过去式/分",
+        other => other,
+    }
+}
+
+/// Split `"configuration 结构，配置"` into `("configuration", "结构，配置")`.
+fn split_derivative_desc(desc: &str) -> (&str, &str) {
+    let trimmed = desc.trim();
+    if let Some(split_at) = trimmed.find(char::is_whitespace) {
+        let head = &trimmed[..split_at];
+        if head.chars().any(|c| c.is_ascii_alphabetic())
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''))
+        {
+            return (head, trimmed[split_at..].trim());
+        }
+    } else if trimmed.chars().any(|c| c.is_ascii_alphabetic())
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\''))
+    {
+        return (trimmed, "");
+    }
+    ("", trimmed)
+}
+
+/// Build a styled meaning `LayoutJob` that keeps core meanings in `p.fg`, softens
+/// parenthetical qualifiers (`（车辆）` / `(sth)`) and register tags (`<美>`), and
+/// replaces raw ASCII `, ` between CJK glosses with clean ` · ` separators.
+fn meaning_layout_job(raw: &str, size: f32, p: &Palette) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let has_cjk = raw.chars().any(|c| (c as u32) >= 0x3400);
+    let mut job = LayoutJob::default();
+    let main_fmt = TextFormat {
+        font_id: FontId::new(size, FontFamily::Proportional),
+        color: p.fg,
+        ..Default::default()
+    };
+    let muted_fmt = TextFormat {
+        font_id: FontId::new((size - 1.0).max(11.0), FontFamily::Proportional),
+        color: p.muted,
+        ..Default::default()
+    };
+    let sep_fmt = TextFormat {
+        font_id: FontId::new(size, FontFamily::Proportional),
+        color: p.clear,
+        ..Default::default()
+    };
+
+    let mut paren_depth = 0u32;
+    let mut angle_depth = 0u32;
+    let mut buf = String::new();
+    let mut buf_muted = false;
+
+    let flush = |job: &mut LayoutJob, buf: &mut String, muted: bool| {
+        if !buf.is_empty() {
+            job.append(
+                buf,
+                0.0,
+                if muted {
+                    muted_fmt.clone()
+                } else {
+                    main_fmt.clone()
+                },
+            );
+            buf.clear();
+        }
+    };
+
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let entering_muted = matches!(ch, '（' | '(' | '<' | '〈');
+        let leaving_muted = matches!(ch, '）' | ')' | '>' | '〉');
+
+        if has_cjk && paren_depth == 0 && angle_depth == 0 && ch == ',' {
+            if chars.peek() == Some(&' ') {
+                chars.next();
+            }
+            flush(&mut job, &mut buf, buf_muted);
+            job.append(" · ", 0.0, sep_fmt.clone());
+            continue;
+        }
+
+        if entering_muted {
+            if paren_depth == 0 && angle_depth == 0 {
+                flush(&mut job, &mut buf, buf_muted);
+                buf_muted = true;
+            }
+            if matches!(ch, '（' | '(') {
+                paren_depth = paren_depth.saturating_add(1);
+            } else {
+                angle_depth = angle_depth.saturating_add(1);
+            }
+            buf.push(ch);
+            continue;
+        }
+
+        if leaving_muted {
+            buf.push(ch);
+            if matches!(ch, '）' | ')') {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            if paren_depth == 0 && angle_depth == 0 {
+                flush(&mut job, &mut buf, true);
+                buf_muted = false;
+            }
+            continue;
+        }
+
+        let is_muted = paren_depth > 0 || angle_depth > 0;
+        if is_muted != buf_muted {
+            flush(&mut job, &mut buf, buf_muted);
+            buf_muted = is_muted;
+        }
+        buf.push(ch);
+    }
+    flush(&mut job, &mut buf, buf_muted);
+    job
+}
+
+/// Build an example sentence `LayoutJob`, highlighting `<b>...</b>` target words.
+fn example_en_layout_job(raw: &str, size: f32, p: &Palette) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let mut job = LayoutJob::default();
+    let normal_fmt = TextFormat {
+        font_id: FontId::new(size, FontFamily::Proportional),
+        color: p.muted,
+        ..Default::default()
+    };
+    let emphasis_fmt = TextFormat {
+        font_id: FontId::new(size, FontFamily::Proportional),
+        color: p.fg,
+        background: p.accent_soft.gamma_multiply(0.55),
+        ..Default::default()
+    };
+
+    let mut rest = raw;
+    let mut bold = false;
+    while !rest.is_empty() {
+        let Some(open) = rest.find('<') else {
+            job.append(
+                rest,
+                0.0,
+                if bold {
+                    emphasis_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                },
+            );
+            break;
+        };
+        if open > 0 {
+            job.append(
+                &rest[..open],
+                0.0,
+                if bold {
+                    emphasis_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                },
+            );
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            job.append(
+                &rest[open..],
+                0.0,
+                if bold {
+                    emphasis_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                },
+            );
+            break;
+        };
+        let tag = after_open[..close].trim().to_ascii_lowercase();
+        if tag == "b" || tag == "strong" {
+            bold = true;
+        } else if tag == "/b" || tag == "/strong" {
+            bold = false;
+        }
+        rest = &after_open[close + 1..];
+    }
+    job
+}
+
+fn mini_tag(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    let font = FontId::new(sz(ui, 10.0), FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let size = Vec2::new(galley.size().x + 10.0, (galley.size().y + 3.0).max(17.0));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+fn paint_small_check(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment([c + Vec2::new(-3.6, 0.2), c + Vec2::new(-1.0, 2.8)], stroke);
+    painter.line_segment([c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.8, -2.8)], stroke);
+}
+
+fn sense_expand_toggle(ui: &mut Ui, expanded: bool, remaining: usize, p: &Palette) -> bool {
+    let label = if expanded {
+        "收起释义".to_owned()
+    } else {
+        format!("展开其余 {remaining} 项")
+    };
+    let font = FontId::new(sz(ui, 11.0), FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(label, font, p.accent_text);
+    let icon_w = 13.0;
+    let size = Vec2::new(
+        icon_w + galley.size().x + 10.0,
+        (galley.size().y + 4.0).max(20.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(5),
+            p.accent_soft.gamma_multiply(0.75),
+        );
+    }
+    let c = Pos2::new(rect.left() + 9.0, rect.center().y);
+    let stroke = Stroke::new(1.35_f32, p.accent_text);
+    if expanded {
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.0, 1.4), c + Vec2::new(0.0, -1.6)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(0.0, -1.6), c + Vec2::new(3.0, 1.4)], stroke);
+    } else {
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.0, -1.4), c + Vec2::new(0.0, 1.6)], stroke);
+        ui.painter()
+            .line_segment([c + Vec2::new(0.0, 1.6), c + Vec2::new(3.0, -1.4)], stroke);
+    }
+    ui.painter().galley(
+        Pos2::new(
+            rect.left() + icon_w + 4.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.accent_text,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn draw_sense_example(ui: &mut Ui, example_en: &str, example_zh: &str, p: &Palette) {
+    let resp = Frame::NONE
+        .inner_margin(Margin {
+            left: 10,
+            right: 2,
+            top: 2,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(example_en_layout_job(example_en, sz(ui, 12.0), p))
+                    .wrap()
+                    .selectable(true),
+            );
+            if !example_zh.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(example_zh).size(sz(ui, 11.5)).color(p.clear))
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+        });
+    let r = resp.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(r.left() + 2.0, r.top() + 3.0),
+            Pos2::new(r.left() + 4.0, r.bottom() - 3.0),
+        ),
+        CornerRadius::same(1),
+        p.accent_border,
+    );
+}
+
+fn draw_lexical_section_row(ui: &mut Ui, label: &str, p: &Palette, add_body: impl FnOnce(&mut Ui)) {
+    let scale = crate::theme::ui_scale(ui.ctx());
+    let label_w = (40.0 * scale).round();
+    let avail = ui.available_width();
+    let body_w = (avail - label_w - 6.0).max(80.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_w, 16.0),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.add_space(0.0);
+                Frame::NONE
+                    .inner_margin(Margin {
+                        top: 3,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(label).size(sz(ui, 10.5)).color(p.clear));
+                    });
+            },
+        );
+        ui.vertical(|ui| {
+            ui.set_max_width(body_w);
+            ui.set_width(body_w);
+            add_body(ui);
+        });
+    });
+}
+
+fn word_form_chip(ui: &mut Ui, id_prefix: &str, rel: &str, wf: &str, p: &Palette) {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let copy_id = egui::Id::new(("dict-wf-copied", id_prefix, rel, wf));
+    let copied_at = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copy_id));
+    let copied = check_timed_feedback(ui.ctx(), copied_at, std::time::Duration::from_secs(1));
+
+    let short_rel = short_word_form_label(rel);
+    let max_w = (ui.max_rect().width() - 14.0).floor().max(1.0);
+    if copied {
+        let font = FontId::new(sz(ui, 10.5), FontFamily::Proportional);
+        let rel_galley = ui
+            .painter()
+            .layout_no_wrap(short_rel.to_owned(), font, p.green);
+        let check_w = 13.0;
+        let size = Vec2::new(
+            rel_galley.size().x + check_w + 16.0,
+            (rel_galley.size().y + 6.0).max(20.0),
+        );
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.green_soft);
+        let text_x = rect.left() + 7.0;
+        ui.painter().galley(
+            Pos2::new(text_x, rect.center().y - rel_galley.size().y * 0.5),
+            rel_galley.clone(),
+            p.green,
+        );
+        paint_small_check(
+            ui.painter(),
+            Pos2::new(text_x + rel_galley.size().x + 8.0, rect.center().y),
+            p.green,
+        );
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("已复制：{wf}"));
+        if resp.clicked() {
+            ui.ctx().copy_text(wf.to_owned());
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(copy_id, std::time::Instant::now()));
+        }
+        return;
+    }
+
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_w;
+    job.append(
+        short_rel,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(sz(ui, 10.5), FontFamily::Proportional),
+            color: p.clear,
+            ..Default::default()
+        },
+    );
+    job.append(
+        " ",
+        0.0,
+        TextFormat {
+            font_id: FontId::new(sz(ui, 10.5), FontFamily::Proportional),
+            color: p.clear,
+            ..Default::default()
+        },
+    );
+    job.append(
+        wf,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(sz(ui, 11.5), FontFamily::Proportional),
+            color: p.fg,
+            ..Default::default()
+        },
+    );
+
+    let galley = ui.painter().layout_job(job);
+    let size = galley.size() + Vec2::new(14.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if resp.hovered() { p.hover } else { p.control };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter()
+        .galley(rect.min + Vec2::new(7.0, 3.0), galley, p.fg);
+
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("点击复制：{wf}"));
+    if resp.clicked() {
+        ui.ctx().copy_text(wf.to_owned());
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(copy_id, std::time::Instant::now()));
+    }
+}
+
+fn derivative_word_chip(
+    ui: &mut Ui,
+    id_prefix: &str,
+    word: &str,
+    compact: bool,
+    p: &Palette,
+) -> Option<String> {
+    let copy_id = egui::Id::new(("dict-deriv-copied", id_prefix, word));
+    let copied_at = ui.ctx().data(|d| d.get_temp::<std::time::Instant>(copy_id));
+    let copied = check_timed_feedback(ui.ctx(), copied_at, std::time::Duration::from_secs(1));
+
+    let max_w = (ui.max_rect().width() - 8.0).floor().max(1.0);
+    let fg = if copied { p.green } else { p.fg };
+    let font = FontId::new(
+        sz(ui, if compact { 12.0 } else { 12.5 }),
+        FontFamily::Proportional,
+    );
+    let galley = ui.painter().layout(word.to_owned(), font, fg, max_w);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(8.0, 2.0), Sense::click());
+
+    if copied {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.green_soft);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), p.accent_soft);
+    }
+    let text_color = if copied {
+        p.green
+    } else if resp.hovered() {
+        p.accent_text
+    } else {
+        p.fg
+    };
+    ui.painter()
+        .galley(rect.min + Vec2::new(4.0, 1.0), galley, text_color);
+
+    let tip = if compact {
+        format!("点击复制：{word}")
+    } else {
+        format!("点击查询 {word} · 右键复制")
+    };
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    if resp.secondary_clicked() || (compact && resp.clicked()) {
+        ui.ctx().copy_text(word.to_owned());
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(copy_id, std::time::Instant::now()));
+        return None;
+    }
+    if !compact && resp.clicked() {
+        return Some(word.to_owned());
+    }
+    None
+}
+
 /// Shared structured lexical dictionary view (UK/US phonetics, lemma badge,
-/// verb/noun/adjective POS badges, word inflections, and derivational family).
+/// numbered multi-sense POS blocks with optional examples, two-tone word forms,
+/// and structured derivational family).
 pub(super) fn draw_dictionary_entry(
     ui: &mut Ui,
     entry: &crate::translate::DictionaryEntry,
     id_prefix: &str,
     compact: bool,
+    sense_limit: usize,
     p: &Palette,
-) -> Option<(String, VoiceAccent)> {
-    let mut clicked_voice: Option<(String, VoiceAccent)> = None;
+) -> DictAction {
+    let mut action = DictAction::default();
     let has_phonetics = !entry.us_phonetic.is_empty()
         || !entry.uk_phonetic.is_empty()
         || !entry.phonetic.is_empty();
@@ -985,7 +1482,7 @@ pub(super) fn draw_dictionary_entry(
                 if phonetic_audio_pill(ui, &target_id, &format!("美 /{}/", entry.us_phonetic), p)
                     .clicked()
                 {
-                    clicked_voice = Some((target_id, VoiceAccent::Us));
+                    action.speak = Some((target_id, VoiceAccent::Us));
                 }
                 shown = true;
             }
@@ -994,7 +1491,7 @@ pub(super) fn draw_dictionary_entry(
                 if phonetic_audio_pill(ui, &target_id, &format!("英 /{}/", entry.uk_phonetic), p)
                     .clicked()
                 {
-                    clicked_voice = Some((target_id, VoiceAccent::Uk));
+                    action.speak = Some((target_id, VoiceAccent::Uk));
                 }
                 shown = true;
             }
@@ -1003,7 +1500,7 @@ pub(super) fn draw_dictionary_entry(
                 if phonetic_audio_pill(ui, &target_id, &format!("/{}/", entry.phonetic), p)
                     .clicked()
                 {
-                    clicked_voice = Some((target_id, VoiceAccent::Auto));
+                    action.speak = Some((target_id, VoiceAccent::Auto));
                 }
             }
             if let Some(lemma) = &entry.base_lemma {
@@ -1013,60 +1510,285 @@ pub(super) fn draw_dictionary_entry(
         ui.add_space(if compact { 4.0 } else { 6.0 });
     }
 
-    let s_meaning = sz(ui, if compact { 13.0 } else { 14.0 });
+    let s_meaning = sz(ui, if compact { 13.0 } else { 13.5 });
     let items = entry.resolved_pos_items();
     let max_items = if compact { 5 } else { items.len() };
-    for item in items.into_iter().take(max_items) {
-        if !item.pos.is_empty() {
-            let (badge_txt, badge_fg, badge_bg) = pos_badge_style(&item.pos, compact, p);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                status_badge(ui, &badge_txt, badge_fg, badge_bg);
+    let default_sense_limit = if sense_limit == 0 {
+        usize::MAX
+    } else {
+        sense_limit
+    };
+
+    for (pos_idx, item) in items.into_iter().take(max_items).enumerate() {
+        let senses = item.resolved_senses();
+        if senses.is_empty() {
+            continue;
+        }
+        let has_pos = !item.pos.is_empty();
+        if senses.len() <= 1 {
+            let sense = &senses[0];
+            let ex_id = egui::Id::new(("dict-ex", id_prefix, &entry.headword, pos_idx, 0usize));
+            let has_ex = !compact && !sense.example_en.is_empty();
+            let mut show_ex = has_ex
+                && ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(ex_id))
+                    .unwrap_or(false);
+
+            if has_pos {
+                let (badge_txt, badge_fg, badge_bg) = pos_badge_style(&item.pos, compact, p);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                    status_badge(ui, &badge_txt, badge_fg, badge_bg);
+                    if !sense.detail_pos.is_empty() {
+                        mini_tag(ui, &sense.detail_pos, badge_fg, badge_bg);
+                    }
+                    ui.add(
+                        egui::Label::new(meaning_layout_job(&sense.meaning, s_meaning, p))
+                            .wrap()
+                            .selectable(true),
+                    );
+                    if has_ex {
+                        let ex_btn = egui::Button::new(
+                            RichText::new("例").size(sz(ui, 10.0)).color(if show_ex {
+                                p.accent_text
+                            } else {
+                                p.clear
+                            }),
+                        )
+                        .fill(if show_ex { p.accent_soft } else { p.control })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(4)
+                        .min_size(Vec2::new(18.0, 17.0));
+                        if ui
+                            .add(ex_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if show_ex {
+                                "收起例句"
+                            } else {
+                                "查看双语例句"
+                            })
+                            .clicked()
+                        {
+                            show_ex = !show_ex;
+                            ui.ctx().data_mut(|d| d.insert_temp(ex_id, show_ex));
+                        }
+                    }
+                });
+                if show_ex {
+                    draw_sense_example(ui, &sense.example_en, &sense.example_zh, p);
+                }
+                ui.add_space(3.0);
+            } else {
                 ui.add(
-                    egui::Label::new(RichText::new(&item.meaning).size(s_meaning).color(p.fg))
+                    egui::Label::new(meaning_layout_job(&sense.meaning, s_meaning, p))
                         .wrap()
                         .selectable(true),
                 );
-            });
-            ui.add_space(2.5);
-        } else {
-            ui.add(
-                egui::Label::new(RichText::new(&item.meaning).size(s_meaning).color(p.fg))
-                    .wrap()
-                    .selectable(true),
-            );
-            ui.add_space(2.0);
+                ui.add_space(2.0);
+            }
+            continue;
         }
+
+        // Multi-sense POS block: group distinct meanings with numbered rows,
+        // granular transitivity/countability pills, optional expandable examples,
+        // and clean collapse for long-tail senses.
+        let (badge_txt, badge_fg, badge_bg) = if has_pos {
+            pos_badge_style(&item.pos, compact, p)
+        } else {
+            (String::new(), p.muted, p.pill)
+        };
+        let expand_id = egui::Id::new(("dict-pos-expand", id_prefix, &entry.headword, pos_idx));
+        let mut expanded = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(expand_id))
+            .unwrap_or(false);
+        let total = senses.len();
+        let visible_count = if expanded {
+            total
+        } else {
+            total.min(default_sense_limit)
+        };
+
+        if has_pos {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                status_badge(ui, &badge_txt, badge_fg, badge_bg);
+                if total > default_sense_limit {
+                    ui.label(
+                        RichText::new(format!("共 {total} 义"))
+                            .size(sz(ui, 10.5))
+                            .color(p.clear),
+                    );
+                }
+            });
+            ui.add_space(3.0);
+        }
+
+        let group_resp = Frame::NONE
+            .inner_margin(Margin {
+                left: if has_pos { 9 } else { 0 },
+                right: 0,
+                top: 0,
+                bottom: 1,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (sense_idx, sense) in senses.iter().take(visible_count).enumerate() {
+                    let ex_id =
+                        egui::Id::new(("dict-ex", id_prefix, &entry.headword, pos_idx, sense_idx));
+                    let has_ex = !compact && !sense.example_en.is_empty();
+                    let mut show_ex = has_ex
+                        && ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(ex_id))
+                            .unwrap_or(false);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                        let num_txt = format!("{}", sense_idx + 1);
+                        let num_font = FontId::new(sz(ui, 10.0), FontFamily::Monospace);
+                        let num_galley = ui.painter().layout_no_wrap(num_txt, num_font, p.muted);
+                        let num_w = (num_galley.size().x + 8.0).max(17.0);
+                        let num_h = (num_galley.size().y + 3.0).max(16.0);
+                        let (num_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(num_w, num_h), Sense::hover());
+                        ui.painter()
+                            .rect_filled(num_rect, CornerRadius::same(4), p.control);
+                        ui.painter().galley(
+                            Pos2::new(
+                                num_rect.center().x - num_galley.size().x * 0.5,
+                                num_rect.center().y - num_galley.size().y * 0.5,
+                            ),
+                            num_galley,
+                            p.muted,
+                        );
+
+                        if !sense.detail_pos.is_empty() {
+                            let (dp_fg, dp_bg) = if sense.detail_pos.starts_with('v') {
+                                (badge_fg, badge_bg)
+                            } else {
+                                (p.muted, p.pill)
+                            };
+                            mini_tag(ui, &sense.detail_pos, dp_fg, dp_bg);
+                        }
+
+                        ui.add(
+                            egui::Label::new(meaning_layout_job(&sense.meaning, s_meaning, p))
+                                .wrap()
+                                .selectable(true),
+                        );
+
+                        if has_ex {
+                            let ex_btn = egui::Button::new(
+                                RichText::new("例").size(sz(ui, 10.0)).color(if show_ex {
+                                    p.accent_text
+                                } else {
+                                    p.clear
+                                }),
+                            )
+                            .fill(if show_ex { p.accent_soft } else { p.control })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(4)
+                            .min_size(Vec2::new(18.0, 17.0));
+                            if ui
+                                .add(ex_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if show_ex {
+                                    "收起例句"
+                                } else {
+                                    "查看双语例句"
+                                })
+                                .clicked()
+                            {
+                                show_ex = !show_ex;
+                                ui.ctx().data_mut(|d| d.insert_temp(ex_id, show_ex));
+                            }
+                        }
+                    });
+
+                    if show_ex {
+                        draw_sense_example(ui, &sense.example_en, &sense.example_zh, p);
+                    }
+                }
+
+                if total > default_sense_limit
+                    && sense_expand_toggle(ui, expanded, total - visible_count, p)
+                {
+                    expanded = !expanded;
+                    ui.ctx().data_mut(|d| d.insert_temp(expand_id, expanded));
+                }
+            });
+
+        if has_pos {
+            let r = group_resp.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(r.left() + 1.0, r.top() + 2.0),
+                    Pos2::new(r.left() + 3.0, r.bottom() - 2.0),
+                ),
+                CornerRadius::same(1),
+                badge_fg.gamma_multiply(0.32),
+            );
+        }
+        ui.add_space(4.5);
+    }
+
+    let has_lexical_extras = !entry.word_forms.is_empty() || !entry.derivatives.is_empty();
+    if has_lexical_extras {
+        let prev_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(4.0);
+        paint_hairline(ui, p);
+        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = prev_y;
     }
 
     if !entry.word_forms.is_empty() {
-        ui.add_space(if compact { 2.0 } else { 4.0 });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-            ui.label(RichText::new("词形").size(sz(ui, 10.5)).color(p.clear));
-            for (rel, wf) in &entry.word_forms {
-                mono_pill(ui, &format!("{rel} {wf}"), p.muted, p.pill);
-            }
+        draw_lexical_section_row(ui, "词形", p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                for (rel, wf) in &entry.word_forms {
+                    word_form_chip(ui, id_prefix, rel, wf, p);
+                }
+            });
         });
+        if !entry.derivatives.is_empty() {
+            ui.add_space(if compact { 4.0 } else { 6.0 });
+        }
     }
 
     if !entry.derivatives.is_empty() {
-        ui.add_space(if compact { 2.0 } else { 4.0 });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-            ui.label(RichText::new("同根词").size(sz(ui, 10.5)).color(p.clear));
+        let s_gloss = sz(ui, if compact { 11.5 } else { 12.0 });
+        draw_lexical_section_row(ui, "同根词", p, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             for (pos, desc) in &entry.derivatives {
-                let label = if pos.is_empty() {
-                    desc.clone()
-                } else {
-                    format!("{pos} {desc}")
-                };
-                mono_pill(ui, &label, p.muted, p.pill);
+                let (word, gloss) = split_derivative_desc(desc);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                    if !pos.is_empty() {
+                        let (fg, bg) = pos_colors(pos, p);
+                        mini_tag(ui, pos, fg, bg);
+                    }
+                    if !word.is_empty()
+                        && let Some(clicked_word) =
+                            derivative_word_chip(ui, id_prefix, word, compact, p)
+                    {
+                        action.lookup = Some(clicked_word);
+                    }
+                    if !gloss.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(gloss).size(s_gloss).color(p.muted))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                });
             }
         });
     }
 
-    clicked_voice
+    action
 }
 
 fn phonetic_audio_pill(ui: &mut Ui, target_id: &str, text: &str, p: &Palette) -> egui::Response {
@@ -1172,6 +1894,7 @@ mod tests {
                                         &entry,
                                         "test",
                                         compact,
+                                        crate::config::DEFAULT_DICT_SENSE_LIMIT,
                                         &crate::theme::palette(false),
                                     )
                                 })
@@ -1193,11 +1916,121 @@ mod tests {
                         .iter()
                         .any(|g| g.text().starts_with("form 15 ") && g.rows.len() > 1)
                 );
-                assert!(labels.iter().any(|g| g.text() == "n. family 7"));
+                assert!(labels.iter().any(|g| g.text() == "family"));
+                assert!(labels.iter().any(|g| g.text() == "7"));
                 heights.push(rect.height());
             }
             assert!(heights[0] > heights[1]);
         }
+    }
+
+    #[test]
+    fn multi_sense_verb_entry_renders_numbered_senses_and_collapse_toggle() {
+        let ctx = egui::Context::default();
+        crate::theme::install_scaled(&ctx, false, 1.0);
+        let p = crate::theme::palette(false);
+        let entry = crate::translate::DictionaryEntry {
+            headword: "run".into(),
+            pos_items: vec![crate::translate::PosItem {
+                pos: "v.".into(),
+                meaning: "跑；经营；运转；流动；竞选".into(),
+                senses: vec![
+                    crate::translate::SenseItem {
+                        meaning: "跑，奔跑".into(),
+                        detail_pos: "vt.&vi.".into(),
+                        example_en: "She can <b>run</b> fast.".into(),
+                        example_zh: "她能跑得很快。".into(),
+                    },
+                    crate::translate::SenseItem {
+                        meaning: "管理，经营（公司）".into(),
+                        detail_pos: "vt.".into(),
+                        example_en: "She <b>runs</b> a restaurant.".into(),
+                        example_zh: "她经营着一家餐馆。".into(),
+                    },
+                    crate::translate::SenseItem {
+                        meaning: "（使）运转".into(),
+                        detail_pos: "vi.".into(),
+                        example_en: String::new(),
+                        example_zh: String::new(),
+                    },
+                    crate::translate::SenseItem {
+                        meaning: "流动，流淌".into(),
+                        detail_pos: "vi.".into(),
+                        example_en: String::new(),
+                        example_zh: String::new(),
+                    },
+                    crate::translate::SenseItem {
+                        meaning: "参加竞选".into(),
+                        detail_pos: "vi.".into(),
+                        example_en: String::new(),
+                        example_zh: String::new(),
+                    },
+                ],
+            }],
+            word_forms: vec![("第三人称单数".into(), "runs".into())],
+            derivatives: vec![("n.".into(), "runner 跑步者；走私者".into())],
+            ..Default::default()
+        };
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_dictionary_entry(
+                        ui,
+                        &entry,
+                        "test:run",
+                        false,
+                        crate::config::DEFAULT_DICT_SENSE_LIMIT,
+                        &p,
+                    );
+                });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "共 5 义"));
+        assert!(texts.iter().any(|t| t == "vt.&vi."));
+        assert!(texts.iter().any(|t| t == "例"));
+        assert!(texts.iter().any(|t| t == "展开其余 2 项"));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains('▸') || t.contains('▾') || t.contains('✓'))
+        );
+        assert!(!texts.iter().any(|t| t.contains("流动，流淌")));
+        assert!(!texts.iter().any(|t| t.contains("参加竞选")));
+        assert!(texts.iter().any(|t| t == "三单 runs"));
+        assert!(texts.iter().any(|t| t == "runner"));
+        assert!(texts.iter().any(|t| t == "跑步者；走私者"));
+
+        // Passing `sense_limit = 0` shows all senses immediately without a collapse toggle.
+        let all_output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    draw_dictionary_entry(ui, &entry, "test:run-all", false, 0, &p);
+                });
+        });
+        let all_texts: Vec<String> = all_output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(all_texts.iter().any(|t| t.contains("参加竞选")));
+        assert!(!all_texts.iter().any(|t| t.starts_with("展开其余")));
     }
 
     #[test]
@@ -1213,5 +2046,32 @@ mod tests {
         assert!(!is_identifier_like(
             "one two three four five six seven eight nine words"
         ));
+    }
+
+    #[test]
+    fn dwm_rounded_skips_duplicate_software_window_frame() {
+        let ctx = egui::Context::default();
+        let p = crate::theme::palette(false);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 420.0));
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+
+        let dwm_output = ctx.run(input.clone(), |ctx| {
+            paint_window_frame(ctx, rect, &p, 0, 1.0, true);
+        });
+        assert!(
+            dwm_output.shapes.is_empty(),
+            "DWM-rounded windows must not draw a duplicate software bezel"
+        );
+
+        let fallback_output = ctx.run(input, |ctx| {
+            paint_window_frame(ctx, rect, &p, 16, 1.0, false);
+        });
+        assert!(
+            !fallback_output.shapes.is_empty(),
+            "non-DWM windows should still draw the software perimeter bezel"
+        );
     }
 }

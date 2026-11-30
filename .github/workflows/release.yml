@@ -60,43 +60,26 @@ jobs:
         shell: pwsh
         run: ./scripts/build-release.ps1
 
-      - name: Package Windows portable archive
+      - name: Prepare Windows release assets
         id: pkg
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $pkgName = "Glosyn-$tag-windows-x64"
-          $pkgDir = "dist/$pkgName"
-          $zipPath = "dist/$pkgName.zip"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/glosyn.exe" "dist/glosyn.exe" -Force
 
-          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-          Copy-Item "target/release/glosyn.exe" "$pkgDir/glosyn.exe" -Force
-          Copy-Item "LICENSE" "$pkgDir/LICENSE" -Force
-          Copy-Item "README.md" "$pkgDir/README.md" -Force
-          Copy-Item "README.zh-CN.md" "$pkgDir/README.zh-CN.md" -Force
-          @(
-            '@echo off'
-            'start "" "%~dp0glosyn.exe" --settings'
-          ) | Set-Content -Path "$pkgDir/open-settings.cmd" -Encoding Ascii
+          $exeHash = (Get-FileHash "dist/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  glosyn.exe" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding Ascii
 
-          $exeHash = (Get-FileHash "$pkgDir/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$exeHash  glosyn.exe" | Set-Content -Path "$pkgDir/SHA256SUMS.txt" -Encoding Ascii
-
-          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
-          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$zipHash  $pkgName.zip" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding Ascii
-
-          "pkg_name=$pkgName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "artifact_name=Glosyn-$tag-windows-x64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "exe_hash=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "zip_hash=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.pkg.outputs.pkg_name }}
+          name: ${{ steps.pkg.outputs.artifact_name }}
           path: |
-            ${{ steps.pkg.outputs.zip_path }}
+            dist/glosyn.exe
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -105,23 +88,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $zipPath = "${{ steps.pkg.outputs.zip_path }}"
-          $pkgName = "${{ steps.pkg.outputs.pkg_name }}"
           $exeHash = "${{ steps.pkg.outputs.exe_hash }}"
-          $zipHash = "${{ steps.pkg.outputs.zip_hash }}"
 
           $notesLines = @(
-            "## Glosyn $tag (Windows x64 Portable)"
+            "## Glosyn $tag (Windows x64)"
             ""
             "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust and egui."
             ""
             "### Usage"
-            "1. Download and extract ``$pkgName.zip``."
-            "2. Run ``glosyn.exe`` (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
-            "3. Run ``open-settings.cmd`` or use the system tray menu to open Preferences."
+            "1. Download ``glosyn.exe`` and run it directly (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
+            "2. Open Preferences from the system tray menu or by running ``glosyn.exe --settings``."
             ""
-            "### SHA-256 Checksums"
-            "- ``$pkgName.zip``: ``$zipHash``"
+            "### SHA-256 Checksum"
             "- ``glosyn.exe``: ``$exeHash``"
           )
 
@@ -135,10 +113,10 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $zipPath "dist/SHA256SUMS.txt" --clobber
+            gh release upload $tag "dist/glosyn.exe" "dist/SHA256SUMS.txt" --clobber
             gh release edit $tag --notes-file $notesFile
           } else {
-            gh release create $tag $zipPath "dist/SHA256SUMS.txt" `
+            gh release create $tag "dist/glosyn.exe" "dist/SHA256SUMS.txt" `
               --title "Glosyn $tag" `
               --notes-file $notesFile `
               @draftFlag

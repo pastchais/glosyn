@@ -159,7 +159,7 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            ui.add_space(20.0);
+            ui.add_space(12.0);
 
             let Some(state) = app.settings_ui.as_mut() else {
                 return;
@@ -169,26 +169,28 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
             let badge = format!("{enabled_svc}/{total_svc}");
 
             let about_badge = has_new_version.then_some("NEW");
-            for (tab, label, icon, trailing) in [
-                (SettingsTab::General, "通用", Icon::Sliders, None),
-                (
-                    SettingsTab::Services,
-                    "翻译服务",
-                    Icon::Grid,
-                    Some(badge.as_str()),
-                ),
-                (SettingsTab::Hotkeys, "快捷键", Icon::Keyboard, None),
-                (SettingsTab::About, "关于", Icon::Info, about_badge),
-            ] {
-                let selected = state.tab == tab;
-                if sidebar_nav_item(ui, icon, label, trailing, selected, &p).clicked() {
-                    if state.tab != tab {
-                        state.recording = None;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (tab, label, icon, trailing) in [
+                    (SettingsTab::General, "通用", Icon::Sliders, None),
+                    (
+                        SettingsTab::Services,
+                        "翻译服务",
+                        Icon::Grid,
+                        Some(badge.as_str()),
+                    ),
+                    (SettingsTab::Hotkeys, "快捷键", Icon::Keyboard, None),
+                    (SettingsTab::About, "关于", Icon::Info, about_badge),
+                ] {
+                    let selected = state.tab == tab;
+                    if sidebar_nav_item(ui, icon, label, trailing, selected, &p).clicked() {
+                        if state.tab != tab {
+                            state.recording = None;
+                        }
+                        state.tab = tab;
                     }
-                    state.tab = tab;
                 }
-                ui.add_space(3.0);
-            }
+            });
 
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 let s_ver = sz(ui, 11.0);
@@ -219,11 +221,12 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                         );
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(2.0);
                 paint_hairline(ui, &p);
             });
         });
 
+    let divider_inset = if app.dwm_rounded { 0.0 } else { 1.0 };
     let divider_x = side_resp.response.rect.right() - 0.5;
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
@@ -231,8 +234,8 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
     ))
     .line_segment(
         [
-            Pos2::new(divider_x, screen_rect.top() + 1.0),
-            Pos2::new(divider_x, screen_rect.bottom() - 1.0),
+            Pos2::new(divider_x, screen_rect.top() + divider_inset),
+            Pos2::new(divider_x, screen_rect.bottom() - divider_inset),
         ],
         Stroke::new(1.0_f32, super::fade(p.border, reveal)),
     );
@@ -241,21 +244,43 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
         .frame(Frame::NONE.inner_margin(Margin::ZERO))
         .show(ctx, |ui| {
             ui.set_opacity(reveal);
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
 
             Frame::NONE
-                .inner_margin(Margin::symmetric(24, 14))
+                .inner_margin(Margin::symmetric(24, 13))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
                     let mut close_left = ui.max_rect().right();
                     let row = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let title = match app.settings_ui.as_ref().map(|s| s.tab) {
-                            Some(SettingsTab::General) => "通用",
-                            Some(SettingsTab::Services) => "翻译服务",
-                            Some(SettingsTab::Hotkeys) => "快捷键",
-                            Some(SettingsTab::About) => "关于",
-                            None => "设置",
+                        let (title, subtitle) = match app.settings_ui.as_ref().map(|s| s.tab) {
+                            Some(SettingsTab::General) => {
+                                ("通用", "外观缩放、浮窗行为、离线词库与文本预处理")
+                            }
+                            Some(SettingsTab::Services) => {
+                                ("翻译服务", "勾选并发引擎并拖动排序，靠前者优先用于极简浮窗")
+                            }
+                            Some(SettingsTab::Hotkeys) => {
+                                ("快捷键", "点击键位框录制新组合键，停用时保留已录键位")
+                            }
+                            Some(SettingsTab::About) => {
+                                ("关于", "版本更新、运行环境与开源项目信息")
+                            }
+                            None => ("设置", ""),
                         };
-                        ui.label(RichText::new(title).size(sz(ui, 16.5)).strong().color(p.fg));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(title).size(sz(ui, 16.5)).strong().color(p.fg));
+                            if !subtitle.is_empty() {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(subtitle).size(sz(ui, 11.5)).color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let close_resp =
                                 icon_button(ui, Icon::Close, p.muted, "关闭设置 (Esc)");
@@ -281,6 +306,7 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                     }
                 });
             paint_hairline(ui, &p);
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
             let effective = app.effective_hotkeys().cloned().unwrap_or_default();
             let Some(state) = app.settings_ui.as_mut() else {
@@ -326,10 +352,13 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                 )
                 .show_separator_line(false)
                 .show_inside(ui, |ui| {
+                    let prev_spacing_y = ui.spacing().item_spacing.y;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     paint_hairline(ui, &p);
                     Frame::NONE
                         .inner_margin(Margin::symmetric(24, 11))
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = prev_spacing_y;
                             if let Some(err) = error.as_ref() {
                                 ui.add(
                                     Label::new(RichText::new(err).size(sz(ui, 12.0)).color(p.red))
@@ -486,71 +515,83 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
 
             // Main Scrollable Tab Body
             egui::CentralPanel::default()
-                .frame(Frame::NONE.inner_margin(Margin::symmetric(24, 18)))
+                .frame(Frame::NONE.inner_margin(Margin::symmetric(24, 16)))
                 .show_inside(ui, |ui| {
+                    let max_body_w = (720.0 * scale).round();
                     egui::ScrollArea::vertical()
                         .id_salt(("settings-scroll", *tab as u8))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            match tab {
-                                SettingsTab::General => {
-                                    if general_tab(
-                                        ui,
-                                        ctx,
-                                        draft,
-                                        storage_draft,
-                                        copied_path_at,
-                                        copied_dict_path_at,
-                                        history_count,
-                                        starred_count,
-                                        unstarred_count,
-                                        &mut clear_history_clicked,
-                                        card_radius,
-                                        &p,
-                                    ) {
-                                        preview_appearance_change =
-                                            Some((draft.dark_mode, draft.ui_scale));
+                            let avail_w = ui.available_width();
+                            let side_pad = ((avail_w - max_body_w) * 0.5).max(0.0).floor() as i8;
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(side_pad, 0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    match tab {
+                                        SettingsTab::General => {
+                                            if general_tab(
+                                                ui,
+                                                ctx,
+                                                draft,
+                                                storage_draft,
+                                                copied_path_at,
+                                                copied_dict_path_at,
+                                                history_count,
+                                                starred_count,
+                                                unstarred_count,
+                                                &mut clear_history_clicked,
+                                                card_radius,
+                                                &p,
+                                            ) {
+                                                preview_appearance_change =
+                                                    Some((draft.dark_mode, draft.ui_scale));
+                                            }
+                                        }
+                                        SettingsTab::Services => services_tab(
+                                            ui,
+                                            draft,
+                                            creds,
+                                            cleared,
+                                            configured,
+                                            expanded,
+                                            scroll_to_service,
+                                            tests,
+                                            visible_secrets,
+                                            card_radius,
+                                            &p,
+                                            &mut test_request,
+                                        ),
+                                        SettingsTab::Hotkeys => hotkeys_tab(
+                                            ui,
+                                            draft,
+                                            card_radius,
+                                            &p,
+                                            recording,
+                                            &effective,
+                                        ),
+                                        SettingsTab::About => about_tab(
+                                            ui,
+                                            ctx,
+                                            draft,
+                                            &update_snapshot,
+                                            &mut check_update_clicked,
+                                            &mut download_update_req,
+                                            &mut apply_update_clicked,
+                                            &mut skip_update_tag,
+                                            history_count,
+                                            starred_count,
+                                            copied_version_at,
+                                            card_radius,
+                                            &p,
+                                        ),
                                     }
-                                }
-                                SettingsTab::Services => services_tab(
-                                    ui,
-                                    draft,
-                                    creds,
-                                    cleared,
-                                    configured,
-                                    expanded,
-                                    scroll_to_service,
-                                    tests,
-                                    visible_secrets,
-                                    card_radius,
-                                    &p,
-                                    &mut test_request,
-                                ),
-                                SettingsTab::Hotkeys => {
-                                    hotkeys_tab(ui, draft, card_radius, &p, recording, &effective)
-                                }
-                                SettingsTab::About => about_tab(
-                                    ui,
-                                    ctx,
-                                    draft,
-                                    &update_snapshot,
-                                    &mut check_update_clicked,
-                                    &mut download_update_req,
-                                    &mut apply_update_clicked,
-                                    &mut skip_update_tag,
-                                    history_count,
-                                    starred_count,
-                                    copied_version_at,
-                                    card_radius,
-                                    &p,
-                                ),
-                            }
+                                });
                         });
                 });
         });
 
-    paint_window_frame(ctx, screen_rect, &p, radius, reveal);
+    paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
 
     if check_update_clicked {
         app.check_updates(true);
@@ -681,9 +722,8 @@ fn section_title(ui: &mut Ui, text: &str, p: &Palette) {
         RichText::new(text)
             .size(sz(ui, 11.5))
             .strong()
-            .color(p.clear),
+            .color(p.muted),
     );
-    ui.add_space(6.0);
 }
 
 fn setting_group(ui: &mut Ui, card_radius: u8, p: &Palette, add_contents: impl FnOnce(&mut Ui)) {
@@ -693,6 +733,7 @@ fn setting_group(ui: &mut Ui, card_radius: u8, p: &Palette, add_contents: impl F
         .inner_margin(Margin::symmetric(16, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
             add_contents(ui);
         });
     paint_card_edge(ui, resp.response.rect, p, card_radius);
@@ -734,9 +775,18 @@ fn compact_action_button(
     p: &Palette,
 ) -> egui::Response {
     let scale = crate::theme::ui_scale(ui.ctx());
+    let stroke_col = if fill == p.accent_soft {
+        p.accent_border
+    } else if fill == p.green_soft {
+        p.green.gamma_multiply(0.45)
+    } else if fg == p.red {
+        p.red.gamma_multiply(0.38)
+    } else {
+        p.border
+    };
     let btn = egui::Button::new(RichText::new(label).size(sz(ui, 11.5)).color(fg))
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, p.border))
+        .stroke(Stroke::new(1.0_f32, stroke_col))
         .corner_radius(BTN_RADIUS)
         .min_size(Vec2::new(0.0, (25.0 * scale).round().max(24.0)));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -806,8 +856,8 @@ fn styled_multiline(
     .inner
 }
 
-/// Adaptive two-column setting row: constrains the left label column so scaled
-/// fonts or narrow window widths wrap cleanly instead of colliding with right controls.
+/// Adaptive two-column setting row: vertically centers the left label against
+/// taller right-hand controls while wrapping cleanly on narrow widths.
 fn control_row(
     ui: &mut Ui,
     title: &str,
@@ -815,17 +865,23 @@ fn control_row(
     p: &Palette,
     add_right: impl FnOnce(&mut Ui),
 ) {
+    let scale = crate::theme::ui_scale(ui.ctx());
     let s_title = sz(ui, 13.5);
+    let min_row_h = (28.0 * scale).round();
     Frame::NONE
         .inner_margin(Margin::symmetric(0, ROW_MARGIN_Y))
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let left_max = (avail_w - right_reserve - 12.0).max(80.0);
             ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    ui.set_max_width(left_max);
-                    ui.add(Label::new(RichText::new(title).size(s_title).color(p.fg)).wrap());
-                });
+                ui.set_min_height(min_row_h);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_max, min_row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(Label::new(RichText::new(title).size(s_title).color(p.fg)).wrap());
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), add_right);
             });
         });
@@ -836,15 +892,20 @@ fn toggle_row(ui: &mut Ui, title: &str, value: &mut bool, p: &Palette) -> bool {
     let mut toggle_left = ui.max_rect().right();
     let scale = crate::theme::ui_scale(ui.ctx());
     let s_title = sz(ui, 13.5);
+    let min_row_h = (24.0 * scale).round();
     let row = Frame::NONE
         .inner_margin(Margin::symmetric(0, ROW_MARGIN_Y))
         .show(ui, |ui| {
             let left_max = (ui.available_width() - 52.0 * scale).max(80.0);
             ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    ui.set_max_width(left_max);
-                    ui.add(Label::new(RichText::new(title).size(s_title).color(p.fg)).wrap());
-                });
+                ui.set_min_height(min_row_h);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_max, min_row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(Label::new(RichText::new(title).size(s_title).color(p.fg)).wrap());
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let sw = toggle_switch(ui, value, p);
                     toggle_left = sw.rect.left() - 6.0;
@@ -857,15 +918,21 @@ fn toggle_row(ui: &mut Ui, title: &str, value: &mut bool, p: &Palette) -> bool {
     let rr = row.response.rect;
     if toggle_left > rr.left() + 20.0 {
         let label_hit = Rect::from_min_max(rr.min, Pos2::new(toggle_left, rr.max.y));
-        if ui
+        let hit_resp = ui
             .interact(
                 label_hit,
                 ui.id().with(("toggle-row", title)),
                 Sense::click(),
             )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if hit_resp.hovered() {
+            ui.painter().rect_filled(
+                rr.expand2(Vec2::new(8.0, -2.0)),
+                CornerRadius::same(6),
+                p.control.gamma_multiply(0.75),
+            );
+        }
+        if hit_resp.clicked() {
             *value = !*value;
             changed = true;
         }
@@ -970,6 +1037,63 @@ fn segmented_scale_picker(ui: &mut Ui, value: &mut f32, p: &Palette) -> bool {
     changed
 }
 
+fn segmented_sense_limit_picker(ui: &mut Ui, value: &mut usize, p: &Palette) {
+    let scale = crate::theme::ui_scale(ui.ctx());
+    let s_lbl = sz(ui, 11.5);
+    let item_h = (24.0 * scale).round().max(23.0);
+    Frame::NONE
+        .fill(p.composer)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (limit, label, min_w) in [
+                    (1usize, "1", 26.0),
+                    (2, "2", 26.0),
+                    (3, "3", 26.0),
+                    (4, "4", 26.0),
+                    (5, "5", 26.0),
+                    (0, "全部", 38.0),
+                ] {
+                    let active = *value == limit;
+                    let text = if limit == 0 {
+                        RichText::new(label)
+                            .size(s_lbl)
+                            .color(if active { p.fg } else { p.muted })
+                    } else {
+                        RichText::new(label)
+                            .size(s_lbl)
+                            .family(FontFamily::Monospace)
+                            .color(if active { p.fg } else { p.muted })
+                    };
+                    let btn = egui::Button::new(text)
+                        .fill(if active { p.card } else { Color32::TRANSPARENT })
+                        .stroke(if active {
+                            Stroke::new(1.0_f32, p.border_strong)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(6)
+                        .min_size(Vec2::new((min_w * scale).round(), item_h));
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if limit == 0 {
+                            "默认展开全部词典释义"
+                        } else {
+                            "单个词性默认展示的释义条数，超出部分可点击展开全部"
+                        })
+                        .clicked()
+                    {
+                        *value = limit;
+                    }
+                }
+            });
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn general_tab(
     ui: &mut Ui,
@@ -1028,6 +1152,17 @@ fn general_tab(
                     }
                 });
         });
+
+        paint_hairline(ui, p);
+        control_row(
+            ui,
+            "词典默认显示义项数",
+            (206.0 * scale).round(),
+            p,
+            |ui| {
+                segmented_sense_limit_picker(ui, &mut draft.dict_sense_limit, p);
+            },
+        );
 
         paint_hairline(ui, p);
         let mut selection_minimal = draft.minimal_translation;
@@ -1164,7 +1299,7 @@ fn general_tab(
                             check_timed_feedback(ctx, *copied_path_at, Duration::from_millis(1400));
                         if compact_action_button(
                             ui,
-                            if copied { "✓ 已复制" } else { "复制" },
+                            if copied { "已复制" } else { "复制" },
                             if copied { p.green } else { p.muted },
                             if copied { p.green_soft } else { p.pill },
                             p,
@@ -1257,11 +1392,7 @@ fn general_tab(
                             );
                             if compact_action_button(
                                 ui,
-                                if copied_dict {
-                                    "✓ 已复制"
-                                } else {
-                                    "复制"
-                                },
+                                if copied_dict { "已复制" } else { "复制" },
                                 if copied_dict { p.green } else { p.muted },
                                 if copied_dict { p.green_soft } else { p.pill },
                                 p,
@@ -1313,10 +1444,10 @@ fn general_tab(
         );
     });
 
-    ui.add_space(16.0);
-    section_title(ui, "AI 风格与术语表", p);
+    ui.add_space(12.0);
+    section_title(ui, "翻译风格与术语表", p);
     setting_group(ui, card_radius, p, |ui| {
-        control_row(ui, "默认 AI 翻译风格", combo_w + 14.0, p, |ui| {
+        control_row(ui, "默认翻译风格", combo_w + 14.0, p, |ui| {
             let current = LlmProfile::from_code(&draft.llm_profile);
             egui::ComboBox::from_id_salt("settings-llm-profile")
                 .width(combo_w)
@@ -1340,6 +1471,12 @@ fn general_tab(
             .inner_margin(Margin::symmetric(0, ROW_MARGIN_Y))
             .show(ui, |ui| {
                 ui.label(RichText::new("自定义术语表").size(s_title).color(p.fg));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("每行一条：source = target，或仅填原文保留不译")
+                        .size(sz(ui, 11.5))
+                        .color(p.clear),
+                );
                 ui.add_space(7.0);
                 styled_multiline(
                     ui,
@@ -1351,12 +1488,18 @@ fn general_tab(
             });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(12.0);
     section_title(ui, "开发者标识符转换", p);
     setting_group(ui, card_radius, p, |ui| {
         Frame::NONE
             .inner_margin(Margin::symmetric(0, ROW_MARGIN_Y))
             .show(ui, |ui| {
+                ui.label(
+                    RichText::new("启用后在翻译面板提供一键命名格式转换，悬停可预览结果")
+                        .size(sz(ui, 11.5))
+                        .color(p.clear),
+                );
+                ui.add_space(7.0);
                 let s_chip = sz(ui, 12.0);
                 let chip_h = (26.0 * scale).round().max(24.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1366,7 +1509,6 @@ fn general_tab(
                         let btn = egui::Button::new(
                             RichText::new(naming::label(style))
                                 .size(s_chip)
-                                .family(FontFamily::Monospace)
                                 .color(if selected { p.accent_text } else { p.muted }),
                         )
                         .fill(if selected { p.accent_soft } else { p.pill })
@@ -1430,7 +1572,7 @@ fn services_tab(
             RichText::new("并发引擎与优先级")
                 .size(s_lbl)
                 .strong()
-                .color(p.clear),
+                .color(p.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if compact_action_button(ui, "添加自定义服务", p.accent_text, p.accent_soft, p)
@@ -1443,7 +1585,6 @@ fn services_tab(
             }
         });
     });
-    ui.add_space(6.0);
     let mut move_to = None;
     let mut remove = None;
     for (position, name) in draft.services.order.clone().into_iter().enumerate() {
@@ -1494,11 +1635,15 @@ fn services_tab(
                     .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let prev_spacing_y = ui.spacing().item_spacing.y;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let mut changed = false;
                         let mut toggle_expand = false;
                         Frame::NONE
                             .inner_margin(Margin::symmetric(16, ROW_MARGIN_Y))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = prev_spacing_y;
                                 let mut left_info_min = Pos2::ZERO;
                                 let mut right_btns_left = ui.max_rect().right();
                                 let right_reserve = (92.0 * scale).round();
@@ -1532,20 +1677,32 @@ fn services_tab(
                                         ui.set_max_width(left_max);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            status_dot(ui, service_color(service), 7.5);
-                                            let label = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(
-                                                            service.label(&draft.services),
+                                            let dot_col = if enabled {
+                                                service_color(service)
+                                            } else {
+                                                service_color(service).gamma_multiply(0.45)
+                                            };
+                                            status_dot(ui, dot_col, 7.5);
+                                            let label =
+                                                ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(
+                                                                service.label(&draft.services),
+                                                            )
+                                                            .size(s_title)
+                                                            .color(if enabled {
+                                                                p.fg
+                                                            } else {
+                                                                p.muted
+                                                            }),
                                                         )
-                                                        .size(s_title)
-                                                        .color(p.fg),
+                                                        .frame(false)
+                                                        .truncate(),
                                                     )
-                                                    .frame(false)
-                                                    .truncate(),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
                                             if label.clicked() {
                                                 toggle_expand = true;
                                             }
@@ -1647,6 +1804,7 @@ fn services_tab(
                                 .inner_margin(Margin::symmetric(16, 12))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 0.0;
                                     if service_model_fields(ui, service, &mut draft.services, p) {
                                         tests.remove(&service);
                                     }
@@ -1654,6 +1812,7 @@ fn services_tab(
                                     if service == Service::Azure {
                                         keys.push(crate::keys::AZURE_REGION);
                                     } else if service == Service::YoudaoWeb {
+                                        keys.push(crate::keys::YOUDAO_WEB_KEY);
                                         keys.push(crate::keys::YOUDAO_WEB_DICT_KEY);
                                     } else if matches!(service, Service::Custom(_)) {
                                         keys.push(&name);
@@ -1665,7 +1824,7 @@ fn services_tab(
                                             key_label(key)
                                         };
                                         ui.label(RichText::new(label).size(s_lbl).color(p.muted));
-                                        ui.add_space(3.0);
+                                        ui.add_space(4.0);
                                         let stored =
                                             configured_keys.contains(key) && !cleared.contains(key);
                                         let is_secret = key != crate::keys::AZURE_REGION;
@@ -1685,6 +1844,12 @@ fn services_tab(
                                                 "已保存于系统凭据管理器，留空保持不变"
                                             } else if key == crate::keys::AZURE_REGION {
                                                 "例如 eastasia（全局资源留空）"
+                                            } else if matches!(
+                                                key,
+                                                crate::keys::YOUDAO_WEB_KEY
+                                                    | crate::keys::YOUDAO_WEB_DICT_KEY
+                                            ) {
+                                                "留空使用内置默认协议参数（免密钥）"
                                             } else {
                                                 "输入 API 密钥…"
                                             };
@@ -1734,7 +1899,7 @@ fn services_tab(
                                                 tests.remove(&service);
                                             }
                                         });
-                                        ui.add_space(8.0);
+                                        ui.add_space(10.0);
                                     }
 
                                     ui.horizontal_wrapped(|ui| {
@@ -1815,7 +1980,6 @@ fn services_tab(
                 egui::DragAndDrop::clear_payload(ui.ctx());
             }
         }
-        ui.add_space(8.0);
     }
     if egui::DragAndDrop::has_payload_of_type::<Service>(ui.ctx())
         && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
@@ -1849,9 +2013,9 @@ fn services_tab(
 
 fn service_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, p: &Palette) -> bool {
     ui.label(RichText::new(label).size(sz(ui, 11.5)).color(p.muted));
-    ui.add_space(3.0);
+    ui.add_space(4.0);
     let changed = styled_singleline(ui, value, ui.available_width(), hint, false, p).changed();
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     changed
 }
 
@@ -1921,7 +2085,7 @@ fn hotkeys_tab(
             RichText::new("全局快捷键")
                 .size(sz(ui, 11.5))
                 .strong()
-                .color(p.clear),
+                .color(p.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let resp = compact_action_button(
@@ -1946,7 +2110,6 @@ fn hotkeys_tab(
             }
         });
     });
-    ui.add_space(6.0);
 
     setting_group(ui, card_radius, p, |ui| {
         for (row_idx, &(id, label, action)) in crate::app::GLOBAL_SHORTCUTS.iter().enumerate() {
@@ -1957,7 +2120,7 @@ fn hotkeys_tab(
         }
     });
 
-    ui.add_space(16.0);
+    ui.add_space(12.0);
     section_title(ui, "浮窗快捷键", p);
     setting_group(ui, card_radius, p, |ui| {
         for (idx, &(id, label)) in config::PANEL_SHORTCUTS.iter().enumerate() {
@@ -1967,7 +2130,7 @@ fn hotkeys_tab(
             hotkey_binding_row(ui, draft, id, label, None, p, recording, effective);
         }
     });
-    ui.add_space(16.0);
+    ui.add_space(12.0);
     section_title(ui, "输入与划词", p);
     setting_group(ui, card_radius, p, |ui| {
         toggle_row(
@@ -2035,35 +2198,39 @@ fn hotkey_binding_row(
         .show(ui, |ui| {
             let left_max = (ui.available_width() - right_reserve - 10.0).max(76.0);
             ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    ui.set_max_width(left_max);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add(
-                            Label::new(RichText::new(label).size(s_title).color(if enabled {
-                                p.fg
-                            } else {
-                                p.muted
-                            }))
-                            .wrap(),
-                        );
-                        if enabled
-                            && let Some(act) = global_action
-                            && let Some(actual) = effective.get(&act)
-                            && !combo_snapshot.is_empty()
-                            && actual.as_str() != combo_snapshot.as_str()
-                        {
+                ui.set_min_height(box_h);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_max, box_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add(
-                                Label::new(
-                                    RichText::new(format!("当前生效：{actual}"))
-                                        .size(sz(ui, 11.0))
-                                        .color(p.accent_text),
-                                )
-                                .truncate(),
+                                Label::new(RichText::new(label).size(s_title).color(if enabled {
+                                    p.fg
+                                } else {
+                                    p.muted
+                                }))
+                                .wrap(),
                             );
-                        }
-                    });
-                });
+                            if enabled
+                                && let Some(act) = global_action
+                                && let Some(actual) = effective.get(&act)
+                                && !combo_snapshot.is_empty()
+                                && actual.as_str() != combo_snapshot.as_str()
+                            {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("当前生效：{actual}"))
+                                            .size(sz(ui, 11.0))
+                                            .color(p.accent_text),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    },
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2363,28 +2530,30 @@ fn about_tab(
     let total_count = draft.services.order.len();
     let s_title = sz(ui, 13.5);
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         logo(ui, p, (50.0 * scale).round().max(46.0));
-        ui.add_space(7.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new("Glosyn")
                 .size(sz(ui, 20.5))
                 .strong()
                 .color(p.fg),
         );
-        ui.add_space(3.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new("轻量、隐私优先的 Windows 原生桌面翻译与词典")
                 .size(sz(ui, 12.0))
                 .color(p.muted),
         );
+        ui.add_space(2.0);
         ui.label(
             RichText::new("Lightweight, privacy-first native translator & dictionary for Windows")
                 .size(sz(ui, 11.0))
                 .color(p.clear),
         );
-        ui.add_space(7.0);
+        ui.add_space(9.0);
         mono_pill(
             ui,
             &format!("v{version} ({git_hash})  /  Windows {arch}  /  MIT License"),
@@ -2393,7 +2562,7 @@ fn about_tab(
         );
     });
 
-    ui.add_space(18.0);
+    ui.add_space(14.0);
     section_title(ui, "版本更新", p);
     setting_group(ui, card_radius, p, |ui| {
         Frame::NONE
@@ -2476,11 +2645,7 @@ fn about_tab(
                         );
                         if compact_action_button(
                             ui,
-                            if copied_ver {
-                                "✓ 已复制"
-                            } else {
-                                "复制版本信息"
-                            },
+                            if copied_ver { "已复制" } else { "复制版本信息" },
                             if copied_ver { p.green } else { p.fg },
                             if copied_ver { p.green_soft } else { p.pill },
                             p,
@@ -2514,31 +2679,57 @@ fn about_tab(
         });
     });
 
-    ui.add_space(18.0);
-    let s_link = sz(ui, 12.0);
-    let s_meta = sz(ui, 11.0);
-    ui.vertical_centered(|ui| {
-        ui.hyperlink_to(
-            RichText::new("github.com/pastchais/glosyn")
-                .size(s_link)
-                .color(p.accent_text),
+    ui.add_space(14.0);
+    let s_link = sz(ui, 11.5);
+    let link_items = [
+        (
+            "github.com/pastchais/glosyn",
             env!("CARGO_PKG_REPOSITORY"),
-        );
-        ui.add_space(4.0);
-        ui.hyperlink_to(
-            RichText::new("Releases · 版本发布页")
-                .size(s_meta)
-                .color(p.muted),
+            p.accent_text,
+        ),
+        (
+            "Releases 版本发布页",
             crate::updater::RELEASES_PAGE_URL,
-        );
-        ui.add_space(3.0);
-        ui.hyperlink_to(
-            RichText::new("Upstream: doyuli/sotto")
-                .size(s_meta)
-                .color(p.clear),
+            p.muted,
+        ),
+        (
+            "Upstream: doyuli/sotto",
             "https://github.com/doyuli/sotto",
-        );
+            p.clear,
+        ),
+    ];
+    let font_id = egui::FontId::proportional(s_link);
+    let sep_w = ui.fonts(|f| {
+        f.layout_no_wrap("/".into(), font_id.clone(), p.clear)
+            .size()
+            .x
     });
+    let total_link_w: f32 = link_items
+        .iter()
+        .map(|(text, _, color)| {
+            ui.fonts(|f| {
+                f.layout_no_wrap((*text).into(), font_id.clone(), *color)
+                    .size()
+                    .x
+            })
+        })
+        .sum::<f32>()
+        + sep_w * 2.0
+        + 8.0 * 4.0;
+    let lead = ((ui.available_width() - total_link_w) * 0.5).max(0.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+        if lead > 1.0 {
+            ui.add_space(lead - 8.0_f32.min(lead));
+        }
+        for (idx, (label, url, color)) in link_items.iter().enumerate() {
+            if idx > 0 {
+                ui.label(RichText::new("/").size(s_link).color(p.clear));
+            }
+            ui.hyperlink_to(RichText::new(*label).size(s_link).color(*color), *url);
+        }
+    });
+    ui.add_space(6.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2572,14 +2763,6 @@ fn draw_update_status_block(
                             RichText::new(format!("当前版本 v{current_version}"))
                                 .size(s_title)
                                 .color(p.fg),
-                        );
-                        ui.add(
-                            Label::new(
-                                RichText::new("在线检测 GitHub Releases 新版本并校验 SHA-256")
-                                    .size(s_sub)
-                                    .color(p.muted),
-                            )
-                            .wrap(),
                         );
                     });
                 });
@@ -2689,7 +2872,7 @@ fn draw_update_status_block(
             ui.add_space(9.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                if info.zip_url.is_some()
+                if info.asset_url.is_some()
                     && primary_button(
                         ui,
                         "立即下载并更新",
@@ -2794,7 +2977,7 @@ fn draw_update_status_block(
                         let hint = if staged.needs_elevation {
                             "安装目录需要管理员权限，点击重启后将弹出 UAC 授权完成替换"
                         } else {
-                            "更新包已通过 SHA-256 校验"
+                            "更新程序已通过 SHA-256 校验"
                         };
                         ui.add(Label::new(RichText::new(hint).size(s_sub).color(p.muted)).wrap());
                     });
@@ -2825,7 +3008,7 @@ fn draw_update_status_block(
                     *check_update_clicked = true;
                 }
                 if let Some(rel) = info
-                    && rel.zip_url.is_some()
+                    && rel.asset_url.is_some()
                     && compact_action_button(ui, "重试下载", p.fg, p.pill, p).clicked()
                 {
                     *download_update_req = Some(rel.clone());
@@ -2856,7 +3039,7 @@ fn key_label(name: &str) -> &'static str {
         crate::keys::TENCENT_SECRET_KEY => "腾讯云 SecretKey",
         crate::keys::YOUDAO_APP_KEY => "有道智云应用 ID",
         crate::keys::YOUDAO_SECRET => "有道智云应用密钥",
-        crate::keys::YOUDAO_WEB_KEY => "网页翻译签名密钥",
+        crate::keys::YOUDAO_WEB_KEY => "网页翻译签名密钥（可选）",
         crate::keys::YOUDAO_WEB_DICT_KEY => "网页词典签名密钥（可选）",
         crate::keys::AZURE_KEY => "Azure 订阅密钥",
         crate::keys::AZURE_REGION => "资源区域代码（可选）",

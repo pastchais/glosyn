@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, w};
 
 use super::{
-    MAX_ZIP_BYTES, ReleaseInfo, current_version, extract_file_from_zip, http_client,
+    MAX_ZIP_BYTES, ReleaseInfo, current_version, extract_executable_bytes, http_client,
     install_verified, is_newer_version, parse_release_json, release_executable_hash,
 };
 
@@ -227,7 +227,7 @@ pub fn run_install_helper(mut args: impl Iterator<Item = OsString>) -> i32 {
     let Some(len) = len.to_str().and_then(|s| s.parse().ok()) else {
         return 2;
     };
-    let Ok(zip) = read_shared_archive(id, len) else {
+    let Ok(payload) = read_shared_archive(id, len) else {
         return 3;
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -239,10 +239,10 @@ pub fn run_install_helper(mut args: impl Iterator<Item = OsString>) -> i32 {
     let digest = runtime.block_on(async {
         let client = http_client(20)?;
         let release = official_release(tag, &client).await?;
-        release_executable_hash(&client, &release, &zip).await
+        release_executable_hash(&client, &release, &payload).await
     });
     let Ok(digest) = digest else { return 3 };
-    let Ok(bytes) = extract_file_from_zip(&zip, "glosyn.exe") else {
+    let Ok(bytes) = extract_executable_bytes(&payload) else {
         return 3;
     };
     if install_verified(&current, &bytes, &digest, || signals.await_launch()).is_err() {

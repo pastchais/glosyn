@@ -31,15 +31,15 @@
 - **多种顺手触发**：支持划词后双击 `Ctrl`、低打扰悬浮微标、自定义全局快捷键或直接输入即译。
 - **本机离线截图 OCR**：框选屏幕任意区域，调用 Windows Media OCR 本机识别文字，截图不上传任何服务器。
 - **完整与极简双模式**：完整面板并发对照多家译文，极简浮窗仅呈现最高优先级的可用结果，阅读无负担。
-- **结构化离线词典与生词本**：内置 ECDICT 英汉词典，支持英/美音标、真人发音、词性标签、词形变化、同根词与 `vocabulary.md` 生词本导出。
-- **面向开发者的增强能力**：自动识别并一键转换 `camelCase`、`PascalCase`、`snake_case`、`CONSTANT_CASE`、`kebab-case`，支持代码注释/Markdown 清洗、大模型翻译风格与按需注入的自定义术语表。
-- **原生体验与隐私安全**：单文件 `.exe`、深/浅主题及任务栏自适应图标、API Key 原生存入 Windows 凭据管理器，并支持 SHA-256 校验的自更新。
+- **结构化词典与生词本**：内置 ECDICT 离线英汉词典并支持免密钥有道网页词典，提供英/美音标、真人发音、按词性分条编号的义项与可展开双语例句（默认展示条数可在设置中调整）、可点击复制的词形变化、点击即查的同根词，以及 `vocabulary.md` 生词本导出。
+- **面向开发者的增强能力**：自动识别并一键转换 `camelCase`、`PascalCase`、`snake_case`、`CONSTANT_CASE`、`kebab-case`，支持代码注释/Markdown 清洗、面板内临时切换翻译风格（支持 Bilibili Index 与各 LLM 服务）以及按需注入的自定义术语表。
+- **原生体验与隐私安全**：单一独立 `glosyn.exe`、深/浅主题及任务栏自适应图标、API Key 原生存入 Windows 凭据管理器，并支持 SHA-256 校验的自更新。
 
 ## 快速上手
 
-1. 前往 [GitHub Releases](https://github.com/pastchais/glosyn/releases) 下载 `Glosyn-v0.1.0-windows-x64.zip`（或最新版本）并解压至任意目录。
-2. 运行 `glosyn.exe`，按 `Ctrl+Alt+A` 打开面板，输入文字后按 `Enter`。默认启用 **Bilibili Index** 与 **ECDICT 离线词典**，零配置开箱即用。
-3. 双击包内 `open-settings.cmd` 或右键系统托盘图标打开「偏好设置」。可通过 `Get-FileHash` 将文件 SHA-256 与发布页的 `SHA256SUMS.txt` 核对。
+1. 前往 [GitHub Releases](https://github.com/pastchais/glosyn/releases) 下载最新版本的 `glosyn.exe`。
+2. 直接运行 `glosyn.exe`，按 `Ctrl+Alt+A` 打开面板，输入文字后按 `Enter`。默认启用 **Bilibili Index** 与 **ECDICT 离线词典**，**有道网页**与 **Google 翻译**同样支持零配置启用。
+3. 右键系统托盘图标（或运行 `glosyn.exe --settings`）打开「偏好设置」。可通过 `Get-FileHash` 将文件 SHA-256 与发布页的 `SHA256SUMS.txt` 核对。
 
 ## 翻译服务
 
@@ -47,9 +47,9 @@
 
 | 类别 | 支持服务 |
 | --- | --- |
-| 开箱即用 | Bilibili Index、Google 翻译、ECDICT 离线英汉词典 |
+| 开箱即用 | Bilibili Index、Google 翻译、有道网页、ECDICT 离线英汉词典 |
 | 大模型 / 自建接口 | 硅基流动、智谱 GLM、任意 OpenAI 兼容接口 |
-| 服务商 API Key | DeepL、Azure、百度、腾讯云、火山引擎、有道智云、有道网页 |
+| 服务商 API Key | DeepL、Azure、百度、腾讯云、火山引擎、有道智云 |
 
 **接入自定义 OpenAI 兼容模型。** 点击「添加自定义服务」，填写显示名称、接口地址、模型 ID 及密钥（本地模型可留空）。任何兼容 Chat Completions 的服务均可接入（如本机 Ollama 填 `http://localhost:11434/v1`），保存前支持逐个「测试连接」。
 
@@ -88,7 +88,7 @@ cargo test --locked
 
 发布产物位于 `target\release\glosyn.exe`。
 
-- **分支与流水线**：`main` 为稳定分支，`dev` 为开发分支。两分支均配置自动化 Windows CI（格式化、Clippy、单元测试与预览便携包构建）；推送 `v*` 标签自动构建并发布 GitHub Release 及 `SHA256SUMS.txt`。详见 [.github/workflows/ci.yml](.github/workflows/ci.yml) · [.github/workflows/release.yml](.github/workflows/release.yml)。
+- **分支与流水线**：`main` 为稳定分支，`dev` 为开发分支。两分支均配置自动化 Windows CI（格式化、Clippy、单元测试与预览 `glosyn.exe` 构建）；推送 `v*` 标签自动构建并直接发布 `glosyn.exe` 与 `SHA256SUMS.txt` 至 GitHub Releases。详见 [.github/workflows/ci.yml](.github/workflows/ci.yml) · [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ## 致谢与开源协议
 

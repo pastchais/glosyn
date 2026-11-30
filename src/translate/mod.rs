@@ -24,9 +24,113 @@ pub struct Request {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SenseItem {
+    /// Core localized meaning for this distinct sense.
+    pub meaning: String,
+    /// Optional granular transitivity / countability marker (e.g. `"vt."`, `"vi."`, `"vt.&vi."`, `"可数"`).
+    pub detail_pos: String,
+    /// Optional English example sentence (may contain `<b>...</b>` emphasis tags).
+    pub example_en: String,
+    /// Optional Chinese translation of the example sentence.
+    pub example_zh: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PosItem {
     pub pos: String,
     pub meaning: String,
+    /// Authoritative distinct senses under this POS (e.g. from Youdao `expand_ec`).
+    pub senses: Vec<SenseItem>,
+}
+
+impl PosItem {
+    pub fn simple(pos: impl Into<String>, meaning: impl Into<String>) -> Self {
+        Self {
+            pos: pos.into(),
+            meaning: meaning.into(),
+            senses: Vec::new(),
+        }
+    }
+
+    /// Return distinct senses for this POS item, preferring authoritative structured
+    /// senses and otherwise splitting top-level semicolon-delimited clauses.
+    pub fn resolved_senses(&self) -> Vec<SenseItem> {
+        if !self.senses.is_empty() {
+            return self.senses.clone();
+        }
+        let parts = split_top_level_senses(&self.meaning);
+        if parts.len() >= 2 {
+            parts
+                .into_iter()
+                .map(|meaning| SenseItem {
+                    meaning,
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            let trimmed = self.meaning.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![SenseItem {
+                    meaning: trimmed.to_owned(),
+                    ..Default::default()
+                }]
+            }
+        }
+    }
+}
+
+/// Split a multi-sense gloss on top-level semicolons (`；` / `;`), ignoring any
+/// semicolons nested inside parentheses or brackets.
+pub fn split_top_level_senses(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0u32;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' | '（' | '[' | '【' => depth = depth.saturating_add(1),
+            ')' | '）' | ']' | '】' => depth = depth.saturating_sub(1),
+            '；' | ';' if depth == 0 => {
+                let seg = text[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg.to_owned());
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_owned());
+    }
+    parts
+}
+
+/// Compact granular grammar label for an individual sense under `parent_pos`.
+pub fn short_detail_pos(raw: &str, parent_pos: &str) -> String {
+    let clean = raw
+        .trim()
+        .split(['(', '（', ' '])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let parent = parent_pos.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "vt." | "vt" if parent != "vt." => "vt.".into(),
+        "vi." | "vi" if parent != "vi." => "vi.".into(),
+        "vt.&vi." | "vt./vi." | "vi.&vt." | "vi./vt." => "vt.&vi.".into(),
+        "link-v." | "linkv." | "link-v" => "系动".into(),
+        "cn." | "c." => "可数".into(),
+        "un." | "u." => "不可数".into(),
+        "cn.&un." | "c.&u." | "cn./un." => "可/不可数".into(),
+        _ => String::new(),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,12 +195,40 @@ pub fn pos_chinese_label(pos: &str) -> &'static str {
         "abbr." => "缩写",
         "pl." => "复数",
         "v./n." | "n./v." => "动/名词",
+        "[计]" => "计算机",
+        "[医]" => "医学",
+        "[法]" | "[律]" => "法律",
+        "[经]" => "经济",
+        "[化]" => "化学",
+        "[物]" => "物理",
+        "[机]" => "机械",
+        "[电]" => "电子",
+        "[生]" => "生物",
+        "[音]" => "音乐",
+        "[体]" => "体育",
+        "[军]" => "军事",
+        "[建]" => "建筑",
+        "[数]" => "数学",
+        "[哲]" => "哲学",
+        "[心]" => "心理",
+        "[语]" => "语言",
+        "[商]" => "商务",
         _ => "",
     }
 }
 
 pub fn split_pos_line(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
+    if let Some(rest_after_open) = trimmed.strip_prefix('[')
+        && let Some(close) = rest_after_open.find(']')
+        && (1..=12).contains(&close)
+    {
+        let tag = &trimmed[..=close + 1];
+        let rest = rest_after_open[close + 1..].trim_start();
+        if !rest.is_empty() {
+            return Some((tag.to_owned(), rest.to_owned()));
+        }
+    }
     let dot = trimmed.find('.')?;
     if dot == 0 || dot > 9 {
         return None;
@@ -123,12 +255,9 @@ pub fn parse_pos_items(meanings: &str) -> Vec<PosItem> {
             continue;
         }
         if let Some((pos, rest)) = split_pos_line(trimmed) {
-            items.push(PosItem { pos, meaning: rest });
+            items.push(PosItem::simple(pos, rest));
         } else {
-            items.push(PosItem {
-                pos: String::new(),
-                meaning: trimmed.to_owned(),
-            });
+            items.push(PosItem::simple(String::new(), trimmed));
         }
     }
     items
@@ -244,7 +373,7 @@ pub enum Service {
     Tencent,
     /// Youdao Zhiyun official API with dictionary meanings and phonetics (requires App Key + App Secret).
     Youdao,
-    /// Youdao web translation with a configured signing key and optional dictionary access.
+    /// Youdao web translator and dictionary: zero-key by default, with optional signing overrides.
     YoudaoWeb,
     /// Microsoft Azure AI Translator API (global or regional resource).
     Azure,
@@ -328,6 +457,7 @@ impl Service {
         match self {
             Self::IndexTranslate
             | Self::Google
+            | Self::YoudaoWeb
             | Self::Dictionary
             | Self::Custom(_)
             | Self::SavedResult => &[],
@@ -339,7 +469,6 @@ impl Service {
             Self::OpenAI => &[OPENAI_KEY],
             Self::Tencent => &[TENCENT_SECRET_ID, TENCENT_SECRET_KEY],
             Self::Youdao => &[YOUDAO_APP_KEY, YOUDAO_SECRET],
-            Self::YoudaoWeb => &[YOUDAO_WEB_KEY],
             Self::Azure => &[AZURE_KEY],
         }
     }
@@ -683,6 +812,37 @@ Keep text already in {target} unchanged."
     ]
 }
 
+pub fn index_translate_prompt(req: &Request, cfg: &Settings) -> String {
+    let target = languages::english_name(&req.target_lang);
+    let from = if req.source_lang.is_empty() || req.source_lang == "auto" {
+        String::new()
+    } else {
+        format!("from {} ", languages::english_name(&req.source_lang))
+    };
+    let profile = if req.translation_only {
+        LlmProfile::Standard
+    } else {
+        LlmProfile::from_code(&cfg.llm_profile)
+    };
+    let rule = if profile == LlmProfile::Explain {
+        "Follow the requested translation + concise breakdown format."
+    } else {
+        "Output only the translation, with no explanation."
+    };
+    let mut header = format!("Translate the following text {from}into {target}. {rule}");
+    let style = profile.instruction_en();
+    if !style.is_empty() {
+        header.push('\n');
+        header.push_str(style);
+    }
+    let glossary = matched_glossary_prompt(&req.text, &cfg.glossary, false);
+    if !glossary.is_empty() {
+        header.push('\n');
+        header.push_str(&glossary);
+    }
+    format!("{header}\n\n{}", req.text)
+}
+
 pub fn hunyuan_prompt(req: &Request, cfg: &Settings) -> String {
     let profile = if req.translation_only {
         LlmProfile::Standard
@@ -911,5 +1071,53 @@ mod tests {
         let msgs = translation_messages(&req, &cfg);
         assert!(msgs[0].content.contains("Technical & Developer"));
         assert!(msgs[0].content.contains("`swapchain` -> `交换链`"));
+    }
+
+    #[test]
+    fn splits_top_level_senses_and_parses_domain_pos_tags() {
+        let item = PosItem::simple("v.", "跑，奔跑；管理（公司；团队）；运转");
+        let senses = item.resolved_senses();
+        assert_eq!(senses.len(), 3);
+        assert_eq!(senses[0].meaning, "跑，奔跑");
+        assert_eq!(senses[1].meaning, "管理（公司；团队）");
+        assert_eq!(senses[2].meaning, "运转");
+
+        assert_eq!(
+            split_pos_line("[计] 运行"),
+            Some(("[计]".into(), "运行".into()))
+        );
+        assert_eq!(pos_chinese_label("[计]"), "计算机");
+        assert_eq!(short_detail_pos("vt.&vi.", "v."), "vt.&vi.");
+        assert_eq!(short_detail_pos("vt.", "vt."), "");
+        assert_eq!(short_detail_pos("cn. (常sing.)", "n."), "可数");
+    }
+
+    #[test]
+    fn index_translate_prompt_honors_llm_profile_and_glossary() {
+        let req = Request {
+            text: "Resize the viewport swapchain".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+        };
+        let default_prompt = index_translate_prompt(&req, &Settings::default());
+        assert!(default_prompt.contains("Output only the translation, with no explanation."));
+
+        let tech_cfg = Settings {
+            llm_profile: "technical".into(),
+            glossary: "swapchain = 交换链".into(),
+            ..Default::default()
+        };
+        let tech_prompt = index_translate_prompt(&req, &tech_cfg);
+        assert!(tech_prompt.contains("Technical & Developer"));
+        assert!(tech_prompt.contains("`swapchain` -> `交换链`"));
+
+        let explain_cfg = Settings {
+            llm_profile: "explain".into(),
+            ..Default::default()
+        };
+        let explain_prompt = index_translate_prompt(&req, &explain_cfg);
+        assert!(explain_prompt.contains("concise breakdown"));
+        assert!(!explain_prompt.contains("with no explanation"));
     }
 }

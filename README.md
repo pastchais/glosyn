@@ -31,15 +31,15 @@
 - **Instant Triggers**: Translate selected text with double-tap `Ctrl`, a non-intrusive floating micro-badge, custom hotkeys, or direct input.
 - **Local Screenshot OCR**: Snip any region on screen and recognize text locally via Windows Media OCR — no image leaves your PC.
 - **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the highest-priority result at a glance.
-- **Offline Dictionary & Vocabulary**: Built-in ECDICT English–Chinese dictionary with UK/US IPA phonetics, pronunciation playback, POS badges, inflections, word families, and Markdown vocabulary export.
-- **Developer-Friendly Utilities**: Automatic identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, LLM style profiles, and on-demand custom glossary injection.
-- **Native & Privacy-First**: Single portable `.exe` with dark/light theme & taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
+- **Structured Dictionary & Vocabulary**: Built-in ECDICT offline dictionary and zero-key Youdao Web dictionary with UK/US IPA phonetics, pronunciation playback, numbered multi-sense POS breakdowns (with expandable bilingual examples and configurable default sense count), clickable inflections & word-family lookup, and Markdown vocabulary export.
+- **Developer-Friendly Utilities**: Automatic identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, temporary per-panel translation style switching (supported by Bilibili Index and LLM services), and on-demand custom glossary injection.
+- **Native & Privacy-First**: Single standalone `glosyn.exe` with dark/light theme & taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
 
 ## Quick Start
 
-1. Download `Glosyn-v0.1.0-windows-x64.zip` (or the latest build) from [GitHub Releases](https://github.com/pastchais/glosyn/releases) and extract it anywhere.
-2. Launch `glosyn.exe` and press `Ctrl+Alt+A` to open the panel, type text, and press `Enter`. **Bilibili Index** and the **Offline ECDICT Dictionary** work out of the box with zero configuration.
-3. Run `open-settings.cmd` inside the package or right-click the system tray icon to open **Preferences**. Verify package integrity by comparing `Get-FileHash` SHA-256 values against `SHA256SUMS.txt`.
+1. Download the latest `glosyn.exe` from [GitHub Releases](https://github.com/pastchais/glosyn/releases).
+2. Run `glosyn.exe` directly and press `Ctrl+Alt+A` to open the panel, type text, and press `Enter`. **Bilibili Index** and the **Offline ECDICT Dictionary** work out of the box with zero configuration (and **Youdao Web** / **Google Translate** can also be enabled without API keys).
+3. Right-click the system tray icon (or run `glosyn.exe --settings`) to open **Preferences**. Verify integrity by comparing `Get-FileHash` SHA-256 values against `SHA256SUMS.txt`.
 
 ## Translation Services
 
@@ -47,9 +47,9 @@ Enable engines under **Settings → Translation Services**, drag handles to prio
 
 | Category | Providers |
 | --- | --- |
-| Out-of-the-box | Bilibili Index, Google Translate, Offline ECDICT Dictionary |
+| Out-of-the-box | Bilibili Index, Google Translate, Youdao Web, Offline ECDICT Dictionary |
 | LLM / Self-hosted | SiliconFlow, Zhipu GLM, OpenAI-compatible endpoints |
-| Provider API Keys | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud, Youdao Web |
+| Provider API Keys | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud |
 
 **Custom OpenAI-compatible endpoints.** Click **Add Custom Service**, enter a display name, base URL, model ID, and API key (optional for local servers). Any Chat Completions-compatible server works — e.g., local Ollama at `http://localhost:11434/v1` — with built-in connection testing before saving.
 
@@ -88,7 +88,7 @@ cargo test --locked
 
 Release binaries are written to `target\release\glosyn.exe`.
 
-- **Branches & CI**: `main` tracks stable releases, `dev` tracks active development. Both branches run automated Windows CI (format, Clippy, tests, preview portable bundle). Pushing a `v*` tag builds and publishes a GitHub Release with `SHA256SUMS.txt`. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
+- **Branches & CI**: `main` tracks stable releases, `dev` tracks active development. Both branches run automated Windows CI (format, Clippy, tests, preview `glosyn.exe` build). Pushing a `v*` tag builds and publishes `glosyn.exe` and `SHA256SUMS.txt` to GitHub Releases. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ## Acknowledgments & License
 

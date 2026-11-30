@@ -136,7 +136,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
     let top_h = top_resp.response.rect.height();
 
     if app.mode != Mode::Bubble {
-        paint_window_frame(ctx, screen_rect, &p, radius, reveal);
+        paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
         return;
     }
     if open_settings {
@@ -154,15 +154,18 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
             .frame(Frame::NONE.inner_margin(Margin {
                 left: 14,
                 right: 14,
-                top: 2,
-                bottom: 9,
+                top: 0,
+                bottom: 8,
             }))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 ui.set_opacity(reveal);
                 ui.set_width(inner_width);
+                let prev_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0;
                 paint_hairline(ui, &p);
-                ui.add_space(6.0);
+                ui.add_space(7.0);
+                ui.spacing_mut().item_spacing.y = prev_y;
                 let s_status = sz(ui, 11.0);
                 ui.horizontal(|ui| {
                     if visible_count > 0 {
@@ -228,6 +231,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                         .corner_radius(card_radius)
                         .inner_margin(Margin::symmetric(13, 11))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 pulsing_dot(ui, p.accent, 7.0);
                                 ui.label(
@@ -256,6 +260,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                 } else {
                     let mut copy_request: Option<String> = None;
                     let mut speak_request: Option<(String, String, VoiceAccent)> = None;
+                    let mut lookup_request: Option<String> = None;
                     let mut retry_request: Option<Service> = None;
                     let mut stop_request: Option<Service> = None;
                     let source_word_for_audio = app.bubble.source.trim().to_owned();
@@ -294,6 +299,9 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                                 if let Some(req) = action.speak {
                                     speak_request = Some(req);
                                 }
+                                if let Some(word) = action.lookup {
+                                    lookup_request = Some(word);
+                                }
                                 if action.retry {
                                     retry_request = Some(svc);
                                 }
@@ -318,6 +326,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                                     .corner_radius(card_radius)
                                     .inner_margin(Margin::symmetric(13, 10))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             status_dot(ui, service_color(Service::Dictionary), 7.0);
@@ -329,11 +338,20 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                                             );
                                         });
                                         ui.add_space(6.0);
-                                        if let Some((id, accent)) =
-                                            draw_dictionary_entry(ui, lex, "bubble:lex", false, &p)
-                                        {
+                                        let dict_act = draw_dictionary_entry(
+                                            ui,
+                                            lex,
+                                            "bubble:lex",
+                                            false,
+                                            app.settings.dict_sense_limit,
+                                            &p,
+                                        );
+                                        if let Some((id, accent)) = dict_act.speak {
                                             speak_request =
                                                 Some((id, source_word_for_audio.clone(), accent));
+                                        }
+                                        if let Some(word) = dict_act.lookup {
+                                            lookup_request = Some(word);
                                         }
                                     });
                                 paint_card_edge(ui, lex_frame.response.rect, &p, card_radius);
@@ -355,11 +373,22 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                     if let Some(service) = retry_request {
                         app.retry_card(service);
                     }
+                    if let Some(word) = lookup_request {
+                        app.bubble.source = word.clone();
+                        let src =
+                            if app.bubble.source_lang == "auto" || app.bubble.source_lang == "en" {
+                                app.bubble.source_lang.clone()
+                            } else {
+                                "auto".to_owned()
+                            };
+                        let tgt = app.bubble.target_lang.clone();
+                        app.start_translation(word, src, tgt);
+                    }
                 }
             });
     }
 
-    paint_window_frame(ctx, screen_rect, &p, radius, reveal);
+    paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
 
     if let Some(service) = configure_request {
         app.open_settings_for_service(ctx, service);
@@ -528,6 +557,7 @@ fn bubble_top_zone(
             .stroke(Stroke::new(1.0_f32, p.border))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     let order = app.settings.services.order.clone();
@@ -582,14 +612,19 @@ fn bubble_top_zone(
     // Recessed Input Well
     draw_composer(app, ctx, ui, p, card_radius);
 
-    // Compact LLM Style Preset Bar (shown automatically when any AI LLM service is enabled)
-    let has_llm_enabled = app.settings.services.active().any(|service| {
+    // Compact Translation Style Bar (temporary per-panel override whenever any
+    // prompt-capable engine is enabled, including Bilibili Index and LLMs)
+    let has_style_engine = app.settings.services.active().any(|service| {
         matches!(
             service,
-            Service::OpenAI | Service::Custom(_) | Service::SiliconFlow | Service::Zhipu
+            Service::IndexTranslate
+                | Service::OpenAI
+                | Service::Custom(_)
+                | Service::SiliconFlow
+                | Service::Zhipu
         )
     });
-    if has_llm_enabled {
+    if has_style_engine {
         ui.add_space(7.0);
         draw_llm_profile_bar(app, ui, p);
     }
@@ -621,6 +656,7 @@ fn draw_inline_lang_capsule(app: &mut GlosynApp, ui: &mut Ui, p: &Palette) -> f3
             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
             ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
             ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
 
             let source_label = if app.bubble.source_lang == "auto" {
@@ -870,9 +906,12 @@ fn draw_composer(
             left: 12,
             right: 12,
             top: 10,
-            bottom: 7,
+            bottom: 8,
         })
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             let ctrl_enter_only = app.settings.hotkeys.app.submit_with_ctrl_enter;
             let submit = composer_focused
                 && !ui.input(|i| {
@@ -926,9 +965,10 @@ fn draw_composer(
 
             ui.add_space(6.0);
             paint_hairline(ui, p);
-            ui.add_space(5.0);
+            ui.add_space(6.0);
 
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.y = prev_spacing_y;
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if has_text {
                     if speaker_button(ui, "source", p, "朗读原文").clicked() {
@@ -1058,7 +1098,7 @@ fn draw_composer(
             {
                 ui.add_space(6.0);
                 paint_hairline(ui, p);
-                ui.add_space(5.0);
+                ui.add_space(6.0);
                 if let Some((style, formatted)) = draw_naming_pills(
                     ui,
                     &app.bubble.source,
@@ -1131,12 +1171,15 @@ fn paste_action_chip(ui: &mut Ui, p: &Palette) -> egui::Response {
 
 fn draw_llm_profile_bar(app: &mut GlosynApp, ui: &mut Ui, p: &Palette) {
     let scale = crate::theme::ui_scale(ui.ctx());
-    let current = LlmProfile::from_code(&app.settings.llm_profile);
+    let current = LlmProfile::from_code(app.active_llm_profile());
+    let is_temp = app.bubble.llm_profile_override.is_some();
     let mut picked: Option<LlmProfile> = None;
+    let mut reset_default = false;
     let s = sz(ui, 11.0);
+    let pill_h = (21.0 * scale).round();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        ui.label(RichText::new("AI 风格").size(s).color(p.clear));
+        ui.label(RichText::new("翻译风格").size(s).color(p.clear));
         for prof in LlmProfile::all() {
             let active = *prof == current;
             let btn =
@@ -1151,20 +1194,49 @@ fn draw_llm_profile_bar(app: &mut GlosynApp, ui: &mut Ui, p: &Palette) {
                     if active { p.accent_border } else { p.border },
                 ))
                 .corner_radius(6)
-                .min_size(Vec2::new((36.0 * scale).round(), (21.0 * scale).round()));
+                .min_size(Vec2::new((36.0 * scale).round(), pill_h));
             if ui
                 .add(btn)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{}：{}", prof.label(), prof.description()))
+                .on_hover_text(format!(
+                    "临时切换为{}：{}（仅当前面板生效，不改设置默认值）",
+                    prof.label(),
+                    prof.description()
+                ))
                 .clicked()
                 && !active
             {
                 picked = Some(*prof);
             }
         }
+        if is_temp {
+            let default_lbl = LlmProfile::from_code(&app.settings.llm_profile).short_label();
+            let reset_btn =
+                egui::Button::new(RichText::new("恢复默认").size(sz(ui, 10.5)).color(p.muted))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(5)
+                    .min_size(Vec2::new(0.0, pill_h));
+            if ui
+                .add(reset_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("恢复设置中的默认风格（{default_lbl}）"))
+                .clicked()
+            {
+                reset_default = true;
+            }
+        }
     });
-    if let Some(next) = picked {
-        app.set_llm_profile(next.code());
+    if reset_default {
+        app.reset_temp_llm_profile();
+        if !app.bubble.source.trim().is_empty() {
+            let text = app.bubble.source.clone();
+            let source = app.bubble.source_lang.clone();
+            let target = app.bubble.target_lang.clone();
+            app.start_translation(text, source, target);
+        }
+    } else if let Some(next) = picked {
+        app.set_temp_llm_profile(next.code());
         if !app.bubble.source.trim().is_empty() {
             let text = app.bubble.source.clone();
             let source = app.bubble.source_lang.clone();
@@ -1194,6 +1266,9 @@ fn draw_history_drawer(
         .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             let total_count = app.history.entries.len();
             let starred_count = app.history.starred_count();
             let unstarred = app.history.unstarred_count();
@@ -1319,9 +1394,10 @@ fn draw_history_drawer(
                     });
             }
 
-            ui.add_space(5.0);
+            ui.add_space(6.0);
             paint_hairline(ui, p);
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
             let needle = app.bubble.history_query.trim().to_lowercase();
             let filtered: Vec<&HistoryEntry> = app
@@ -1467,6 +1543,7 @@ fn draw_history_drawer(
 struct CardAction {
     copy: Option<String>,
     speak: Option<(String, String, VoiceAccent)>,
+    lookup: Option<String>,
     retry: bool,
     stop: bool,
     configure: bool,
@@ -1503,15 +1580,20 @@ fn draw_card(
     let mut action = CardAction {
         copy: None,
         speak: None,
+        lookup: None,
         retry: false,
         stop: false,
         configure: false,
     };
     let copied_recently = check_timed_feedback(ui.ctx(), card.copied_at, Duration::from_secs(1));
     let copied_full_text = copied_recently && card.copied_style.is_none();
+    let source_already_shows_same_naming = !copy_formats.is_empty()
+        && naming::is_convertible_source(source_word)
+        && naming::same_words(source_word, &card.text);
     let show_naming_strip = !card.collapsed
         && !card.streaming
         && card.error.is_none()
+        && !source_already_shows_same_naming
         && is_identifier_like(&card.text)
         && !copy_formats.is_empty();
 
@@ -1520,6 +1602,9 @@ fn draw_card(
         .corner_radius(card_radius)
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let prev_spacing_y = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut toggle_collapse = false;
             let svc_dot = service_color(card.service);
 
@@ -1536,6 +1621,8 @@ fn draw_card(
                     },
                 })
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
                     let mut left_end_x = ui.min_rect().left();
                     let mut right_start_x = ui.min_rect().right();
                     let s_title = sz(ui, 12.5);
@@ -1682,10 +1769,19 @@ fn draw_card(
                             && !card.streaming
                         {
                             let prefix = format!("card:{}", card.service.name());
-                            if let Some((id, accent)) =
-                                draw_dictionary_entry(ui, entry, &prefix, false, p)
-                            {
+                            let dict_act = draw_dictionary_entry(
+                                ui,
+                                entry,
+                                &prefix,
+                                false,
+                                settings.dict_sense_limit,
+                                p,
+                            );
+                            if let Some((id, accent)) = dict_act.speak {
                                 action.speak = Some((id, source_word.to_owned(), accent));
+                            }
+                            if let Some(word) = dict_act.lookup {
+                                action.lookup = Some(word);
                             }
                         } else if !card.text.is_empty() {
                             ui.add(
@@ -1751,8 +1847,10 @@ fn draw_card(
                         sw: card_radius,
                         se: card_radius,
                     })
-                    .inner_margin(Margin::symmetric(13, 7))
+                    .inner_margin(Margin::symmetric(13, 8))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = prev_spacing_y;
                         if let Some((style, formatted)) = draw_naming_pills(
                             ui,
                             &card.text,
@@ -1771,4 +1869,100 @@ fn draw_card(
 
     paint_card_edge(ui, outer.response.rect, p, card_radius);
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_card_naming_strip_is_full_width_and_flush_with_hairline() {
+        let ctx = egui::Context::default();
+        crate::theme::install_scaled(&ctx, false, 1.0);
+        let p = crate::theme::palette(false);
+        let settings = config::Settings::default();
+        let mut card = CardState::new(Service::IndexTranslate);
+        card.text = "Get user config".into();
+        card.finished = true;
+
+        let card_width = 452.0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(card_width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.set_width(card_width);
+                    draw_card(ui, &mut card, 0, "获取用户配置", &p, 8, &settings);
+                });
+        });
+
+        let sidebar_rect = output.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r) if r.fill == p.sidebar => Some(r.rect),
+            _ => None,
+        });
+        let strip = sidebar_rect.expect("naming strip footer should be rendered");
+        assert!(
+            (strip.width() - card_width).abs() <= 1.0,
+            "naming strip width {} should match card width {}",
+            strip.width(),
+            card_width
+        );
+
+        let hairline_y = output
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == p.border && (points[0].y - points[1].y).abs() < 0.1 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .find(|&y| (strip.top() - y).abs() <= 2.0);
+        assert!(
+            hairline_y.is_some(),
+            "hairline should sit flush against naming strip top ({})",
+            strip.top()
+        );
+    }
+
+    #[test]
+    fn draw_card_hides_duplicate_naming_strip_when_matching_source() {
+        let ctx = egui::Context::default();
+        crate::theme::install_scaled(&ctx, false, 1.0);
+        let p = crate::theme::palette(false);
+        let settings = config::Settings::default();
+        let mut card = CardState::new(Service::IndexTranslate);
+        card.text = "Glosyn".into();
+        card.finished = true;
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(452.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.set_width(452.0);
+                    draw_card(ui, &mut card, 0, "Glosyn", &p, 8, &settings);
+                });
+        });
+
+        let has_sidebar_strip = output
+            .shapes
+            .iter()
+            .any(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == p.sidebar));
+        assert!(
+            !has_sidebar_strip,
+            "duplicate naming strip should be suppressed when card matches source identifier"
+        );
+    }
 }
