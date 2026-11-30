@@ -18,8 +18,22 @@ mod handoff;
 
 const REPO_LATEST_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases/latest";
 const REPO_RELEASES_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases?per_page=8";
+const REPO_LATEST_WEB: &str = "https://github.com/pastchais/glosyn/releases/latest";
+const REPO_DOWNLOAD_BASE: &str = "https://github.com/pastchais/glosyn/releases/download";
+const REPO_TAG_BASE: &str = "https://github.com/pastchais/glosyn/releases/tag";
+const JSDELIVR_VERSIONS_API: &str = "https://data.jsdelivr.com/v1/packages/gh/pastchais/glosyn";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/pastchais/glosyn/releases";
 const MAX_ZIP_BYTES: usize = 128 * 1024 * 1024;
+
+const BUILTIN_DOWNLOAD_MIRRORS: &[&str] = &[
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://ghfast.top/",
+    "https://githubproxy.cc/",
+];
+const BUILTIN_WEB_RELEASE_MIRRORS: &[&str] = &["https://ghfast.top/"];
 
 #[derive(Clone, Debug)]
 pub struct StagedUpdate {
@@ -56,6 +70,7 @@ pub enum UpdateState {
         info: ReleaseInfo,
         downloaded: u64,
         total: Option<u64>,
+        source: String,
     },
     ReadyToRestart {
         info: ReleaseInfo,
@@ -168,10 +183,18 @@ pub fn current_version() -> &'static str {
 }
 
 fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    http_client_with_timeouts(10, 30, timeout_secs)
+}
+
+fn http_client_with_timeouts(
+    connect_secs: u64,
+    read_secs: u64,
+    total_secs: u64,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .read_timeout(Duration::from_secs(read_secs))
+        .timeout(Duration::from_secs(total_secs))
         .user_agent(format!("Glosyn/{}", current_version()));
     if let Some(proxy_url) = platform::system_proxy_url()
         && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
@@ -181,6 +204,123 @@ fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     builder
         .build()
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+pub fn apply_mirror(mirror: &str, github_url: &str) -> Option<String> {
+    let raw = mirror.trim();
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    if raw.contains("{url}") {
+        Some(raw.replace("{url}", github_url))
+    } else if raw.ends_with('/') {
+        Some(format!("{raw}{github_url}"))
+    } else {
+        Some(format!("{raw}/{github_url}"))
+    }
+}
+
+fn mirror_display_label(mirror: &str) -> String {
+    reqwest::Url::parse(mirror.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "自定义镜像".to_owned())
+}
+
+fn is_builtin_mirror(mirror: &str) -> bool {
+    let norm = mirror.trim().trim_end_matches('/');
+    BUILTIN_DOWNLOAD_MIRRORS
+        .iter()
+        .any(|m| m.trim_end_matches('/').eq_ignore_ascii_case(norm))
+}
+
+fn download_candidates(
+    github_url: &str,
+    mirror_setting: &str,
+    has_system_proxy: bool,
+) -> Vec<(String, String)> {
+    let setting = mirror_setting.trim();
+    let direct = ("GitHub 直连".to_owned(), github_url.to_owned());
+    if setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_DIRECT) {
+        return vec![direct];
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push_mirror = |out: &mut Vec<(String, String)>, m: &str| {
+        if let Some(url) = apply_mirror(m, github_url)
+            && !out.iter().any(|(_, existing)| existing == &url)
+        {
+            out.push((mirror_display_label(m), url));
+        }
+    };
+
+    if setting.is_empty() || setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_AUTO) {
+        if has_system_proxy {
+            out.push(direct);
+            for &m in BUILTIN_DOWNLOAD_MIRRORS {
+                push_mirror(&mut out, m);
+            }
+        } else {
+            for &m in BUILTIN_DOWNLOAD_MIRRORS {
+                push_mirror(&mut out, m);
+            }
+            out.push(direct);
+        }
+        return out;
+    }
+
+    push_mirror(&mut out, setting);
+    if is_builtin_mirror(setting) {
+        for &m in BUILTIN_DOWNLOAD_MIRRORS {
+            push_mirror(&mut out, m);
+        }
+    }
+    out.push(direct);
+    out
+}
+
+fn parse_jsdelivr_latest_tag(json: &Value, include_prerelease: bool) -> Option<String> {
+    let best = json
+        .get("versions")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("version").and_then(Value::as_str))
+        .filter_map(|ver| {
+            let semver = parse_semver(ver)?;
+            if !include_prerelease && semver.pre.is_some() {
+                return None;
+            }
+            Some((semver, ver.trim()))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))?;
+    let raw = best.1;
+    Some(if raw.starts_with(['v', 'V']) {
+        raw.to_owned()
+    } else {
+        format!("v{raw}")
+    })
+}
+
+fn parse_latest_web_tag(body: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(body.trim()).ok()?;
+    let tag = json.get("tag_name")?.as_str()?.trim();
+    parse_semver(tag)?;
+    Some(tag.to_owned())
+}
+
+fn expected_payload_magic_ok(asset_name: &str, chunk: &[u8]) -> bool {
+    if chunk.len() < 2 {
+        return true;
+    }
+    if asset_name.to_ascii_lowercase().ends_with(".zip") {
+        chunk.starts_with(b"PK")
+    } else {
+        chunk.starts_with(b"MZ") || chunk.starts_with(b"PK")
+    }
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -333,100 +473,310 @@ fn clean_release_notes(raw: &str) -> String {
     }
 }
 
-/// Query GitHub Releases for a version newer than `current_version()`.
-pub async fn check_for_updates(include_prerelease: bool) -> Result<Option<ReleaseInfo>, String> {
-    let client = http_client(15)?;
+async fn fetch_sums_hash(
+    client: &reqwest::Client,
+    sums_url: &str,
+    asset_name: &str,
+    mirror: &str,
+) -> Result<String, String> {
+    let has_proxy = platform::system_proxy_url().is_some();
+    let candidates = download_candidates(sums_url, mirror, has_proxy);
+    let mut last_err = "无法获取校验文件".to_owned();
+    for (source, url) in candidates {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(sums) => {
+                    if let Some(hash) = find_sha256_for_name(&sums, asset_name)
+                        .or_else(|| find_sha256_for_name(&sums, "glosyn.exe"))
+                    {
+                        return Ok(hash);
+                    }
+                    last_err = format!("{source} 返回的 SHA256SUMS.txt 内容无效");
+                }
+                Err(e) => last_err = format!("{source}：{e}"),
+            },
+            Ok(resp) => last_err = format!("{source}（HTTP {}）", resp.status()),
+            Err(e) => last_err = format!("{source}：{e}"),
+        }
+    }
+    Err(format!("下载发布校验清单失败（{last_err}）"))
+}
+
+pub(super) async fn build_tag_release_from_mirrors(
+    tag: &str,
+    mirror: &str,
+) -> Result<ReleaseInfo, String> {
+    let semver = parse_semver(tag).ok_or_else(|| "发布版本标签无效".to_owned())?;
+    let version = match &semver.pre {
+        Some(pre) => format!("{}.{}.{}-{pre}", semver.major, semver.minor, semver.patch),
+        None => format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
+    };
+    let sums_url = format!("{REPO_DOWNLOAD_BASE}/{tag}/SHA256SUMS.txt");
+    let exe_url = format!("{REPO_DOWNLOAD_BASE}/{tag}/glosyn.exe");
+    let client = http_client_with_timeouts(6, 10, 12)?;
+    let sha256 = fetch_sums_hash(&client, &sums_url, "glosyn.exe", mirror).await?;
+    Ok(ReleaseInfo {
+        tag: tag.to_owned(),
+        version,
+        prerelease: semver.pre.is_some(),
+        published_at: String::new(),
+        html_url: format!("{REPO_TAG_BASE}/{tag}"),
+        notes: "已通过加速镜像检测到新版本，点击即可在应用内完成 SHA-256 校验并自动更新。".into(),
+        asset_url: Some(exe_url),
+        asset_name: "glosyn.exe".into(),
+        sums_url: Some(sums_url),
+        inline_asset_sha256: Some(sha256.clone()),
+        inline_exe_sha256: Some(sha256),
+    })
+}
+
+async fn discover_latest_tag_fallback(
+    include_prerelease: bool,
+    mirror: &str,
+    direct_only: bool,
+) -> Option<String> {
+    let client = http_client_with_timeouts(5, 8, 10).ok()?;
+    let mut best: Option<(SemVer, String)> = None;
+    let mut consider = |tag: String| {
+        if let Some(sv) = parse_semver(&tag) {
+            if !include_prerelease && sv.pre.is_some() {
+                return;
+            }
+            if best.as_ref().is_none_or(|(cur, _)| sv > *cur) {
+                best = Some((sv, tag));
+            }
+        }
+    };
+
+    if !direct_only {
+        if let Ok(resp) = client.get(JSDELIVR_VERSIONS_API).send().await
+            && resp.status().is_success()
+            && let Ok(json) = resp.json::<Value>().await
+            && let Some(tag) = parse_jsdelivr_latest_tag(&json, include_prerelease)
+        {
+            consider(tag);
+        }
+
+        if !include_prerelease {
+            let mut web_urls = Vec::new();
+            let trimmed = mirror.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case(config::UPDATE_MIRROR_AUTO)
+                && !is_builtin_mirror(trimmed)
+                && let Some(u) = apply_mirror(trimmed, REPO_LATEST_WEB)
+            {
+                web_urls.push(u);
+            }
+            for &m in BUILTIN_WEB_RELEASE_MIRRORS {
+                if let Some(u) = apply_mirror(m, REPO_LATEST_WEB)
+                    && !web_urls.contains(&u)
+                {
+                    web_urls.push(u);
+                }
+            }
+            web_urls.push(REPO_LATEST_WEB.to_owned());
+
+            for url in web_urls {
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                    && let Ok(body) = resp.text().await
+                    && let Some(tag) = parse_latest_web_tag(&body)
+                {
+                    consider(tag);
+                    break;
+                }
+            }
+        }
+    } else if !include_prerelease
+        && let Ok(resp) = client
+            .get(REPO_LATEST_WEB)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.text().await
+        && let Some(tag) = parse_latest_web_tag(&body)
+    {
+        consider(tag);
+    }
+
+    best.map(|(_, tag)| tag)
+}
+
+/// Query GitHub Releases (with automatic China mirror fallback) for a version
+/// newer than `current_version()`.
+pub async fn check_for_updates(
+    include_prerelease: bool,
+    mirror: &str,
+) -> Result<Option<ReleaseInfo>, String> {
+    let mirror_setting = mirror.trim();
+    let direct_only = mirror_setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_DIRECT);
+    let client = http_client_with_timeouts(6, 8, 10)?;
     let url = if include_prerelease {
         REPO_RELEASES_API
     } else {
         REPO_LATEST_API
     };
-    let resp = client
+
+    let primary_err = match client
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("检查更新失败（网络不可达）：{e}"))?;
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Ok(None);
+            }
+            if status.is_success() {
+                let json: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析版本信息失败：{e}"))?;
+                let candidate = if include_prerelease {
+                    json.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_release_json)
+                        .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+                } else {
+                    parse_release_json(&json)
+                };
+                let Some(info) = candidate else {
+                    return Ok(None);
+                };
+                return if is_newer_version(current_version(), &info.version) {
+                    Ok(Some(info))
+                } else {
+                    Ok(None)
+                };
+            }
+            if status.as_u16() == 403 || status.as_u16() == 429 {
+                "GitHub API 请求频率受限".to_owned()
+            } else {
+                format!("HTTP {status}")
+            }
+        }
+        Err(e) => format!("网络不可达：{e}"),
+    };
 
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Ok(None);
-    }
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err("GitHub API 请求频率受限，请稍后再试或直接前往 Releases 页面查看。".into());
-    }
-    if !status.is_success() {
-        return Err(format!("检查更新失败（HTTP {status}）"));
+    if let Some(tag) =
+        discover_latest_tag_fallback(include_prerelease, mirror_setting, direct_only).await
+    {
+        if !is_newer_version(current_version(), &tag) {
+            return Ok(None);
+        }
+        return match build_tag_release_from_mirrors(&tag, mirror_setting).await {
+            Ok(info) => Ok(Some(info)),
+            // Release tag may exist before Actions finishes uploading binaries; avoid surfacing broken updates.
+            Err(_) => Ok(None),
+        };
     }
 
-    let json: Value = resp
-        .json()
+    Err(format!(
+        "检查更新失败（{primary_err}）。可在下方切换加速镜像或配置自定义镜像地址后重试。"
+    ))
+}
+
+async fn download_once(
+    client: &reqwest::Client,
+    url: &str,
+    asset_name: &str,
+    source: &str,
+    on_progress: &(impl Fn(u64, Option<u64>, &str) + Send + Sync),
+) -> Result<Vec<u8>, String> {
+    on_progress(0, None, source);
+    let resp = client
+        .get(url)
+        .send()
         .await
-        .map_err(|e| format!("解析版本信息失败：{e}"))?;
-
-    let candidate = if include_prerelease {
-        json.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(parse_release_json)
-            .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
-    } else {
-        parse_release_json(&json)
-    };
-
-    let Some(info) = candidate else {
-        return Ok(None);
-    };
-    if is_newer_version(current_version(), &info.version) {
-        Ok(Some(info))
-    } else {
-        Ok(None)
+        .map_err(|e| format!("连接失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
     }
+    let total = resp.content_length();
+    if total.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
+        return Err("更新文件体积异常".into());
+    }
+
+    let mut payload = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let mut magic_checked = false;
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
+        if payload.len() + bytes.len() > MAX_ZIP_BYTES {
+            return Err("更新文件超过安全大小限制".into());
+        }
+        payload.extend_from_slice(&bytes);
+        if !magic_checked && payload.len() >= 2 {
+            magic_checked = true;
+            if !expected_payload_magic_ok(asset_name, &payload) {
+                return Err("镜像返回了非二进制响应（可能被拦截或限流）".into());
+            }
+        }
+        if last_emit.elapsed() >= Duration::from_millis(60) {
+            on_progress(payload.len() as u64, total, source);
+            last_emit = Instant::now();
+        }
+    }
+    if payload.len() < 128 * 1024 {
+        return Err("下载文件不完整".into());
+    }
+    on_progress(payload.len() as u64, total, source);
+    Ok(payload)
 }
 
 /// Keep the verified update payload alive until installation or cancellation.
 pub async fn download_and_stage(
     info: &ReleaseInfo,
-    on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
+    mirror: &str,
+    on_progress: impl Fn(u64, Option<u64>, &str) + Send + Sync,
 ) -> Result<StagedUpdate, String> {
     let asset_url = info
         .asset_url
         .as_deref()
         .ok_or_else(|| "该版本未附带 Windows x64 程序，请前往 GitHub 手动下载。".to_owned())?;
 
-    let client = http_client(300)?;
-
-    let resp = client
-        .get(asset_url)
-        .send()
-        .await
-        .map_err(|e| format!("下载更新失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载更新失败（HTTP {}）", resp.status()));
-    }
-    let total = resp.content_length();
-    if total.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
-        return Err("更新文件体积异常，已取消下载。".into());
+    let has_proxy = platform::system_proxy_url().is_some();
+    let candidates = download_candidates(asset_url, mirror, has_proxy);
+    if candidates.is_empty() {
+        return Err("加速镜像地址无效，请在「关于」页检查镜像配置。".into());
     }
 
-    let mut payload = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
-    let mut stream = resp.bytes_stream();
-    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let client = http_client_with_timeouts(8, 20, 300)?;
+    let mut last_err = String::new();
+    let mut verified_pair: Option<(Vec<u8>, String)> = None;
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
-        if payload.len() + bytes.len() > MAX_ZIP_BYTES {
-            return Err("更新文件超过安全大小限制，已中止。".into());
-        }
-        payload.extend_from_slice(&bytes);
-        if last_emit.elapsed() >= Duration::from_millis(60) {
-            on_progress(payload.len() as u64, total);
-            last_emit = Instant::now();
+    for (source, url) in candidates {
+        match download_once(&client, &url, &info.asset_name, &source, &on_progress).await {
+            Ok(payload) => match release_executable_hash(&client, info, mirror, &payload).await {
+                Ok(expected) => {
+                    verified_pair = Some((payload, expected));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{source}：{e}");
+                }
+            },
+            Err(e) => {
+                last_err = format!("{source}：{e}");
+            }
         }
     }
-    on_progress(payload.len() as u64, total);
 
-    let expected = release_executable_hash(&client, info, &payload).await?;
+    let Some((payload, expected)) = verified_pair else {
+        return Err(format!(
+            "所有下载源均失败（{last_err}）。可在下方切换加速镜像或填写自定义镜像地址后重试。"
+        ));
+    };
+
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let needs_elevation =
         config::ensure_writable_dir(exe.parent().ok_or("无法定位安装目录")?).is_err();
@@ -447,6 +797,7 @@ pub async fn download_and_stage(
 async fn release_executable_hash(
     client: &reqwest::Client,
     info: &ReleaseInfo,
+    mirror: &str,
     payload: &[u8],
 ) -> Result<String, String> {
     let mut asset_hash = info.inline_asset_sha256.clone();
@@ -454,15 +805,7 @@ async fn release_executable_hash(
         && info.inline_exe_sha256.is_none()
         && let Some(url) = &info.sums_url
     {
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| format!("下载发布校验清单失败：{e}"))?;
-        let sums = resp.text().await.map_err(|e| e.to_string())?;
-        asset_hash = find_sha256_for_name(&sums, &info.asset_name)
-            .or_else(|| find_sha256_for_name(&sums, "glosyn.exe"));
+        asset_hash = Some(fetch_sums_hash(client, url, &info.asset_name, mirror).await?);
     }
     verified_hash(
         payload,
@@ -906,6 +1249,84 @@ mod tests {
             verified_hash(&exe, info2.inline_asset_sha256.as_deref(), None).unwrap(),
             digest
         );
+    }
+
+    #[test]
+    fn builds_mirror_urls_and_candidate_orders_for_china_and_direct_modes() {
+        let raw = "https://github.com/pastchais/glosyn/releases/download/v0.1.2/glosyn.exe";
+        assert_eq!(
+            apply_mirror("https://cdn.gh-proxy.org/", raw).as_deref(),
+            Some(
+                "https://cdn.gh-proxy.org/https://github.com/pastchais/glosyn/releases/download/v0.1.2/glosyn.exe"
+            )
+        );
+        assert_eq!(
+            apply_mirror("https://mirror.example.com", raw).as_deref(),
+            Some(
+                "https://mirror.example.com/https://github.com/pastchais/glosyn/releases/download/v0.1.2/glosyn.exe"
+            )
+        );
+        assert_eq!(
+            apply_mirror("https://worker.example.com/?url={url}", raw).as_deref(),
+            Some(
+                "https://worker.example.com/?url=https://github.com/pastchais/glosyn/releases/download/v0.1.2/glosyn.exe"
+            )
+        );
+        assert!(apply_mirror("ftp://bad.example.com/", raw).is_none());
+        assert!(apply_mirror("not a url", raw).is_none());
+
+        let direct = download_candidates(raw, "direct", false);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].1, raw);
+
+        let auto_no_proxy = download_candidates(raw, "auto", false);
+        assert!(
+            auto_no_proxy
+                .first()
+                .unwrap()
+                .1
+                .starts_with("https://cdn.gh-proxy.org/")
+        );
+        assert_eq!(auto_no_proxy.last().unwrap().1, raw);
+
+        let auto_with_proxy = download_candidates(raw, "auto", true);
+        assert_eq!(auto_with_proxy.first().unwrap().1, raw);
+        assert!(auto_with_proxy.len() > 1);
+
+        let custom = download_candidates(raw, "https://my.proxy.dev", false);
+        assert_eq!(custom.len(), 2);
+        assert_eq!(custom[0].0, "my.proxy.dev");
+        assert_eq!(custom[1].1, raw);
+    }
+
+    #[test]
+    fn parses_fallback_version_sources_and_rejects_html_masquerade() {
+        let jsdelivr = serde_json::json!({
+            "versions": [
+                { "version": "0.1.0" },
+                { "version": "0.1.2" },
+                { "version": "0.2.0-rc.1" }
+            ]
+        });
+        assert_eq!(
+            parse_jsdelivr_latest_tag(&jsdelivr, false).as_deref(),
+            Some("v0.1.2")
+        );
+        assert_eq!(
+            parse_jsdelivr_latest_tag(&jsdelivr, true).as_deref(),
+            Some("v0.2.0-rc.1")
+        );
+
+        assert_eq!(
+            parse_latest_web_tag(r#"{"id":1,"tag_name":"v0.1.2"}"#).as_deref(),
+            Some("v0.1.2")
+        );
+        assert!(parse_latest_web_tag("<!DOCTYPE html><html>blocked</html>").is_none());
+
+        assert!(expected_payload_magic_ok("glosyn.exe", b"MZ\x90\x00"));
+        assert!(!expected_payload_magic_ok("glosyn.exe", b"<!DOCTYPE html>"));
+        assert!(expected_payload_magic_ok("glosyn.zip", b"PK\x03\x04"));
+        assert!(!expected_payload_magic_ok("glosyn.zip", b"<!DOCTYPE html>"));
     }
 
     #[test]

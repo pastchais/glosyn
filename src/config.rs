@@ -95,14 +95,43 @@ pub struct HotkeySettings {
     pub app: AppHotkeySettings,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub const UPDATE_MIRROR_AUTO: &str = "auto";
+pub const UPDATE_MIRROR_DIRECT: &str = "direct";
+pub const UPDATE_MIRROR_PRESETS: &[(&str, &str)] = &[
+    (UPDATE_MIRROR_AUTO, "自动优选（国内自动加速）"),
+    ("https://cdn.gh-proxy.org/", "gh-proxy CDN"),
+    ("https://hk.gh-proxy.org/", "gh-proxy 香港"),
+    ("https://gh-proxy.com/", "gh-proxy 主站"),
+    ("https://ghfast.top/", "ghfast"),
+    (UPDATE_MIRROR_DIRECT, "GitHub 直连（不使用镜像）"),
+];
+
+fn default_update_mirror() -> String {
+    UPDATE_MIRROR_AUTO.to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpdateSettings {
     pub auto_check: bool,
     pub auto_update: bool,
     pub include_prerelease: bool,
+    #[serde(default = "default_update_mirror")]
+    pub mirror: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub skipped_version: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: false,
+            auto_update: false,
+            include_prerelease: false,
+            mirror: default_update_mirror(),
+            skipped_version: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -858,6 +887,14 @@ mod tests {
     #[test]
     fn automatic_update_checks_require_opt_in() {
         assert!(!Settings::default().update.auto_check);
+        assert_eq!(Settings::default().update.mirror, UPDATE_MIRROR_AUTO);
+        assert_eq!(
+            serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .update
+                .mirror,
+            UPDATE_MIRROR_AUTO
+        );
         assert!(
             !serde_json::from_str::<Settings>("{}")
                 .unwrap()

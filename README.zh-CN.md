@@ -72,7 +72,7 @@
 - **本机优先**：截图 OCR 完全由 Windows 本机完成；在线翻译仅将原文发往你主动启用的服务。仅保留离线词典即可完全断网查词。
 - **原生凭据存储**：所有 API Key 保存在 **Windows 凭据管理器**（服务名 `glosyn`），不以明文写入配置文件。
 - **清晰的数据目录**：默认目录为 `%APPDATA%\glosyn\`（含 `settings.json` 与 `history.json`）。可在设置中关闭历史记录、迁移数据或自定义词典目录，或导出 `vocabulary.md`。
-- **可验证更新**：默认仅由用户手动触发检查更新，替换 `glosyn.exe` 前严格校验 [GitHub Releases](https://github.com/pastchais/glosyn/releases) 的 SHA-256 校验值。
+- **可验证更新与国内加速**：默认仅由用户手动触发检查更新；支持在「设置 → 关于」切换自动优选国内加速镜像、GitHub 直连或自定义镜像地址，替换 `glosyn.exe` 前始终强制校验 SHA-256。
 
 ## 从源码构建与分支约定
 

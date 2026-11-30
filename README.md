@@ -72,7 +72,7 @@ Every binding can be re-recorded or toggled under **Settings → Shortcuts** (to
 - **Local-first**: Screenshot OCR executes on-device via Windows Media OCR. Text is sent only to the online services you explicitly enable; keep only the offline dictionary enabled for 100% offline lookups.
 - **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`.
 - **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`). You can disable history, migrate the data or custom dictionary directory in Settings, or export starred words to `vocabulary.md`.
-- **Verified updates**: Update checks are manual by default and verify SHA-256 digests against [GitHub Releases](https://github.com/pastchais/glosyn/releases) before replacing `glosyn.exe`.
+- **Verified updates**: Update checks are manual by default, automatically route through built-in acceleration mirrors (or your custom mirror / direct GitHub) with failover, and strictly verify SHA-256 digests before replacing `glosyn.exe`.
 
 ## Build from Source
 

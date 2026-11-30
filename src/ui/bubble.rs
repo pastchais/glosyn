@@ -232,6 +232,7 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                                 info,
                                 downloaded,
                                 total,
+                                source,
                             } => {
                                 pulsing_dot(ui, p.accent, 6.5);
                                 let pct_txt = if let Some(tot) = total
@@ -243,11 +244,12 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                                 } else {
                                     format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0))
                                 };
-                                ui.label(
-                                    RichText::new(format!("正在下载 {}…", info.tag))
-                                        .size(s_status)
-                                        .color(p.accent_text),
-                                );
+                                let title = if source.is_empty() {
+                                    format!("正在下载 {}…", info.tag)
+                                } else {
+                                    format!("正在通过 {} 下载 {}…", source, info.tag)
+                                };
+                                ui.label(RichText::new(title).size(s_status).color(p.accent_text));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(pct_txt)

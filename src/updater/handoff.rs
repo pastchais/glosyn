@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, w};
 
 use super::{
-    MAX_ZIP_BYTES, ReleaseInfo, current_version, extract_executable_bytes, http_client,
-    install_verified, is_newer_version, parse_release_json, release_executable_hash,
+    MAX_ZIP_BYTES, ReleaseInfo, build_tag_release_from_mirrors, current_version,
+    extract_executable_bytes, http_client, install_verified, is_newer_version, parse_release_json,
+    release_executable_hash,
 };
 
 fn wide(text: &OsStr) -> Vec<u16> {
@@ -190,20 +191,26 @@ pub(super) fn install_elevated(
     }
 }
 
-async fn official_release(tag: &str, client: &reqwest::Client) -> Result<ReleaseInfo, String> {
+async fn official_release(
+    tag: &str,
+    client: &reqwest::Client,
+    mirror: &str,
+) -> Result<ReleaseInfo, String> {
     let url = format!("https://api.github.com/repos/pastchais/glosyn/releases/tags/{tag}");
-    let json = client
-        .get(url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    parse_release_json(&json)
-        .filter(|info| info.tag == tag)
-        .ok_or_else(|| "找不到对应的正式发布记录".into())
+    if let Ok(resp) = client.get(url).send().await
+        && let Ok(ok_resp) = resp.error_for_status()
+        && let Ok(json) = ok_resp.json().await
+        && let Some(info) = parse_release_json(&json).filter(|info| info.tag == tag)
+    {
+        return Ok(info);
+    }
+    if mirror
+        .trim()
+        .eq_ignore_ascii_case(crate::config::UPDATE_MIRROR_DIRECT)
+    {
+        return Err("找不到对应的正式发布记录".into());
+    }
+    build_tag_release_from_mirrors(tag, mirror).await
 }
 
 pub fn run_install_helper(mut args: impl Iterator<Item = OsString>) -> i32 {
@@ -236,10 +243,11 @@ pub fn run_install_helper(mut args: impl Iterator<Item = OsString>) -> i32 {
     else {
         return 3;
     };
+    let mirror = crate::config::load().update.mirror;
     let digest = runtime.block_on(async {
-        let client = http_client(20)?;
-        let release = official_release(tag, &client).await?;
-        release_executable_hash(&client, &release, &payload).await
+        let client = http_client(12)?;
+        let release = official_release(tag, &client, &mirror).await?;
+        release_executable_hash(&client, &release, &mirror, &payload).await
     });
     let Ok(digest) = digest else { return 3 };
     let Ok(bytes) = extract_executable_bytes(&payload) else {

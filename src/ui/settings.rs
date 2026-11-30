@@ -2607,6 +2607,74 @@ fn about_tab(
             &mut draft.update.include_prerelease,
             p,
         );
+        paint_hairline(ui, p);
+        let mirror_combo_w = (200.0 * scale).round();
+        let s_combo = sz(ui, 12.5);
+        let matched_preset = config::UPDATE_MIRROR_PRESETS
+            .iter()
+            .find(|(val, _)| draft.update.mirror.eq_ignore_ascii_case(val));
+        let is_custom_mirror = matched_preset.is_none();
+        let selected_mirror_label = matched_preset
+            .map(|(_, label)| *label)
+            .unwrap_or("自定义镜像地址");
+        control_row(ui, "下载加速镜像", mirror_combo_w + 14.0, p, |ui| {
+            egui::ComboBox::from_id_salt("settings-update-mirror")
+                .width(mirror_combo_w)
+                .truncate()
+                .selected_text(
+                    RichText::new(selected_mirror_label)
+                        .size(s_combo)
+                        .color(p.fg),
+                )
+                .show_ui(ui, |ui| {
+                    for &(val, label) in config::UPDATE_MIRROR_PRESETS {
+                        if ui
+                            .selectable_label(draft.update.mirror.eq_ignore_ascii_case(val), label)
+                            .clicked()
+                        {
+                            draft.update.mirror = val.to_owned();
+                        }
+                    }
+                    if ui
+                        .selectable_label(is_custom_mirror, "自定义镜像地址…")
+                        .clicked()
+                        && !is_custom_mirror
+                    {
+                        draft.update.mirror = "https://".to_owned();
+                    }
+                });
+        });
+        if is_custom_mirror {
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    bottom: ROW_MARGIN_Y,
+                })
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add_sized(
+                            Vec2::new(ui.available_width(), (29.0 * scale).round().max(28.0)),
+                            egui::TextEdit::singleline(&mut draft.update.mirror)
+                                .hint_text("https://your-mirror.example.com/")
+                                .font(egui::FontId::monospace(sz(ui, 12.0)))
+                                .margin(Margin::symmetric(9, 5)),
+                        );
+                        ui.add(
+                            Label::new(
+                                RichText::new(
+                                    "将在 GitHub 下载链接前自动拼接该地址（也支持 {url} 占位符），下载后仍会强制校验 SHA-256。",
+                                )
+                                .size(sz(ui, 11.0))
+                                .color(p.clear),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+        }
     });
 
     ui.add_space(14.0);
@@ -2841,9 +2909,10 @@ fn draw_update_status_block(
             info,
             downloaded,
             total,
+            source,
         } => {
             let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
-            let progress_txt = if let Some(tot) = total
+            let size_txt = if let Some(tot) = total
                 && *tot > 0
             {
                 let tot_mb = *tot as f64 / (1024.0 * 1024.0);
@@ -2851,6 +2920,11 @@ fn draw_update_status_block(
                 format!("{dl_mb:.2} / {tot_mb:.2} MB ({pct:.0}%)")
             } else {
                 format!("{dl_mb:.2} MB")
+            };
+            let progress_txt = if source.is_empty() {
+                size_txt
+            } else {
+                format!("{source}  /  {size_txt}")
             };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;

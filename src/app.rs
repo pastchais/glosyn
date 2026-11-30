@@ -326,6 +326,7 @@ pub enum AppEvent {
     UpdateProgress {
         downloaded: u64,
         total: Option<u64>,
+        source: String,
     },
     UpdateStaged {
         info: crate::updater::ReleaseInfo,
@@ -2189,15 +2190,23 @@ impl GlosynApp {
                     self.refresh_tray_state();
                 }
             },
-            AppEvent::UpdateProgress { downloaded, total } => {
+            AppEvent::UpdateProgress {
+                downloaded,
+                total,
+                source,
+            } => {
                 if let crate::updater::UpdateState::Downloading {
                     downloaded: cur_dl,
                     total: cur_tot,
+                    source: cur_src,
                     ..
                 } = &mut self.update_state
                 {
                     *cur_dl = downloaded;
                     *cur_tot = total;
+                    if !source.is_empty() {
+                        *cur_src = source;
+                    }
                 }
             }
             AppEvent::UpdateStaged {
@@ -2495,13 +2504,18 @@ impl GlosynApp {
             .as_ref()
             .map(|u| u.draft.update.include_prerelease)
             .unwrap_or(self.settings.update.include_prerelease);
+        let mirror = self
+            .settings_ui
+            .as_ref()
+            .map(|u| u.draft.update.mirror.clone())
+            .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
         let wake_ctx = self.ctx.clone();
         let Some(runtime) = &self.runtime else {
             return;
         };
         runtime.spawn(async move {
-            let result = crate::updater::check_for_updates(include_pre).await;
+            let result = crate::updater::check_for_updates(include_pre, &mirror).await;
             let _ = tx.send(AppEvent::UpdateChecked { manual, result });
             wake_ctx.request_repaint();
         });
@@ -2515,9 +2529,15 @@ impl GlosynApp {
             info: info.clone(),
             downloaded: 0,
             total: None,
+            source: String::new(),
         };
         self.refresh_tray_state();
 
+        let mirror = self
+            .settings_ui
+            .as_ref()
+            .map(|u| u.draft.update.mirror.clone())
+            .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
         let wake_ctx = self.ctx.clone();
         let Some(runtime) = &self.runtime else {
@@ -2526,10 +2546,11 @@ impl GlosynApp {
         runtime.spawn(async move {
             let prog_tx = tx.clone();
             let prog_ctx = wake_ctx.clone();
-            let res = crate::updater::download_and_stage(&info, move |dl, tot| {
+            let res = crate::updater::download_and_stage(&info, &mirror, move |dl, tot, src| {
                 let _ = prog_tx.send(AppEvent::UpdateProgress {
                     downloaded: dl,
                     total: tot,
+                    source: src.to_owned(),
                 });
                 prog_ctx.request_repaint();
             })
