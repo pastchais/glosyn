@@ -104,7 +104,18 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
         .filter(|card| !card.is_suppressed())
         .count();
     let has_middle_content = app.bubble.recognizing || !app.bubble.cards.is_empty();
-    let show_bottom_bar = visible_count > 0 || app.bubble.pinned;
+    let show_update_bar = match &app.update_state {
+        crate::updater::UpdateState::Available(info) => {
+            info.asset_url.is_some()
+                && app.dismissed_update_tag.as_deref() != Some(info.tag.as_str())
+        }
+        crate::updater::UpdateState::Downloading { .. }
+        | crate::updater::UpdateState::ReadyToRestart { .. }
+        | crate::updater::UpdateState::Installing => true,
+        _ => false,
+    };
+    let show_status_row = visible_count > 0 || app.bubble.pinned;
+    let show_bottom_bar = show_status_row || show_update_bar;
 
     // 1. Anchored Top Zone: Header + Optional Drawers + Composer + Optional AI Style Bar
     let top_resp = egui::TopBottomPanel::top("bubble-top-zone")
@@ -148,7 +159,14 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
         return;
     }
 
-    // 2. Anchored bottom status bar.
+    // 2. Anchored bottom status & inline update bar.
+    enum BubbleUpdateAction {
+        Download(Box<crate::updater::ReleaseInfo>),
+        Apply,
+        Dismiss(String),
+        OpenAbout,
+    }
+    let mut update_action: Option<BubbleUpdateAction> = None;
     let bottom_h = if show_bottom_bar {
         let bottom_resp = egui::TopBottomPanel::bottom("bubble-bottom-status")
             .frame(Frame::NONE.inner_margin(Margin {
@@ -167,37 +185,163 @@ pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
                 ui.add_space(7.0);
                 ui.spacing_mut().item_spacing.y = prev_y;
                 let s_status = sz(ui, 11.0);
-                ui.horizontal(|ui| {
-                    if visible_count > 0 {
-                        if let Some(first) = app.settings.hotkeys.numbered_copy(1) {
-                            let max_key = visible_count.min(9);
-                            let kbd_label = if max_key == 1 {
-                                first
-                            } else {
-                                format!("{first}–{max_key}")
-                            };
-                            mono_pill(ui, &kbd_label, p.muted, p.pill);
-                            ui.label(RichText::new("复制译文").size(s_status).color(p.clear));
-                        } else if let Some(hk) = app
-                            .settings
-                            .hotkeys
-                            .active_combo(config::HK_APP_COPY_PRIMARY)
-                        {
-                            mono_pill(ui, hk, p.muted, p.pill);
-                            ui.label(RichText::new("复制首选译文").size(s_status).color(p.clear));
+                if show_update_bar {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match &app.update_state {
+                            crate::updater::UpdateState::Available(info) => {
+                                status_dot(ui, p.green, 6.5);
+                                let lbl = ui
+                                    .add(
+                                        Label::new(
+                                            RichText::new(format!("发现新版本 {}", info.tag))
+                                                .size(s_status)
+                                                .color(p.fg),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("查看更新详情");
+                                if lbl.clicked() {
+                                    update_action = Some(BubbleUpdateAction::OpenAbout);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if icon_button(ui, Icon::Close, p.clear, "本次暂不提示")
+                                        .clicked()
+                                    {
+                                        update_action =
+                                            Some(BubbleUpdateAction::Dismiss(info.tag.clone()));
+                                    }
+                                    if mini_tag_button(
+                                        ui,
+                                        "立即更新",
+                                        p.accent_text,
+                                        p.accent_soft,
+                                        p.accent_border,
+                                    )
+                                    .clicked()
+                                    {
+                                        update_action = Some(BubbleUpdateAction::Download(
+                                            Box::new(info.clone()),
+                                        ));
+                                    }
+                                });
+                            }
+                            crate::updater::UpdateState::Downloading {
+                                info,
+                                downloaded,
+                                total,
+                            } => {
+                                pulsing_dot(ui, p.accent, 6.5);
+                                let pct_txt = if let Some(tot) = total
+                                    && *tot > 0
+                                {
+                                    let pct = (*downloaded as f64 / *tot as f64 * 100.0)
+                                        .clamp(0.0, 100.0);
+                                    format!("{pct:.0}%")
+                                } else {
+                                    format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0))
+                                };
+                                ui.label(
+                                    RichText::new(format!("正在下载 {}…", info.tag))
+                                        .size(s_status)
+                                        .color(p.accent_text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(pct_txt)
+                                            .size(s_status)
+                                            .family(FontFamily::Monospace)
+                                            .color(p.muted),
+                                    );
+                                });
+                            }
+                            crate::updater::UpdateState::ReadyToRestart { info, .. } => {
+                                status_dot(ui, p.green, 6.5);
+                                ui.label(
+                                    RichText::new(format!("新版本 {} 已就绪", info.tag))
+                                        .size(s_status)
+                                        .color(p.fg),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if mini_tag_button(
+                                        ui,
+                                        "立即重启",
+                                        p.accent_text,
+                                        p.accent_soft,
+                                        p.accent_border,
+                                    )
+                                    .clicked()
+                                    {
+                                        update_action = Some(BubbleUpdateAction::Apply);
+                                    }
+                                });
+                            }
+                            crate::updater::UpdateState::Installing => {
+                                pulsing_dot(ui, p.accent, 6.5);
+                                ui.label(
+                                    RichText::new("正在替换程序并重启…")
+                                        .size(s_status)
+                                        .color(p.accent_text),
+                                );
+                            }
+                            _ => {}
                         }
+                    });
+                    if show_status_row {
+                        ui.add_space(5.0);
                     }
-                    if app.bubble.pinned {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new("已固定").size(s_status).color(p.accent_text));
-                        });
-                    }
-                });
+                }
+                if show_status_row {
+                    ui.horizontal(|ui| {
+                        if visible_count > 0 {
+                            if let Some(first) = app.settings.hotkeys.numbered_copy(1) {
+                                let max_key = visible_count.min(9);
+                                let kbd_label = if max_key == 1 {
+                                    first
+                                } else {
+                                    format!("{first}–{max_key}")
+                                };
+                                mono_pill(ui, &kbd_label, p.muted, p.pill);
+                                ui.label(RichText::new("复制译文").size(s_status).color(p.clear));
+                            } else if let Some(hk) = app
+                                .settings
+                                .hotkeys
+                                .active_combo(config::HK_APP_COPY_PRIMARY)
+                            {
+                                mono_pill(ui, hk, p.muted, p.pill);
+                                ui.label(
+                                    RichText::new("复制首选译文").size(s_status).color(p.clear),
+                                );
+                            }
+                        }
+                        if app.bubble.pinned {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("已固定").size(s_status).color(p.accent_text),
+                                );
+                            });
+                        }
+                    });
+                }
             });
         bottom_resp.response.rect.height()
     } else {
         0.0
     };
+    if let Some(act) = update_action {
+        match act {
+            BubbleUpdateAction::Download(info) => app.start_update_download(*info, true),
+            BubbleUpdateAction::Apply => app.apply_ready_update(ctx, false),
+            BubbleUpdateAction::Dismiss(tag) => app.dismissed_update_tag = Some(tag),
+            BubbleUpdateAction::OpenAbout => {
+                app.open_settings_about(ctx);
+                paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
+                return;
+            }
+        }
+    }
 
     // 3. Result Cards Stream: measure ONLY intrinsic child heights (never `CentralPanel`'s
     //    greedy `ui.min_rect().height()`), preventing viewport-height positive feedback loops.
@@ -1869,6 +2013,41 @@ fn draw_card(
 
     paint_card_edge(ui, outer.response.rect, p, card_radius);
     action
+}
+
+fn mini_tag_button(
+    ui: &mut Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> egui::Response {
+    let font_id = egui::FontId::proportional(sz(ui, 11.0));
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font_id, fg);
+    let h = (galley.size().y + 6.0).ceil().max(20.0);
+    let w = (galley.size().x + 14.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let fill = if resp.hovered() {
+        bg.gamma_multiply(1.25)
+    } else {
+        bg
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

@@ -170,6 +170,7 @@ pub fn current_version() -> &'static str {
 fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(format!("Glosyn/{}", current_version()));
     if let Some(proxy_url) = platform::system_proxy_url()
@@ -184,6 +185,15 @@ fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_github_asset_digest(asset: &Value) -> Option<String> {
+    let raw = asset.get("digest").and_then(Value::as_str)?.trim();
+    let hex = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))?
+        .trim();
+    is_hex64(hex).then(|| hex.to_ascii_lowercase())
 }
 
 /// Extract SHA-256 checksums from `SHA256SUMS.txt` or release body markdown.
@@ -232,8 +242,8 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         .to_owned();
     let raw_body = v.get("body").and_then(Value::as_str).unwrap_or("");
 
-    let mut exe_asset: Option<(String, String)> = None;
-    let mut zip_asset: Option<(String, String)> = None;
+    let mut exe_asset: Option<(String, String, Option<String>)> = None;
+    let mut zip_asset: Option<(String, String, Option<String>)> = None;
     let mut sums_url = None;
 
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
@@ -247,6 +257,7 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
+            let digest = parse_github_asset_digest(asset);
             if lower == "sha256sums.txt" {
                 sums_url = Some(url.to_owned());
             } else if lower.ends_with(".exe") {
@@ -256,27 +267,29 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
                     || (lower.contains("glosyn")
                         && exe_asset
                             .as_ref()
-                            .is_some_and(|(_, cur)| !cur.eq_ignore_ascii_case("glosyn.exe")));
+                            .is_some_and(|(_, cur, _)| !cur.eq_ignore_ascii_case("glosyn.exe")));
                 if preferred {
-                    exe_asset = Some((url.to_owned(), name.to_owned()));
+                    exe_asset = Some((url.to_owned(), name.to_owned(), digest));
                 }
             } else if lower.ends_with(".zip") {
                 let preferred = lower.contains("windows") || zip_asset.is_none();
                 if preferred {
-                    zip_asset = Some((url.to_owned(), name.to_owned()));
+                    zip_asset = Some((url.to_owned(), name.to_owned(), digest));
                 }
             }
         }
     }
 
-    let (asset_url, asset_name) = match exe_asset.or(zip_asset) {
-        Some((url, name)) => (Some(url), name),
-        None => (None, String::new()),
+    let (asset_url, asset_name, asset_digest) = match exe_asset.or(zip_asset) {
+        Some((url, name, digest)) => (Some(url), name, digest),
+        None => (None, String::new(), None),
     };
 
-    let inline_asset_sha256 = (!asset_name.is_empty())
-        .then(|| find_sha256_for_name(raw_body, &asset_name))
-        .flatten();
+    let inline_asset_sha256 = asset_digest.or_else(|| {
+        (!asset_name.is_empty())
+            .then(|| find_sha256_for_name(raw_body, &asset_name))
+            .flatten()
+    });
     let inline_exe_sha256 = find_sha256_for_name(raw_body, "glosyn.exe");
     let notes = clean_release_notes(raw_body);
 
@@ -381,7 +394,7 @@ pub async fn download_and_stage(
         .as_deref()
         .ok_or_else(|| "该版本未附带 Windows x64 程序，请前往 GitHub 手动下载。".to_owned())?;
 
-    let client = http_client(180)?;
+    let client = http_client(300)?;
 
     let resp = client
         .get(asset_url)
@@ -507,7 +520,10 @@ pub fn apply_staged_and_restart(
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     let launch = || {
         let mut cmd = std::process::Command::new(&cur_exe);
-        cmd.arg("--wait-pid").arg(std::process::id().to_string());
+        cmd.arg("--wait-pid")
+            .arg(std::process::id().to_string())
+            .arg("--updated-from")
+            .arg(current_version());
         if start_hidden {
             cmd.arg("--hidden");
         }
@@ -553,6 +569,9 @@ fn install_verified(
     }
     let candidate = candidate.into_temp_path();
     let backup = current.with_extension("exe.old");
+    if backup.is_file() {
+        let _ = fs::remove_file(&backup);
+    }
     use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
     use windows::core::HSTRING;
     let replacement = unsafe {
@@ -865,6 +884,28 @@ mod tests {
         );
         assert_eq!(info.inline_asset_sha256.as_deref(), Some(digest.as_str()));
         assert_eq!(info.inline_exe_sha256.as_deref(), Some(digest.as_str()));
+
+        // GitHub native asset.digest also satisfies verification without release notes or SHA256SUMS.txt
+        let digest_only_json = serde_json::json!({
+            "tag_name": "v0.1.2",
+            "html_url": "https://github.com/pastchais/glosyn/releases/tag/v0.1.2",
+            "published_at": "2026-11-30T12:00:00Z",
+            "body": "Bug fixes and improvements.",
+            "assets": [
+                {
+                    "name": "glosyn.exe",
+                    "digest": format!("sha256:{digest}"),
+                    "browser_download_url": "https://example.invalid/glosyn.exe"
+                }
+            ]
+        });
+        let info2 = parse_release_json(&digest_only_json).unwrap();
+        assert_eq!(info2.inline_asset_sha256.as_deref(), Some(digest.as_str()));
+        assert!(info2.inline_exe_sha256.is_none());
+        assert_eq!(
+            verified_hash(&exe, info2.inline_asset_sha256.as_deref(), None).unwrap(),
+            digest
+        );
     }
 
     #[test]

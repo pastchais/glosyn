@@ -363,6 +363,7 @@ pub struct GlosynApp {
     pub snip: SnipState,
     pub settings_ui: Option<SettingsUi>,
     pub update_state: crate::updater::UpdateState,
+    pub dismissed_update_tag: Option<String>,
     pub notice: Option<Notice>,
     pub dark: bool,
     pub dwm_rounded: bool,
@@ -541,6 +542,7 @@ impl GlosynApp {
             snip: SnipState::default(),
             settings_ui: None,
             update_state: crate::updater::UpdateState::Idle,
+            dismissed_update_tag: None,
             notice: None,
             dark,
             dwm_rounded: false,
@@ -594,6 +596,11 @@ impl GlosynApp {
         }
         if let Some(warning) = app.hotkey_errors.first() {
             app.notify(warning.clone(), true);
+        } else if !hidden && std::env::args().any(|arg| arg == "--updated-from") {
+            app.notify(
+                format!("已自动更新至 v{}", env!("CARGO_PKG_VERSION")),
+                false,
+            );
         }
         if start_settings {
             app.settings_ui = Some(SettingsUi::new(
@@ -628,6 +635,7 @@ impl GlosynApp {
             snip: SnipState::default(),
             settings_ui: None,
             update_state: crate::updater::UpdateState::Idle,
+            dismissed_update_tag: None,
             notice: None,
             dark: true,
             dwm_rounded: false,
@@ -1288,6 +1296,15 @@ impl GlosynApp {
         self.applied_mode = Some(Mode::Hidden);
         self.settings_refocus_at = None;
         self.hide_after = Some(Instant::now() + Duration::from_millis(20));
+        if self.settings.update.auto_update
+            && matches!(
+                &self.update_state,
+                crate::updater::UpdateState::ReadyToRestart { staged, .. }
+                    if !staged.needs_elevation
+            )
+        {
+            self.apply_ready_update(ctx, true);
+        }
         ctx.request_repaint();
         ctx.request_repaint_after(Duration::from_millis(20));
     }
@@ -2122,14 +2139,26 @@ impl GlosynApp {
                             checked_at: Instant::now(),
                         };
                     } else {
-                        let should_auto_dl = self.settings.update.auto_update;
+                        let effective_auto_update = self
+                            .settings_ui
+                            .as_ref()
+                            .map(|u| u.draft.update.auto_update)
+                            .unwrap_or(self.settings.update.auto_update);
+                        let should_auto_dl = effective_auto_update && info.asset_url.is_some();
+                        if self.dismissed_update_tag.as_deref() != Some(info.tag.as_str()) {
+                            self.dismissed_update_tag = None;
+                        }
                         self.update_state = crate::updater::UpdateState::Available(info.clone());
                         self.refresh_tray_state();
                         if manual {
-                            self.notify(
-                                format!("发现新版本 {}，可在关于页面查看更新日志。", info.tag),
-                                false,
-                            );
+                            let msg = if should_auto_dl {
+                                format!("发现新版本 {}，正在自动下载并更新…", info.tag)
+                            } else if info.asset_url.is_some() {
+                                format!("发现新版本 {}，可直接一键更新。", info.tag)
+                            } else {
+                                format!("发现新版本 {}，可在关于页面查看更新日志。", info.tag)
+                            };
+                            self.notify(msg, false);
                         }
                         if should_auto_dl {
                             self.start_update_download(info, false);
@@ -2666,8 +2695,23 @@ impl GlosynApp {
         ui.original_storage = next_storage.clone();
         ui.storage_draft = next_storage;
         ui.draft = draft.clone();
+        let was_auto_check = self.settings.update.auto_check;
+        let was_auto_update = self.settings.update.auto_update;
         self.settings = draft;
         self.bubble.llm_profile_override = None;
+
+        if self.settings.update.auto_check && !was_auto_check {
+            self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if self.settings.update.auto_update && !was_auto_update {
+            if let crate::updater::UpdateState::Available(info) = self.update_state.clone()
+                && info.asset_url.is_some()
+            {
+                self.start_update_download(info, false);
+            } else if !self.update_state.is_busy() {
+                self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
 
         if storage_changed {
             if let Some(history) = migrated_history {
@@ -2844,14 +2888,25 @@ impl GlosynApp {
                     ctx.request_repaint();
                 }
                 platform::TrayMenuAction::CheckUpdate => {
-                    self.open_settings_about(ctx);
-                    if matches!(
-                        self.update_state,
+                    match self.update_state.clone() {
+                        crate::updater::UpdateState::ReadyToRestart { .. } => {
+                            self.apply_ready_update(ctx, false);
+                        }
+                        crate::updater::UpdateState::Available(info)
+                            if info.asset_url.is_some() =>
+                        {
+                            self.open_settings_about(ctx);
+                            self.start_update_download(info, true);
+                        }
                         crate::updater::UpdateState::Idle
-                            | crate::updater::UpdateState::UpToDate { .. }
-                            | crate::updater::UpdateState::Failed { .. }
-                    ) {
-                        self.check_updates(true);
+                        | crate::updater::UpdateState::UpToDate { .. }
+                        | crate::updater::UpdateState::Failed { .. } => {
+                            self.open_settings_about(ctx);
+                            self.check_updates(true);
+                        }
+                        _ => {
+                            self.open_settings_about(ctx);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -2956,8 +3011,7 @@ impl eframe::App for GlosynApp {
                     self.check_updates(false);
                 }
                 None => {
-                    self.next_auto_update_check =
-                        Some(Instant::now() + Duration::from_secs(12 * 3600));
+                    self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(6));
                 }
                 _ => {}
             }

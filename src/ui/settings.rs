@@ -52,8 +52,8 @@ use crate::theme::{Palette, service_color};
 use crate::translate::{LlmProfile, Service};
 
 use super::{
-    Icon, check_timed_feedback, icon_button, logo, mono_pill, paint_card_edge, paint_hairline,
-    paint_icon, paint_window_frame, paint_window_shell, pulsing_dot, status_badge, status_dot, sz,
+    Icon, check_timed_feedback, icon_button, logo, paint_card_edge, paint_hairline, paint_icon,
+    paint_window_frame, paint_window_shell, pulsing_dot, status_badge, status_dot, sz,
     toggle_switch,
 };
 
@@ -579,8 +579,6 @@ pub fn draw_settings(app: &mut GlosynApp, ctx: &egui::Context) {
                                             &mut download_update_req,
                                             &mut apply_update_clicked,
                                             &mut skip_update_tag,
-                                            history_count,
-                                            starred_count,
                                             copied_version_at,
                                             card_radius,
                                             &p,
@@ -2510,8 +2508,6 @@ fn about_tab(
     download_update_req: &mut Option<crate::updater::ReleaseInfo>,
     apply_update_clicked: &mut bool,
     skip_update_tag: &mut Option<String>,
-    history_count: usize,
-    starred_count: usize,
     copied_version_at: &mut Option<Instant>,
     card_radius: u8,
     p: &Palette,
@@ -2519,16 +2515,7 @@ fn about_tab(
     let scale = crate::theme::ui_scale(ctx);
     let version = env!("CARGO_PKG_VERSION");
     let git_hash = env!("GLOSYN_GIT_HASH");
-    let rustc_ver = env!("GLOSYN_RUSTC_VER");
     let arch = std::env::consts::ARCH;
-    let profile = if cfg!(debug_assertions) {
-        "Debug"
-    } else {
-        "Release"
-    };
-    let enabled_count = draft.services.enabled.len();
-    let total_count = draft.services.order.len();
-    let s_title = sz(ui, 13.5);
 
     ui.add_space(6.0);
     ui.vertical_centered(|ui| {
@@ -2554,15 +2541,27 @@ fn about_tab(
                 .color(p.clear),
         );
         ui.add_space(9.0);
-        mono_pill(
+        let copied_ver = check_timed_feedback(ctx, *copied_version_at, Duration::from_millis(1500));
+        let badge_text = if copied_ver {
+            format!("已复制  v{version} ({git_hash})")
+        } else {
+            format!("v{version} ({git_hash})  /  Windows {arch}  /  MIT License")
+        };
+        let pill_resp = compact_action_button(
             ui,
-            &format!("v{version} ({git_hash})  /  Windows {arch}  /  MIT License"),
-            p.muted,
-            p.pill,
-        );
+            &badge_text,
+            if copied_ver { p.green } else { p.muted },
+            if copied_ver { p.green_soft } else { p.pill },
+            p,
+        )
+        .on_hover_text("点击复制版本号");
+        if pill_resp.clicked() {
+            ctx.copy_text(format!("Glosyn v{version} ({git_hash}) / Windows {arch}"));
+            *copied_version_at = Some(Instant::now());
+        }
     });
 
-    ui.add_space(14.0);
+    ui.add_space(16.0);
     section_title(ui, "版本更新", p);
     setting_group(ui, card_radius, p, |ui| {
         Frame::NONE
@@ -2608,75 +2607,6 @@ fn about_tab(
             &mut draft.update.include_prerelease,
             p,
         );
-    });
-
-    ui.add_space(16.0);
-    section_title(ui, "运行环境", p);
-    setting_group(ui, card_radius, p, |ui| {
-        Frame::NONE
-            .inner_margin(Margin::symmetric(0, ROW_MARGIN_Y))
-            .show(ui, |ui| {
-                let right_reserve = (112.0 * scale).round();
-                let left_max = (ui.available_width() - right_reserve - 12.0).max(100.0);
-                ui.horizontal(|ui| {
-                    ui.scope(|ui| {
-                        ui.set_max_width(left_max);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            ui.label(RichText::new("构建与渲染引擎").size(s_title).color(p.fg));
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!(
-                                        "Glosyn v{version} ({git_hash}, {profile})  /  egui 0.32 (Glow)  /  {rustc_ver}"
-                                    ))
-                                    .size(sz(ui, 11.0))
-                                    .family(FontFamily::Monospace)
-                                    .color(p.muted),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let copied_ver = check_timed_feedback(
-                            ctx,
-                            *copied_version_at,
-                            Duration::from_millis(1500),
-                        );
-                        if compact_action_button(
-                            ui,
-                            if copied_ver { "已复制" } else { "复制版本信息" },
-                            if copied_ver { p.green } else { p.fg },
-                            if copied_ver { p.green_soft } else { p.pill },
-                            p,
-                        )
-                        .clicked()
-                        {
-                            let diag = format!(
-                                "Glosyn v{version} ({git_hash}, {profile})\nOS/Arch: Windows {arch}\nRenderer: eframe/egui 0.32 (Glow) / {rustc_ver}\nUI Scale: {:.0}% (DPI {:.2}x)\nEnabled Services ({enabled_count}/{total_count}): {}",
-                                draft.ui_scale * 100.0,
-                                ctx.pixels_per_point(),
-                                draft.services.active().map(|s| s.label(&draft.services)).collect::<Vec<_>>().join(", ")
-                            );
-                            ctx.copy_text(diag);
-                            *copied_version_at = Some(Instant::now());
-                        }
-                    });
-                });
-            });
-
-        paint_hairline(ui, p);
-
-        control_row(ui, "当前状态概览", (220.0 * scale).round(), p, |ui| {
-            status_badge(
-                ui,
-                &format!(
-                    "服务 {enabled_count}/{total_count}  /  历史 {history_count}  /  生词 {starred_count}"
-                ),
-                p.muted,
-                p.pill,
-            );
-        });
     });
 
     ui.add_space(14.0);
@@ -2872,18 +2802,18 @@ fn draw_update_status_block(
             ui.add_space(9.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                if info.asset_url.is_some()
-                    && primary_button(
+                if info.asset_url.is_some() {
+                    if primary_button(
                         ui,
                         "立即下载并更新",
                         Vec2::new((116.0 * scale).round(), btn_h),
                         p,
                     )
                     .clicked()
-                {
-                    *download_update_req = Some(info.clone());
-                }
-                if secondary_button(
+                    {
+                        *download_update_req = Some(info.clone());
+                    }
+                } else if secondary_button(
                     ui,
                     "前往下载页",
                     Vec2::new((86.0 * scale).round(), btn_h),
@@ -2997,25 +2927,49 @@ fn draw_update_status_block(
             });
         }
         UpdateState::Installing => {
-            ui.label("正在验证并安装更新…");
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    pulsing_dot(ui, p.accent, 7.0);
+                    ui.label(
+                        RichText::new("正在替换程序并重启新版本…")
+                            .size(s_title)
+                            .color(p.accent_text),
+                    );
+                });
+                ui.label(
+                    RichText::new("请稍候，替换完成后将自动重新启动 Glosyn")
+                        .size(s_sub)
+                        .color(p.muted),
+                );
+            });
         }
         UpdateState::Failed { message, info } => {
             ui.add(Label::new(RichText::new(message).size(sz(ui, 12.0)).color(p.red)).wrap());
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                if compact_action_button(ui, "重试检查", p.fg, p.pill, p).clicked() {
-                    *check_update_clicked = true;
-                }
+                let has_asset = info.as_ref().is_some_and(|rel| rel.asset_url.is_some());
                 if let Some(rel) = info
                     && rel.asset_url.is_some()
-                    && compact_action_button(ui, "重试下载", p.fg, p.pill, p).clicked()
+                    && compact_action_button(ui, "重试下载", p.accent_text, p.accent_soft, p)
+                        .clicked()
                 {
                     *download_update_req = Some(rel.clone());
                 }
-                if compact_action_button(ui, "前往 GitHub 下载", p.accent_text, p.accent_soft, p)
-                    .clicked()
+                if compact_action_button(
+                    ui,
+                    "重试检查",
+                    if has_asset { p.fg } else { p.accent_text },
+                    if has_asset { p.pill } else { p.accent_soft },
+                    p,
+                )
+                .clicked()
                 {
+                    *check_update_clicked = true;
+                }
+                if compact_action_button(ui, "查看发布页", p.muted, p.pill, p).clicked() {
                     let url = info
                         .as_ref()
                         .map(|r| r.html_url.as_str())
