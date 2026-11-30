@@ -1,0 +1,476 @@
+//! Lightweight selection triggers: Double-Ctrl detector, passive UIA mouse
+//! selection badge watcher, and per-application exclusion matching.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+
+use crate::{platform, screen, selection};
+
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
+const VK_CONTROL: u32 = 0x11;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
+const LLKHF_INJECTED: u32 = 0x10;
+
+const MAX_TAP_HOLD: Duration = Duration::from_millis(260);
+const MAX_DOUBLE_GAP: Duration = Duration::from_millis(340);
+
+#[derive(Debug, Clone)]
+pub enum TriggerEvent {
+    DoubleCtrl,
+    HoverSelection {
+        text: String,
+        cursor_phys: (i32, i32),
+        source_hwnd: isize,
+    },
+    DismissBadge,
+}
+
+#[derive(Clone, Default)]
+pub struct TriggerConfig {
+    pub double_ctrl: bool,
+    pub selection_badge: bool,
+    pub fullscreen_dnd: bool,
+    pub excluded_apps: String,
+}
+
+/// Pure, deterministic state machine for detecting two clean consecutive taps
+/// of `Ctrl` without any intervening keys, mouse clicks, or long holds.
+#[derive(Default)]
+pub struct DoubleCtrlDetector {
+    ctrl_down: bool,
+    down_at: Option<Instant>,
+    interrupted: bool,
+    first_tap_up: Option<Instant>,
+}
+
+impl DoubleCtrlDetector {
+    pub fn reset(&mut self) {
+        self.ctrl_down = false;
+        self.down_at = None;
+        self.interrupted = false;
+        self.first_tap_up = None;
+    }
+
+    pub fn on_pointer_click(&mut self) {
+        self.interrupted = true;
+        self.first_tap_up = None;
+    }
+
+    pub fn on_key(&mut self, vk: u32, is_down: bool, now: Instant) -> bool {
+        let is_ctrl = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+        if !is_ctrl {
+            self.interrupted = true;
+            self.first_tap_up = None;
+            return false;
+        }
+
+        if is_down {
+            // Ignore typematic key-repeat while Ctrl is already held down.
+            if !self.ctrl_down {
+                self.ctrl_down = true;
+                self.down_at = Some(now);
+                self.interrupted = false;
+            } else if self
+                .down_at
+                .is_some_and(|t| now.saturating_duration_since(t) > MAX_TAP_HOLD)
+            {
+                self.interrupted = true;
+                self.first_tap_up = None;
+            }
+            false
+        } else {
+            if !self.ctrl_down {
+                return false;
+            }
+            self.ctrl_down = false;
+            let held_short = self
+                .down_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= MAX_TAP_HOLD);
+            self.down_at = None;
+
+            if self.interrupted || !held_short {
+                self.interrupted = false;
+                self.first_tap_up = None;
+                return false;
+            }
+
+            if let Some(prev_up) = self.first_tap_up
+                && now.saturating_duration_since(prev_up) <= MAX_DOUBLE_GAP
+            {
+                self.first_tap_up = None;
+                return true;
+            }
+
+            self.first_tap_up = Some(now);
+            false
+        }
+    }
+}
+
+/// Case-insensitive process exclusion check. Accepts comma, semicolon, or
+/// newline-separated names with or without `.exe` (e.g. `code, WindowsTerminal.exe`).
+pub fn is_app_excluded(exe_name: &str, raw_list: &str) -> bool {
+    let exe = exe_name.trim().to_ascii_lowercase();
+    if exe.is_empty() {
+        return false;
+    }
+    let exe_stem = exe.strip_suffix(".exe").unwrap_or(&exe);
+    raw_list
+        .split([',', ';', '\n', '\r'])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|entry| {
+            let stem = entry.strip_suffix(".exe").unwrap_or(&entry);
+            entry == exe || stem == exe_stem
+        })
+}
+
+pub fn foreground_allowed(cfg: &TriggerConfig) -> (bool, isize) {
+    let fg = platform::foreground_window();
+    if fg == 0
+        || platform::window_process_id(fg) == std::process::id()
+        || platform::is_shell_window(fg)
+    {
+        return (false, 0);
+    }
+    if cfg.fullscreen_dnd && platform::is_fullscreen_busy() {
+        return (false, fg);
+    }
+    if !cfg.excluded_apps.trim().is_empty()
+        && let Some(exe) = platform::process_executable_name(fg)
+        && is_app_excluded(&exe, &cfg.excluded_apps)
+    {
+        return (false, fg);
+    }
+    (true, fg)
+}
+
+#[derive(Clone, Copy)]
+struct RawKeyEvent {
+    vk: u32,
+    is_down: bool,
+}
+
+static HOOK_KEY_TX: OnceLock<Sender<RawKeyEvent>> = OnceLock::new();
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && HOOK_ACTIVE.load(Ordering::Relaxed) {
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if info.flags.0 & LLKHF_INJECTED == 0 {
+            let msg = wparam.0 as u32;
+            let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+            if (is_down || is_up)
+                && let Some(tx) = HOOK_KEY_TX.get()
+            {
+                let _ = tx.send(RawKeyEvent {
+                    vk: info.vkCode,
+                    is_down,
+                });
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+pub struct TriggerHandle {
+    shared: Arc<(Mutex<TriggerConfig>, Condvar)>,
+    badge_visible: Arc<AtomicBool>,
+    suspended: Arc<AtomicBool>,
+}
+
+impl TriggerHandle {
+    pub fn update_config(&self, cfg: TriggerConfig) {
+        HOOK_ACTIVE.store(cfg.double_ctrl || cfg.selection_badge, Ordering::Relaxed);
+        if let Ok(mut guard) = self.shared.0.lock() {
+            *guard = cfg;
+            self.shared.1.notify_all();
+        }
+    }
+
+    pub fn set_badge_visible(&self, visible: bool) {
+        self.badge_visible.store(visible, Ordering::Relaxed);
+        if visible {
+            HOOK_ACTIVE.store(true, Ordering::Relaxed);
+            self.shared.1.notify_all();
+        } else if let Ok(guard) = self.shared.0.lock() {
+            HOOK_ACTIVE.store(
+                guard.double_ctrl || guard.selection_badge,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::Relaxed);
+    }
+}
+
+pub fn spawn(
+    initial: TriggerConfig,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> (TriggerHandle, Receiver<TriggerEvent>) {
+    let (ev_tx, ev_rx) = unbounded::<TriggerEvent>();
+    let (key_tx, key_rx) = unbounded::<RawKeyEvent>();
+    let _ = HOOK_KEY_TX.set(key_tx);
+    HOOK_ACTIVE.store(
+        initial.double_ctrl || initial.selection_badge,
+        Ordering::Relaxed,
+    );
+
+    let shared = Arc::new((Mutex::new(initial), Condvar::new()));
+    let badge_visible = Arc::new(AtomicBool::new(false));
+    let suspended = Arc::new(AtomicBool::new(false));
+
+    // 1. Dedicated Win32 message-pump thread for WH_KEYBOARD_LL (zero polling).
+    std::thread::spawn(|| unsafe {
+        let Ok(_hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+        else {
+            return;
+        };
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+
+    // 2. Key state-machine processor thread (completely decoupled from OS hook callback).
+    {
+        let shared_k = shared.clone();
+        let badge_vis_k = badge_visible.clone();
+        let suspended_k = suspended.clone();
+        let tx_k = ev_tx.clone();
+        let wake_k = wake.clone();
+        std::thread::spawn(move || {
+            let mut detector = DoubleCtrlDetector::default();
+            while let Ok(raw) = key_rx.recv() {
+                if suspended_k.load(Ordering::Relaxed) {
+                    detector.reset();
+                    continue;
+                }
+                let is_ctrl_vk = matches!(raw.vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+                if badge_vis_k.load(Ordering::Relaxed) && raw.is_down && !is_ctrl_vk {
+                    let _ = tx_k.send(TriggerEvent::DismissBadge);
+                    wake_k();
+                }
+                let mouse_down = unsafe {
+                    (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000 != 0)
+                        || (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0)
+                };
+                if mouse_down {
+                    detector.on_pointer_click();
+                    if raw.is_down {
+                        continue;
+                    }
+                }
+                if detector.on_key(raw.vk, raw.is_down, Instant::now()) {
+                    let cfg = shared_k
+                        .0
+                        .lock()
+                        .ok()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if cfg.double_ctrl {
+                        let (allowed, _) = foreground_allowed(&cfg);
+                        if allowed {
+                            let _ = tx_k.send(TriggerEvent::DoubleCtrl);
+                            wake_k();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 3. Passive mouse-selection watcher thread (parks at 0% CPU when `selection_badge` is off;
+    //    uses GetAsyncKeyState rather than WH_MOUSE_LL so mouse movement has zero hook overhead).
+    {
+        let shared_m = shared.clone();
+        let badge_vis_m = badge_visible.clone();
+        let suspended_m = suspended.clone();
+        let tx_m = ev_tx;
+        let wake_m = wake;
+        std::thread::spawn(move || {
+            let mut was_down = false;
+            let mut was_rdown = false;
+            let mut down_pos = (0i32, 0i32);
+            let mut down_at = Instant::now();
+            let mut last_click_up: Option<(Instant, (i32, i32))> = None;
+
+            loop {
+                let cfg = {
+                    let Ok(mut guard) = shared_m.0.lock() else {
+                        return;
+                    };
+                    while !guard.selection_badge && !badge_vis_m.load(Ordering::Relaxed) {
+                        was_down = false;
+                        was_rdown = false;
+                        guard = match shared_m.1.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    guard.clone()
+                };
+
+                std::thread::sleep(Duration::from_millis(32));
+                if suspended_m.load(Ordering::Relaxed) {
+                    was_down = false;
+                    was_rdown = false;
+                    continue;
+                }
+                let is_down = unsafe { GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000 != 0 };
+                let is_rdown = unsafe { GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 };
+
+                // Dismiss an active selection micro-badge immediately if the user clicks
+                // anywhere outside the badge window (e.g. single-clicking to deselect text).
+                if ((is_down && !was_down) || (is_rdown && !was_rdown))
+                    && badge_vis_m.load(Ordering::Relaxed)
+                    && let Some((cx, cy)) = screen::cursor_position()
+                {
+                    let on_badge = platform::window_rect(platform::main_window())
+                        .is_some_and(|(l, t, r, b)| cx >= l && cx <= r && cy >= t && cy <= b);
+                    if !on_badge {
+                        let _ = tx_m.send(TriggerEvent::DismissBadge);
+                        wake_m();
+                    }
+                }
+                was_rdown = is_rdown;
+
+                if is_down && !was_down {
+                    was_down = true;
+                    down_at = Instant::now();
+                    down_pos = screen::cursor_position().unwrap_or((0, 0));
+                } else if !is_down && was_down {
+                    was_down = false;
+                    if !cfg.selection_badge {
+                        continue;
+                    }
+                    let up_pos = screen::cursor_position().unwrap_or(down_pos);
+                    let dx = (up_pos.0 - down_pos.0) as f32;
+                    let dy = (up_pos.1 - down_pos.1) as f32;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let dragged = dist >= 12.0 && down_at.elapsed() >= Duration::from_millis(65);
+                    let double_clicked = last_click_up.is_some_and(|(t, p)| {
+                        t.elapsed() <= Duration::from_millis(420)
+                            && (up_pos.0 - p.0).abs() <= 8
+                            && (up_pos.1 - p.1).abs() <= 8
+                    });
+                    if dist < 6.0 {
+                        last_click_up = Some((Instant::now(), up_pos));
+                    } else {
+                        last_click_up = None;
+                    }
+
+                    if !dragged && !double_clicked {
+                        continue;
+                    }
+
+                    // Give the target control a moment to commit its selection range.
+                    std::thread::sleep(Duration::from_millis(45));
+                    let (allowed, fg) = foreground_allowed(&cfg);
+                    if !allowed {
+                        continue;
+                    }
+                    if let Some(text) = selection::capture_via_uia_non_invasive(fg) {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() && trimmed.chars().count() <= 4_000 {
+                            let _ = tx_m.send(TriggerEvent::HoverSelection {
+                                text: trimmed.to_owned(),
+                                cursor_phys: up_pos,
+                                source_hwnd: fg,
+                            });
+                            wake_m();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    (
+        TriggerHandle {
+            shared,
+            badge_visible,
+            suspended,
+        },
+        ev_rx,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_ctrl_fires_only_on_two_clean_short_taps() {
+        let mut d = DoubleCtrlDetector::default();
+        let t0 = Instant::now();
+        assert!(!d.on_key(VK_LCONTROL, true, t0));
+        assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(60)));
+        assert!(!d.on_key(VK_LCONTROL, true, t0 + Duration::from_millis(180)));
+        assert!(d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(230)));
+        // Third tap immediately after must start a fresh pair, not fire again.
+        assert!(!d.on_key(VK_LCONTROL, true, t0 + Duration::from_millis(300)));
+        assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(350)));
+    }
+
+    #[test]
+    fn double_ctrl_ignores_ctrl_c_and_long_holds() {
+        let mut d = DoubleCtrlDetector::default();
+        let t0 = Instant::now();
+        // Ctrl+C followed by Ctrl tap must NOT trigger.
+        assert!(!d.on_key(VK_LCONTROL, true, t0));
+        assert!(!d.on_key(0x43, true, t0 + Duration::from_millis(20)));
+        assert!(!d.on_key(0x43, false, t0 + Duration::from_millis(40)));
+        assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(60)));
+        assert!(!d.on_key(VK_LCONTROL, true, t0 + Duration::from_millis(140)));
+        assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(190)));
+
+        // Long Ctrl hold followed by quick tap must NOT trigger.
+        d.reset();
+        assert!(!d.on_key(VK_RCONTROL, true, t0));
+        assert!(!d.on_key(VK_RCONTROL, false, t0 + Duration::from_millis(400)));
+        assert!(!d.on_key(VK_RCONTROL, true, t0 + Duration::from_millis(480)));
+        assert!(!d.on_key(VK_RCONTROL, false, t0 + Duration::from_millis(520)));
+
+        // Releasing Ctrl while mouse is held must clear `ctrl_down` so the next
+        // clean double-tap still fires on the first try.
+        d.reset();
+        assert!(!d.on_key(VK_LCONTROL, true, t0));
+        d.on_pointer_click();
+        assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(50)));
+        let t1 = t0 + Duration::from_millis(600);
+        assert!(!d.on_key(VK_LCONTROL, true, t1));
+        assert!(!d.on_key(VK_LCONTROL, false, t1 + Duration::from_millis(50)));
+        assert!(!d.on_key(VK_LCONTROL, true, t1 + Duration::from_millis(140)));
+        assert!(d.on_key(VK_LCONTROL, false, t1 + Duration::from_millis(190)));
+    }
+
+    #[test]
+    fn matches_excluded_process_names_flexibly() {
+        let list = "Code.exe, WindowsTerminal; game_client\ndevenv.exe";
+        assert!(is_app_excluded("code.exe", list));
+        assert!(is_app_excluded("Windowsterminal.EXE", list));
+        assert!(is_app_excluded("game_client.exe", list));
+        assert!(is_app_excluded("devenv", list));
+        assert!(!is_app_excluded("notepad.exe", list));
+    }
+}

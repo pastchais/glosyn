@@ -1,0 +1,95 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon-light.png" />
+    <img alt="Glosyn" src="assets/icon.png" width="84" />
+  </picture>
+</p>
+
+<h1 align="center">Glosyn</h1>
+
+<p align="center">
+  <strong>A lightweight, privacy-first native desktop translator &amp; dictionary for Windows.</strong><br />
+  Built with Rust and egui — instant selection translation, local Windows OCR, concurrent engines, and offline ECDICT lookup in a single portable binary.
+</p>
+
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pastchais/glosyn/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/pastchais/glosyn/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/pastchais/glosyn/releases"><img alt="Release" src="https://img.shields.io/github/v/release/pastchais/glosyn?include_prereleases" /></a>
+  <img alt="Platform: Windows 10 / 11 x64" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D4.svg" />
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
+</p>
+
+---
+
+## Highlights
+
+- **Instant Triggers**: Translate selected text with double-tap `Ctrl`, a non-intrusive floating micro-badge, custom hotkeys, or direct input.
+- **Local Screenshot OCR**: Snip any region on screen and recognize text locally via Windows Media OCR — no image leaves your PC.
+- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the highest-priority result at a glance.
+- **Offline Dictionary & Vocabulary**: Built-in ECDICT English–Chinese dictionary with UK/US IPA phonetics, pronunciation playback, POS badges, inflections, word families, and Markdown vocabulary export.
+- **Developer-Friendly Utilities**: Automatic identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, LLM style profiles, and on-demand custom glossary injection.
+- **Native & Privacy-First**: Single portable `.exe` with dark/light theme & taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
+
+## Quick Start
+
+1. Download `Glosyn-v0.1.0-windows-x64.zip` (or the latest build) from [GitHub Releases](https://github.com/pastchais/glosyn/releases) and extract it anywhere.
+2. Launch `glosyn.exe` and press `Ctrl+Alt+A` to open the panel, type text, and press `Enter`. **Bilibili Index** and the **Offline ECDICT Dictionary** work out of the box with zero configuration.
+3. Run `open-settings.cmd` inside the package or right-click the system tray icon to open **Preferences**. Verify package integrity by comparing `Get-FileHash` SHA-256 values against `SHA256SUMS.txt`.
+
+## Translation Services
+
+Enable engines under **Settings → Translation Services**, drag handles to prioritize, and save. Enabled engines run concurrently; list order determines both card order and the preferred result in Minimal mode.
+
+| Category | Providers |
+| --- | --- |
+| Out-of-the-box | Bilibili Index, Google Translate, Offline ECDICT Dictionary |
+| LLM / Self-hosted | SiliconFlow, Zhipu GLM, OpenAI-compatible endpoints |
+| Provider API Keys | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud, Youdao Web |
+
+**Custom OpenAI-compatible endpoints.** Click **Add Custom Service**, enter a display name, base URL, model ID, and API key (optional for local servers). Any Chat Completions-compatible server works — e.g., local Ollama at `http://localhost:11434/v1` — with built-in connection testing before saving.
+
+## Shortcuts
+
+| Action | Default Shortcut |
+| --- | --- |
+| Open translation panel | `Ctrl+Alt+A` |
+| Translate selected text | `Ctrl+Alt+D` or double-tap `Ctrl` |
+| Screenshot OCR translation | `Ctrl+Alt+S` |
+| Toggle minimal overlay | `Ctrl+Alt+F` |
+| Copy primary result | `Ctrl+Shift+C` |
+| Copy result card 1–9 | `Ctrl+1` – `Ctrl+9` |
+| Pin panel / History & vocabulary | `Ctrl+P` / `Ctrl+H` |
+
+Every binding can be re-recorded or toggled under **Settings → Shortcuts** (toggling off preserves your saved binding). For numbered copy, record `Modifier + 1` once — e.g., setting `Alt+1` automatically maps card 3 to `Alt+3`.
+
+## Data & Privacy
+
+- **Local-first**: Screenshot OCR executes on-device via Windows Media OCR. Text is sent only to the online services you explicitly enable; keep only the offline dictionary enabled for 100% offline lookups.
+- **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`.
+- **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`). You can disable history, migrate the data or custom dictionary directory in Settings, or export starred words to `vocabulary.md`.
+- **Verified updates**: Update checks are manual by default and verify SHA-256 digests against [GitHub Releases](https://github.com/pastchais/glosyn/releases) before replacing `glosyn.exe`.
+
+## Build from Source
+
+Requires Windows x64, Rust stable (`1.89+`, MSVC toolchain), Visual Studio C++ Build Tools, and Windows SDK. Run in PowerShell 7:
+
+```powershell
+cargo run --locked -- --settings
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+./scripts/build-release.ps1
+```
+
+Release binaries are written to `target\release\glosyn.exe`.
+
+- **Branches & CI**: `main` tracks stable releases, `dev` tracks active development. Both branches run automated Windows CI (format, Clippy, tests, preview portable bundle). Pushing a `v*` tag builds and publishes a GitHub Release with `SHA256SUMS.txt`. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
+
+## Acknowledgments & License
+
+Glosyn builds on the desktop selection-translation ergonomics of [doyuli/sotto](https://github.com/doyuli/sotto), re-engineered for Windows in Rust and egui. Offline dictionary data is powered by [ECDICT](https://github.com/skywind3000/ECDICT). Licensed under the [MIT License](LICENSE).

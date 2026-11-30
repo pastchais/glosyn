@@ -1,0 +1,991 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::naming;
+
+pub const DEFAULT_ORDER: &[&str] = &[
+    "index-translate",
+    "google",
+    "siliconflow",
+    "zhipu",
+    "baidu",
+    "volcengine",
+    "deepl",
+    "openai",
+    "tencent",
+    "youdao",
+    "youdaoweb",
+    "azure",
+    "dictionary",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServiceSettings {
+    pub enabled: Vec<String>,
+    pub order: Vec<String>,
+    pub openai: OpenAISettings,
+    pub siliconflow: ModelSettings,
+    pub zhipu: ModelSettings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomService>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomService {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(flatten)]
+    pub api: OpenAISettings,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OpenAISettings {
+    #[serde(rename = "baseURL")]
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelSettings {
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IdentifierSettings {
+    pub auto_split: bool,
+    pub strip_code_comments: bool,
+    pub flatten_newlines: bool,
+    pub strip_markdown: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AppHotkeySettings {
+    pub submit_with_ctrl_enter: bool,
+    #[serde(rename = "quickCopyNumbers", skip_serializing)]
+    legacy_quick_copy: Option<bool>,
+    pub pin: String,
+    pub history: String,
+    pub copy_primary: String,
+    pub copy_numbered: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HotkeySettings {
+    pub panel: String,
+    pub ocr: String,
+    pub selection: String,
+    pub minimal_translation: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+    pub double_ctrl: bool,
+    pub selection_badge: bool,
+    pub excluded_apps: String,
+    pub app: AppHotkeySettings,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    pub auto_update: bool,
+    pub include_prerelease: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub skipped_version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BubbleSettings {
+    pub auto_hide: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub services: ServiceSettings,
+    pub target_language: String,
+    pub identifier: IdentifierSettings,
+    pub copy_formats: Vec<String>,
+    pub hotkeys: HotkeySettings,
+    pub update: UpdateSettings,
+    pub bubble: BubbleSettings,
+    pub minimal_translation: bool,
+    /// Screenshot OCR mode. `None` inherits `minimal_translation` so existing
+    /// configs keep their current behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_minimal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark_mode: Option<bool>,
+    pub open_at_login: bool,
+    pub history_enabled: bool,
+    pub llm_profile: String,
+    pub glossary: String,
+    pub fullscreen_dnd: bool,
+    pub ui_scale: f32,
+}
+
+impl Default for ServiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: vec!["index-translate".into(), "dictionary".into()],
+            order: DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
+            openai: OpenAISettings::builtin(),
+            siliconflow: ModelSettings {
+                model: "tencent/Hunyuan-MT-7B".into(),
+            },
+            zhipu: ModelSettings {
+                model: "glm-4.7-flash".into(),
+            },
+            custom: Vec::new(),
+        }
+    }
+}
+
+impl ServiceSettings {
+    pub fn add_custom(&mut self) -> crate::translate::Service {
+        let id = Uuid::new_v4();
+        let service = crate::translate::Service::Custom(id);
+        self.custom.push(CustomService {
+            id,
+            name: "自定义服务".into(),
+            api: OpenAISettings::default(),
+        });
+        self.order.push(service.name());
+        self.enabled.push(service.name());
+        service
+    }
+
+    pub fn remove_custom(&mut self, id: Uuid) {
+        let name = crate::translate::Service::Custom(id).name();
+        self.custom.retain(|s| s.id != id);
+        self.order.retain(|s| s != &name);
+        self.enabled.retain(|s| s != &name);
+    }
+
+    pub fn resolve(&self, name: &str) -> Option<crate::translate::Service> {
+        let service = crate::translate::Service::from_name(name)?;
+        if let crate::translate::Service::Custom(id) = service
+            && !self.custom.iter().any(|s| s.id == id)
+        {
+            return None;
+        }
+        Some(service)
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = crate::translate::Service> + '_ {
+        self.order
+            .iter()
+            .filter(|id| self.enabled.contains(id))
+            .filter_map(|id| self.resolve(id))
+    }
+
+    pub fn move_service(&mut self, name: &str, insertion: usize) {
+        if let Some(from) = self.order.iter().position(|id| id == name) {
+            let item = self.order.remove(from);
+            let to = insertion.saturating_sub(usize::from(from < insertion));
+            self.order.insert(to.min(self.order.len()), item);
+        }
+    }
+
+    pub fn validate_models(&self) -> Result<(), (crate::translate::Service, String)> {
+        use crate::translate::Service;
+        self.openai
+            .endpoint()
+            .map_err(|err| (Service::OpenAI, err))?;
+        for custom in &self.custom {
+            let service = Service::Custom(custom.id);
+            if custom.name.trim().is_empty() {
+                return Err((service, "请填写服务名称。".into()));
+            }
+            custom.api.endpoint().map_err(|err| (service, err))?;
+        }
+        Ok(())
+    }
+}
+
+impl OpenAISettings {
+    fn builtin() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+        }
+    }
+    pub fn endpoint(&self) -> Result<reqwest::Url, String> {
+        if self.model.trim().is_empty() {
+            return Err("请填写模型名称。".into());
+        }
+        let mut url = reqwest::Url::parse(self.base_url.trim())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or("请填写有效的 HTTP 或 HTTPS 接口地址。")?;
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err("接口地址不能包含登录信息或 URL 片段。".into());
+        }
+        if url.query_pairs().any(|(name, _)| {
+            let name = name.to_ascii_lowercase().replace(['-', '_', '.'], "");
+            matches!(name.as_str(), "key" | "auth" | "sig" | "pwd")
+                || [
+                    "apikey",
+                    "accesskey",
+                    "subscriptionkey",
+                    "token",
+                    "password",
+                    "secret",
+                    "credential",
+                    "signature",
+                    "authorization",
+                ]
+                .iter()
+                .any(|s| name.contains(s))
+        }) {
+            return Err("请从接口地址中移除凭据，并在 API Key 栏填写密钥。".into());
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = if path.ends_with("/chat/completions") {
+            path.to_owned()
+        } else {
+            format!("{path}/chat/completions")
+        };
+        url.set_path(&path);
+        Ok(url)
+    }
+}
+
+impl Default for IdentifierSettings {
+    fn default() -> Self {
+        Self {
+            auto_split: true,
+            strip_code_comments: false,
+            flatten_newlines: false,
+            strip_markdown: false,
+        }
+    }
+}
+
+pub const HK_PANEL: &str = "panel";
+pub const HK_SELECTION: &str = "selection";
+pub const HK_OCR: &str = "ocr";
+pub const HK_MINIMAL: &str = "minimal";
+pub const HK_APP_PIN: &str = "app.pin";
+pub const HK_APP_HISTORY: &str = "app.history";
+pub const HK_APP_COPY_PRIMARY: &str = "app.copyPrimary";
+pub const HK_APP_COPY_NUMBERED: &str = "app.copyNumbered";
+
+pub const PANEL_SHORTCUTS: &[(&str, &str)] = &[
+    (HK_APP_COPY_PRIMARY, "复制首选译文"),
+    (HK_APP_COPY_NUMBERED, "按序号复制译文"),
+    (HK_APP_PIN, "固定浮窗"),
+    (HK_APP_HISTORY, "打开历史与生词本"),
+];
+
+pub const KNOWN_HOTKEY_IDS: &[&str] = &[
+    HK_PANEL,
+    HK_SELECTION,
+    HK_OCR,
+    HK_MINIMAL,
+    HK_APP_PIN,
+    HK_APP_HISTORY,
+    HK_APP_COPY_PRIMARY,
+    HK_APP_COPY_NUMBERED,
+];
+
+impl Default for AppHotkeySettings {
+    fn default() -> Self {
+        Self {
+            submit_with_ctrl_enter: false,
+            legacy_quick_copy: None,
+            pin: "Ctrl+P".into(),
+            history: "Ctrl+H".into(),
+            copy_primary: "Ctrl+Shift+C".into(),
+            copy_numbered: "Ctrl+1".into(),
+        }
+    }
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            panel: "Ctrl+Alt+A".into(),
+            ocr: "Ctrl+Alt+S".into(),
+            selection: "Ctrl+Alt+D".into(),
+            minimal_translation: "Ctrl+Alt+F".into(),
+            disabled: Vec::new(),
+            double_ctrl: true,
+            selection_badge: false,
+            excluded_apps: String::new(),
+            app: AppHotkeySettings::default(),
+        }
+    }
+}
+
+impl HotkeySettings {
+    pub fn is_enabled(&self, id: &str) -> bool {
+        !self.disabled.iter().any(|d| d == id)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.disabled.retain(|d| d != id);
+        } else if !self.disabled.iter().any(|d| d == id) {
+            self.disabled.push(id.to_owned());
+        }
+    }
+
+    pub fn raw_combo(&self, id: &str) -> &str {
+        match id {
+            HK_PANEL => &self.panel,
+            HK_SELECTION => &self.selection,
+            HK_OCR => &self.ocr,
+            HK_MINIMAL => &self.minimal_translation,
+            HK_APP_PIN => &self.app.pin,
+            HK_APP_HISTORY => &self.app.history,
+            HK_APP_COPY_PRIMARY => &self.app.copy_primary,
+            HK_APP_COPY_NUMBERED => &self.app.copy_numbered,
+            _ => "",
+        }
+    }
+
+    pub fn raw_combo_mut(&mut self, id: &str) -> Option<&mut String> {
+        Some(match id {
+            HK_PANEL => &mut self.panel,
+            HK_SELECTION => &mut self.selection,
+            HK_OCR => &mut self.ocr,
+            HK_MINIMAL => &mut self.minimal_translation,
+            HK_APP_PIN => &mut self.app.pin,
+            HK_APP_HISTORY => &mut self.app.history,
+            HK_APP_COPY_PRIMARY => &mut self.app.copy_primary,
+            HK_APP_COPY_NUMBERED => &mut self.app.copy_numbered,
+            _ => return None,
+        })
+    }
+
+    /// Returns the active combo if enabled and non-empty.
+    pub fn active_combo(&self, id: &str) -> Option<&str> {
+        if !self.is_enabled(id) {
+            return None;
+        }
+        let s = self.raw_combo(id).trim();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn numbered_copy(&self, number: usize) -> Option<String> {
+        let prefix = self
+            .active_combo(HK_APP_COPY_NUMBERED)?
+            .strip_suffix("+1")?;
+        (1..=9)
+            .contains(&number)
+            .then(|| format!("{prefix}+{number}"))
+    }
+}
+
+impl Default for BubbleSettings {
+    fn default() -> Self {
+        Self { auto_hide: true }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            services: ServiceSettings::default(),
+            target_language: "zh-HANS".into(),
+            identifier: IdentifierSettings::default(),
+            copy_formats: naming::styles().iter().map(|s| s.to_string()).collect(),
+            hotkeys: HotkeySettings::default(),
+            update: UpdateSettings::default(),
+            bubble: BubbleSettings::default(),
+            minimal_translation: false,
+            ocr_minimal: None,
+            dark_mode: None,
+            open_at_login: false,
+            history_enabled: true,
+            llm_profile: "standard".into(),
+            glossary: String::new(),
+            fullscreen_dnd: true,
+            ui_scale: 1.0,
+        }
+    }
+}
+
+/// Bootstrap pointer persisted in `%APPDATA%\glosyn\bootstrap.json` so local
+/// configuration (`settings.json`, `history.json`, `vocabulary.md`) and
+/// dictionary files can be relocated to any user-chosen folder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StoragePaths {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub data_dir: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dictionary_dir: String,
+}
+
+impl StoragePaths {
+    pub fn normalized(&self) -> Self {
+        let default_data = default_data_dir();
+        let raw_data = self.data_dir.trim();
+        let data_dir = if raw_data.is_empty() || same_win_path(Path::new(raw_data), &default_data) {
+            String::new()
+        } else {
+            raw_data.to_owned()
+        };
+        let effective_data = if data_dir.is_empty() {
+            default_data
+        } else {
+            PathBuf::from(&data_dir)
+        };
+        let raw_dict = self.dictionary_dir.trim();
+        let dictionary_dir =
+            if raw_dict.is_empty() || same_win_path(Path::new(raw_dict), &effective_data) {
+                String::new()
+            } else {
+                raw_dict.to_owned()
+            };
+        Self {
+            data_dir,
+            dictionary_dir,
+        }
+    }
+
+    pub fn effective_data_dir(&self) -> PathBuf {
+        let trimmed = self.data_dir.trim();
+        if trimmed.is_empty() {
+            default_data_dir()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
+    pub fn effective_dictionary_dir(&self) -> PathBuf {
+        let trimmed = self.dictionary_dir.trim();
+        if trimmed.is_empty() {
+            self.effective_data_dir()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+fn same_win_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        p.to_string_lossy()
+            .trim()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+pub fn default_data_dir() -> PathBuf {
+    dirs::data_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("glosyn")
+}
+
+pub fn bootstrap_path() -> PathBuf {
+    default_data_dir().join("bootstrap.json")
+}
+
+fn load_bootstrap_from(path: &Path) -> StoragePaths {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoragePaths>(&raw).ok())
+        .map(|p| p.normalized())
+        .unwrap_or_default()
+}
+
+fn active_paths_slot() -> &'static RwLock<StoragePaths> {
+    static ACTIVE: OnceLock<RwLock<StoragePaths>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(load_bootstrap_from(&bootstrap_path())))
+}
+
+pub fn storage_paths() -> StoragePaths {
+    active_paths_slot()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn data_dir() -> PathBuf {
+    storage_paths().effective_data_dir()
+}
+
+pub fn dictionary_dir() -> PathBuf {
+    storage_paths().effective_dictionary_dir()
+}
+
+pub fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+/// Verify that `dir` can be created and written to before committing path changes.
+pub fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建目录 {}: {e}", dir.display()))?;
+    tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("目录无写入权限 {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+pub fn migrate_storage_files(old: &StoragePaths, new: &StoragePaths) -> Result<(), String> {
+    migrate_files(
+        &old.effective_data_dir(),
+        &new.effective_data_dir(),
+        &["history.json", "vocabulary.md"],
+    )?;
+    migrate_files(
+        &old.effective_dictionary_dir(),
+        &new.effective_dictionary_dir(),
+        &[
+            "custom_dict.csv",
+            "custom_dict.tsv",
+            "dictionary.csv",
+            "ecdict.csv",
+            "ecdict.csv.gz",
+        ],
+    )
+}
+
+fn migrate_files(old_dir: &Path, new_dir: &Path, names: &[&str]) -> Result<(), String> {
+    if same_win_path(old_dir, new_dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(new_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    for file_name in names {
+        let src = old_dir.join(file_name);
+        let dst = new_dir.join(file_name);
+        let mut source = match fs::File::open(&src) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("读取 {} 失败: {e}", src.display())),
+        };
+        if dst.is_file() {
+            continue;
+        }
+        let mut copy = || -> std::io::Result<()> {
+            let mut temp = tempfile::NamedTempFile::new_in(new_dir)?;
+            std::io::copy(&mut source, &mut temp)?;
+            temp.as_file().sync_all()?;
+            match temp.persist_noclobber(&dst) {
+                Ok(_) => Ok(()),
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && dst.is_file() => {
+                    Ok(())
+                }
+                Err(e) => Err(e.error),
+            }
+        };
+        copy().map_err(|e| format!("迁移 {} 到 {} 失败: {e}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+/// Persist updated storage paths to `bootstrap.json` and refresh in-memory routing.
+pub fn save_storage_paths(paths: &StoragePaths) -> Result<StoragePaths, String> {
+    let normalized = paths.normalized();
+    ensure_writable_dir(&normalized.effective_data_dir())?;
+    ensure_writable_dir(&normalized.effective_dictionary_dir())?;
+
+    let boot = bootstrap_path();
+    if normalized.data_dir.is_empty() && normalized.dictionary_dir.is_empty() {
+        if let Err(e) = fs::remove_file(&boot)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("清除路径引导配置失败: {e}"));
+        }
+    } else {
+        let json = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
+        atomic_write_str(&boot, &json, "bootstrap", "路径引导配置")?;
+    }
+    if let Ok(mut guard) = active_paths_slot().write() {
+        *guard = normalized.clone();
+    }
+    Ok(normalized)
+}
+
+pub fn atomic_write_str(
+    path: &Path,
+    content: &str,
+    prefix: &str,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建{label}目录失败: {e}"))?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{prefix}-{}-{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        if !content.ends_with('\n') {
+            f.write_all(b"\n")?;
+        }
+        let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入{label}失败: {e}"));
+    }
+
+    // Retry briefly in case cloud sync / antivirus momentarily locks the target file.
+    let mut last_err = None;
+    for delay_ms in [0_u64, 18, 45] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if fs::copy(&tmp, path).is_ok() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "保存{label}失败: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+pub fn load() -> Settings {
+    load_from(&settings_path())
+}
+
+pub fn load_from(path: &Path) -> Settings {
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Settings>(&text) {
+            Ok(mut s) => {
+                s.normalize();
+                s
+            }
+            Err(_) => {
+                let backup = path.with_extension("json.bak");
+                let _ = fs::copy(path, backup);
+                let s = Settings::default();
+                let _ = save_to(&s, path);
+                s
+            }
+        },
+        Err(_) => {
+            let s = Settings::default();
+            let _ = save_to(&s, path);
+            s
+        }
+    }
+}
+
+pub fn save(settings: &Settings) -> Result<(), String> {
+    save_to(settings, &settings_path())
+}
+
+pub fn save_to(settings: &Settings, path: &Path) -> Result<(), String> {
+    settings
+        .services
+        .validate_models()
+        .map_err(|(service, err)| format!("{} · {err}", service.label(&settings.services)))?;
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    atomic_write_str(path, &text, "settings", "配置")
+}
+
+impl Settings {
+    /// Whether OCR opens the compact translation window.
+    pub fn screenshot_minimal(&self) -> bool {
+        self.ocr_minimal.unwrap_or(self.minimal_translation)
+    }
+
+    pub fn normalize(&mut self) {
+        let mut known: Vec<String> = DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
+        let mut ids = std::collections::HashSet::new();
+        self.services.custom.retain(|s| ids.insert(s.id));
+        for custom in &mut self.services.custom {
+            custom.name = custom.name.trim().to_owned();
+            custom.api.base_url = custom.api.base_url.trim().to_owned();
+            custom.api.model = custom.api.model.trim().to_owned();
+            known.push(crate::translate::Service::Custom(custom.id).name());
+        }
+        self.services
+            .enabled
+            .retain(|s| known.iter().any(|k| k == s));
+        dedupe(&mut self.services.enabled);
+        self.services.order.retain(|s| known.iter().any(|k| k == s));
+        dedupe(&mut self.services.order);
+        for service in &self.services.enabled {
+            if !self.services.order.contains(service) {
+                self.services.order.push(service.clone());
+            }
+        }
+        for service in &known {
+            if !self.services.order.contains(service) {
+                self.services.order.push(service.clone());
+            }
+        }
+
+        self.services.openai.base_url = self.services.openai.base_url.trim().to_string();
+        if self.services.openai.base_url.is_empty() {
+            self.services.openai.base_url = OpenAISettings::builtin().base_url;
+        }
+        self.services.openai.model = self.services.openai.model.trim().to_string();
+        if self.services.openai.model.is_empty() {
+            self.services.openai.model = OpenAISettings::builtin().model;
+        }
+        self.services.siliconflow.model = self.services.siliconflow.model.trim().to_string();
+        if self.services.siliconflow.model.is_empty() {
+            self.services.siliconflow.model = "tencent/Hunyuan-MT-7B".into();
+        }
+        self.services.zhipu.model = self.services.zhipu.model.trim().to_string();
+        if self.services.zhipu.model.is_empty() {
+            self.services.zhipu.model = "glm-4.7-flash".into();
+        }
+
+        let valid_langs = crate::languages::list();
+        if self.target_language != "auto" && !valid_langs.iter().any(|l| l == &self.target_language)
+        {
+            self.target_language = "zh-HANS".into();
+        }
+
+        let valid_styles = naming::styles();
+        self.copy_formats
+            .retain(|s| valid_styles.iter().any(|v| v == s));
+        dedupe(&mut self.copy_formats);
+        self.copy_formats.sort_by_key(|s| {
+            valid_styles
+                .iter()
+                .position(|v| v == s)
+                .unwrap_or(usize::MAX)
+        });
+
+        if self.hotkeys.app.legacy_quick_copy.take() == Some(false) {
+            self.hotkeys.set_enabled(HK_APP_COPY_NUMBERED, false);
+        }
+        let defaults = HotkeySettings::default();
+        for id in KNOWN_HOTKEY_IDS {
+            if let Some(slot) = self.hotkeys.raw_combo_mut(id) {
+                *slot = slot.trim().to_string();
+                if slot.is_empty() {
+                    *slot = defaults.raw_combo(id).to_owned();
+                    self.hotkeys.set_enabled(id, false);
+                }
+            }
+        }
+        self.hotkeys
+            .disabled
+            .retain(|id| KNOWN_HOTKEY_IDS.contains(&id.as_str()));
+        dedupe(&mut self.hotkeys.disabled);
+        self.hotkeys.excluded_apps = self.hotkeys.excluded_apps.trim().to_string();
+        self.update.skipped_version = self.update.skipped_version.trim().to_string();
+
+        let valid_profiles = ["standard", "technical", "academic", "natural", "explain"];
+        if !valid_profiles.contains(&self.llm_profile.as_str()) {
+            self.llm_profile = "standard".into();
+        }
+        if !self.ui_scale.is_finite() || !(0.85..=1.35).contains(&self.ui_scale) {
+            self.ui_scale = 1.0;
+        }
+    }
+
+    pub fn service_enabled(&self, name: &str) -> bool {
+        self.services.enabled.iter().any(|s| s == name)
+    }
+}
+
+fn dedupe(items: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|item| seen.insert(item.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_urls_with_credentials_are_never_written_to_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("settings.json");
+        let mut s = Settings::default();
+        s.services.openai.base_url = "https://example.org/v1?api-version=2025-01-01".into();
+        save_to(&s, &file).unwrap();
+        let before = fs::read(&file).unwrap();
+        for parameter in [
+            "key",
+            "api%5Fkey",
+            "access_token",
+            "x-amz-signature",
+            "Ocp-Apim-Subscription-Key",
+        ] {
+            s.services.openai.base_url = format!("https://example.org/v1?{parameter}=example");
+            assert!(save_to(&s, &file).is_err());
+        }
+        s.services.openai = OpenAISettings::builtin();
+        s.services.add_custom();
+        s.services.custom[0].api = OpenAISettings {
+            base_url: "https://user:example@example.org/v1".into(),
+            model: "sample".into(),
+        };
+        assert!(save_to(&s, &file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn automatic_update_checks_require_opt_in() {
+        assert!(!Settings::default().update.auto_check);
+        assert!(
+            !serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .update
+                .auto_check
+        );
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"update":{"autoCheck":true}}"#)
+                .unwrap()
+                .update
+                .auto_check
+        );
+    }
+
+    #[test]
+    fn default_roundtrip() {
+        let mut s = Settings::default();
+        s.normalize();
+        let text = serde_json::to_string(&s).unwrap();
+        let mut back: Settings = serde_json::from_str(&text).unwrap();
+        back.normalize();
+        assert_eq!(back.services.enabled, s.services.enabled);
+        assert_eq!(back.services.order, s.services.order);
+    }
+
+    #[test]
+    fn screenshot_minimal_inherits_until_overridden() {
+        let mut s = Settings {
+            minimal_translation: true,
+            ..Default::default()
+        };
+        assert!(s.screenshot_minimal());
+        s.ocr_minimal = Some(false);
+        assert!(!s.screenshot_minimal());
+    }
+
+    #[test]
+    fn keeps_only_known_services() {
+        let mut s = Settings::default();
+        s.services.enabled = vec!["nope".into(), "google".into(), "google".into()];
+        s.normalize();
+        assert_eq!(s.services.enabled, vec!["google"]);
+    }
+
+    #[test]
+    fn preserves_empty_copy_formats_and_canonical_order() {
+        let mut s = Settings::default();
+        s.copy_formats.clear();
+        s.normalize();
+        assert!(s.copy_formats.is_empty());
+
+        s.copy_formats = vec!["kebab".into(), "snake".into(), "lowerCamel".into()];
+        s.normalize();
+        assert_eq!(s.copy_formats, vec!["lowerCamel", "snake", "kebab"]);
+    }
+
+    #[test]
+    fn storage_paths_collapse_default_and_migrate_files() {
+        let def = default_data_dir();
+        let p = StoragePaths {
+            data_dir: def.to_string_lossy().to_string(),
+            dictionary_dir: def.to_string_lossy().to_string(),
+        }
+        .normalized();
+        assert!(p.data_dir.is_empty());
+        assert!(p.dictionary_dir.is_empty());
+
+        let fixture = tempfile::tempdir().unwrap();
+        let old_dir = fixture.path().join("data");
+        let new_dir = fixture.path().join("new-data");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("vocabulary.md"), "# Vocab\n").unwrap();
+        let old = StoragePaths {
+            data_dir: old_dir.display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        let new = StoragePaths {
+            data_dir: new_dir.display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        migrate_storage_files(&old, &new).unwrap();
+        assert!(new_dir.join("vocabulary.md").is_file());
+    }
+
+    #[test]
+    fn moving_only_dictionary_files_keeps_history_private_and_surfaces_copy_errors() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path().join("data");
+        let dict = fixture.path().join("dictionary");
+        fs::create_dir(&data).unwrap();
+        for name in ["history.json", "vocabulary.md", "custom_dict.csv"] {
+            fs::write(data.join(name), name).unwrap();
+        }
+        let old = StoragePaths {
+            data_dir: data.display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        let new = StoragePaths {
+            dictionary_dir: dict.display().to_string(),
+            ..old.clone()
+        };
+        fs::create_dir_all(dict.join("custom_dict.csv")).unwrap();
+        assert!(
+            migrate_storage_files(&old, &new)
+                .unwrap_err()
+                .contains("custom_dict.csv")
+        );
+        fs::remove_dir(dict.join("custom_dict.csv")).unwrap();
+        migrate_storage_files(&old, &new).unwrap();
+        assert_eq!(
+            fs::read_to_string(dict.join("custom_dict.csv")).unwrap(),
+            "custom_dict.csv"
+        );
+        fs::write(dict.join("custom_dict.csv"), "user overlay").unwrap();
+        migrate_storage_files(&old, &new).unwrap();
+        assert_eq!(
+            fs::read_to_string(dict.join("custom_dict.csv")).unwrap(),
+            "user overlay"
+        );
+        assert!(!dict.join("history.json").exists() && !dict.join("vocabulary.md").exists());
+    }
+
+    #[test]
+    fn migrates_cleared_bindings_and_legacy_numbered_copy_to_switches() {
+        let mut s: Settings = serde_json::from_str(r#"{"hotkeys":{"ocr":"","disabled":["selection","app.star"],"app":{"pin":"","quickCopyNumbers":false,"copyPrimary":"Alt+C"}}}"#).unwrap();
+        s.normalize();
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("quickCopyNumbers") && !json.contains("app.star"));
+        let mut restored: Settings = serde_json::from_str(&json).unwrap();
+        restored.normalize();
+        for id in [HK_OCR, HK_APP_PIN, HK_SELECTION, HK_APP_COPY_NUMBERED] {
+            assert!(restored.hotkeys.active_combo(id).is_none());
+            restored.hotkeys.set_enabled(id, true);
+            assert_eq!(
+                restored.hotkeys.active_combo(id),
+                HotkeySettings::default().active_combo(id)
+            );
+        }
+        assert_eq!(
+            restored.hotkeys.active_combo(HK_APP_COPY_PRIMARY),
+            Some("Alt+C")
+        );
+    }
+}

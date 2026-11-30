@@ -1,0 +1,358 @@
+//! Developer identifier splitting, candidate extraction, and WYSIWYG case conversion
+//! (`camelCase`, `PascalCase`, `snake_case`, `CONSTANT_CASE`, `kebab-case`).
+
+pub fn styles() -> Vec<&'static str> {
+    vec!["lowerCamel", "upperCamel", "snake", "constant", "kebab"]
+}
+
+pub fn label(style: &str) -> &'static str {
+    match style {
+        "lowerCamel" => "小驼峰",
+        "upperCamel" => "大驼峰",
+        "snake" => "下划线",
+        "constant" => "常量",
+        "kebab" => "短横线",
+        _ => "",
+    }
+}
+
+fn strip_trailing_cjk_annotation(s: &str) -> &str {
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+        if let Some(rest) = s.strip_suffix(close)
+            && let Some(idx) = rest.rfind(open)
+        {
+            let inside = &rest[idx + open.len_utf8()..];
+            if !inside.is_ascii() {
+                return rest[..idx].trim();
+            }
+        }
+    }
+    s
+}
+
+fn strip_leading_pos_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(dot) = trimmed.find('.')
+        && (1..=6).contains(&dot)
+        && trimmed[..dot]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '&'))
+    {
+        let prefix_lower = trimmed[..dot].to_ascii_lowercase();
+        if matches!(
+            prefix_lower.as_str(),
+            "n" | "v"
+                | "vt"
+                | "vi"
+                | "a"
+                | "adj"
+                | "ad"
+                | "adv"
+                | "prep"
+                | "conj"
+                | "pron"
+                | "v/n"
+                | "n/v"
+                | "vt/vi"
+        ) {
+            return trimmed[dot + 1..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Extract a clean identifier candidate from single-line or multi-line translator /
+/// dictionary outputs (e.g. `"Get user's config."`, `` `user.profile.id` ``,
+/// `"v. configure / deploy"`, or `"Get user config (获取用户配置)"`).
+pub fn sanitize_candidate(raw: &str) -> Option<String> {
+    let trimmed_all = raw.trim();
+    if trimmed_all.is_empty() {
+        return None;
+    }
+
+    // Pick the primary translation line when output is a dictionary entry (`/ipa/\n...`)
+    // or an AI Explain-mode response (`Translation\n\n- bullet`), while rejecting plain
+    // multi-line paragraphs (`First line\nSecond line`).
+    let candidate_line = if !trimmed_all.contains('\n') {
+        trimmed_all
+    } else {
+        let first_non_empty = trimmed_all.lines().map(str::trim).find(|l| !l.is_empty())?;
+        let is_ipa_header = first_non_empty.starts_with('/')
+            && first_non_empty.ends_with('/')
+            && first_non_empty.len() > 2;
+        let has_explain_break = trimmed_all.contains("\n\n");
+        if is_ipa_header {
+            trimmed_all
+                .lines()
+                .map(str::trim)
+                .skip(1)
+                .find(|l| !l.is_empty() && l.chars().any(|c| c.is_ascii_alphabetic()))?
+        } else if has_explain_break {
+            first_non_empty
+        } else {
+            return None;
+        }
+    };
+
+    let mut s = strip_trailing_cjk_annotation(candidate_line);
+    s = strip_leading_pos_prefix(s);
+
+    // If a dictionary line lists multiple synonyms separated by `/` or `;` or `,`
+    // (e.g. `"configure / deploy"` or `"configuration; setup"`), take the primary one
+    // unless it looks like a conversational sentence (`Hello, how are you?`).
+    if !s.ends_with(['?', '!', '？', '！']) {
+        if let Some((first, _)) = s.split_once([';', '；']) {
+            s = first.trim();
+        }
+        if s.contains(" / ")
+            && let Some((first, _)) = s.split_once(" / ")
+        {
+            s = first.trim();
+        }
+    }
+
+    // Reject conversational questions/exclamations or comma-separated sentences.
+    if s.contains(['?', '!', '？', '！', ',', '，']) {
+        return None;
+    }
+
+    let trim_chars = |c: char| {
+        matches!(
+            c,
+            '.' | ':' | '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '。' | '：' | '$' | '@'
+        )
+    };
+    s = s.trim_matches(trim_chars).trim();
+    if s.is_empty() || s.len() > 96 {
+        return None;
+    }
+
+    // Merge English possessives (`user's` -> `users`, `users'` -> `users`).
+    let normalized = s
+        .replace("’s", "s")
+        .replace("'s", "s")
+        .replace("’S", "S")
+        .replace("'S", "S")
+        .replace(['’', '\''], "")
+        .replace("::", " ");
+
+    if !normalized.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !normalized
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ' | '/' | '.'))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Split an identifier or phrase into clean alphanumeric words. Handles
+/// separators (`_`, `-`, `/`, `.`, `::`, space), camelCase, digits, and acronym
+/// boundaries such as `HTTPServer` -> `HTTP`, `Server`.
+pub fn split_words(text: &str) -> Vec<String> {
+    let cleaned = sanitize_candidate(text).unwrap_or_else(|| {
+        text.replace("’s", "s")
+            .replace("'s", "s")
+            .replace(['’', '\''], "")
+            .replace("::", " ")
+    });
+    let has_spaces = cleaned.contains(' ');
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+
+    let flush = |current: &mut String, words: &mut Vec<String>| {
+        if !current.is_empty() {
+            words.push(std::mem::take(current));
+        }
+    };
+
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            flush(&mut current, &mut words);
+            continue;
+        }
+        if !current.is_empty() {
+            let prev = current.chars().last().unwrap_or(c);
+            let next = chars.get(i + 1).copied();
+            let camel_boundary = c.is_uppercase()
+                && (prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase() && next.is_some_and(|n| n.is_lowercase())));
+            let digit_boundary = (c.is_ascii_digit() && prev.is_alphabetic())
+                || (c.is_alphabetic() && prev.is_ascii_digit());
+            if camel_boundary || digit_boundary {
+                flush(&mut current, &mut words);
+            }
+        }
+        current.push(c);
+    }
+    flush(&mut current, &mut words);
+
+    // Strip noise articles (`a`, `an`, `the`) and leading infinitive `to` only in
+    // space-separated natural English phrases (`"To get the user config"` -> `get`, `user`, `config`).
+    if has_spaces && words.len() > 1 {
+        let mut filtered = Vec::with_capacity(words.len());
+        for (idx, w) in words.iter().enumerate() {
+            let lower = w.to_ascii_lowercase();
+            if matches!(lower.as_str(), "a" | "an" | "the") {
+                continue;
+            }
+            if idx == 0 && lower == "to" && words.len() >= 2 {
+                continue;
+            }
+            filtered.push(w.clone());
+        }
+        if !filtered.is_empty() {
+            words = filtered;
+        }
+    }
+
+    words
+}
+
+/// Whether `text` (a translation output or phrase) is suitable for showing the
+/// developer identifier naming strip.
+pub fn is_identifier_like(text: &str) -> bool {
+    let Some(cleaned) = sanitize_candidate(text) else {
+        return false;
+    };
+    let words = split_words(&cleaned);
+    (1..=8).contains(&words.len())
+}
+
+/// Whether `source` typed/selected by the user is an English word, phrase, or
+/// code identifier (`camelCase`, `snake_case`, `kebab-case`, `dot.case`, etc.)
+/// that warrants direct naming conversion even when translating into CJK.
+pub fn is_convertible_source(text: &str) -> bool {
+    // Only show on single-line source inputs so multi-line paragraphs stay clean.
+    if text.trim().contains('\n') {
+        return false;
+    }
+    is_identifier_like(text)
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().collect::<String>();
+            out.push_str(&chars.as_str().to_lowercase());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+pub fn format(text: &str, style: &str) -> String {
+    let words = split_words(text);
+    if words.is_empty() {
+        return String::new();
+    }
+    match style {
+        "lowerCamel" => {
+            let mut out = words[0].to_lowercase();
+            for word in &words[1..] {
+                out.push_str(&capitalize(word));
+            }
+            out
+        }
+        "upperCamel" => words.iter().map(|w| capitalize(w)).collect(),
+        "snake" => words
+            .iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        "constant" => words
+            .iter()
+            .map(|w| w.to_uppercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        "kebab" => words
+            .iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("-"),
+        _ => text.to_string(),
+    }
+}
+
+/// Compute `(style, formatted_identifier)` pairs for UI display, deduplicating
+/// identical outputs on single-word inputs (`config` / `Config` / `CONFIG`) while
+/// keeping all distinct styles on multi-word identifiers.
+pub fn format_candidates(text: &str, enabled_styles: &[String]) -> Vec<(String, String)> {
+    let words = split_words(text);
+    if !(1..=8).contains(&words.len()) {
+        return Vec::new();
+    }
+    let single_word = words.len() == 1;
+    let mut out: Vec<(String, String)> = Vec::with_capacity(enabled_styles.len());
+    for style in enabled_styles {
+        let formatted = format(text, style);
+        if formatted.is_empty() {
+            continue;
+        }
+        if single_word && out.iter().any(|(_, existing)| existing == &formatted) {
+            continue;
+        }
+        out.push((style.clone(), formatted));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_acronyms_dots_namespaces_and_translator_annotations() {
+        assert_eq!(split_words("HTTPServer"), vec!["HTTP", "Server"]);
+        assert_eq!(
+            split_words("user.profile.id"),
+            vec!["user", "profile", "id"]
+        );
+        assert_eq!(
+            split_words("std::sync::Mutex"),
+            vec!["std", "sync", "Mutex"]
+        );
+        assert_eq!(split_words("$user_id"), vec!["user", "id"]);
+        assert_eq!(
+            split_words("already-kebab-case"),
+            vec!["already", "kebab", "case"]
+        );
+        assert!(is_identifier_like("Get user configuration."));
+        assert!(is_identifier_like("Get user configuration (获取用户配置)"));
+        assert!(is_identifier_like("/kənˈfɪɡ/\nv. configure / setup"));
+        assert!(is_identifier_like("`getUserConfig`"));
+        assert!(is_identifier_like("User's profile"));
+        assert!(is_convertible_source("getUserProfile"));
+        assert!(is_convertible_source("configuration"));
+        assert!(is_convertible_source("user.profile.name"));
+    }
+
+    #[test]
+    fn formats_styles_and_dedupes_single_word_candidates() {
+        assert_eq!(format("hello world", "lowerCamel"), "helloWorld");
+        assert_eq!(
+            format("To get the user's configuration.", "lowerCamel"),
+            "getUsersConfiguration"
+        );
+        assert_eq!(format("isAValidToken", "snake"), "is_a_valid_token");
+        assert_eq!(format("hello world", "upperCamel"), "HelloWorld");
+        assert_eq!(format("HelloWorld", "snake"), "hello_world");
+        assert_eq!(format("HelloWorld", "constant"), "HELLO_WORLD");
+        assert_eq!(format("HelloWorld", "kebab"), "hello-world");
+
+        let all_styles: Vec<String> = styles().into_iter().map(str::to_owned).collect();
+        let one_word = format_candidates("config", &all_styles);
+        assert_eq!(one_word.len(), 3); // config, Config, CONFIG
+
+        let two_words = format_candidates("user config", &all_styles);
+        assert_eq!(two_words.len(), 5);
+
+        assert!(!is_identifier_like("Hello, how are you?"));
+        assert!(!is_identifier_like("How are you?"));
+    }
+}

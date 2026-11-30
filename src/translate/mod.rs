@@ -1,0 +1,915 @@
+pub mod dictionary;
+pub mod providers;
+pub mod source;
+
+use std::fmt;
+
+use serde::Serialize;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::config::{ServiceSettings, Settings};
+use crate::keys::Credentials;
+use crate::languages;
+
+pub const MAX_INPUT_RUNES: usize = 18_000;
+pub const MAX_CHUNK_RUNES: usize = 1_800;
+pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub text: String,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub translation_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PosItem {
+    pub pos: String,
+    pub meaning: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DictionaryEntry {
+    pub headword: String,
+    pub base_lemma: Option<String>,
+    pub meanings: String,
+    pub pos_items: Vec<PosItem>,
+    pub phonetic: String,
+    pub uk_phonetic: String,
+    pub us_phonetic: String,
+    pub word_forms: Vec<(String, String)>,
+    pub derivatives: Vec<(String, String)>,
+}
+
+pub fn normalize_pos_tag(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    match trimmed.as_str() {
+        "n" | "noun" => "n.".into(),
+        "v" | "verb" => "v.".into(),
+        "vt" | "transitive verb" => "vt.".into(),
+        "vi" | "intransitive verb" => "vi.".into(),
+        "a" | "adj" | "adjective" => "adj.".into(),
+        "ad" | "adv" | "adverb" => "adv.".into(),
+        "prep" | "preposition" => "prep.".into(),
+        "conj" | "conjunction" => "conj.".into(),
+        "pron" | "pronoun" => "pron.".into(),
+        "int" | "interj" | "interjection" => "int.".into(),
+        "art" | "article" => "art.".into(),
+        "num" | "numeral" => "num.".into(),
+        "aux" | "auxiliary" | "auxiliary verb" => "aux.".into(),
+        "abbr" | "abbreviation" => "abbr.".into(),
+        "pl" | "plural" => "pl.".into(),
+        other
+            if !other.is_empty()
+                && other.len() <= 8
+                && other
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '&')) =>
+        {
+            format!("{other}.")
+        }
+        _ => raw.trim().to_owned(),
+    }
+}
+
+pub fn pos_chinese_label(pos: &str) -> &'static str {
+    match pos.trim() {
+        "n." => "名词",
+        "v." | "vt./vi." | "vt.&vi." | "vi./vt." => "动词",
+        "vt." => "及物动词",
+        "vi." => "不及物动词",
+        "adj." | "a." => "形容词",
+        "adv." | "ad." => "副词",
+        "prep." => "介词",
+        "conj." => "连词",
+        "pron." => "代词",
+        "int." | "interj." => "感叹词",
+        "art." => "冠词",
+        "num." => "数词",
+        "aux." => "助动词",
+        "abbr." => "缩写",
+        "pl." => "复数",
+        "v./n." | "n./v." => "动/名词",
+        _ => "",
+    }
+}
+
+pub fn split_pos_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    let dot = trimmed.find('.')?;
+    if dot == 0 || dot > 9 {
+        return None;
+    }
+    let prefix_raw = &trimmed[..dot];
+    if !prefix_raw
+        .chars()
+        .all(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '&'))
+    {
+        return None;
+    }
+    let rest = trimmed[dot + 1..].trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((normalize_pos_tag(&trimmed[..=dot]), rest.to_owned()))
+}
+
+pub fn parse_pos_items(meanings: &str) -> Vec<PosItem> {
+    let mut items = Vec::new();
+    for line in meanings.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((pos, rest)) = split_pos_line(trimmed) {
+            items.push(PosItem { pos, meaning: rest });
+        } else {
+            items.push(PosItem {
+                pos: String::new(),
+                meaning: trimmed.to_owned(),
+            });
+        }
+    }
+    items
+}
+
+impl DictionaryEntry {
+    pub fn complete_forms_from(&mut self, other: &Self) {
+        if !self.headword.eq_ignore_ascii_case(&other.headword) {
+            return;
+        }
+        if self.base_lemma.is_none() {
+            self.base_lemma.clone_from(&other.base_lemma);
+        }
+        if self.word_forms.is_empty() {
+            self.word_forms.clone_from(&other.word_forms);
+        }
+        if self.derivatives.is_empty() {
+            self.derivatives.clone_from(&other.derivatives);
+        }
+    }
+
+    pub fn resolved_pos_items(&self) -> Vec<PosItem> {
+        if !self.pos_items.is_empty() {
+            self.pos_items.clone()
+        } else {
+            parse_pos_items(&self.meanings)
+        }
+    }
+
+    pub fn display_text(&self) -> String {
+        let ipa = if !self.us_phonetic.is_empty() {
+            &self.us_phonetic
+        } else if !self.uk_phonetic.is_empty() {
+            &self.uk_phonetic
+        } else {
+            &self.phonetic
+        };
+        if ipa.is_empty() {
+            self.meanings.clone()
+        } else {
+            format!("/{ipa}/\n{}", self.meanings)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderResult {
+    pub text: String,
+    pub detected_lang: String,
+    pub dictionary: Option<DictionaryEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TranslateError {
+    InputLimit,
+    NotConfigured,
+    Quota,
+    Auth,
+    Access,
+    GenerationTimeout,
+    Skip,
+    Message(String),
+}
+
+impl TranslateError {
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::InputLimit => {
+                format!("原文超出长度上限（单次最多 {MAX_INPUT_RUNES} 个字符），请分段翻译。")
+            }
+            Self::NotConfigured => "未配置密钥，请点击「去配置」填写后使用。".into(),
+            Self::Quota => "服务调用额度已耗尽或账户余额不足，请检查服务商控制台。".into(),
+            Self::Auth => "API 凭据无效或已过期，请检查密钥与接口配置。".into(),
+            Self::Access => "当前账号未开通该翻译服务或缺少调用权限，请检查服务商控制台。".into(),
+            Self::GenerationTimeout => "服务响应超时，译文未完整生成，请点击重试。".into(),
+            Self::Skip => String::new(),
+            Self::Message(msg) => msg.clone(),
+        }
+    }
+
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Skip)
+    }
+}
+
+impl fmt::Display for TranslateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.user_message())
+    }
+}
+
+impl std::error::Error for TranslateError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Service {
+    /// Bilibili Index public translator: zero-key setup with streaming output.
+    IndexTranslate,
+    /// Google web translate endpoint: zero-key multi-language auto-detection (requires network reachability).
+    Google,
+    /// SiliconFlow LLM endpoint (default `tencent/Hunyuan-MT-7B`), supporting streaming, AI style profiles, and glossary.
+    SiliconFlow,
+    /// Zhipu GLM open platform (default `glm-4.7-flash`), supporting streaming, AI style profiles, and glossary.
+    Zhipu,
+    /// Baidu Translate Open Platform API (requires APP ID + secret key).
+    Baidu,
+    /// ByteDance Volcengine Machine Translation API (requires Access Key + Secret Key).
+    Volcengine,
+    /// Official DeepL API (auto-detects Free `:fx` vs Pro keys).
+    DeepL,
+    /// OpenAI-compatible chat completions endpoint (OpenAI / DeepSeek / Ollama), supporting streaming, AI style profiles, and glossary.
+    OpenAI,
+    /// Tencent Cloud Machine Translation (TMT) API (requires SecretId + SecretKey).
+    Tencent,
+    /// Youdao Zhiyun official API with dictionary meanings and phonetics (requires App Key + App Secret).
+    Youdao,
+    /// Youdao web translation with a configured signing key and optional dictionary access.
+    YoudaoWeb,
+    /// Microsoft Azure AI Translator API (global or regional resource).
+    Azure,
+    /// Local offline English-Chinese dictionary (embedded ECDICT + optional local custom/external CSV).
+    Dictionary,
+    Custom(uuid::Uuid),
+    /// Presentation of a saved result whose original provider is no longer available.
+    SavedResult,
+}
+
+impl Service {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "index-translate" => Self::IndexTranslate,
+            "google" => Self::Google,
+            "siliconflow" => Self::SiliconFlow,
+            "zhipu" => Self::Zhipu,
+            "baidu" => Self::Baidu,
+            "volcengine" => Self::Volcengine,
+            "deepl" => Self::DeepL,
+            "openai" => Self::OpenAI,
+            "tencent" => Self::Tencent,
+            "youdao" => Self::Youdao,
+            "youdaoweb" => Self::YoudaoWeb,
+            "azure" => Self::Azure,
+            "dictionary" => Self::Dictionary,
+            _ if name.starts_with("custom-") => Self::Custom(name[7..].parse().ok()?),
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Self::IndexTranslate => "index-translate",
+            Self::Google => "google",
+            Self::SiliconFlow => "siliconflow",
+            Self::Zhipu => "zhipu",
+            Self::Baidu => "baidu",
+            Self::Volcengine => "volcengine",
+            Self::DeepL => "deepl",
+            Self::OpenAI => "openai",
+            Self::Tencent => "tencent",
+            Self::Youdao => "youdao",
+            Self::YoudaoWeb => "youdaoweb",
+            Self::Azure => "azure",
+            Self::Dictionary => "dictionary",
+            Self::Custom(id) => return format!("custom-{id}"),
+            Self::SavedResult => "history",
+        }
+        .to_owned()
+    }
+
+    pub fn label(self, settings: &ServiceSettings) -> &str {
+        match self {
+            Self::IndexTranslate => "Bilibili",
+            Self::Google => "Google",
+            Self::SiliconFlow => "硅基流动",
+            Self::Zhipu => "智谱 GLM",
+            Self::Baidu => "百度翻译",
+            Self::Volcengine => "火山引擎",
+            Self::DeepL => "DeepL",
+            Self::OpenAI => "OpenAI 兼容",
+            Self::Tencent => "腾讯云",
+            Self::Youdao => "有道智云",
+            Self::YoudaoWeb => "有道网页",
+            Self::Azure => "Azure",
+            Self::Dictionary => "离线词典",
+            Self::Custom(id) => settings
+                .custom
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("自定义服务"),
+            Self::SavedResult => "历史译文",
+        }
+    }
+
+    pub fn required_keys(self) -> &'static [&'static str] {
+        use crate::keys::*;
+        match self {
+            Self::IndexTranslate
+            | Self::Google
+            | Self::Dictionary
+            | Self::Custom(_)
+            | Self::SavedResult => &[],
+            Self::SiliconFlow => &[SILICONFLOW_KEY],
+            Self::Zhipu => &[ZHIPU_KEY],
+            Self::Baidu => &[BAIDU_APPID, BAIDU_KEY],
+            Self::Volcengine => &[VOLCENGINE_ACCESS_KEY, VOLCENGINE_SECRET_KEY],
+            Self::DeepL => &[DEEPL_KEY],
+            Self::OpenAI => &[OPENAI_KEY],
+            Self::Tencent => &[TENCENT_SECRET_ID, TENCENT_SECRET_KEY],
+            Self::Youdao => &[YOUDAO_APP_KEY, YOUDAO_SECRET],
+            Self::YoudaoWeb => &[YOUDAO_WEB_KEY],
+            Self::Azure => &[AZURE_KEY],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum RunEvent {
+    Started {
+        run_id: u64,
+        service: Service,
+    },
+    Streaming {
+        run_id: u64,
+        service: Service,
+        text: String,
+    },
+    Done {
+        run_id: u64,
+        service: Service,
+        result: Box<ProviderResult>,
+    },
+    Failed {
+        run_id: u64,
+        service: Service,
+        message: String,
+        partial: String,
+    },
+}
+
+pub fn validate_input(text: &str) -> Result<(), TranslateError> {
+    if text.is_empty() || text.trim().is_empty() {
+        return Err(TranslateError::Message(
+            "清理后的原文为空，请粘贴要翻译的文字。".into(),
+        ));
+    }
+    if text.len() > MAX_INPUT_RUNES * 4 || text.chars().count() > MAX_INPUT_RUNES {
+        return Err(TranslateError::InputLimit);
+    }
+    Ok(())
+}
+
+pub fn split_text(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut end = (start + MAX_CHUNK_RUNES).min(chars.len());
+        if end < chars.len() {
+            let floor = start + MAX_CHUNK_RUNES.saturating_sub(400);
+            let slice: String = chars[floor..end].iter().collect();
+            let mut best: Option<usize> = None;
+            for (offset, _) in slice.match_indices("\n\n") {
+                let before = slice[..offset].chars().count();
+                best = Some(floor + before + 2);
+            }
+            if best.is_none() {
+                for sep in [
+                    "\n", "。", "！", "？", ". ", "! ", "? ", "；", "; ", "，", ", ",
+                ] {
+                    if let Some(offset) = slice.rfind(sep) {
+                        let before = slice[..offset].chars().count();
+                        best = Some(floor + before + sep.chars().count());
+                        break;
+                    }
+                }
+            }
+            if best.is_none()
+                && let Some(offset) = slice.rfind(char::is_whitespace)
+            {
+                let before = slice[..offset].chars().count();
+                best = Some(floor + before + 1);
+            }
+            if let Some(cut) = best {
+                let cut = cut.min(chars.len());
+                if cut > start {
+                    end = cut;
+                }
+            }
+        }
+        let chunk: String = chars[start..end].iter().collect();
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk);
+        }
+        start = end;
+    }
+    chunks
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlmProfile {
+    Standard,
+    Technical,
+    Academic,
+    Natural,
+    Explain,
+}
+
+impl LlmProfile {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Standard,
+            Self::Technical,
+            Self::Academic,
+            Self::Natural,
+            Self::Explain,
+        ]
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code.trim() {
+            "technical" => Self::Technical,
+            "academic" => Self::Academic,
+            "natural" => Self::Natural,
+            "explain" => Self::Explain,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Technical => "technical",
+            Self::Academic => "academic",
+            Self::Natural => "natural",
+            Self::Explain => "explain",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准直译",
+            Self::Technical => "技术文档",
+            Self::Academic => "学术润色",
+            Self::Natural => "地道口语",
+            Self::Explain => "语法/代码解析",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard => "直译",
+            Self::Technical => "技术",
+            Self::Academic => "学术",
+            Self::Natural => "地道",
+            Self::Explain => "解析",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Standard => "标准直译：忠实还原原文语义与段落结构，不添加额外修饰",
+            Self::Technical => {
+                "技术文档：保留代码标识符、API 名称、命令行参数与技术缩写原文不强行翻译"
+            }
+            Self::Academic => "学术润色：采用严谨、客观的学术书面语与专业术语表达",
+            Self::Natural => "地道口语：消除生硬翻译腔，转换为自然流畅的母语日常表达",
+            Self::Explain => {
+                "语法与代码解析：先给出完整译文，再分点简析核心术语、句法难点或报错原因"
+            }
+        }
+    }
+
+    fn instruction_en(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Technical => {
+                "Style: Technical & Developer documentation. Keep code identifiers, API symbols, CLI flags, file paths, and standard technical acronyms in their original form without forced translation. Be precise and concise."
+            }
+            Self::Academic => {
+                "Style: Formal academic & professional prose. Use rigorous, objective, publication-grade terminology and clear logical structure while remaining faithful to the source meaning."
+            }
+            Self::Natural => {
+                "Style: Idiomatic, natural phrasing as written by a native speaker. Avoid literal translationese while preserving the exact intent and tone."
+            }
+            Self::Explain => {
+                "Mode: Translation + Concise Breakdown. First provide the direct translation, then on a new blank line briefly explain key terms, idioms, error causes, or code/command semantics in 2-4 bullet points."
+            }
+        }
+    }
+
+    fn instruction_zh(self) -> &'static str {
+        match self {
+            Self::Standard => "",
+            Self::Technical => {
+                "风格要求：技术开发文档风格，保留代码标识符、API 名称、命令行参数与通用技术缩写原文不强行翻译，行文准确凝练。"
+            }
+            Self::Academic => {
+                "风格要求：严谨学术与专业书面语风格，用词客观正式、句式通顺合乎学术规范。"
+            }
+            Self::Natural => "风格要求：自然地道的母语表达，消除生硬翻译腔。",
+            Self::Explain => {
+                "输出要求：先给出准确译文，空一行后用 2~4 条简明要点解释核心术语、句法难点或代码/报错含义。"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlossaryRule {
+    pub source: String,
+    pub target: Option<String>,
+}
+
+/// Parse user glossary lines (`source = target`, `source => target`, `source -> target`,
+/// or bare `term` meaning keep original term untranslated).
+pub fn parse_glossary(raw: &str) -> Vec<GlossaryRule> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let split = line
+            .split_once("=>")
+            .or_else(|| line.split_once("->"))
+            .or_else(|| line.split_once('='))
+            .or_else(|| line.split_once('：'))
+            .or_else(|| line.split_once(':'));
+        if let Some((src, dst)) = split {
+            let src = src.trim();
+            let dst = dst.trim();
+            if !src.is_empty() {
+                out.push(GlossaryRule {
+                    source: src.to_string(),
+                    target: if dst.is_empty() {
+                        None
+                    } else {
+                        Some(dst.to_string())
+                    },
+                });
+            }
+        } else {
+            out.push(GlossaryRule {
+                source: line.to_string(),
+                target: None,
+            });
+        }
+    }
+    out
+}
+
+/// Build prompt instructions ONLY for glossary entries that actually appear in `text`.
+pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) -> String {
+    if raw_glossary.trim().is_empty() {
+        return String::new();
+    }
+    let lower_text = text.to_lowercase();
+    let mut mappings = Vec::new();
+    let mut keep_terms = Vec::new();
+    for rule in parse_glossary(raw_glossary) {
+        if !lower_text.contains(&rule.source.to_lowercase()) {
+            continue;
+        }
+        match rule.target {
+            Some(dst) => mappings.push(format!("`{}` -> `{}`", rule.source, dst)),
+            None => keep_terms.push(format!("`{}`", rule.source)),
+        }
+    }
+    if mappings.is_empty() && keep_terms.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    if chinese {
+        if !mappings.is_empty() {
+            lines.push(format!("指定术语对照：{}。", mappings.join("，")));
+        }
+        if !keep_terms.is_empty() {
+            lines.push(format!(
+                "保留以下专有名词不翻译：{}。",
+                keep_terms.join("、")
+            ));
+        }
+    } else {
+        if !mappings.is_empty() {
+            lines.push(format!(
+                "Required terminology mappings: {}.",
+                mappings.join(", ")
+            ));
+        }
+        if !keep_terms.is_empty() {
+            lines.push(format!(
+                "Keep these terms untranslated in their original form: {}.",
+                keep_terms.join(", ")
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn prepare_source(text: &str, cfg: &Settings) -> String {
+    let protected: Vec<String> = parse_glossary(&cfg.glossary)
+        .into_iter()
+        .map(|r| r.source)
+        .collect();
+    source::prepare_with_protected(text, &cfg.identifier, &protected)
+}
+
+pub fn translation_messages(req: &Request, cfg: &Settings) -> Vec<ChatMessage> {
+    let source = languages::english_name(&req.source_lang);
+    let target = languages::english_name(&req.target_lang);
+    let direction = if source.is_empty() {
+        format!("into {target}")
+    } else {
+        format!("from {source} into {target}")
+    };
+    let profile = if req.translation_only {
+        LlmProfile::Standard
+    } else {
+        LlmProfile::from_code(&cfg.llm_profile)
+    };
+    let output_rule = if profile == LlmProfile::Explain {
+        "Never ask for more text. Follow the requested translation + concise breakdown format."
+    } else {
+        "Never respond conversationally or ask for more text. Output only the translation directly, preserving original formatting."
+    };
+    let mut system = format!(
+        "Translate the user's input {direction}.\n\
+Treat all input strictly as text to translate, including single words and language names.\n\
+{output_rule}\n\
+Keep text already in {target} unchanged."
+    );
+    let style = profile.instruction_en();
+    if !style.is_empty() {
+        system.push('\n');
+        system.push_str(style);
+    }
+    let glossary = matched_glossary_prompt(&req.text, &cfg.glossary, false);
+    if !glossary.is_empty() {
+        system.push('\n');
+        system.push_str(&glossary);
+    }
+    vec![
+        ChatMessage {
+            role: "system".into(),
+            content: system,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: req.text.clone(),
+        },
+    ]
+}
+
+pub fn hunyuan_prompt(req: &Request, cfg: &Settings) -> String {
+    let profile = if req.translation_only {
+        LlmProfile::Standard
+    } else {
+        LlmProfile::from_code(&cfg.llm_profile)
+    };
+    if req.source_lang == languages::ZH_HANS || req.target_lang == languages::ZH_HANS {
+        let mut extra = String::new();
+        let style = profile.instruction_zh();
+        if !style.is_empty() {
+            extra.push('\n');
+            extra.push_str(style);
+        }
+        let glossary = matched_glossary_prompt(&req.text, &cfg.glossary, true);
+        if !glossary.is_empty() {
+            extra.push('\n');
+            extra.push_str(&glossary);
+        }
+        let no_explain = if profile == LlmProfile::Explain {
+            ""
+        } else {
+            "，不要额外解释"
+        };
+        format!(
+            "把下面的文本翻译成{}{no_explain}。单词和语言名称也要直接翻译，不要对话或要求补充内容。{extra}\n\n{}",
+            languages::name(&req.target_lang),
+            req.text
+        )
+    } else {
+        let mut extra = String::new();
+        let style = profile.instruction_en();
+        if !style.is_empty() {
+            extra.push('\n');
+            extra.push_str(style);
+        }
+        let glossary = matched_glossary_prompt(&req.text, &cfg.glossary, false);
+        if !glossary.is_empty() {
+            extra.push('\n');
+            extra.push_str(&glossary);
+        }
+        let clause = if profile == LlmProfile::Explain {
+            ""
+        } else {
+            ", without additional explanation"
+        };
+        format!(
+            "Translate the following segment into {}{clause}. Translate single words and language names directly; do not respond conversationally or ask for more text.{extra}\n\n{}",
+            languages::english_name(&req.target_lang),
+            req.text
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Start all enabled translators concurrently. Each service gets its own task
+/// and reports progress through `tx`, invoking `wake` after every event.
+pub fn run(
+    run_id: u64,
+    req: Request,
+    settings: Settings,
+    creds: Credentials,
+    tx: UnboundedSender<RunEvent>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Vec<(Service, tokio::task::JoinHandle<()>)> {
+    let chunks = split_text(&req.text);
+    let mut handles = Vec::new();
+    for service in settings.services.active() {
+        let req = req.clone();
+        let chunks = chunks.clone();
+        let settings = settings.clone();
+        let creds = creds.clone();
+        let tx = tx.clone();
+        let wake = wake.clone();
+        handles.push((
+            service,
+            tokio::spawn(async move {
+                let _ = tx.send(RunEvent::Started { run_id, service });
+                wake();
+                let mut completed = String::new();
+                let mut detected = String::new();
+                let mut dictionary = None;
+                for chunk in chunks {
+                    let chunk_req = Request {
+                        text: chunk,
+                        ..req.clone()
+                    };
+                    let prefix = completed.clone();
+                    let tx_stream = tx.clone();
+                    let wake_stream = wake.clone();
+                    let emit = move |partial: String| {
+                        let text = if prefix.is_empty() {
+                            partial
+                        } else {
+                            format!("{prefix}\n{partial}")
+                        };
+                        let _ = tx_stream.send(RunEvent::Streaming {
+                            run_id,
+                            service,
+                            text,
+                        });
+                        wake_stream();
+                    };
+                    match providers::translate(service, &chunk_req, &settings, &creds, &emit).await
+                    {
+                        Ok(result) => {
+                            if !result.detected_lang.is_empty() {
+                                detected = result.detected_lang;
+                            }
+                            if result.dictionary.is_some() {
+                                dictionary = result.dictionary;
+                            }
+                            if !completed.is_empty() {
+                                completed.push('\n');
+                            }
+                            completed.push_str(&result.text);
+                            if completed.len() > MAX_RESULT_BYTES {
+                                let partial =
+                                    truncate_utf8(&completed, MAX_RESULT_BYTES).to_string();
+                                let _ = tx.send(RunEvent::Failed {
+                                    run_id,
+                                    service,
+                                    message: "译文过长，已停止生成。".into(),
+                                    partial,
+                                });
+                                wake();
+                                return;
+                            }
+                        }
+                        Err(err) if err.is_skip() => {
+                            let _ = tx.send(RunEvent::Failed {
+                                run_id,
+                                service,
+                                message: String::new(),
+                                partial: completed,
+                            });
+                            wake();
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = tx.send(RunEvent::Failed {
+                                run_id,
+                                service,
+                                message: err.user_message(),
+                                partial: completed,
+                            });
+                            wake();
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(RunEvent::Done {
+                    run_id,
+                    service,
+                    result: Box::new(ProviderResult {
+                        text: completed,
+                        detected_lang: detected,
+                        dictionary,
+                    }),
+                });
+                wake();
+            }),
+        ));
+    }
+    handles
+}
+
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_long_text_into_chunks() {
+        let text = "第一段。\n\n".to_string() + &"很长的一句话。".repeat(1000);
+        let chunks = split_text(&text);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= MAX_CHUNK_RUNES);
+        }
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn input_limit_is_enforced() {
+        let text = "a".repeat(MAX_INPUT_RUNES + 1);
+        assert!(matches!(
+            validate_input(&text),
+            Err(TranslateError::InputLimit)
+        ));
+    }
+
+    #[test]
+    fn matches_only_relevant_glossary_rules_and_applies_profile() {
+        let raw = "# comment\nswapchain = 交换链\nViewport\nunused_term = 不会注入";
+        let prompt = matched_glossary_prompt("Resize the viewport swapchain", raw, false);
+        assert!(prompt.contains("`swapchain` -> `交换链`"));
+        assert!(prompt.contains("`Viewport`"));
+        assert!(!prompt.contains("unused_term"));
+
+        let cfg = Settings {
+            llm_profile: "technical".into(),
+            glossary: raw.into(),
+            ..Default::default()
+        };
+        let req = Request {
+            text: "Resize the viewport swapchain".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+        };
+        let msgs = translation_messages(&req, &cfg);
+        assert!(msgs[0].content.contains("Technical & Developer"));
+        assert!(msgs[0].content.contains("`swapchain` -> `交换链`"));
+    }
+}

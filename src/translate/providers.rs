@@ -1,0 +1,1838 @@
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use md5::Md5;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    ChatMessage, DictionaryEntry, PosItem, ProviderResult, Request, Service, TranslateError,
+    dictionary, hunyuan_prompt, normalize_pos_tag, parse_pos_items, translation_messages,
+};
+use crate::config::Settings;
+use crate::keys::{self, Credentials};
+use crate::languages;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
+pub async fn translate(
+    service: Service,
+    req: &Request,
+    settings: &Settings,
+    creds: &Credentials,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<ProviderResult, TranslateError> {
+    match service {
+        Service::IndexTranslate => index_translate(req, emit).await,
+        Service::Google => google(req).await,
+        Service::SiliconFlow => {
+            creds.require(&[keys::SILICONFLOW_KEY])?;
+            siliconflow(req, settings, &creds.get(keys::SILICONFLOW_KEY), emit).await
+        }
+        Service::Zhipu => {
+            creds.require(&[keys::ZHIPU_KEY])?;
+            zhipu(req, settings, &creds.get(keys::ZHIPU_KEY), emit).await
+        }
+        Service::Baidu => {
+            creds.require(&[keys::BAIDU_APPID, keys::BAIDU_KEY])?;
+            baidu(
+                req,
+                &creds.get(keys::BAIDU_APPID),
+                &creds.get(keys::BAIDU_KEY),
+            )
+            .await
+        }
+        Service::Volcengine => {
+            creds.require(&[keys::VOLCENGINE_ACCESS_KEY, keys::VOLCENGINE_SECRET_KEY])?;
+            volcengine(
+                req,
+                &creds.get(keys::VOLCENGINE_ACCESS_KEY),
+                &creds.get(keys::VOLCENGINE_SECRET_KEY),
+            )
+            .await
+        }
+        Service::DeepL => {
+            creds.require(&[keys::DEEPL_KEY])?;
+            deepl(req, &creds.get(keys::DEEPL_KEY)).await
+        }
+        Service::OpenAI | Service::Custom(_) => openai(service, req, settings, creds, emit).await,
+        Service::Tencent => {
+            creds.require(&[keys::TENCENT_SECRET_ID, keys::TENCENT_SECRET_KEY])?;
+            tencent(
+                req,
+                &creds.get(keys::TENCENT_SECRET_ID),
+                &creds.get(keys::TENCENT_SECRET_KEY),
+            )
+            .await
+        }
+        Service::Youdao => {
+            creds.require(&[keys::YOUDAO_APP_KEY, keys::YOUDAO_SECRET])?;
+            youdao(
+                req,
+                &creds.get(keys::YOUDAO_APP_KEY),
+                &creds.get(keys::YOUDAO_SECRET),
+            )
+            .await
+        }
+        Service::YoudaoWeb => {
+            creds.require(service.required_keys())?;
+            youdao_web(
+                req,
+                &creds.get(keys::YOUDAO_WEB_KEY),
+                &creds.get(keys::YOUDAO_WEB_DICT_KEY),
+            )
+            .await
+        }
+        Service::Azure => {
+            creds.require(&[keys::AZURE_KEY])?;
+            azure(
+                req,
+                &creds.get(keys::AZURE_KEY),
+                &creds.get(keys::AZURE_REGION),
+            )
+            .await
+        }
+        Service::Dictionary => dictionary::translate(req),
+        Service::SavedResult => Err(TranslateError::Skip),
+    }
+}
+
+fn client() -> reqwest::Client {
+    static CLIENT: OnceLock<Mutex<(Option<String>, reqwest::Client)>> = OnceLock::new();
+    let proxy = crate::platform::system_proxy_url();
+    let build = |proxy: &Option<String>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(USER_AGENT);
+        if let Some(url) = proxy
+            && let Ok(p) = reqwest::Proxy::all(url)
+        {
+            builder = builder.proxy(p);
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    };
+    let cache = CLIENT.get_or_init(|| Mutex::new((proxy.clone(), build(&proxy))));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.0 != proxy {
+            guard.0 = proxy.clone();
+            guard.1 = build(&proxy);
+        }
+        return guard.1.clone();
+    }
+    build(&proxy)
+}
+
+fn timeout_error() -> TranslateError {
+    TranslateError::GenerationTimeout
+}
+
+fn status_error(provider: &str, status: reqwest::StatusCode, body: &str) -> TranslateError {
+    match status.as_u16() {
+        401 | 403 => TranslateError::Auth,
+        429 => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
+        456 => TranslateError::Quota,
+        _ => {
+            let detail = body.chars().take(200).collect::<String>();
+            TranslateError::Message(format!("{provider}: 服务返回错误（HTTP {status}）{detail}"))
+        }
+    }
+}
+
+fn is_wrapped_in_quotes(text: &str) -> bool {
+    let trimmed = text.trim();
+    const PAIRS: &[(char, char)] = &[('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+    PAIRS.iter().any(|&(open, close)| {
+        trimmed
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+            .is_some()
+    })
+}
+
+fn clean_openai_text(text: &str, source: &str) -> String {
+    let mut trimmed = text.trim();
+    if !is_wrapped_in_quotes(source) {
+        const PAIRS: &[(char, char)] = &[('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+        for &(open, close) in PAIRS {
+            if let Some(inner) = trimmed
+                .strip_prefix(open)
+                .and_then(|s| s.strip_suffix(close))
+            {
+                trimmed = inner.trim();
+                break;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_json_chat(value: &Value) -> Option<String> {
+    value
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.to_string())
+}
+
+fn finish_reason(value: &Value) -> Option<String> {
+    value
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+}
+
+fn process_sse_line(
+    provider: &str,
+    line: &str,
+    text: &mut String,
+    finish: &mut Option<String>,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<bool, TranslateError> {
+    if line.trim().is_empty() {
+        return Ok(false);
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return Ok(false);
+    };
+    if let Some(err) = value.get("error") {
+        return Err(TranslateError::Message(format!(
+            "{provider}: {}",
+            err.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("服务返回错误")
+        )));
+    }
+    if let Some(delta) = extract_json_chat(&value) {
+        text.push_str(&delta);
+        if text.len() > super::MAX_RESULT_BYTES {
+            return Err(TranslateError::Message("译文过长，已停止生成。".into()));
+        }
+        emit(text.clone());
+    }
+    if let Some(reason) = finish_reason(&value) {
+        *finish = Some(reason);
+    }
+    Ok(false)
+}
+
+async fn chat_completion(
+    provider: &str,
+    endpoint: &str,
+    api_key: Option<&str>,
+    source: &str,
+    payload: Value,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<String, TranslateError> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|_| TranslateError::Message("翻译服务接口地址无效。".into()))?;
+    // Local model requests must reach the machine hosting the app, even with a system proxy.
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    let client = if loopback {
+        static LOCAL: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+        LOCAL
+            .get_or_init(|| reqwest::Client::builder().no_proxy().build())
+            .as_ref()
+            .map_err(|e| TranslateError::Message(format!("无法连接本地模型：{e}")))?
+            .clone()
+    } else {
+        client()
+    };
+    let mut request = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&payload);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+    let response = tokio::time::timeout(Duration::from_secs(30), request.send())
+        .await
+        .map_err(|_| timeout_error())?
+        .map_err(|e| TranslateError::Message(format!("{provider}: 网络请求失败（{e}）")))?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = tokio::time::timeout(Duration::from_secs(10), response.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        return Err(status_error(provider, status, &body));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut sse: Option<bool> = if content_type.contains("text/event-stream") {
+        Some(true)
+    } else if content_type.contains("application/json") {
+        Some(false)
+    } else {
+        None
+    };
+
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut raw: Vec<u8> = Vec::new();
+    let mut text = String::new();
+    let mut finish: Option<String> = None;
+    let mut done = false;
+
+    while !done {
+        let next = tokio::time::timeout(Duration::from_secs(45), stream.next()).await;
+        let item = match next {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => return Err(timeout_error()),
+        };
+        let bytes =
+            item.map_err(|e| TranslateError::Message(format!("{provider}: 读取响应失败（{e}）")))?;
+        buffer.extend_from_slice(&bytes);
+        if sse.is_none()
+            && let Some(first) = buffer.iter().find(|b| !b.is_ascii_whitespace())
+        {
+            sse = Some(*first != b'{');
+        }
+        if sse == Some(true) {
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buffer[..pos])
+                    .trim_end_matches('\r')
+                    .to_string();
+                buffer.drain(..=pos);
+                if process_sse_line(provider, &line, &mut text, &mut finish, emit)? {
+                    done = true;
+                    break;
+                }
+            }
+        } else if sse == Some(false) {
+            raw.extend_from_slice(&buffer);
+            buffer.clear();
+            if raw.len() > super::MAX_RESULT_BYTES * 2 {
+                return Err(TranslateError::Message("响应体积过大，已停止生成。".into()));
+            }
+        }
+    }
+
+    if sse == Some(true) && !done && !buffer.is_empty() {
+        let tail = String::from_utf8_lossy(&buffer)
+            .trim_end_matches('\r')
+            .to_string();
+        let _ = process_sse_line(provider, &tail, &mut text, &mut finish, emit)?;
+    }
+
+    if sse != Some(true) {
+        if raw.is_empty() && !buffer.is_empty() {
+            raw = buffer;
+        }
+        let value: Value = serde_json::from_slice(&raw)
+            .map_err(|e| TranslateError::Message(format!("{provider}: 无法解析响应（{e}）")))?;
+        if let Some(err) = value.get("error") {
+            return Err(TranslateError::Message(format!(
+                "{provider}: {}",
+                err.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("服务返回错误")
+            )));
+        }
+        if let Some(content) = extract_json_chat(&value) {
+            text = content;
+        }
+        if let Some(reason) = finish_reason(&value) {
+            finish = Some(reason);
+        }
+    }
+
+    if let Some(reason) = finish {
+        match reason.as_str() {
+            "length" => {
+                return Err(TranslateError::Message(
+                    "译文被截断，请缩短原文后重试。".into(),
+                ));
+            }
+            "content_filter" => {
+                return Err(TranslateError::Message(
+                    "译文被服务拦截，请修改原文后重试。".into(),
+                ));
+            }
+            "stop" | "eos" | "" => {}
+            _ => {
+                return Err(TranslateError::Message("未完成翻译，请重试。".into()));
+            }
+        }
+    }
+
+    let cleaned = clean_openai_text(&text, source);
+    if cleaned.is_empty() {
+        return Err(TranslateError::Message("未返回译文。".into()));
+    }
+    Ok(cleaned)
+}
+
+async fn index_translate(
+    req: &Request,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<ProviderResult, TranslateError> {
+    let target = languages::english_name(&req.target_lang);
+    let from = if req.source_lang.is_empty() || req.source_lang == "auto" {
+        String::new()
+    } else {
+        format!("from {} ", languages::english_name(&req.source_lang))
+    };
+    let prompt = format!(
+        "Translate the following text {from}into {target}. Output only the translation, with no explanation.\n\n{}",
+        req.text
+    );
+    let payload = json!({
+        "model": "Index-Translate-35B-A3B",
+        "messages": [{"role":"user","content":prompt}],
+        "temperature": 0,
+        "stream": true,
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let text = chat_completion(
+        "Bilibili",
+        "https://index-translate.bilibili.com/v1/chat/completions",
+        None,
+        &req.text,
+        payload,
+        emit,
+    )
+    .await?;
+    Ok(ProviderResult {
+        text,
+        ..Default::default()
+    })
+}
+
+async fn openai(
+    service: Service,
+    req: &Request,
+    settings: &Settings,
+    creds: &Credentials,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<ProviderResult, TranslateError> {
+    let (api, key) = if let Service::Custom(id) = service {
+        let custom = settings
+            .services
+            .custom
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| TranslateError::Message("自定义翻译服务已移除。".into()))?;
+        (&custom.api, creds.get(&service.name()))
+    } else {
+        creds.require(&[keys::OPENAI_KEY])?;
+        (&settings.services.openai, creds.get(keys::OPENAI_KEY))
+    };
+    let endpoint = api.endpoint().map_err(TranslateError::Message)?;
+    let payload = json!({
+        "model": api.model.trim(),
+        "messages": translation_messages(req, settings),
+        "temperature": 0.1,
+        "stream": true
+    });
+    let text = chat_completion(
+        service.label(&settings.services),
+        endpoint.as_str(),
+        (!key.is_empty()).then_some(key.as_str()),
+        &req.text,
+        payload,
+        emit,
+    )
+    .await?;
+    Ok(ProviderResult {
+        text,
+        ..Default::default()
+    })
+}
+
+async fn siliconflow(
+    req: &Request,
+    settings: &Settings,
+    key: &str,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<ProviderResult, TranslateError> {
+    let model = settings.services.siliconflow.model.clone();
+    let default_model = "tencent/Hunyuan-MT-7B";
+    let messages = if model.trim_start_matches("Pro/") == default_model {
+        vec![ChatMessage {
+            role: "user".into(),
+            content: hunyuan_prompt(req, settings),
+        }]
+    } else {
+        translation_messages(req, settings)
+    };
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+        "stream": true
+    });
+    if model.trim_start_matches("Pro/").starts_with("Qwen/Qwen3") {
+        payload["enable_thinking"] = json!(false);
+    }
+    let text = chat_completion(
+        "硅基流动",
+        "https://api.siliconflow.cn/v1/chat/completions",
+        Some(key),
+        &req.text,
+        payload,
+        emit,
+    )
+    .await?;
+    Ok(ProviderResult {
+        text,
+        ..Default::default()
+    })
+}
+
+async fn zhipu(
+    req: &Request,
+    settings: &Settings,
+    key: &str,
+    emit: &(dyn Fn(String) + Send + Sync),
+) -> Result<ProviderResult, TranslateError> {
+    let model = settings.services.zhipu.model.clone();
+    let mut payload = json!({
+        "model": model,
+        "messages": translation_messages(req, settings),
+        "temperature": 0.1,
+        "stream": true
+    });
+    if model.starts_with("glm-4.5") || model.starts_with("glm-4.6") || model.starts_with("glm-4.7")
+    {
+        payload["thinking"] = json!({"type": "disabled"});
+    }
+    let text = chat_completion(
+        "智谱",
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        Some(key),
+        &req.text,
+        payload,
+        emit,
+    )
+    .await?;
+    Ok(ProviderResult {
+        text,
+        ..Default::default()
+    })
+}
+
+async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
+    let source = languages::source_for_provider("google", &req.source_lang);
+    let target = languages::for_provider("google", &req.target_lang);
+    let want_dict = !req.translation_only
+        && (dictionary::is_english_word_query(&req.text)
+            || dictionary::is_short_cjk_word_query(&req.text));
+    let mut params = vec![
+        ("client", "gtx"),
+        ("dt", "t"),
+        ("sl", source.as_str()),
+        ("tl", target.as_str()),
+        ("q", req.text.as_str()),
+    ];
+    if want_dict {
+        params.push(("dt", "bd"));
+    }
+    let url = reqwest::Url::parse_with_params(
+        "https://translate.googleapis.com/translate_a/single",
+        &params,
+    )
+    .map_err(|e| TranslateError::Message(format!("Google: {e}")))?;
+    let response = tokio::time::timeout(Duration::from_secs(15), client().get(url).send())
+        .await
+        .map_err(|_| TranslateError::Message("Google: 请求超时（可能需要代理）".into()))?
+        .map_err(|_| TranslateError::Message("Google: 网络不可达（可能需要代理）".into()))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(TranslateError::Message(format!(
+            "Google: 服务返回错误（HTTP {status}）"
+        )));
+    }
+    let value: Value = response.json().await.map_err(|e| {
+        TranslateError::Message(format!("Google: 无法解析响应（{}）", e.without_url()))
+    })?;
+    let mut text = String::new();
+    if let Some(items) = value.get(0).and_then(Value::as_array) {
+        for item in items {
+            if let Some(part) = item.get(0).and_then(Value::as_str) {
+                text.push_str(part);
+            }
+        }
+    }
+    let detected = value
+        .get(2)
+        .and_then(Value::as_str)
+        .map(|s| languages::from_detected("google", s))
+        .unwrap_or_default();
+
+    let mut dict_entry = None;
+    if want_dict && let Some(bd_groups) = value.get(1).and_then(Value::as_array) {
+        let mut pos_items = Vec::new();
+        let mut lines = Vec::new();
+        for group in bd_groups {
+            let raw_pos = group.get(0).and_then(Value::as_str).unwrap_or("");
+            let pos = normalize_pos_tag(raw_pos);
+            if let Some(terms) = group.get(1).and_then(Value::as_array) {
+                let words: Vec<&str> = terms.iter().filter_map(Value::as_str).take(6).collect();
+                if !words.is_empty() {
+                    let joined = words.join("；");
+                    lines.push(if pos.is_empty() {
+                        joined.clone()
+                    } else {
+                        format!("{pos} {joined}")
+                    });
+                    pos_items.push(PosItem {
+                        pos,
+                        meaning: joined,
+                    });
+                }
+            }
+        }
+        if !pos_items.is_empty() {
+            let entry = DictionaryEntry {
+                headword: dictionary::clean_lookup_word(&req.text).to_owned(),
+                meanings: lines.join("\n"),
+                pos_items,
+                ..Default::default()
+            };
+            if text.is_empty() {
+                text = entry.display_text();
+            }
+            dict_entry = Some(entry);
+        }
+    }
+
+    if text.is_empty() {
+        return Err(TranslateError::Message("Google: 未返回译文。".into()));
+    }
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: dict_entry,
+    })
+}
+
+async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateError> {
+    let host = if key.trim_end().ends_with(":fx") {
+        "https://api-free.deepl.com"
+    } else {
+        "https://api.deepl.com"
+    };
+    let mut form = vec![
+        ("text".to_string(), req.text.clone()),
+        (
+            "target_lang".to_string(),
+            languages::for_provider("deepl", &req.target_lang).to_uppercase(),
+        ),
+    ];
+    if !req.source_lang.is_empty() && req.source_lang != "auto" {
+        let source = match req.source_lang.as_str() {
+            "en" => "EN".to_string(),
+            "pt" => "PT".to_string(),
+            "zh-HANS" => "ZH".to_string(),
+            other => other.to_uppercase(),
+        };
+        form.push(("source_lang".to_string(), source));
+    }
+
+    let url = format!("{host}/v2/translate");
+    let mut last_error = None;
+    for attempt in 0..3 {
+        let response = client()
+            .post(&url)
+            .header("DeepL-Auth-Key", key)
+            .form(&form)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = Some(TranslateError::Message(format!(
+                    "DeepL: 网络请求失败（{e}）"
+                )));
+                break;
+            }
+        };
+        let status = response.status();
+        if (status.as_u16() == 429 || status.as_u16() == 529) && attempt < 2 {
+            let retry = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1)
+                .min(30);
+            tokio::time::sleep(Duration::from_secs(retry)).await;
+            continue;
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if status.as_u16() == 456 {
+                return Err(TranslateError::Quota);
+            }
+            return Err(status_error("DeepL", status, &body));
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|e| TranslateError::Message(format!("DeepL: 无法解析响应（{e}）")))?;
+        let text = value
+            .pointer("/translations/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let detected = value
+            .pointer("/translations/0/detected_source_language")
+            .and_then(Value::as_str)
+            .map(|s| languages::from_detected("deepl", s))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return Err(TranslateError::Message("DeepL: 未返回译文。".into()));
+        }
+        return Ok(ProviderResult {
+            text,
+            detected_lang: detected,
+            dictionary: None,
+        });
+    }
+    Err(last_error.unwrap_or(TranslateError::Message("DeepL: 请求失败。".into())))
+}
+
+fn to_base36(mut n: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}
+
+fn md5_hex(text: &str) -> String {
+    hex::encode(Md5::digest(text.as_bytes()))
+}
+
+async fn baidu(req: &Request, appid: &str, secret: &str) -> Result<ProviderResult, TranslateError> {
+    static NEXT_ALLOWED: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let scheduled = {
+        let mut guard = NEXT_ALLOWED.lock().unwrap();
+        let at = match *guard {
+            Some(next) if next > now => next,
+            _ => now,
+        };
+        *guard = Some(at + Duration::from_millis(1050));
+        at
+    };
+    if scheduled > now {
+        tokio::time::sleep(scheduled - now).await;
+    }
+
+    let salt = to_base36(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64,
+    );
+    let sign = md5_hex(&format!("{appid}{}{salt}{secret}", req.text));
+    let from = languages::source_for_provider("baidu", &req.source_lang);
+    let to = languages::for_provider("baidu", &req.target_lang);
+    let form = [
+        ("q", req.text.as_str()),
+        ("from", from.as_str()),
+        ("to", to.as_str()),
+        ("appid", appid),
+        ("salt", salt.as_str()),
+        ("sign", sign.as_str()),
+    ];
+    let response = client()
+        .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
+        .form(&form)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("百度: 网络请求失败（{e}）")))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(status_error("百度", status, ""));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("百度: 无法解析响应（{e}）")))?;
+    if let Some(code) = value.get("error_code").and_then(Value::as_str) {
+        return Err(match code {
+            "52001" => TranslateError::Message("百度: 请求超时，请重试。".into()),
+            "52002" => TranslateError::Message("百度: 服务暂不可用。".into()),
+            "52003" => TranslateError::Auth,
+            "54001" => TranslateError::Auth,
+            "54003" => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
+            "54004" => TranslateError::Quota,
+            "58002" => TranslateError::Access,
+            "58003" => TranslateError::Access,
+            _ => TranslateError::Message(format!("百度: 错误码 {code}")),
+        });
+    }
+    let mut parts = Vec::new();
+    if let Some(items) = value.get("trans_result").and_then(Value::as_array) {
+        for item in items {
+            if let Some(dst) = item.get("dst").and_then(Value::as_str) {
+                parts.push(dst.to_string());
+            }
+        }
+    }
+    let text = parts.join("\n");
+    if text.is_empty() {
+        return Err(TranslateError::Message("百度: 未返回译文。".into()));
+    }
+    let detected = value
+        .get("from")
+        .and_then(Value::as_str)
+        .map(|s| languages::from_detected("baidu", s))
+        .unwrap_or_default();
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: None,
+    })
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn utc_parts(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
+}
+
+async fn tencent(
+    req: &Request,
+    secret_id: &str,
+    secret_key: &str,
+) -> Result<ProviderResult, TranslateError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (year, month, day, hour, minute, second) = utc_parts(timestamp as i64);
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    let payload = json!({
+        "Source": languages::source_for_provider("tencent", &req.source_lang),
+        "Target": languages::for_provider("tencent", &req.target_lang),
+        "ProjectId": 0,
+        "Text": req.text
+    });
+    let body = serde_json::to_string(&payload).unwrap();
+    let canonical = format!(
+        "POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:tmt.tencentcloudapi.com\nx-tc-action:texttranslate\n\ncontent-type;host;x-tc-action\n{}",
+        sha256_hex(body.as_bytes())
+    );
+    let scope = format!("{date}/tmt/tc3_request");
+    let string_to_sign = format!(
+        "TC3-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        sha256_hex(canonical.as_bytes())
+    );
+    let secret_date = hmac_sha256(format!("TC3{secret_key}").as_bytes(), date.as_bytes());
+    let secret_service = hmac_sha256(&secret_date, b"tmt");
+    let secret_signing = hmac_sha256(&secret_service, b"tc3_request");
+    let signature = hex::encode(hmac_sha256(&secret_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders=content-type;host;x-tc-action, Signature={signature}"
+    );
+    let _ = (hour, minute, second);
+
+    let response = client()
+        .post("https://tmt.tencentcloudapi.com")
+        .header("Content-Type", "application/json; charset=utf-8")
+        .header("X-TC-Action", "TextTranslate")
+        .header("X-TC-Version", "2018-03-21")
+        .header("X-TC-Region", "ap-guangzhou")
+        .header("X-TC-Timestamp", timestamp.to_string())
+        .header("Authorization", authorization)
+        .timeout(Duration::from_secs(20))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("腾讯云: 网络请求失败（{e}）")))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(status_error("腾讯云", status, &body));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("腾讯云: 无法解析响应（{e}）")))?;
+    if let Some(error) = value
+        .pointer("/Response/Error/Code")
+        .and_then(Value::as_str)
+    {
+        return Err(match error {
+            "AuthFailure" | "UnauthorizedOperation" => TranslateError::Auth,
+            "LimitExceeded" | "RequestLimitExceeded" => {
+                TranslateError::Message("请求过于频繁，请稍后重试。".into())
+            }
+            other => TranslateError::Message(format!("腾讯云: {other}")),
+        });
+    }
+    let text = value
+        .pointer("/Response/Translation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err(TranslateError::Message("腾讯云: 未返回译文。".into()));
+    }
+    let detected = value
+        .pointer("/Response/Source")
+        .and_then(Value::as_str)
+        .map(|s| languages::from_detected("tencent", s))
+        .unwrap_or_default();
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: None,
+    })
+}
+
+fn youdao_input(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 20 {
+        text.to_string()
+    } else {
+        let prefix: String = chars.iter().take(10).collect();
+        let suffix: String = chars.iter().skip(chars.len() - 10).collect();
+        format!("{prefix}{}{suffix}", chars.len())
+    }
+}
+
+async fn youdao(
+    req: &Request,
+    app_key: &str,
+    secret: &str,
+) -> Result<ProviderResult, TranslateError> {
+    let salt = to_base36(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64,
+    );
+    let curtime = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .to_string();
+    let input = youdao_input(&req.text);
+    let sign = sha256_hex(format!("{app_key}{input}{salt}{curtime}{secret}").as_bytes());
+    let from = languages::source_for_provider("youdao", &req.source_lang);
+    let to = languages::for_provider("youdao", &req.target_lang);
+    let form = [
+        ("q", req.text.as_str()),
+        ("from", from.as_str()),
+        ("to", to.as_str()),
+        ("appKey", app_key),
+        ("salt", salt.as_str()),
+        ("sign", sign.as_str()),
+        ("signType", "v3"),
+        ("curtime", curtime.as_str()),
+    ];
+    let response = client()
+        .post("https://openapi.youdao.com/api")
+        .form(&form)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("有道: 网络请求失败（{e}）")))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(status_error("有道", status, ""));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("有道: 无法解析响应（{e}）")))?;
+    if let Some(code) = value.get("errorCode").and_then(Value::as_str)
+        && code != "0"
+    {
+        return Err(match code {
+            "103" | "108" | "110" | "111" => TranslateError::Auth,
+            "112" => TranslateError::Quota,
+            "411" | "412" => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
+            other => TranslateError::Message(format!("有道: 错误码 {other}")),
+        });
+    }
+    let mut parts = Vec::new();
+    if let Some(items) = value.get("translation").and_then(Value::as_array) {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                parts.push(s.to_string());
+            }
+        }
+    }
+    let text = parts.join("\n");
+    if text.is_empty() {
+        return Err(TranslateError::Message("有道: 未返回译文。".into()));
+    }
+    let mut dict_entry = None;
+    if !req.translation_only
+        && let Some(basic) = value.get("basic")
+        && let Some(explains) = basic.get("explains").and_then(Value::as_array)
+    {
+        let lines: Vec<&str> = explains
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            let meanings = lines.join("\n");
+            let mut word_forms = Vec::new();
+            if let Some(wfs) = basic.get("wfs").and_then(Value::as_array) {
+                for wf in wfs {
+                    let inner = wf.get("wf").unwrap_or(wf);
+                    let name = inner
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let val = inner
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !name.is_empty() && !val.is_empty() {
+                        word_forms.push((name.to_owned(), val.to_owned()));
+                    }
+                }
+            }
+            dict_entry = Some(DictionaryEntry {
+                headword: dictionary::clean_lookup_word(&req.text).to_owned(),
+                pos_items: parse_pos_items(&meanings),
+                meanings,
+                phonetic: basic
+                    .get("phonetic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                uk_phonetic: basic
+                    .get("uk-phonetic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                us_phonetic: basic
+                    .get("us-phonetic")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                word_forms,
+                ..Default::default()
+            });
+        }
+    }
+
+    let detected = value
+        .get("l")
+        .and_then(Value::as_str)
+        .and_then(|l| l.split('2').next())
+        .map(|s| languages::from_detected("youdao", s))
+        .unwrap_or_default();
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: dict_entry,
+    })
+}
+
+fn youdao_web_base_params(key_id: &str, key: &str) -> Vec<(String, String)> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .to_string();
+    let sign = md5_hex(&format!(
+        "client=fanyideskweb&mysticTime={ts}&product=webfanyi&key={key}"
+    ));
+    vec![
+        ("client".into(), "fanyideskweb".into()),
+        ("product".into(), "webfanyi".into()),
+        ("appVersion".into(), "1.0.0".into()),
+        ("vendor".into(), "web".into()),
+        ("pointParam".into(), "client,mysticTime,product".into()),
+        ("keyfrom".into(), "fanyi.web".into()),
+        ("keyid".into(), key_id.into()),
+        ("mysticTime".into(), ts),
+        ("sign".into(), sign),
+    ]
+}
+
+fn youdao_aes_decrypt(
+    encoded: &str,
+    aes_key: &str,
+    aes_iv: &str,
+) -> Result<String, TranslateError> {
+    let data = URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .map_err(|e| TranslateError::Message(format!("有道网页: 解码失败（{e}）")))?;
+    let key = hex::decode(md5_hex(aes_key))
+        .map_err(|e| TranslateError::Message(format!("有道网页: 密钥格式异常（{e}）")))?;
+    let iv = hex::decode(md5_hex(aes_iv))
+        .map_err(|e| TranslateError::Message(format!("有道网页: IV 格式异常（{e}）")))?;
+    let cipher = cbc::Decryptor::<aes::Aes128>::new_from_slices(&key, &iv)
+        .map_err(|e| TranslateError::Message(format!("有道网页: 解密初始化失败（{e}）")))?;
+    let mut buffer = data;
+    let plain = cipher
+        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .map_err(|_| TranslateError::Message("有道网页: 解密失败。".into()))?;
+    String::from_utf8(plain.to_vec())
+        .map_err(|e| TranslateError::Message(format!("有道网页: 响应不是有效文本（{e}）")))
+}
+
+#[derive(Clone)]
+struct YoudaoWebKeys {
+    credential_hash: String,
+    secret_key: String,
+    aes_key: String,
+    aes_iv: String,
+    fetched_at: Instant,
+}
+
+fn youdao_web_client() -> Result<reqwest::Client, TranslateError> {
+    struct CachedClient {
+        proxy: Option<String>,
+        client: Result<reqwest::Client, String>,
+    }
+    static CLIENT: OnceLock<Mutex<CachedClient>> = OnceLock::new();
+    let proxy = crate::platform::system_proxy_url();
+    let build = |proxy: &Option<String>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .user_agent(USER_AGENT)
+            .cookie_store(true);
+        if let Some(url) = proxy
+            && let Ok(p) = reqwest::Proxy::all(url)
+        {
+            builder = builder.proxy(p);
+        }
+        builder
+            .build()
+            .map_err(|e| format!("有道网页: 初始化失败（{e}）"))
+    };
+    let cache = CLIENT.get_or_init(|| {
+        Mutex::new(CachedClient {
+            proxy: proxy.clone(),
+            client: build(&proxy),
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.proxy != proxy {
+            guard.proxy = proxy.clone();
+            guard.client = build(&proxy);
+        }
+        return guard.client.clone().map_err(TranslateError::Message);
+    }
+    build(&proxy).map_err(TranslateError::Message)
+}
+
+async fn get_youdao_web_keys(
+    http: &reqwest::Client,
+    bootstrap_key: &str,
+    force_refresh: bool,
+) -> Result<YoudaoWebKeys, TranslateError> {
+    static KEYS: tokio::sync::Mutex<Option<YoudaoWebKeys>> = tokio::sync::Mutex::const_new(None);
+    let mut guard = KEYS.lock().await;
+    let credential_hash = sha256_hex(bootstrap_key.as_bytes());
+    if !force_refresh
+        && let Some(cached) = guard.as_ref()
+        && cached.credential_hash == credential_hash
+        && cached.fetched_at.elapsed() < Duration::from_secs(1800)
+    {
+        return Ok(cached.clone());
+    }
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(8),
+        http.get("https://fanyi.youdao.com").send(),
+    )
+    .await;
+    let key_params = youdao_web_base_params("webfanyi-key-getter", bootstrap_key);
+    let key_response = http
+        .get("https://dict.youdao.com/webtranslate/key")
+        .query(&key_params)
+        .header("Referer", "https://fanyi.youdao.com/")
+        .send()
+        .await
+        .map_err(|e| {
+            TranslateError::Message(format!("有道网页: 获取密钥失败（{}）", e.without_url()))
+        })?;
+    let key_value: Value = key_response.json().await.map_err(|e| {
+        TranslateError::Message(format!("有道网页: 密钥响应无效（{}）", e.without_url()))
+    })?;
+    let data = key_value
+        .get("data")
+        .ok_or_else(|| TranslateError::Message("有道网页: 未获取到密钥。".into()))?;
+    let secret_key = data
+        .get("secretKey")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let aes_key = data
+        .get("aesKey")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let aes_iv = data
+        .get("aesIv")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if secret_key.is_empty() || aes_key.is_empty() || aes_iv.is_empty() {
+        return Err(TranslateError::Message("有道网页: 密钥不完整。".into()));
+    }
+    let keys = YoudaoWebKeys {
+        credential_hash,
+        secret_key,
+        aes_key,
+        aes_iv,
+        fetched_at: Instant::now(),
+    };
+    *guard = Some(keys.clone());
+    Ok(keys)
+}
+
+async fn youdao_web(
+    req: &Request,
+    bootstrap_key: &str,
+    dict_seed: &str,
+) -> Result<ProviderResult, TranslateError> {
+    let http = youdao_web_client()?;
+
+    let word = dictionary::clean_lookup_word(&req.text);
+    let lexical = if dict_seed.is_empty() {
+        None
+    } else if req.target_lang == languages::ZH_HANS && dictionary::allows_english_lookup(req) {
+        youdao_lookup(&http, word, dict_seed)
+            .await
+            .ok()
+            .map(|entry| (entry, "en"))
+    } else if req.target_lang == "en" && dictionary::is_short_cjk_word_query(word) {
+        youdao_lookup_cjk(&http, word, dict_seed)
+            .await
+            .ok()
+            .map(|entry| (entry, "zh-HANS"))
+    } else {
+        None
+    };
+    if !req.translation_only
+        && let Some((entry, detected)) = &lexical
+    {
+        return Ok(ProviderResult {
+            text: entry.display_text(),
+            detected_lang: (*detected).into(),
+            dictionary: Some(entry.clone()),
+        });
+    }
+
+    for attempt in 0..2 {
+        let keys = get_youdao_web_keys(&http, bootstrap_key, attempt > 0).await?;
+        let mut form = youdao_web_base_params("webfanyi", &keys.secret_key);
+        form.push(("i".into(), req.text.clone()));
+        form.push((
+            "from".into(),
+            languages::source_for_provider("youdaoweb", &req.source_lang),
+        ));
+        form.push((
+            "to".into(),
+            languages::for_provider("youdaoweb", &req.target_lang),
+        ));
+        form.push(("dictResult".into(), "false".into()));
+        form.push(("domain".into(), "0".into()));
+        let response = http
+            .post("https://dict.youdao.com/webtranslate")
+            .form(&form)
+            .header("Referer", "https://fanyi.youdao.com/")
+            .send()
+            .await
+            .map_err(|e| TranslateError::Message(format!("有道网页: 翻译请求失败（{e}）")))?;
+        let body = response
+            .text()
+            .await
+            .map_err(|e| TranslateError::Message(format!("有道网页: 读取响应失败（{e}）")))?;
+        let plain = if body.trim_start().starts_with('{') {
+            body
+        } else {
+            match youdao_aes_decrypt(body.trim(), &keys.aes_key, &keys.aes_iv) {
+                Ok(text) => text,
+                Err(_) if attempt == 0 => continue,
+                Err(err) => return Err(err),
+            }
+        };
+        let value: Value = serde_json::from_str(&plain)
+            .map_err(|e| TranslateError::Message(format!("有道网页: 响应解析失败（{e}）")))?;
+        if let Some(code) = value.get("code") {
+            let code_text = code.to_string();
+            if code_text != "0" && code_text != "\"0\"" {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(TranslateError::Message(format!(
+                    "有道网页: 错误码 {code_text}"
+                )));
+            }
+        }
+        let mut paragraph_lines = Vec::new();
+        if let Some(rows) = value.get("translateResult").and_then(Value::as_array) {
+            for row in rows {
+                let mut para = String::new();
+                if let Some(items) = row.as_array() {
+                    for item in items {
+                        if let Some(tgt) = item.get("tgt").and_then(Value::as_str) {
+                            para.push_str(tgt);
+                        }
+                    }
+                }
+                paragraph_lines.push(para);
+            }
+        }
+        let text = paragraph_lines.join("\n").trim().to_owned();
+        if text.is_empty() {
+            return Err(TranslateError::Message("有道网页: 未返回译文。".into()));
+        }
+        let detected = value
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(|t| t.split('2').next())
+            .map(|s| languages::from_detected("youdaoweb", s))
+            .unwrap_or_default();
+        return Ok(ProviderResult {
+            text,
+            detected_lang: detected,
+            dictionary: lexical.map(|(entry, _)| entry),
+        });
+    }
+    Err(TranslateError::Message(
+        "有道网页: 翻译失败，请重试。".into(),
+    ))
+}
+
+async fn youdao_jsonapi(
+    http: &reqwest::Client,
+    word: &str,
+    dict_seed: &str,
+) -> Result<Value, TranslateError> {
+    let word = word.trim();
+    let t = (word.chars().count() + "webdict".len()) % 10;
+    let sign = md5_hex(&format!(
+        "web{word}{t}{dict_seed}{}",
+        md5_hex(&format!("{word}webdict"))
+    ));
+    let t_text = t.to_string();
+    let form = [
+        ("q", word),
+        ("le", "en"),
+        ("client", "web"),
+        ("t", t_text.as_str()),
+        ("sign", sign.as_str()),
+        ("keyfrom", "webdict"),
+    ];
+    let response = http
+        .post("https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4")
+        .form(&form)
+        .header("Referer", "https://dict.youdao.com/")
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("有道词典: 请求失败（{e}）")))?;
+    response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("有道词典: 响应解析失败（{e}）")))
+}
+
+async fn youdao_lookup(
+    http: &reqwest::Client,
+    word: &str,
+    dict_seed: &str,
+) -> Result<DictionaryEntry, TranslateError> {
+    let value = youdao_jsonapi(http, word, dict_seed).await?;
+    let word_data = value
+        .pointer("/ec/word/0")
+        .or_else(|| value.pointer("/ec/word"))
+        .ok_or_else(|| TranslateError::Message("有道词典未找到该词条".into()))?;
+
+    let mut pos_items = Vec::new();
+    let mut lines = Vec::new();
+    if let Some(items) = word_data.get("trs").and_then(Value::as_array) {
+        for item in items {
+            let raw_pos = item.get("pos").and_then(Value::as_str).unwrap_or("").trim();
+            let tran = item
+                .get("tran")
+                .and_then(Value::as_str)
+                .or_else(|| item.pointer("/tr/0/l/i/0").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            if tran.is_empty() {
+                continue;
+            }
+            if !raw_pos.is_empty() {
+                let pos = normalize_pos_tag(raw_pos);
+                lines.push(format!("{pos} {tran}"));
+                pos_items.push(PosItem {
+                    pos,
+                    meaning: tran.to_owned(),
+                });
+            } else if let Some((pos, rest)) = super::split_pos_line(tran) {
+                lines.push(format!("{pos} {rest}"));
+                pos_items.push(PosItem { pos, meaning: rest });
+            } else {
+                lines.push(tran.to_owned());
+                pos_items.push(PosItem {
+                    pos: String::new(),
+                    meaning: tran.to_owned(),
+                });
+            }
+        }
+    }
+    if lines.is_empty() {
+        return Err(TranslateError::Message("有道词典未找到该词条".into()));
+    }
+
+    let mut word_forms = Vec::new();
+    if let Some(wfs) = word_data.get("wfs").and_then(Value::as_array) {
+        for wf in wfs {
+            let inner = wf.get("wf").unwrap_or(wf);
+            let name = inner
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let val = inner
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() && !val.is_empty() {
+                word_forms.push((name.to_owned(), val.to_owned()));
+            }
+        }
+    }
+
+    let mut derivatives = Vec::new();
+    if let Some(rels) = value.pointer("/rel_word/rels").and_then(Value::as_array) {
+        for rel_wrap in rels {
+            let rel = rel_wrap.get("rel").unwrap_or(rel_wrap);
+            let pos = normalize_pos_tag(rel.get("pos").and_then(Value::as_str).unwrap_or(""));
+            if let Some(words) = rel.get("words").and_then(Value::as_array) {
+                let mut pairs = Vec::new();
+                for w in words.iter().take(2) {
+                    let wd = w.get("word").and_then(Value::as_str).unwrap_or("").trim();
+                    let tr = w
+                        .get("tran")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !wd.is_empty() && !wd.eq_ignore_ascii_case(word.trim()) {
+                        if tr.is_empty() {
+                            pairs.push(wd.to_owned());
+                        } else {
+                            pairs.push(format!("{wd} {tr}"));
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    derivatives.push((pos, pairs.join("；")));
+                }
+            }
+            if derivatives.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    let base_lemma = word_data
+        .get("prototype")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(word.trim()))
+        .map(ToOwned::to_owned);
+
+    Ok(DictionaryEntry {
+        headword: word.trim().to_owned(),
+        base_lemma,
+        meanings: lines.join("\n"),
+        pos_items,
+        phonetic: word_data
+            .get("phonetic")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        uk_phonetic: word_data
+            .get("ukphone")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        us_phonetic: word_data
+            .get("usphone")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        word_forms,
+        derivatives,
+    })
+}
+
+async fn youdao_lookup_cjk(
+    http: &reqwest::Client,
+    cjk_word: &str,
+    dict_seed: &str,
+) -> Result<DictionaryEntry, TranslateError> {
+    let value = youdao_jsonapi(http, cjk_word, dict_seed).await?;
+    let ce_word = value
+        .pointer("/ce/word/0")
+        .or_else(|| value.pointer("/ce/word"))
+        .ok_or_else(|| TranslateError::Message("有道汉英词典未找到该词条".into()))?;
+
+    let mut by_pos: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(trs) = ce_word.get("trs").and_then(Value::as_array) {
+        for item in trs {
+            let raw_pos = item
+                .get("pos")
+                .and_then(Value::as_str)
+                .or_else(|| item.pointer("/tr/0/l/pos").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            let eng = item
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("tran").and_then(Value::as_str))
+                .or_else(|| item.pointer("/tr/0/l/i/1/#text").and_then(Value::as_str))
+                .or_else(|| item.pointer("/tr/0/l/i/0/#text").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            if eng.is_empty() {
+                continue;
+            }
+            let pos = if raw_pos.is_empty() {
+                String::new()
+            } else {
+                normalize_pos_tag(raw_pos)
+            };
+            if let Some((_, list)) = by_pos.iter_mut().find(|(p, _)| *p == pos) {
+                if list.len() < 5 && !list.iter().any(|x| x.eq_ignore_ascii_case(eng)) {
+                    list.push(eng.to_owned());
+                }
+            } else {
+                by_pos.push((pos, vec![eng.to_owned()]));
+            }
+        }
+    }
+
+    if by_pos.is_empty() {
+        return dictionary::lookup_cjk_pos(cjk_word)
+            .ok_or_else(|| TranslateError::Message("有道汉英词典未找到该词条".into()));
+    }
+
+    let mut pos_items = Vec::new();
+    let mut lines = Vec::new();
+    for (pos, words) in by_pos {
+        let joined = words.join(" / ");
+        lines.push(if pos.is_empty() {
+            joined.clone()
+        } else {
+            format!("{pos} {joined}")
+        });
+        pos_items.push(PosItem {
+            pos,
+            meaning: joined,
+        });
+    }
+    let phonetic = ce_word
+        .get("phone")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Ok(DictionaryEntry {
+        headword: cjk_word.trim().to_owned(),
+        meanings: lines.join("\n"),
+        pos_items,
+        phonetic,
+        ..Default::default()
+    })
+}
+
+async fn azure(req: &Request, key: &str, region: &str) -> Result<ProviderResult, TranslateError> {
+    let mut params = vec![
+        ("api-version".to_string(), "3.0".to_string()),
+        (
+            "to".to_string(),
+            languages::for_provider("azure", &req.target_lang),
+        ),
+    ];
+    if !req.source_lang.is_empty() && req.source_lang != "auto" {
+        params.push((
+            "from".to_string(),
+            languages::for_provider("azure", &req.source_lang),
+        ));
+    }
+    let url = reqwest::Url::parse_with_params(
+        "https://api.cognitive.microsofttranslator.com/translate",
+        &params,
+    )
+    .map_err(|e| TranslateError::Message(format!("Azure: {e}")))?;
+    let mut request = client()
+        .post(url)
+        .header("Ocp-Apim-Subscription-Key", key)
+        .header("Content-Type", "application/json")
+        .json(&json!([{"Text": req.text}]));
+    if !region.is_empty() && region != "global" {
+        request = request.header("Ocp-Apim-Subscription-Region", region);
+    }
+    let response = request
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("Azure: 网络请求失败（{e}）")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(match status.as_u16() {
+            401 => TranslateError::Auth,
+            403 => TranslateError::Quota,
+            429 => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
+            _ => status_error("Azure", status, &body),
+        });
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("Azure: 无法解析响应（{e}）")))?;
+    let text = value
+        .pointer("/0/translations/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err(TranslateError::Message("Azure: 未返回译文。".into()));
+    }
+    let detected = value
+        .pointer("/0/detectedLanguage/language")
+        .and_then(Value::as_str)
+        .map(|s| languages::from_detected("azure", s))
+        .unwrap_or_default();
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: None,
+    })
+}
+
+fn volcengine_string_to_sign(
+    x_date: &str,
+    date: &str,
+    query: &str,
+    body_hash: &str,
+) -> (String, String) {
+    let canonical = format!(
+        "POST\n/\n{query}\ncontent-type:application/json\nhost:translate.volcengineapi.com\nx-content-sha256:{body_hash}\nx-date:{x_date}\n\ncontent-type;host;x-content-sha256;x-date\n{body_hash}"
+    );
+    let scope = format!("{date}/cn-north-1/translate/request");
+    let string_to_sign = format!(
+        "HMAC-SHA256\n{x_date}\n{scope}\n{}",
+        sha256_hex(canonical.as_bytes())
+    );
+    (scope, string_to_sign)
+}
+
+async fn volcengine(
+    req: &Request,
+    access_key: &str,
+    secret_key: &str,
+) -> Result<ProviderResult, TranslateError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (year, month, day, hour, minute, second) = utc_parts(timestamp as i64);
+    let date = format!("{year:04}{month:02}{day:02}");
+    let x_date = format!("{date}T{hour:02}{minute:02}{second:02}Z");
+    let mut payload = json!({
+        "TargetLanguage": languages::for_provider("volcengine", &req.target_lang),
+        "TextList": [req.text]
+    });
+    if !req.source_lang.is_empty() && req.source_lang != "auto" {
+        payload["SourceLanguage"] = json!(languages::for_provider("volcengine", &req.source_lang));
+    }
+    let body = serde_json::to_string(&payload).unwrap();
+    let body_hash = sha256_hex(body.as_bytes());
+    let query = "Action=TranslateText&Version=2020-06-01";
+    let (scope, string_to_sign) = volcengine_string_to_sign(&x_date, &date, query, &body_hash);
+    let k_date = hmac_sha256(secret_key.as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, b"cn-north-1");
+    let k_service = hmac_sha256(&k_region, b"translate");
+    let k_signing = hmac_sha256(&k_service, b"request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature={signature}"
+    );
+    let response = client()
+        .post("https://translate.volcengineapi.com/?Action=TranslateText&Version=2020-06-01")
+        .header("Content-Type", "application/json")
+        .header("X-Date", x_date)
+        .header("X-Content-Sha256", body_hash)
+        .header("Authorization", authorization)
+        .timeout(Duration::from_secs(20))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| TranslateError::Message(format!("火山引擎: 网络请求失败（{e}）")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(status_error("火山引擎", status, &body));
+    }
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| TranslateError::Message(format!("火山引擎: 无法解析响应（{e}）")))?;
+    if let Some(meta) = value.pointer("/ResponseMetadata/Error") {
+        let code = meta.get("Code").and_then(Value::as_str).unwrap_or("");
+        return Err(match code {
+            "InvalidAccessKey" | "SignatureDoesNotMatch" | "InvalidCredential" => {
+                TranslateError::Auth
+            }
+            "AccessDenied" => TranslateError::Access,
+            "FlowLimitExceeded" => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
+            other => TranslateError::Message(format!("火山引擎: {other}")),
+        });
+    }
+    let text = value
+        .pointer("/TranslationList/0/Translation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if text.is_empty() {
+        return Err(TranslateError::Message("火山引擎: 未返回译文。".into()));
+    }
+    let detected = value
+        .pointer("/TranslationList/0/DetectedSourceLanguage")
+        .and_then(Value::as_str)
+        .map(|s| languages::from_detected("volcengine", s))
+        .unwrap_or_default();
+    Ok(ProviderResult {
+        text,
+        detected_lang: detected,
+        dictionary: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn youdao_web_requires_a_configured_key_and_is_opt_in() {
+        let settings = Settings::default();
+        assert!(!settings.service_enabled("youdaoweb"));
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: true,
+        };
+        let result = translate(
+            Service::YoudaoWeb,
+            &req,
+            &settings,
+            &Credentials::default(),
+            &|_| {},
+        )
+        .await;
+        assert!(matches!(result, Err(TranslateError::NotConfigured)));
+    }
+
+    #[test]
+    fn cleans_only_spurious_outer_quote_pairs() {
+        assert_eq!(clean_openai_text("“你好世界”", "Hello world"), "你好世界");
+        assert_eq!(clean_openai_text("\"Hello\"", "你好"), "Hello");
+        // Keep trailing quote when only part of the sentence is quoted.
+        assert_eq!(
+            clean_openai_text("他说“你好”", "He said \"hello\""),
+            "他说“你好”"
+        );
+        // Keep outer quotes when the source text was itself quoted.
+        assert_eq!(
+            clean_openai_text("“你好世界”", "\"Hello world\""),
+            "“你好世界”"
+        );
+    }
+
+    #[test]
+    fn volcengine_string_to_sign_uses_iso_x_date() {
+        let (scope, sts) = volcengine_string_to_sign(
+            "20261129T050000Z",
+            "20261129",
+            "Action=TranslateText&Version=2020-06-01",
+            "deadbeef",
+        );
+        assert_eq!(scope, "20261129/cn-north-1/translate/request");
+        let lines: Vec<&str> = sts.lines().collect();
+        assert_eq!(lines[0], "HMAC-SHA256");
+        assert_eq!(lines[1], "20261129T050000Z");
+        assert_eq!(lines[2], scope);
+    }
+}

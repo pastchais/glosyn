@@ -1,0 +1,873 @@
+//! GitHub Release update checker, SHA-256 verifier, pure-Rust ZIP extractor,
+//! and atomic Windows self-replacement with single-instance handoff.
+
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use flate2::read::DeflateDecoder;
+use futures_util::StreamExt;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::{config, platform};
+
+mod handoff;
+
+const REPO_LATEST_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases/latest";
+const REPO_RELEASES_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases?per_page=8";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/pastchais/glosyn/releases";
+const MAX_ZIP_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct StagedUpdate {
+    archive: Arc<tempfile::TempPath>,
+    exe_hash: String,
+    pub needs_elevation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub prerelease: bool,
+    pub published_at: String,
+    pub html_url: String,
+    pub notes: String,
+    pub zip_url: Option<String>,
+    pub zip_name: String,
+    pub sums_url: Option<String>,
+    pub inline_zip_sha256: Option<String>,
+    pub inline_exe_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at: Instant,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    ReadyToRestart {
+        info: ReleaseInfo,
+        staged: StagedUpdate,
+    },
+    Installing,
+    Failed {
+        message: String,
+        info: Option<ReleaseInfo>,
+    },
+}
+
+impl UpdateState {
+    pub fn available_info(&self) -> Option<&ReleaseInfo> {
+        match self {
+            Self::Available(info)
+            | Self::Downloading { info, .. }
+            | Self::ReadyToRestart { info, .. } => Some(info),
+            Self::Failed { info: Some(i), .. } => Some(i),
+            _ => None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Installing
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    if s.is_empty() {
+        return None;
+    }
+    let without_build = s.split('+').next().unwrap_or(s);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, (!p.trim().is_empty()).then(|| p.trim().to_owned())),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                // Stable release > pre-release of the same X.Y.Z
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => compare_pre_identifiers(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_pre_identifiers(a: &str, b: &str) -> std::cmp::Ordering {
+    for (pa, pb) in a.split('.').zip(b.split('.')) {
+        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => pa.cmp(pb),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
+/// Returns `true` when `candidate` represents a strictly newer version than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+pub fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("Glosyn/{}", current_version()));
+    if let Some(proxy_url) = platform::system_proxy_url()
+        && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract SHA-256 checksums from `SHA256SUMS.txt` or release body markdown.
+pub fn find_sha256_for_name(text: &str, file_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let tokens: Vec<_> = line
+            .split_whitespace()
+            .filter(|s| *s != "-")
+            .map(|s| s.trim_matches(['`', '*', ':']))
+            .collect();
+        if let [a, b] = tokens.as_slice() {
+            for (name, hash) in [(a, b), (b, a)] {
+                if name.eq_ignore_ascii_case(file_name) && is_hex64(hash) {
+                    return Some(hash.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
+    if v.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let tag = v.get("tag_name")?.as_str()?.trim().to_owned();
+    let semver = parse_semver(&tag)?;
+    let version = match &semver.pre {
+        Some(pre) => format!("{}.{}.{}-{pre}", semver.major, semver.minor, semver.patch),
+        None => format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
+    };
+    let prerelease = v
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .unwrap_or(semver.pre.is_some());
+    let html_url = v
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or(RELEASES_PAGE_URL)
+        .to_owned();
+    let published_at = v
+        .get("published_at")
+        .and_then(Value::as_str)
+        .and_then(|s| s.split('T').next())
+        .unwrap_or("")
+        .to_owned();
+    let raw_body = v.get("body").and_then(Value::as_str).unwrap_or("");
+
+    let mut zip_url = None;
+    let mut zip_name = String::new();
+    let mut sums_url = None;
+
+    if let Some(assets) = v.get("assets").and_then(Value::as_array) {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name.is_empty() || url.is_empty() {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower == "sha256sums.txt" {
+                sums_url = Some(url.to_owned());
+            } else if lower.ends_with(".zip") {
+                let preferred = lower.contains("windows") || zip_url.is_none();
+                if preferred {
+                    zip_url = Some(url.to_owned());
+                    zip_name = name.to_owned();
+                }
+            }
+        }
+    }
+
+    let inline_zip_sha256 = (!zip_name.is_empty())
+        .then(|| find_sha256_for_name(raw_body, &zip_name))
+        .flatten();
+    let inline_exe_sha256 = find_sha256_for_name(raw_body, "glosyn.exe");
+    let notes = clean_release_notes(raw_body);
+
+    Some(ReleaseInfo {
+        tag,
+        version,
+        prerelease,
+        published_at,
+        html_url,
+        notes,
+        zip_url,
+        zip_name,
+        sums_url,
+        inline_zip_sha256,
+        inline_exe_sha256,
+    })
+}
+
+fn clean_release_notes(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("【{heading}】"));
+        } else {
+            let cleaned = trimmed.replace("``", "`");
+            lines.push(cleaned);
+        }
+    }
+    let joined = lines.join("\n").trim().to_owned();
+    if joined.chars().count() > 600 {
+        let mut short: String = joined.chars().take(600).collect();
+        short.push_str("\n…");
+        short
+    } else {
+        joined
+    }
+}
+
+/// Query GitHub Releases for a version newer than `current_version()`.
+pub async fn check_for_updates(include_prerelease: bool) -> Result<Option<ReleaseInfo>, String> {
+    let client = http_client(15)?;
+    let url = if include_prerelease {
+        REPO_RELEASES_API
+    } else {
+        REPO_LATEST_API
+    };
+    let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("检查更新失败（网络不可达）：{e}"))?;
+
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(None);
+    }
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return Err("GitHub API 请求频率受限，请稍后再试或直接前往 Releases 页面查看。".into());
+    }
+    if !status.is_success() {
+        return Err(format!("检查更新失败（HTTP {status}）"));
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析版本信息失败：{e}"))?;
+
+    let candidate = if include_prerelease {
+        json.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(parse_release_json)
+            .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+    } else {
+        parse_release_json(&json)
+    };
+
+    let Some(info) = candidate else {
+        return Ok(None);
+    };
+    if is_newer_version(current_version(), &info.version) {
+        Ok(Some(info))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Keep the verified archive alive until installation or cancellation.
+pub async fn download_and_stage(
+    info: &ReleaseInfo,
+    on_progress: impl Fn(u64, Option<u64>) + Send + Sync,
+) -> Result<StagedUpdate, String> {
+    let zip_url = info.zip_url.as_deref().ok_or_else(|| {
+        "该版本未附带 Windows x64 便携更新包，请前往 GitHub 手动下载。".to_owned()
+    })?;
+
+    let client = http_client(180)?;
+
+    let resp = client
+        .get(zip_url)
+        .send()
+        .await
+        .map_err(|e| format!("下载更新包失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载更新包失败（HTTP {}）", resp.status()));
+    }
+    let total = resp.content_length();
+    if total.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
+        return Err("更新包体积异常，已取消下载。".into());
+    }
+
+    let mut zip_bytes = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
+        if zip_bytes.len() + bytes.len() > MAX_ZIP_BYTES {
+            return Err("更新包超过安全大小限制，已中止。".into());
+        }
+        zip_bytes.extend_from_slice(&bytes);
+        if last_emit.elapsed() >= Duration::from_millis(60) {
+            on_progress(zip_bytes.len() as u64, total);
+            last_emit = Instant::now();
+        }
+    }
+    on_progress(zip_bytes.len() as u64, total);
+
+    let expected = release_executable_hash(&client, info, &zip_bytes).await?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let needs_elevation =
+        config::ensure_writable_dir(exe.parent().ok_or("无法定位安装目录")?).is_err();
+    let cache = config::data_dir().join("updates");
+    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+    let mut archive = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
+    archive
+        .write_all(&zip_bytes)
+        .and_then(|()| archive.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(StagedUpdate {
+        archive: Arc::new(archive.into_temp_path()),
+        exe_hash: expected,
+        needs_elevation,
+    })
+}
+
+async fn release_executable_hash(
+    client: &reqwest::Client,
+    info: &ReleaseInfo,
+    zip: &[u8],
+) -> Result<String, String> {
+    let mut zip_hash = info.inline_zip_sha256.clone();
+    if zip_hash.is_none()
+        && info.inline_exe_sha256.is_none()
+        && let Some(url) = &info.sums_url
+    {
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("下载发布校验清单失败：{e}"))?;
+        let sums = resp.text().await.map_err(|e| e.to_string())?;
+        zip_hash = find_sha256_for_name(&sums, &info.zip_name);
+    }
+    verified_hash(zip, zip_hash.as_deref(), info.inline_exe_sha256.as_deref())
+}
+
+fn verified_hash(
+    zip: &[u8],
+    zip_hash: Option<&str>,
+    exe_hash: Option<&str>,
+) -> Result<String, String> {
+    if zip_hash.is_none() && exe_hash.is_none() {
+        return Err("发布方未提供独立的 SHA-256 校验值。".into());
+    }
+    if zip_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256_hex(zip))) {
+        return Err("更新包 SHA-256 校验不匹配。".into());
+    }
+    let bytes = extract_file_from_zip(zip, "glosyn.exe")?;
+    let digest = sha256_hex(&bytes);
+    if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
+        return Err("程序 SHA-256 校验不匹配。".into());
+    }
+    if bytes.len() < 128 * 1024 || !bytes.starts_with(b"MZ") {
+        return Err("发布包中的 Windows 程序无效。".into());
+    }
+    Ok(digest)
+}
+
+fn read_archive(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_ZIP_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("读取暂存更新包失败：{e}"))?;
+    if bytes.len() > MAX_ZIP_BYTES {
+        return Err("暂存包超过大小上限。".into());
+    }
+    Ok(bytes)
+}
+
+pub fn apply_staged_and_restart(
+    staged: &StagedUpdate,
+    tag: &str,
+    start_hidden: bool,
+) -> Result<(), String> {
+    let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let launch = || {
+        let mut cmd = std::process::Command::new(&cur_exe);
+        cmd.arg("--wait-pid").arg(std::process::id().to_string());
+        if start_hidden {
+            cmd.arg("--hidden");
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动新版本失败：{e}"))
+    };
+    if staged.needs_elevation {
+        return handoff::install_elevated(&cur_exe, tag, &staged.archive, launch);
+    }
+    let bytes = extract_file_from_zip(&read_archive(&staged.archive)?, "glosyn.exe")?;
+    install_verified(&cur_exe, &bytes, &staged.exe_hash, launch)
+}
+
+fn install_verified(
+    current: &Path,
+    bytes: &[u8],
+    expected: &str,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    let _install_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(current.with_extension("exe.update.lock"))
+        .map_err(|e| format!("无法锁定安装目录：{e}"))?;
+    let mut candidate = tempfile::NamedTempFile::new_in(current.parent().ok_or("缺少安装目录")?)
+        .map_err(|e| e.to_string())?;
+    let mut digest = Sha256::new();
+    candidate
+        .write_all(bytes)
+        .and_then(|()| candidate.as_file().sync_all())
+        .and_then(|()| candidate.rewind())
+        .and_then(|()| std::io::copy(&mut candidate, &mut digest))
+        .map_err(|e| format!("暂存新版程序失败：{e}"))?;
+    if !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected) {
+        return Err("安装目录中的程序与发布校验值不符。".into());
+    }
+    let candidate = candidate.into_temp_path();
+    let backup = current.with_extension("exe.old");
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    use windows::core::HSTRING;
+    let replacement = unsafe {
+        ReplaceFileW(
+            &HSTRING::from(current.as_os_str()),
+            &HSTRING::from(candidate.as_os_str()),
+            &HSTRING::from(backup.as_os_str()),
+            REPLACE_FILE_FLAGS(0),
+            None,
+            None,
+        )
+    };
+    if let Err(e) = replacement {
+        // ReplaceFile can report a partial failure after it has moved the old image to the backup.
+        if !current.try_exists().map_err(|e| e.to_string())? && backup.is_file() {
+            fs::rename(&backup, current).map_err(|restore| {
+                format!("替换失败：{e}；恢复 {} 失败：{restore}", backup.display())
+            })?;
+        }
+        return Err(format!("替换程序失败：{e}"));
+    }
+    if let Err(error) = launch() {
+        fs::rename(&backup, current)
+            .map_err(|e| format!("{error}；回滚失败：{e}，旧版保留在 {}", backup.display()))?;
+        return Err(error);
+    }
+    // Windows may keep the old image mapped until the original process exits.
+    let _ = fs::remove_file(backup);
+    Ok(())
+}
+
+pub use handoff::run_install_helper;
+
+/// Clean up leftover `glosyn.exe.old` from a previous self-update on startup.
+pub fn cleanup_old_binary() {
+    if let Ok(cur) = std::env::current_exe() {
+        let old = cur.with_extension("exe.old");
+        if old.is_file() {
+            let _ = fs::remove_file(&old);
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Safe, zero-unsafe ZIP Central Directory extractor supporting Store (0) and
+/// Deflate (8) entries with full IEEE CRC-32 and uncompressed length verification.
+pub fn extract_file_from_zip(zip: &[u8], target_basename: &str) -> Result<Vec<u8>, String> {
+    if zip.len() < 22 {
+        return Err("ZIP 归档格式无效（体积过小）".into());
+    }
+    let min_eocd = zip.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=zip.len() - 22).rev() {
+        if u32_le(zip, pos) == Some(0x0605_4B50) {
+            eocd_pos = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "ZIP 归档缺少中央目录尾记录".to_owned())?;
+    let entry_count = u16_le(zip, eocd + 10).ok_or("ZIP 元数据损坏")? as usize;
+    let cd_offset = u32_le(zip, eocd + 16).ok_or("ZIP 中央目录偏移无效")? as usize;
+
+    let needle = target_basename.to_ascii_lowercase();
+    let mut cursor = cd_offset;
+
+    for _ in 0..entry_count {
+        if u32_le(zip, cursor) != Some(0x0201_4B50) {
+            return Err("ZIP 中央目录条目签名无效".into());
+        }
+        let method = u16_le(zip, cursor + 10).ok_or("ZIP 压缩方式字段损坏")?;
+        let expected_crc = u32_le(zip, cursor + 16).ok_or("ZIP CRC 字段损坏")?;
+        let comp_size = u32_le(zip, cursor + 20).ok_or("ZIP 压缩大小损坏")? as usize;
+        let uncomp_size = u32_le(zip, cursor + 24).ok_or("ZIP 解压大小损坏")? as usize;
+        let name_len = u16_le(zip, cursor + 28).ok_or("ZIP 文件名长度损坏")? as usize;
+        let extra_len = u16_le(zip, cursor + 30).ok_or("ZIP 扩展字段损坏")? as usize;
+        let comment_len = u16_le(zip, cursor + 32).ok_or("ZIP 注释字段损坏")? as usize;
+        let local_off = u32_le(zip, cursor + 42).ok_or("ZIP 本地头偏移损坏")? as usize;
+
+        let name_bytes = zip
+            .get(cursor + 46..cursor + 46 + name_len)
+            .ok_or("ZIP 文件名越界")?;
+        let raw_name = String::from_utf8_lossy(name_bytes);
+        let base = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&raw_name)
+            .to_ascii_lowercase();
+
+        cursor = cursor
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or("ZIP 目录偏移溢出")?;
+
+        if base != needle || raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            continue;
+        }
+        if uncomp_size > MAX_ZIP_BYTES {
+            return Err("目标文件解压体积超出安全上限".into());
+        }
+        if u32_le(zip, local_off) != Some(0x0403_4B50) {
+            return Err("ZIP 本地文件头签名无效".into());
+        }
+        let local_name_len = u16_le(zip, local_off + 26).ok_or("ZIP 本地头损坏")? as usize;
+        let local_extra_len = u16_le(zip, local_off + 28).ok_or("ZIP 本地头损坏")? as usize;
+        let data_start = local_off
+            .checked_add(30 + local_name_len + local_extra_len)
+            .ok_or("ZIP 数据偏移溢出")?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or("ZIP 压缩数据长度溢出")?;
+        let comp_slice = zip.get(data_start..data_end).ok_or("ZIP 压缩数据越界")?;
+
+        let out = match method {
+            0 => comp_slice.to_vec(),
+            8 => {
+                let mut decoder = DeflateDecoder::new(comp_slice).take((uncomp_size as u64) + 1);
+                let mut buf = Vec::with_capacity(uncomp_size);
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("解压 {target_basename} 失败：{e}"))?;
+                buf
+            }
+            other => return Err(format!("不支持的 ZIP 压缩算法（method={other}）")),
+        };
+
+        if out.len() != uncomp_size {
+            return Err("ZIP 解压后文件大小与记录不符".into());
+        }
+        if crc32_ieee(&out) != expected_crc {
+            return Err("ZIP 文件 CRC-32 校验失败".into());
+        }
+        return Ok(out);
+    }
+
+    Err(format!("压缩包中未找到 {target_basename}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+
+    fn build_minimal_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let comp = enc.finish().unwrap();
+        let crc = crc32_ieee(payload);
+        let name_b = entry_name.as_bytes();
+
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&8_u16.to_le_bytes()); // Deflate
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(name_b);
+        zip.extend_from_slice(&comp);
+
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&8_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u32.to_le_bytes());
+        zip.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
+        zip.extend_from_slice(name_b);
+        let cd_size = (zip.len() as u32) - cd_offset;
+
+        // End of central directory
+        zip.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip.extend_from_slice(&1_u16.to_le_bytes());
+        zip.extend_from_slice(&1_u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn compares_semver_and_prereleases_accurately() {
+        assert!(is_newer_version("0.2.0", "v0.2.1"));
+        assert!(is_newer_version("0.2.0", "v0.3.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.3.0", "v0.2.9"));
+        assert!(is_newer_version("0.2.0", "v0.3.0-beta.1"));
+        assert!(is_newer_version("0.3.0-beta.1", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0", "v0.3.0-rc.1"));
+    }
+
+    #[test]
+    fn extracts_deflated_nested_entry_and_verifies_crc() {
+        let entry_name = "Glosyn-v0.1.0-windows-x64/glosyn.exe";
+        let original = b"MZ-mock-pe-payload-for-glosyn-self-updater-verification";
+        let zip = build_minimal_zip(entry_name, original);
+        let extracted = extract_file_from_zip(&zip, "glosyn.exe").unwrap();
+        assert_eq!(extracted, original);
+
+        // Corrupting a compressed payload byte (after 30-byte local header + filename) must fail
+        let mut corrupted = zip.clone();
+        corrupted[30 + entry_name.len() + 2] ^= 0xFF;
+        assert!(extract_file_from_zip(&corrupted, "glosyn.exe").is_err());
+    }
+
+    #[test]
+    fn parses_sha256_from_sums_file_and_markdown_notes() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let sums = format!("{hash}  Glosyn-v0.1.0-windows-x64.zip\n");
+        assert_eq!(
+            find_sha256_for_name(&sums, "Glosyn-v0.1.0-windows-x64.zip").as_deref(),
+            Some(hash)
+        );
+        let md = format!("- `glosyn.exe`: `{hash}`");
+        assert!(find_sha256_for_name(&format!("{hash}  glosyn.exe.old"), "glosyn.exe").is_none());
+        assert_eq!(
+            find_sha256_for_name(&md, "glosyn.exe").as_deref(),
+            Some(hash)
+        );
+    }
+
+    #[test]
+    fn release_hash_must_come_from_outside_the_archive() {
+        let mut exe = vec![0; 128 * 1024];
+        exe[..2].copy_from_slice(b"MZ");
+        let zip = build_minimal_zip("glosyn.exe", &exe);
+        let digest = sha256_hex(&exe);
+        assert!(verified_hash(&zip, None, None).is_err());
+        assert!(verified_hash(&zip, Some(&digest), None).is_err());
+        assert_eq!(
+            verified_hash(&zip, Some(&sha256_hex(&zip)), None).unwrap(),
+            digest
+        );
+        assert_eq!(verified_hash(&zip, None, Some(&digest)).unwrap(), digest);
+    }
+
+    #[test]
+    fn installation_rechecks_staged_bytes_and_rolls_back_on_launch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("glosyn.exe");
+        fs::write(&current, b"old").unwrap();
+        let expected = sha256_hex(b"new");
+        assert!(
+            install_verified(&current, b"changed", &expected, || panic!(
+                "unverified launch"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        let error = install_verified(&current, b"new", &expected, || {
+            assert_eq!(fs::read(&current).unwrap(), b"new");
+            Err("launch failed".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "launch failed");
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        install_verified(&current, b"new", &expected, || Ok(())).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"new");
+    }
+
+    #[test]
+    fn replaces_running_image_and_launches_the_replacement() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "GLOSYN_TEST_WAIT_FOR_STDIN";
+        if std::env::var_os(CHILD).is_some() {
+            let mut byte = [0];
+            assert_eq!(std::io::stdin().read(&mut byte).unwrap(), 0);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("glosyn.exe");
+        let test_binary = std::env::current_exe().unwrap();
+        fs::copy(&test_binary, &current).unwrap();
+        let mut previous = Command::new(&current)
+            .args([
+                "--exact",
+                "updater::tests::replaces_running_image_and_launches_the_replacement",
+            ])
+            .env(CHILD, "1")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let new = fs::read(&test_binary).unwrap();
+        let result = install_verified(&current, &new, &sha256_hex(&new), || {
+            assert!(previous.try_wait().unwrap().is_none());
+            let status = Command::new(&current)
+                .arg("--list")
+                .creation_flags(0x08000000)
+                .stdout(Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(status.to_string())
+            }
+        });
+        drop(previous.stdin.take());
+        assert!(previous.wait().unwrap().success());
+        result.unwrap();
+    }
+}

@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (leave empty to use Cargo.toml version as v<version>)'
+        required: false
+        type: string
+      draft:
+        description: 'Create as draft release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read package version' }
+          $tag = 'v' + ($metadata.packages | Where-Object name -eq 'glosyn').version
+          $requested = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:REQUESTED_TAG }
+          if ($requested -and $requested -cne $tag) { throw 'The requested tag must match Cargo.toml' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag: $tag"
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        shell: pwsh
+        run: ./scripts/build-release.ps1
+
+      - name: Package Windows portable archive
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $pkgName = "Glosyn-$tag-windows-x64"
+          $pkgDir = "dist/$pkgName"
+          $zipPath = "dist/$pkgName.zip"
+
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "target/release/glosyn.exe" "$pkgDir/glosyn.exe" -Force
+          Copy-Item "LICENSE" "$pkgDir/LICENSE" -Force
+          Copy-Item "README.md" "$pkgDir/README.md" -Force
+          Copy-Item "README.zh-CN.md" "$pkgDir/README.zh-CN.md" -Force
+          @(
+            '@echo off'
+            'start "" "%~dp0glosyn.exe" --settings'
+          ) | Set-Content -Path "$pkgDir/open-settings.cmd" -Encoding Ascii
+
+          $exeHash = (Get-FileHash "$pkgDir/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$exeHash  glosyn.exe" | Set-Content -Path "$pkgDir/SHA256SUMS.txt" -Encoding Ascii
+
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  $pkgName.zip" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding Ascii
+
+          "pkg_name=$pkgName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "exe_hash=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_hash=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.pkg_name }}
+          path: |
+            ${{ steps.pkg.outputs.zip_path }}
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "${{ steps.pkg.outputs.zip_path }}"
+          $pkgName = "${{ steps.pkg.outputs.pkg_name }}"
+          $exeHash = "${{ steps.pkg.outputs.exe_hash }}"
+          $zipHash = "${{ steps.pkg.outputs.zip_hash }}"
+
+          $notesLines = @(
+            "## Glosyn $tag (Windows x64 Portable)"
+            ""
+            "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust and egui."
+            ""
+            "### Usage"
+            "1. Download and extract ``$pkgName.zip``."
+            "2. Run ``glosyn.exe`` (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
+            "3. Run ``open-settings.cmd`` or use the system tray menu to open Preferences."
+            ""
+            "### SHA-256 Checksums"
+            "- ``$pkgName.zip``: ``$zipHash``"
+            "- ``glosyn.exe``: ``$exeHash``"
+          )
+
+          $notesFile = "dist/RELEASE_NOTES.md"
+          ($notesLines -join "`n") | Set-Content -Path $notesFile -Encoding Utf8
+
+          $draftFlag = @()
+          if ("${{ inputs.draft }}" -eq "true") {
+            $draftFlag = @("--draft")
+          }
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zipPath "dist/SHA256SUMS.txt" --clobber
+            gh release edit $tag --notes-file $notesFile
+          } else {
+            gh release create $tag $zipPath "dist/SHA256SUMS.txt" `
+              --title "Glosyn $tag" `
+              --notes-file $notesFile `
+              @draftFlag
+          }
