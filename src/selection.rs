@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE,
+    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE, S_OK,
     SetLastError,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
@@ -18,7 +18,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -32,6 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS};
+use windows::core::w;
 
 const VK_CONTROL: u16 = 0x11;
 const VK_C: u16 = 0x43;
@@ -168,7 +170,7 @@ pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
 
 struct SavedFormat {
     format: u32,
-    handle: HANDLE,
+    handle: Option<HANDLE>,
 }
 
 // Each handle is a private, unlocked copy. Ownership moves to one thread at a time.
@@ -227,21 +229,31 @@ struct Backup {
 
 impl Drop for SavedFormat {
     fn drop(&mut self) {
+        let Some(handle) = self.handle else { return };
         unsafe {
             if self.format == CF_BITMAP {
-                let _ = DeleteObject(HGDIOBJ(self.handle.0));
+                let _ = DeleteObject(HGDIOBJ(handle.0));
             } else {
-                let _ = GlobalFree(Some(HGLOBAL(self.handle.0)));
+                let _ = GlobalFree(Some(HGLOBAL(handle.0)));
             }
         }
     }
 }
 
-fn duplicate_format(format: u32, data: HANDLE) -> Result<SavedFormat, String> {
+fn duplicate_format(format: u32, data: Option<HANDLE>) -> Result<SavedFormat, String> {
+    let Some(data) = data else {
+        return Ok(SavedFormat {
+            format,
+            handle: None,
+        });
+    };
     unsafe {
         if format == CF_BITMAP {
             return CopyImage(data, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0))
-                .map(|handle| SavedFormat { format, handle })
+                .map(|handle| SavedFormat {
+                    format,
+                    handle: Some(handle),
+                })
                 .map_err(|err| format!("无法备份剪贴板图片：{err}"));
         }
         let global = HGLOBAL(data.0);
@@ -256,7 +268,7 @@ fn duplicate_format(format: u32, data: HANDLE) -> Result<SavedFormat, String> {
             GlobalAlloc(GMEM_MOVEABLE, size).map_err(|err| format!("无法备份剪贴板内存：{err}"))?;
         let saved = SavedFormat {
             format,
-            handle: HANDLE(copy.0),
+            handle: Some(HANDLE(copy.0)),
         };
         let ptr = GlobalLock(global);
         if ptr.is_null() {
@@ -302,8 +314,20 @@ fn read_clipboard() -> std::result::Result<Backup, String> {
                 }
                 break;
             }
-            let data = GetClipboardData(format)
-                .map_err(|e| format!("无法读取剪贴板格式 {format}：{e}"))?;
+            SetLastError(ERROR_SUCCESS);
+            let data = match GetClipboardData(format) {
+                Ok(handle) => Some(handle),
+                // WeChat can advertise this Windows metadata format without rendering a payload.
+                Err(err) if err.code() == S_OK => {
+                    if format != RegisterClipboardFormatW(w!("EnterpriseDataProtectionId")) {
+                        return Err(format!(
+                            "剪贴板格式 {format} 未提供可备份的数据，请手动复制后在面板中选择「粘贴并翻译」。"
+                        ));
+                    }
+                    None
+                }
+                Err(err) => return Err(format!("无法读取剪贴板格式 {format}：{err}")),
+            };
             backup.formats.push(duplicate_format(format, data)?);
         }
         backup.sequence = GetClipboardSequenceNumber();
@@ -360,8 +384,17 @@ fn restore_clipboard(
         }
         let mut failure = None;
         for saved in copies {
-            match SetClipboardData(saved.format, Some(saved.handle)) {
+            SetLastError(ERROR_SUCCESS);
+            match SetClipboardData(saved.format, saved.handle) {
                 Ok(_) => std::mem::forget(saved), // Windows now owns this handle.
+                // Publishing a format with a NULL handle returns NULL even on success.
+                Err(err)
+                    if saved.handle.is_none()
+                        && err.code() == S_OK
+                        && IsClipboardFormatAvailable(saved.format).is_ok() =>
+                {
+                    continue;
+                }
                 Err(err) => failure = Some(format!("无法恢复剪贴板格式 {}：{err}", saved.format)),
             }
         }
@@ -594,6 +627,77 @@ pub(crate) fn verify_clipboard_copy(expected: String) -> impl FnOnce() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_backup_restores_text_with_an_empty_registered_format() {
+        use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, SetProcessWindowStation,
+            SetThreadDesktop,
+        };
+        use windows::core::PCWSTR;
+
+        // Window stations own their clipboard. Isolate this test from the desktop and other tests.
+        const CHILD: &str = "GLOSYN_TEST_PRIVATE_CLIPBOARD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        unsafe {
+            let station = CreateWindowStationW(PCWSTR::null(), 0, GENERIC_ALL.0, None).unwrap();
+            SetProcessWindowStation(station).unwrap();
+            let desktop = CreateDesktopW(
+                w!("Default"),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+        }
+        let owner = HWND(crate::platform::create_tray_popup_host() as *mut _);
+        assert!(!owner.is_invalid());
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        let original = "微信原文 juice";
+        let html = "微信原文 <b>juice</b>";
+        clipboard.set_html(html, Some(original)).unwrap();
+        let marker = unsafe { RegisterClipboardFormatW(w!("EnterpriseDataProtectionId")) };
+        assert_ne!(marker, 0);
+        unsafe {
+            OpenClipboard(Some(owner)).unwrap();
+            let _open = OpenClipboardGuard;
+            SetLastError(ERROR_SUCCESS);
+            let _ = SetClipboardData(marker, None);
+            IsClipboardFormatAvailable(marker).unwrap();
+            SetLastError(ERROR_SUCCESS);
+            assert_eq!(GetClipboardData(marker).unwrap_err().code(), S_OK);
+        }
+
+        let backup = read_clipboard().unwrap();
+        clipboard.set_text("new selection").unwrap();
+        finish_copy(backup, ClipboardStamp::current(), owner).unwrap();
+        assert_eq!(clipboard.get_text().unwrap(), original);
+        assert_eq!(clipboard.get().html().unwrap(), html);
+        unsafe {
+            OpenClipboard(Some(owner)).unwrap();
+            let _open = OpenClipboardGuard;
+            IsClipboardFormatAvailable(marker).unwrap();
+            SetLastError(ERROR_SUCCESS);
+            assert_eq!(GetClipboardData(marker).unwrap_err().code(), S_OK);
+        }
+    }
 
     #[test]
     fn clipboard_restore_requires_the_same_copy_and_owner() {

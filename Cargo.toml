@@ -1,6 +1,6 @@
 [package]
 name = "glosyn"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, privacy-first native desktop translator and dictionary for Windows"
@@ -43,6 +43,7 @@ xcap = "0.6"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util"] }
+windows = { version = "0.61", features = ["Win32_System_StationsAndDesktops"] }
 
 [dependencies.windows]
 version = "0.61"

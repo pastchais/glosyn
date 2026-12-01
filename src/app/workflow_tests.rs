@@ -172,7 +172,7 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
                 if ($key.Control -and $key.KeyCode -eq 'C') {
                     if ([IO.File]::Exists($env:GLOSYN_TEST_HWND + '.external')) {
                         [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND + '.copy', 'copy')
-                    } else { [Windows.Forms.Clipboard]::SetText('glosyn clipboard fixture') }
+                    } else { [Windows.Forms.Clipboard]::SetText('juice') }
                     $key.Handled = $true
                 }
             })
@@ -191,6 +191,7 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
 
     let mut app = offline_app();
     app.mode = Mode::Hidden;
+    app.settings.minimal_translation = true;
     app.tray_popup_hwnd = platform::create_tray_popup_host();
     assert_ne!(app.tray_popup_hwnd, 0);
     assert_eq!(platform::main_window(), 0);
@@ -201,12 +202,18 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     let clipboard_text = || arboard::Clipboard::new().unwrap().get_text().ok();
     let before = clipboard_text();
     app.capture_selection();
-    let AppEvent::Selection { result, .. } =
-        app.event_rx.recv_timeout(Duration::from_secs(7)).unwrap()
-    else {
-        panic!("expected a selection")
-    };
-    assert_eq!(result.unwrap(), "glosyn clipboard fixture");
+    let event = app.event_rx.recv_timeout(Duration::from_secs(7)).unwrap();
+    app.handle_app_event(event);
+    assert_eq!(app.bubble.source, "juice");
+    finish_dictionary(&mut app);
+    assert!(
+        app.minimal
+            .dictionary
+            .as_ref()
+            .unwrap()
+            .meanings
+            .contains('汁')
+    );
     assert_eq!(
         unsafe { GetClipboardOwner().unwrap() }.0 as isize,
         app.tray_popup_hwnd
