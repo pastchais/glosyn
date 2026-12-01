@@ -305,7 +305,10 @@ fn parse_jsdelivr_latest_tag(json: &Value, include_prerelease: bool) -> Option<S
         .get("versions")?
         .as_array()?
         .iter()
-        .filter_map(|item| item.get("version").and_then(Value::as_str))
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("version").and_then(Value::as_str))
+        })
         .filter_map(|ver| {
             let semver = parse_semver(ver)?;
             if !include_prerelease && semver.pre.is_some() {
@@ -547,10 +550,20 @@ async fn release_from_official_sums(
 }
 
 async fn discover_latest_tag_fallback(
+    official: &reqwest::Client,
     include_prerelease: bool,
     mirror: &str,
     direct_only: bool,
-) -> Option<String> {
+) -> Option<(String, bool)> {
+    if !include_prerelease
+        && let Some(tag) = fetch_web_tag(official, REPO_LATEST_WEB).await
+        && parse_semver(&tag).is_some_and(|v| v.pre.is_none())
+    {
+        return Some((tag, true));
+    }
+    if direct_only {
+        return None;
+    }
     let client = build_client(5, 8, 10, false).ok()?;
     let mut best: Option<(SemVer, String)> = None;
     let mut consider = |tag: String| {
@@ -564,63 +577,73 @@ async fn discover_latest_tag_fallback(
         }
     };
 
-    if !direct_only {
-        if let Ok(resp) = client.get(JSDELIVR_VERSIONS_API).send().await
-            && resp.status().is_success()
-            && let Ok(json) = resp.json::<Value>().await
-            && let Some(tag) = parse_jsdelivr_latest_tag(&json, include_prerelease)
-        {
-            consider(tag);
-        }
-
-        if !include_prerelease {
-            let mut web_urls = Vec::new();
-            let trimmed = mirror.trim();
-            if !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case(config::UPDATE_MIRROR_AUTO)
-                && !is_builtin_mirror(trimmed)
-                && let Some(u) = apply_mirror(trimmed, REPO_LATEST_WEB)
-            {
-                web_urls.push(u);
-            }
-            for &m in BUILTIN_WEB_RELEASE_MIRRORS {
-                if let Some(u) = apply_mirror(m, REPO_LATEST_WEB)
-                    && !web_urls.contains(&u)
-                {
-                    web_urls.push(u);
-                }
-            }
-            web_urls.push(REPO_LATEST_WEB.to_owned());
-
-            for url in web_urls {
-                if let Ok(resp) = client
-                    .get(&url)
-                    .header("Accept", "application/json")
-                    .send()
-                    .await
-                    && resp.status().is_success()
-                    && let Ok(body) = resp.text().await
-                    && let Some(tag) = parse_latest_web_tag(&body)
-                {
-                    consider(tag);
-                    break;
-                }
-            }
-        }
-    } else if !include_prerelease
-        && let Ok(resp) = client
-            .get(REPO_LATEST_WEB)
-            .header("Accept", "application/json")
-            .send()
-            .await
+    if let Ok(resp) = client.get(JSDELIVR_VERSIONS_API).send().await
         && resp.status().is_success()
-        && let Ok(body) = resp.text().await
-        && let Some(tag) = parse_latest_web_tag(&body)
+        && let Ok(json) = resp.json::<Value>().await
+        && let Some(tag) = parse_jsdelivr_latest_tag(&json, include_prerelease)
     {
         consider(tag);
     }
 
-    best.map(|(_, tag)| tag)
+    if !include_prerelease {
+        let mut web_urls = Vec::new();
+        let trimmed = mirror.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case(config::UPDATE_MIRROR_AUTO)
+            && !is_builtin_mirror(trimmed)
+            && let Some(u) = apply_mirror(trimmed, REPO_LATEST_WEB)
+        {
+            web_urls.push(u);
+        }
+        for &m in BUILTIN_WEB_RELEASE_MIRRORS {
+            if let Some(u) = apply_mirror(m, REPO_LATEST_WEB)
+                && !web_urls.contains(&u)
+            {
+                web_urls.push(u);
+            }
+        }
+        for tag in
+            futures_util::future::join_all(web_urls.iter().map(|url| fetch_web_tag(&client, url)))
+                .await
+                .into_iter()
+                .flatten()
+        {
+            consider(tag);
+        }
+    }
+    best.map(|(_, tag)| (tag, false))
+}
+
+async fn fetch_web_tag(client: &reqwest::Client, url: &str) -> Option<String> {
+    let response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    if let Some(tag) = response
+        .url()
+        .as_str()
+        .strip_prefix(REPO_TAG_BASE)
+        .and_then(|p| p.strip_prefix('/'))
+        && !tag.contains('/')
+        && parse_semver(tag).is_some()
+    {
+        return Some(tag.to_owned());
+    }
+    parse_latest_web_tag(&response.text().await.ok()?)
+}
+
+fn fallback_has_update(current: &str, tag: &str, official: bool) -> Result<bool, String> {
+    if is_newer_version(current, tag) {
+        Ok(true)
+    } else if official {
+        Ok(false)
+    } else {
+        Err(format!("镜像报告 {tag}，暂时无法向 GitHub 确认最新版本。"))
+    }
 }
 
 async fn query_release_api(
@@ -686,10 +709,10 @@ pub async fn check_for_updates(
         Err(err) => err,
     };
 
-    if let Some(tag) =
-        discover_latest_tag_fallback(include_prerelease, mirror_setting, direct_only).await
+    if let Some((tag, confirmed)) =
+        discover_latest_tag_fallback(&client, include_prerelease, mirror_setting, direct_only).await
     {
-        if !is_newer_version(current_version(), &tag) {
+        if !fallback_has_update(current_version(), &tag, confirmed)? {
             return Ok(None);
         }
         return release_from_official_sums(&client, &tag)
@@ -967,8 +990,7 @@ fn install_verified(
             .map_err(|e| format!("{error}；回滚失败：{e}，旧版保留在 {}", backup.display()))?;
         return Err(error);
     }
-    // Windows may keep the old image mapped until the original process exits.
-    let _ = fs::remove_file(backup);
+    // The replacement removes the backup only after its own initialization succeeds.
     Ok(())
 }
 
@@ -1365,6 +1387,9 @@ mod tests {
 
     #[test]
     fn parses_fallback_version_sources_and_rejects_html_masquerade() {
+        assert!(fallback_has_update("1.2.0", "v1.1.0", false).is_err());
+        assert!(!fallback_has_update("1.2.0", "v1.2.0", true).unwrap());
+        assert!(fallback_has_update("1.2.0", "v1.3.0", false).unwrap());
         let jsdelivr = serde_json::json!({
             "versions": [
                 { "version": "0.1.0" },
@@ -1415,6 +1440,7 @@ mod tests {
         assert_eq!(fs::read(&current).unwrap(), b"old");
         install_verified(&current, b"new", &expected, || Ok(())).unwrap();
         assert_eq!(fs::read(&current).unwrap(), b"new");
+        assert_eq!(fs::read(current.with_extension("exe.old")).unwrap(), b"old");
     }
 
     #[test]

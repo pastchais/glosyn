@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>A lightweight, privacy-first native desktop translator &amp; dictionary for Windows.</strong><br />
-  Built with Rust and egui — instant selection translation, local Windows OCR, concurrent engines, and offline ECDICT lookup in a single portable binary.
+  Built with Rust, GPUI and GPUI Kit — instant selection translation, local Windows OCR, concurrent engines, and offline ECDICT lookup in a single portable binary.
 </p>
 
 <p align="center">
@@ -30,10 +30,10 @@
 
 - **Instant Triggers**: Translate selected text with double-tap `Ctrl`, a non-intrusive floating micro-badge, custom hotkeys, or direct input.
 - **Local Screenshot OCR**: Snip any region on screen and recognize text locally via Windows Media OCR — no image leaves your PC.
-- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the highest-priority result at a glance.
-- **Structured Dictionary & Vocabulary**: Built-in ECDICT offline dictionary and zero-key Youdao Web dictionary with UK/US IPA phonetics, pronunciation playback, numbered multi-sense POS breakdowns (with expandable bilingual examples and configurable default sense count), clickable inflections & word-family lookup, and Markdown vocabulary export.
-- **Developer-Friendly Utilities**: Automatic identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, temporary per-panel translation style switching (supported by Bilibili Index and LLM services), and on-demand custom glossary injection.
-- **Native & Privacy-First**: Single standalone `glosyn.exe` with dark/light theme & taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
+- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the highest-priority result at a glance — selection translation and screenshot OCR can each default to Minimal mode independently.
+- **Structured Dictionary & Vocabulary**: Built-in ECDICT offline dictionary (English–Chinese and Chinese reverse lookup) and zero-key Youdao Web dictionary with UK/US IPA phonetics, pronunciation playback, numbered multi-sense POS breakdowns (with expandable bilingual examples and configurable default sense count), clickable inflections & word-family lookup, and Markdown vocabulary export.
+- **Developer-Friendly Utilities**: Automatic URL-safe identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, temporary per-panel translation style switching (supported by Bilibili Index and LLM services), and on-demand custom glossary injection.
+- **Native & Privacy-First**: Single standalone `glosyn.exe` with a GPU-accelerated GPUI interface, headless background idle, dark/light theme, adjustable UI scaling (`90%`–`125%`), taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
 
 ## Quick Start
 
@@ -51,7 +51,7 @@ Enable engines under **Settings → Translation Services**, drag handles to prio
 | LLM / Self-hosted | SiliconFlow, Zhipu GLM, OpenAI-compatible endpoints |
 | Provider API Keys | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud |
 
-**Custom OpenAI-compatible endpoints.** Click **Add Custom Service**, enter a display name, base URL, model ID, and API key (optional for local servers). Any Chat Completions-compatible server works — e.g., local Ollama at `http://localhost:11434/v1` — with built-in connection testing before saving.
+**Custom OpenAI-compatible endpoints.** Click **Add Custom Service**, enter a display name, base URL, model ID, and API key (optional for local servers). Any Chat Completions-compatible server works — e.g., local Ollama at `http://localhost:11434/v1` (loopback addresses automatically bypass system proxies) — with built-in model listing and connection testing before saving.
 
 ## Shortcuts
 
@@ -69,7 +69,7 @@ Every binding can be re-recorded or toggled under **Settings → Shortcuts** (to
 
 ## Data & Privacy
 
-- **Local-first**: Screenshot OCR and speech run on Windows by default. Online translation sends text to the enabled providers. Enabling Youdao online pronunciation in General settings sends an English word or short phrase to Youdao when you play it.
+- **Local-first**: Screenshot OCR, language detection, and default speech run locally on Windows. Selection capture uses UI Automation first and backs up/restores the clipboard (with in-panel recovery if needed). Online translation sends text to the enabled providers, and enabling Youdao online pronunciation in General settings sends an English word or short phrase to Youdao when you play it.
 - **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`.
 - **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`). You can disable history, migrate the data or custom dictionary directory in Settings, or export starred words to `vocabulary.md`.
 - **Verified updates**: Update checks are manual by default. Built-in mirrors, custom mirrors, or GitHub can deliver the binary. Glosyn verifies its SHA-256 against official GitHub release metadata or the official checksum manifest before installation. If verification is unavailable, you can retry the update.
@@ -92,4 +92,4 @@ Release binaries are written to `target\release\glosyn.exe`.
 
 ## Acknowledgments & License
 
-Glosyn builds on the desktop selection-translation ergonomics of [doyuli/sotto](https://github.com/doyuli/sotto), re-engineered for Windows in Rust and egui. Offline dictionary data is powered by [ECDICT](https://github.com/skywind3000/ECDICT). Licensed under the [MIT License](LICENSE).
+Glosyn builds on the desktop selection-translation ergonomics of [doyuli/sotto](https://github.com/doyuli/sotto), re-engineered for Windows in Rust, GPUI and GPUI Kit. Offline dictionary data is powered by [ECDICT](https://github.com/skywind3000/ECDICT). Licensed under the [MIT License](LICENSE).

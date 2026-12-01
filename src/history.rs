@@ -6,6 +6,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,139 @@ pub struct HistoryStore {
     load_error: Option<String>,
 }
 
+/// Publishes a new snapshot only after its atomic disk write succeeds.
+pub struct HistoryWriter {
+    requests: mpsc::Sender<HistoryRequest>,
+    saved: mpsc::Receiver<Result<Arc<HistoryStore>, String>>,
+    worker: thread::JoinHandle<()>,
+}
+
+enum HistoryRequest {
+    Record(HistoryEntry),
+    Flush(mpsc::Sender<Result<(), String>>),
+}
+
+impl HistoryWriter {
+    pub fn new(
+        path: PathBuf,
+        mut current: Arc<HistoryStore>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        let (requests, entries) = mpsc::channel();
+        let (completed, saved) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("history-writer".into())
+            .spawn(move || {
+                let mut pending = Vec::<HistoryEntry>::new();
+                let mut last_error = None;
+                loop {
+                    let first = if pending.is_empty() {
+                        match entries.recv() {
+                            Ok(cmd) => Some(cmd),
+                            Err(_) => break,
+                        }
+                    } else {
+                        match entries.recv_timeout(std::time::Duration::from_secs(1)) {
+                            Ok(cmd) => Some(cmd),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    };
+                    let mut barrier = None;
+                    for cmd in first.into_iter().chain(entries.try_iter()) {
+                        match cmd {
+                            HistoryRequest::Record(entry) => pending.push(entry),
+                            HistoryRequest::Flush(reply) => {
+                                barrier = Some(reply);
+                                break;
+                            }
+                        }
+                    }
+                    let mut status = Ok(());
+                    if !pending.is_empty() {
+                        let result = current.snapshot(&path).and_then(|mut next| {
+                            for entry in &pending {
+                                next.record(entry.clone());
+                            }
+                            next.save_to(&path)?;
+                            Ok(Arc::new(next))
+                        });
+                        match &result {
+                            Ok(next) => {
+                                current = next.clone();
+                                pending.clear();
+                            }
+                            Err(error) => status = Err(error.clone()),
+                        }
+                        if status.is_ok() || status.as_ref().err() != last_error.as_ref() {
+                            if completed.send(result).is_err() {
+                                break;
+                            }
+                            wake();
+                        }
+                        last_error = status.as_ref().err().cloned();
+                    }
+                    if let Some(reply) = barrier {
+                        let _ = reply.send(status);
+                    }
+                }
+            })
+            .map_err(|e| format!("无法启动历史写入线程：{e}"))?;
+        Ok(Self {
+            requests,
+            saved,
+            worker,
+        })
+    }
+
+    pub fn record(&self, entry: HistoryEntry) -> Result<(), String> {
+        self.requests
+            .send(HistoryRequest::Record(entry))
+            .map_err(|_| "历史写入线程已停止。".into())
+    }
+
+    pub fn poll(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
+        Self::apply(self.saved.try_iter(), current)
+    }
+
+    pub fn flush(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
+        let (reply, ack) = mpsc::channel();
+        self.requests
+            .send(HistoryRequest::Flush(reply))
+            .map_err(|_| "历史写入线程已停止。".to_owned())?;
+        let result = ack
+            .recv()
+            .map_err(|_| "历史写入线程异常退出。".to_owned())?;
+        // The barrier's result supersedes any earlier transient errors.
+        let _ = self.poll(current);
+        result
+    }
+
+    pub fn stop(self) -> Result<(), String> {
+        drop(self.requests);
+        self.worker
+            .join()
+            .map_err(|_| "历史写入线程异常退出。".to_owned())
+    }
+
+    fn apply(
+        results: impl IntoIterator<Item = Result<Arc<HistoryStore>, String>>,
+        current: &mut Arc<HistoryStore>,
+    ) -> Result<(), String> {
+        let mut status = Ok(());
+        for result in results {
+            match result {
+                Ok(saved) => {
+                    *current = saved;
+                    status = Ok(());
+                }
+                Err(error) => status = Err(error),
+            }
+        }
+        status
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -80,7 +215,12 @@ fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &st
     let plain_words = |s: &str| {
         !s.is_empty()
             && s.len() <= 48
-            && !s.contains('_')
+            && s.split([' ', '-', '\'']).all(|word| {
+                let mut letters = word.chars();
+                letters.next();
+                // Preserve camelCase, PascalCase compounds, and acronyms.
+                letters.all(|c| c.is_ascii_lowercase())
+            })
             && s.chars()
                 .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '\''))
     };
@@ -207,13 +347,15 @@ impl HistoryStore {
         self.enforce_capacity();
     }
 
-    pub fn is_starred(&self, source: &str, target_lang: &str) -> bool {
+    pub fn lookup(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
         let s = source.trim();
-        !s.is_empty()
-            && self
-                .entries
-                .iter()
-                .any(|e| e.starred && same_lookup_key(&e.source, &e.target_lang, s, target_lang))
+        self.entries
+            .iter()
+            .find(|e| same_lookup_key(&e.source, &e.target_lang, s, target_lang))
+    }
+
+    pub fn is_starred(&self, source: &str, target_lang: &str) -> bool {
+        !source.trim().is_empty() && self.lookup(source, target_lang).is_some_and(|e| e.starred)
     }
 
     /// Toggle starred status for `(source, target_lang)`. If not yet in the store,
@@ -323,6 +465,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writer_preserves_committed_records_on_failure_and_drains_before_manual_edits() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let entry = |s: &str| HistoryEntry {
+            source: s.into(),
+            translation: "result".into(),
+            ..Default::default()
+        };
+        let mut store = HistoryStore::default();
+        store.edit(&path, |h| h.record(entry("original"))).unwrap();
+        let mut current = Arc::new(store);
+        let (wake, rx) = mpsc::channel();
+        let writer = HistoryWriter::new(path.clone(), current.clone(), move || {
+            wake.send(()).unwrap();
+        })
+        .unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        writer.record(entry("locked")).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(writer.poll(&mut current).is_err());
+        assert!(writer.flush(&mut current).is_err());
+        assert_eq!(current.entries.len(), 1);
+        drop(locked);
+        rx.recv_timeout(Duration::from_secs(4))
+            .expect("retry wakes the UI after the file is unlocked");
+        writer.poll(&mut current).unwrap();
+        assert!(current.lookup("locked", "zh-HANS").is_some());
+        writer.record(entry("first")).unwrap();
+        writer.record(entry("second")).unwrap();
+        writer.flush(&mut current).unwrap();
+        writer.stop().unwrap();
+        assert_eq!(
+            current
+                .entries
+                .iter()
+                .map(|e| e.source.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "first", "locked", "original"]
+        );
+        Arc::make_mut(&mut current)
+            .edit(&path, |h| h.remove("first", "zh-HANS"))
+            .unwrap();
+        assert_eq!(HistoryStore::try_load_from(&path).unwrap().entries.len(), 3);
+    }
+
+    #[test]
     fn failed_load_retries_before_edit_and_failed_writes_preserve_visible_records() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -364,6 +558,8 @@ mod tests {
 
     #[test]
     fn deduplicates_preserves_star_and_caps_unstarred_ring_buffer() {
+        assert!(!same_lookup_key("userId", "en", "USERID", "en"));
+        assert!(same_lookup_key("Hello", "en", "hello", "en"));
         let mut store = HistoryStore::default();
         store.record(HistoryEntry {
             source: "ephemeral".into(),

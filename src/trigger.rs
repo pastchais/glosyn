@@ -10,7 +10,8 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
-    TranslateMessage, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::{platform, screen, selection};
@@ -157,12 +158,12 @@ pub fn foreground_allowed(cfg: &TriggerConfig) -> (bool, isize) {
 }
 
 #[derive(Clone, Copy)]
-struct RawKeyEvent {
-    vk: u32,
-    is_down: bool,
+enum GestureEvent {
+    Key { vk: u32, is_down: bool },
+    PointerDown,
 }
 
-static HOOK_KEY_TX: OnceLock<Sender<RawKeyEvent>> = OnceLock::new();
+static HOOK_KEY_TX: OnceLock<Sender<GestureEvent>> = OnceLock::new();
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn low_level_keyboard_proc(
@@ -179,12 +180,30 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if (is_down || is_up)
                 && let Some(tx) = HOOK_KEY_TX.get()
             {
-                let _ = tx.send(RawKeyEvent {
+                let _ = tx.send(GestureEvent::Key {
                     vk: info.vkCode,
                     is_down,
                 });
             }
         }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0
+        && HOOK_ACTIVE.load(Ordering::Relaxed)
+        && matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        )
+        && let Some(tx) = HOOK_KEY_TX.get()
+    {
+        let _ = tx.send(GestureEvent::PointerDown);
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -227,7 +246,7 @@ pub fn spawn(
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> (TriggerHandle, Receiver<TriggerEvent>) {
     let (ev_tx, ev_rx) = unbounded::<TriggerEvent>();
-    let (key_tx, key_rx) = unbounded::<RawKeyEvent>();
+    let (key_tx, key_rx) = unbounded::<GestureEvent>();
     let _ = HOOK_KEY_TX.set(key_tx);
     HOOK_ACTIVE.store(
         initial.double_ctrl || initial.selection_badge,
@@ -241,6 +260,10 @@ pub fn spawn(
     // 1. Dedicated Win32 message-pump thread for WH_KEYBOARD_LL (zero polling).
     std::thread::spawn(|| unsafe {
         let Ok(_hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+        else {
+            return;
+        };
+        let Ok(_mouse_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0)
         else {
             return;
         };
@@ -265,8 +288,12 @@ pub fn spawn(
                     detector.reset();
                     continue;
                 }
-                let is_ctrl_vk = matches!(raw.vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
-                if badge_vis_k.load(Ordering::Relaxed) && raw.is_down && !is_ctrl_vk {
+                let GestureEvent::Key { vk, is_down } = raw else {
+                    detector.on_pointer_click();
+                    continue;
+                };
+                let is_ctrl_vk = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+                if badge_vis_k.load(Ordering::Relaxed) && is_down && !is_ctrl_vk {
                     let _ = tx_k.send(TriggerEvent::DismissBadge);
                     wake_k();
                 }
@@ -276,11 +303,11 @@ pub fn spawn(
                 };
                 if mouse_down {
                     detector.on_pointer_click();
-                    if raw.is_down {
+                    if is_down {
                         continue;
                     }
                 }
-                if detector.on_key(raw.vk, raw.is_down, Instant::now()) {
+                if detector.on_key(vk, is_down, Instant::now()) {
                     let cfg = shared_k
                         .0
                         .lock()
@@ -300,7 +327,7 @@ pub fn spawn(
     }
 
     // 3. Passive mouse-selection watcher thread (parks at 0% CPU when `selection_badge` is off;
-    //    uses GetAsyncKeyState rather than WH_MOUSE_LL so mouse movement has zero hook overhead).
+    //    samples mouse position only while badge detection is active).
     {
         let shared_m = shared.clone();
         let badge_vis_m = badge_visible.clone();

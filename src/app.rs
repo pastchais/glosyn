@@ -4,23 +4,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use crate::desktop::Wake;
 use crossbeam_channel::{Receiver as CrossbeamReceiver, unbounded as crossbeam_unbounded};
-use egui::{Pos2, Vec2, ViewportCommand};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use gpui_kit::Point;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::audio;
 use crate::config::{self, Settings};
-use crate::history::{HistoryEntry, HistoryStore};
+use crate::history::{HistoryEntry, HistoryStore, HistoryWriter};
 use crate::keys::Credentials;
 use crate::langdetect;
 use crate::languages;
 use crate::platform;
 use crate::screen;
 use crate::selection;
-use crate::theme::{self, Palette};
+
 use crate::translate::{self, Request, RunEvent, Service, TranslateError, providers};
 use crate::trigger::{self, TriggerConfig, TriggerEvent, TriggerHandle};
 
@@ -35,7 +36,7 @@ pub enum Mode {
     Minimal,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     General,
     Services,
@@ -57,8 +58,10 @@ pub const MINIMAL_WIDTH: f32 = 420.0;
 pub const MINIMAL_MAX_HEIGHT: f32 = 560.0;
 /// Logical size of the non-activating selection micro-badge.
 pub const BADGE_SIZE: f32 = 30.0;
+pub const NO_TRANSLATION: &str = "当前启用的服务未返回结果。";
 
 pub struct CardState {
+    reverse_lookup_pending: bool,
     pub service: Service,
     pub run_id: u64,
     pub text: String,
@@ -67,8 +70,6 @@ pub struct CardState {
     pub detected_lang: String,
     pub dictionary: Option<translate::DictionaryEntry>,
     pub collapsed: bool,
-    pub copied_at: Option<Instant>,
-    pub copied_style: Option<String>,
     pub finished: bool,
     pub started_at: Option<Instant>,
     pub elapsed: Option<Duration>,
@@ -83,10 +84,9 @@ impl CardState {
             streaming: false,
             error: None,
             detected_lang: String::new(),
+            reverse_lookup_pending: false,
             dictionary: None,
             collapsed: false,
-            copied_at: None,
-            copied_style: None,
             finished: false,
             started_at: None,
             elapsed: None,
@@ -120,12 +120,9 @@ pub struct BubbleState {
     pub history_query: String,
     pub focus_composer: bool,
     pub recognizing: bool,
-    pub source_copied_at: Option<Instant>,
-    pub source_copied_style: Option<String>,
     pub lexical: Option<translate::DictionaryEntry>,
     /// Temporary translation style override for the active Bubble session (`None` uses Settings default).
     pub llm_profile_override: Option<String>,
-    pub height_anim_gen: u64,
 }
 
 pub struct BadgeState {
@@ -152,31 +149,37 @@ impl Default for BadgeState {
 
 #[derive(Default)]
 pub struct MinimalState {
-    pub text: String,
     pub error: Option<String>,
+    retry: MinimalRetry,
     pub loading: bool,
     pub recognizing: bool,
     pub streaming: bool,
     pub pinned: bool,
-    pub copied_at: Option<Instant>,
-    pub copied_style: Option<String>,
     pub dictionary: Option<translate::DictionaryEntry>,
     pub service: Option<Service>,
     pub elapsed: Option<Duration>,
-    pub height_anim_gen: u64,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum MinimalRetry {
+    #[default]
+    Translate,
+    Selection,
+    Snip,
 }
 
 #[derive(Default)]
 pub struct SnipState {
+    pending_capture: Option<(u64, bool)>,
     pub screenshot: Option<screen::Screenshot>,
-    pub texture: Option<egui::TextureHandle>,
-    pub start: Option<Pos2>,
-    pub current: Option<Pos2>,
+    pub start: Option<Point<f32>>,
+    pub current: Option<Point<f32>>,
     pub busy: bool,
     pub return_mode: Mode,
     pub anchor_in_place: bool,
 }
 
+#[derive(Clone)]
 pub struct TestState {
     pub request_id: u64,
     pub running: bool,
@@ -184,11 +187,19 @@ pub struct TestState {
     pub message: String,
 }
 
+#[derive(Clone)]
+pub enum ModelList {
+    Loading(u64),
+    Ready(std::sync::Arc<[String]>),
+    Failed(String),
+}
+
+#[derive(Clone)]
 pub struct SettingsUi {
     pub tab: SettingsTab,
     pub return_mode: Mode,
     pub draft: Settings,
-    pub original_draft_json: String,
+    original_draft: Settings,
     pub storage_draft: config::StoragePaths,
     pub original_storage: config::StoragePaths,
     pub creds: HashMap<String, String>,
@@ -196,25 +207,28 @@ pub struct SettingsUi {
     pub expanded: Option<Service>,
     pub scroll_to_service: Option<Service>,
     pub tests: HashMap<Service, TestState>,
+    pub model_lists: HashMap<Service, ModelList>,
     pub error: Option<String>,
     pub recording: Option<String>,
     pub configured: HashSet<String>,
     pub saved_at: Option<Instant>,
     pub confirm_discard: bool,
     pub visible_secrets: HashSet<String>,
-    pub copied_path_at: Option<Instant>,
-    pub copied_dict_path_at: Option<Instant>,
-    pub copied_version_at: Option<Instant>,
 }
 
 impl SettingsUi {
+    pub(crate) fn invalidate_service_connection(&mut self, service: Service) {
+        self.tests.remove(&service);
+        self.model_lists.remove(&service);
+    }
+
     fn new(settings: &Settings, credentials: &Credentials, return_mode: Mode) -> Self {
         let cur_storage = config::storage_paths();
         Self {
             tab: SettingsTab::General,
             return_mode,
             draft: settings.clone(),
-            original_draft_json: serde_json::to_string(settings).unwrap_or_default(),
+            original_draft: settings.clone(),
             storage_draft: cur_storage.clone(),
             original_storage: cur_storage,
             creds: HashMap::new(),
@@ -222,21 +236,18 @@ impl SettingsUi {
             expanded: None,
             scroll_to_service: None,
             tests: HashMap::new(),
+            model_lists: HashMap::new(),
             error: None,
             recording: None,
             configured: credentials.configured(),
             saved_at: None,
             confirm_discard: false,
             visible_secrets: HashSet::new(),
-            copied_path_at: None,
-            copied_dict_path_at: None,
-            copied_version_at: None,
         }
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        let draft_changed =
-            serde_json::to_string(&self.draft).unwrap_or_default() != self.original_draft_json;
+        let draft_changed = self.draft != self.original_draft;
         let storage_changed = self.storage_draft.normalized() != self.original_storage;
         let creds_changed = self.creds.values().any(|v| !v.trim().is_empty());
         draft_changed || storage_changed || creds_changed || !self.cleared.is_empty()
@@ -246,6 +257,7 @@ impl SettingsUi {
 pub struct Hotkeys {
     manager: GlobalHotKeyManager,
     registered: Vec<HotKey>,
+    released: Vec<HotKey>,
     suspended: bool,
     map: HashMap<u32, HotkeyAction>,
     pub effective: HashMap<HotkeyAction, String>,
@@ -258,7 +270,10 @@ impl Hotkeys {
             return;
         }
         for hotkey in &self.registered {
-            let _ = self.manager.unregister(*hotkey);
+            match self.manager.unregister(*hotkey) {
+                Ok(()) => self.released.push(*hotkey),
+                Err(e) => self.errors.push(format!("无法暂停快捷键：{e}")),
+            }
         }
         self.suspended = true;
     }
@@ -267,18 +282,18 @@ impl Hotkeys {
         if !self.suspended {
             return;
         }
-        self.registered.retain(|key| {
-            if self.manager.register(*key).is_ok() {
-                return true;
+        for key in self.released.drain(..) {
+            if self.manager.register(key).is_ok() {
+                continue;
             }
+            self.registered.retain(|registered| *registered != key);
             if let Some(action) = self.map.remove(&key.id())
                 && let Some(text) = self.effective.remove(&action)
             {
                 self.errors
                     .push(format!("快捷键 {text} 无法恢复注册，请在设置中修改。"));
             }
-            false
-        });
+        }
         self.suspended = false;
     }
 }
@@ -292,10 +307,16 @@ impl Hotkeys {
 pub struct Notice {
     pub text: String,
     pub error: bool,
-    pub created: Instant,
+    pub expires: Instant,
 }
 
 pub enum AppEvent {
+    ClipboardRestored(Result<(), String>),
+    ModelsLoaded {
+        service: Service,
+        request_id: u64,
+        result: Result<Vec<String>, String>,
+    },
     Selection {
         seq: u64,
         result: Result<String, String>,
@@ -315,7 +336,8 @@ pub enum AppEvent {
     },
     Lexical {
         run_id: u64,
-        entry: Option<translate::DictionaryEntry>,
+        card: Option<Service>,
+        result: Result<Option<translate::DictionaryEntry>, String>,
     },
     UpdateChecked {
         manual: bool,
@@ -346,6 +368,7 @@ enum TrayEvent {
 
 struct TranslationRun {
     id: u64,
+    history_removed: bool,
     source: String,
     source_lang: String,
     target_lang: String,
@@ -354,7 +377,9 @@ struct TranslationRun {
 pub struct GlosynApp {
     pub settings: Settings,
     pub credentials: Credentials,
-    pub history: HistoryStore,
+    pub history: Arc<HistoryStore>,
+    history_dirty: bool,
+    history_writer: Option<HistoryWriter>,
     pub mode: Mode,
     pub badge: BadgeState,
     pub bubble: BubbleState,
@@ -365,10 +390,12 @@ pub struct GlosynApp {
     pub dismissed_update_tag: Option<String>,
     pub notice: Option<Notice>,
     pub dark: bool,
-    pub dwm_rounded: bool,
     pub hotkey_errors: Vec<String>,
     pub runtime: Option<tokio::runtime::Runtime>,
-    ctx: egui::Context,
+    pub wake: Wake,
+    pub window_revision: u64,
+    pub window_position: Option<(i32, i32)>,
+    pub restore_focus: bool,
     run_tx: UnboundedSender<RunEvent>,
     run_rx: UnboundedReceiver<RunEvent>,
     event_tx: std_mpsc::Sender<AppEvent>,
@@ -380,46 +407,35 @@ pub struct GlosynApp {
     _tray: Option<TrayIcon>,
     tray_dark: bool,
     tray_popup_hwnd: isize,
+    pub clipboard_restoring: bool,
     tray_menu_state: Arc<Mutex<platform::TrayMenuState>>,
     tray_rx: CrossbeamReceiver<TrayEvent>,
     hotkey_rx: CrossbeamReceiver<GlobalHotKeyEvent>,
     next_run_id: u64,
     capture_seq: u64,
     active_run: Option<TranslationRun>,
-    active_is_minimal: bool,
-    quitting: bool,
+    pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
     next_auto_update_check: Option<Instant>,
-    applied_mode: Option<Mode>,
-    last_sent_size: Option<(Mode, Vec2)>,
-    last_pixels_per_point: f32,
     pub bubble_height: f32,
     pub minimal_height: f32,
-    pub minimal_scroll_generation: u64,
-    reveal_pending: bool,
-    reveal_started: Option<Instant>,
-    pending_resize_frames: u8,
-    resize_queued_pass: Option<u64>,
     suppress_focus_restore_once: bool,
-    settings_refocus_at: Option<Instant>,
-    hide_after: Option<Instant>,
     last_focused: bool,
     last_focused_at: Option<Instant>,
-    focus_grace: Instant,
-    previous_foreground: isize,
+    pub previous_foreground: isize,
 }
 
 impl Drop for GlosynApp {
     fn drop(&mut self) {
+        self.finish_history_on_exit();
         platform::destroy_window(self.tray_popup_hwnd);
     }
 }
 
 impl GlosynApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+    pub fn new(wake: Wake, settings: Settings) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
-        theme::install_scaled(&cc.egui_ctx, dark, settings.ui_scale);
         let credentials = Credentials::load(&settings.services);
         let history = HistoryStore::load();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -433,27 +449,27 @@ impl GlosynApp {
         let (hotkey_tx, hotkey_rx) = crossbeam_unbounded();
         {
             let wake_tx = event_tx.clone();
-            let wake_ctx = cc.egui_ctx.clone();
+            let wake_ctx = wake.clone();
             platform::spawn_wakeup_listener(move |open_settings| {
                 let _ = wake_tx.send(AppEvent::Wakeup { open_settings });
-                wake_ctx.request_repaint();
+                wake_ctx.send();
             });
         }
         {
-            let hotkey_ctx = cc.egui_ctx.clone();
+            let hotkey_ctx = wake.clone();
             std::thread::spawn(move || {
                 let receiver = GlobalHotKeyEvent::receiver();
                 while let Ok(event) = receiver.recv() {
                     let _ = hotkey_tx.send(event);
-                    hotkey_ctx.request_repaint();
+                    hotkey_ctx.send();
                 }
             });
         }
         let (trigger_handle, trigger_rx) = {
-            let trig_ctx = cc.egui_ctx.clone();
+            let trig_ctx = wake.clone();
             trigger::spawn(
                 build_trigger_config(&settings),
-                Arc::new(move || trig_ctx.request_repaint()),
+                Arc::new(move || trig_ctx.send()),
             )
         };
         let hotkeys = build_hotkeys(&settings);
@@ -469,7 +485,7 @@ impl GlosynApp {
         let tray_popup_hwnd = platform::create_tray_popup_host();
         {
             use std::sync::atomic::{AtomicBool, Ordering};
-            let icon_ctx = cc.egui_ctx.clone();
+            let icon_ctx = wake.clone();
             let menu_state_ref = tray_menu_state.clone();
             let menu_open = Arc::new(AtomicBool::new(false));
             tray_icon::TrayIconEvent::set_event_handler(Some(
@@ -480,7 +496,7 @@ impl GlosynApp {
                         ..
                     } => {
                         let _ = tray_tx.send(TrayEvent::Action(platform::TrayMenuAction::Open));
-                        icon_ctx.request_repaint();
+                        icon_ctx.send();
                     }
                     tray_icon::TrayIconEvent::Click {
                         button: tray_icon::MouseButton::Right,
@@ -499,7 +515,7 @@ impl GlosynApp {
                         menu_open.store(false, Ordering::SeqCst);
                         if let Some(action) = selected {
                             let _ = tray_tx.send(TrayEvent::Action(action));
-                            icon_ctx.request_repaint();
+                            icon_ctx.send();
                         }
                     }
                     _ => {}
@@ -522,7 +538,9 @@ impl GlosynApp {
         let mut app = Self {
             settings,
             credentials,
-            history,
+            history: Arc::new(history),
+            history_dirty: false,
+            history_writer: None,
             mode: if hidden {
                 Mode::Hidden
             } else if start_settings {
@@ -543,10 +561,12 @@ impl GlosynApp {
             dismissed_update_tag: None,
             notice: None,
             dark,
-            dwm_rounded: false,
             hotkey_errors,
             runtime,
-            ctx: cc.egui_ctx.clone(),
+            wake,
+            window_revision: 0,
+            window_position: None,
+            restore_focus: false,
             run_tx,
             run_rx,
             event_tx,
@@ -558,33 +578,22 @@ impl GlosynApp {
             _tray: tray,
             tray_dark,
             tray_popup_hwnd,
+            clipboard_restoring: false,
             tray_menu_state,
             tray_rx,
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
             active_run: None,
-            active_is_minimal: false,
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
             next_auto_update_check: initial_update_due,
-            applied_mode: None,
-            last_sent_size: None,
-            last_pixels_per_point: cc.egui_ctx.pixels_per_point(),
             bubble_height: 156.0,
             minimal_height: 112.0,
-            minimal_scroll_generation: 0,
-            reveal_pending: false,
-            reveal_started: None,
-            pending_resize_frames: 0,
-            resize_queued_pass: None,
             suppress_focus_restore_once: false,
-            settings_refocus_at: None,
-            hide_after: None,
             last_focused: false,
             last_focused_at: None,
-            focus_grace: Instant::now(),
             previous_foreground: 0,
         };
         app.bubble.target_lang = app.settings.target_language.clone();
@@ -613,7 +622,7 @@ impl GlosynApp {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(ctx: egui::Context) -> Self {
+    pub(crate) fn for_test() -> Self {
         let settings = Settings::default();
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
@@ -623,7 +632,9 @@ impl GlosynApp {
         let mut app = Self {
             settings,
             credentials: Credentials::default(),
-            history: HistoryStore::default(),
+            history: Arc::default(),
+            history_dirty: false,
+            history_writer: None,
             mode: Mode::Bubble,
             badge: BadgeState::default(),
             bubble: BubbleState {
@@ -638,10 +649,12 @@ impl GlosynApp {
             dismissed_update_tag: None,
             notice: None,
             dark: true,
-            dwm_rounded: false,
             hotkey_errors: Vec::new(),
             runtime: None,
-            ctx,
+            wake: Wake::channel().0,
+            window_revision: 0,
+            window_position: None,
+            restore_focus: false,
             run_tx,
             run_rx,
             event_tx,
@@ -653,41 +666,26 @@ impl GlosynApp {
             _tray: None,
             tray_dark: true,
             tray_popup_hwnd: 0,
+            clipboard_restoring: false,
             tray_menu_state: Arc::new(Mutex::new(platform::TrayMenuState::default())),
             tray_rx,
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
             active_run: None,
-            active_is_minimal: false,
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
             next_auto_update_check: None,
-            applied_mode: Some(Mode::Bubble),
-            last_sent_size: None,
-            last_pixels_per_point: 1.0,
             bubble_height: 156.0,
             minimal_height: 112.0,
-            minimal_scroll_generation: 0,
-            reveal_pending: false,
-            reveal_started: None,
-            pending_resize_frames: 0,
-            resize_queued_pass: None,
             suppress_focus_restore_once: false,
-            settings_refocus_at: None,
-            hide_after: None,
             last_focused: true,
             last_focused_at: Some(Instant::now()),
-            focus_grace: Instant::now(),
             previous_foreground: 0,
         };
         app.bubble.target_lang = app.settings.target_language.clone();
         app
-    }
-
-    pub fn palette(&self) -> Palette {
-        theme::palette(self.dark)
     }
 
     pub fn active_ui_scale(&self) -> f32 {
@@ -695,7 +693,7 @@ impl GlosynApp {
             .visible_settings()
             .map(|s| s.draft.ui_scale)
             .unwrap_or(self.settings.ui_scale);
-        theme::clamp_scale(raw)
+        crate::config::clamp_ui_scale(raw)
     }
 
     pub fn bubble_width(&self) -> f32 {
@@ -723,120 +721,13 @@ impl GlosynApp {
             .unwrap_or(cap)
     }
 
-    /// Software corner radius for outer window backgrounds and borders.
-    /// When Windows 11 DWM (`DWMWCP_ROUND`) is active, DWM already clips the
-    /// rounded perimeter and renders the native border, so egui paints flush
-    /// (`0`) to avoid double borders and mismatched corner curves.
-    pub fn panel_corner_radius(&self, fallback: u8) -> u8 {
-        if self.dwm_rounded { 0 } else { fallback }
-    }
-
-    /// Inner container corner radius kept concentric with the outer panel frame
-    /// (`R_inner <= R_outer`) so cards never appear rounder than a Win11 8pt window.
-    pub fn card_corner_radius(&self, fallback: u8) -> u8 {
-        if self.dwm_rounded {
-            fallback.min(8)
-        } else {
-            fallback
-        }
-    }
-
-    pub fn effective_hotkeys(&self) -> Option<&HashMap<HotkeyAction, String>> {
-        self.hotkeys.as_ref().map(|hotkeys| &hotkeys.effective)
-    }
-
-    /// Short content fade used when a panel is revealed. Starts at `0.24` (never
-    /// `0.0`) on the first frame after geometry settles to avoid a blank blink.
-    pub fn reveal_opacity(&mut self, ctx: &egui::Context) -> f32 {
-        if self.reveal_pending {
-            self.reveal_pending = false;
-            self.reveal_started = Some(Instant::now());
-        }
-        let Some(start) = self.reveal_started else {
-            return 1.0;
-        };
-        let t = (start.elapsed().as_secs_f32() / 0.13).clamp(0.0, 1.0);
-        if t >= 1.0 {
-            self.reveal_started = None;
-            return 1.0;
-        }
-        ctx.request_repaint_after(Duration::from_millis(16));
-        let inv = 1.0 - t;
-        0.24 + 0.76 * (1.0 - inv * inv * inv)
-    }
-
-    fn viewport_ready(&mut self, ctx: &egui::Context) -> bool {
-        if self.pending_resize_frames == 0 {
-            return true;
-        }
-        // `ViewportCommand::InnerSize` queued earlier in this same `update()` pass
-        // will only be processed after `update()` returns; wait for the next pass.
-        let pass = ctx.cumulative_pass_nr();
-        if self.resize_queued_pass == Some(pass) {
-            ctx.request_repaint();
-            return false;
-        }
-        let rect = ctx.screen_rect();
-        let matches = match (self.mode, self.last_sent_size) {
-            (Mode::Hidden, _) => true,
-            (mode, Some((sent_mode, target))) if sent_mode == mode => {
-                (rect.width() - target.x).abs() <= 28.0
-                    && rect.height() >= (target.y - 48.0).max(24.0)
-            }
-            (Mode::Badge, _) => (rect.width() - self.badge_size()).abs() <= 16.0,
-            (Mode::Bubble, _) => {
-                (rect.width() - self.bubble_width()).abs() <= 28.0 && rect.height() >= 100.0
-            }
-            (Mode::Minimal, _) => {
-                (rect.width() - self.minimal_width()).abs() <= 28.0 && rect.height() >= 70.0
-            }
-            (Mode::Settings, _) => rect.width() >= 600.0 && rect.height() >= 380.0,
-            (Mode::Snip, _) => rect.width() >= 320.0 && rect.height() >= 240.0,
-        };
-        if matches {
-            self.pending_resize_frames = 0;
-            self.resize_queued_pass = None;
-            true
-        } else {
-            self.pending_resize_frames = self.pending_resize_frames.saturating_sub(1);
-            ctx.request_repaint();
-            false
-        }
-    }
-
-    pub fn preview_appearance(
-        &mut self,
-        ctx: &egui::Context,
-        dark_mode: Option<bool>,
-        ui_scale: f32,
-    ) {
-        self.dark = dark_mode.unwrap_or_else(platform::is_dark_mode);
-        theme::install_scaled(ctx, self.dark, ui_scale);
-        let hwnd = platform::main_window();
-        if matches!(
-            self.mode,
-            Mode::Bubble | Mode::Minimal | Mode::Settings | Mode::Badge
-        ) {
-            self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-        }
-        if self.mode == Mode::Settings {
-            let (size, min_size, _) = settings_window_geometry(ui_scale);
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
-            let cur = ctx.screen_rect();
-            if cur.width() < min_size.x - 2.0 || cur.height() < min_size.y - 2.0 {
-                let target = Vec2::new(cur.width().max(size.x), cur.height().max(size.y));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
-            }
-        }
-    }
-
     fn visible_settings(&self) -> Option<&SettingsUi> {
         self.settings_ui
             .as_ref()
             .filter(|_| self.mode == Mode::Settings)
     }
 
-    fn suspend_settings(&mut self, ctx: &egui::Context) {
+    fn suspend_settings(&mut self) {
         if self.mode == Mode::Settings
             && let Some(ui) = &mut self.settings_ui
         {
@@ -845,16 +736,10 @@ impl GlosynApp {
             if !ui.has_unsaved_changes() {
                 self.settings_ui = None;
             }
-            self.settings_refocus_at = None;
             self.dark = self
                 .settings
                 .dark_mode
                 .unwrap_or_else(platform::is_dark_mode);
-            theme::install_scaled(ctx, self.dark, self.settings.ui_scale);
-            let hwnd = platform::main_window();
-            if hwnd != 0 && matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Badge) {
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-            }
         }
     }
 
@@ -870,15 +755,22 @@ impl GlosynApp {
     /// Temporarily adjust the translation style for the active Bubble session
     /// without mutating or overwriting the saved default in `settings.json`.
     pub fn set_temp_llm_profile(&mut self, code: &str) {
-        if code == self.settings.llm_profile {
-            self.bubble.llm_profile_override = None;
-        } else {
-            self.bubble.llm_profile_override = Some(code.to_owned());
-        }
+        let profile = (code != self.settings.llm_profile).then(|| code.to_owned());
+        self.change_temp_llm_profile(profile);
     }
 
     pub fn reset_temp_llm_profile(&mut self) {
-        self.bubble.llm_profile_override = None;
+        self.change_temp_llm_profile(None);
+    }
+
+    fn change_temp_llm_profile(&mut self, profile: Option<String>) {
+        if self.bubble.llm_profile_override == profile {
+            return;
+        }
+        self.bubble.llm_profile_override = profile;
+        if self.mode == Mode::Bubble && !self.bubble.source.trim().is_empty() {
+            self.submit();
+        }
     }
 
     pub fn swap_languages(&mut self) -> bool {
@@ -908,7 +800,7 @@ impl GlosynApp {
 
     pub fn load_history_entry(&mut self, entry: HistoryEntry) {
         self.abort_translations();
-        audio::stop(Some(&self.ctx));
+        audio::stop(Some(&self.wake));
         self.next_capture_seq();
         let service = self
             .settings
@@ -972,29 +864,16 @@ impl GlosynApp {
                 }
             })
             .unwrap_or_default();
-        let fallback = best_card
-            .map(|c| HistoryEntry {
-                source: src.clone(),
-                translation: c.text.clone(),
-                phonetic: phonetic.clone(),
-                source_lang: self.bubble.source_lang.clone(),
-                target_lang: target.clone(),
-                service: c.service.name(),
-                starred: true,
-                ..Default::default()
-            })
-            .or_else(|| {
-                (!self.minimal.text.trim().is_empty()).then(|| HistoryEntry {
-                    source: src.clone(),
-                    translation: self.minimal.text.clone(),
-                    phonetic,
-                    source_lang: self.bubble.source_lang.clone(),
-                    target_lang: target.clone(),
-                    service: self.minimal.service.map(Service::name).unwrap_or_default(),
-                    starred: true,
-                    ..Default::default()
-                })
-            });
+        let fallback = best_card.map(|c| HistoryEntry {
+            source: src.clone(),
+            translation: c.text.clone(),
+            phonetic,
+            source_lang: self.bubble.source_lang.clone(),
+            target_lang: target.clone(),
+            service: c.service.name(),
+            starred: true,
+            ..Default::default()
+        });
         let Some(starred) = self.edit_history(|h| h.toggle_star(&src, &target, fallback)) else {
             return;
         };
@@ -1007,7 +886,6 @@ impl GlosynApp {
 
     pub fn show_selection_badge(
         &mut self,
-        ctx: &egui::Context,
         text: String,
         cursor_phys: (i32, i32),
         source_hwnd: isize,
@@ -1034,14 +912,15 @@ impl GlosynApp {
             source_hwnd,
             shown_at: Instant::now(),
         };
-        if let Some(trig) = &self.trigger_handle {
-            trig.set_badge_visible(true);
+        if self.mode == Mode::Badge && self.window_position == Some((bx, by)) {
+            self.wake.send();
+            return;
         }
-        screen::place_viewport(ctx, (bx, by), None);
-        self.set_mode(ctx, Mode::Badge);
+        self.window_position = Some((bx, by));
+        self.set_mode(Mode::Badge);
     }
 
-    pub fn activate_selection_badge(&mut self, ctx: &egui::Context) {
+    pub fn activate_selection_badge(&mut self) {
         if let Some(trig) = &self.trigger_handle {
             trig.set_badge_visible(false);
         }
@@ -1050,15 +929,15 @@ impl GlosynApp {
             self.previous_foreground = self.badge.source_hwnd;
         }
         if !text.trim().is_empty() {
-            self.open_with_text(ctx, text, self.settings.minimal_translation);
+            self.open_with_text(text, self.settings.minimal_translation);
         } else {
-            self.request_hide(ctx);
+            self.request_hide();
         }
     }
 
     pub fn clear_bubble(&mut self) {
         self.invalidate_capture();
-        audio::stop(Some(&self.ctx));
+        audio::stop(Some(&self.wake));
         self.abort_translations();
         self.minimal = MinimalState::default();
         self.bubble.source.clear();
@@ -1067,12 +946,9 @@ impl GlosynApp {
         self.bubble.dirty = false;
         self.bubble.last_edit = None;
         self.bubble.recognizing = false;
-        self.bubble.source_copied_at = None;
-        self.bubble.source_copied_style = None;
         self.bubble.detected.clear();
         self.bubble.target_lang_manual = false;
         self.bubble.target_lang = self.settings.target_language.clone();
-        self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
         self.bubble_height = 156.0;
         self.bubble.focus_composer = true;
     }
@@ -1084,15 +960,13 @@ impl GlosynApp {
         self.bubble.lexical = None;
         self.minimal = MinimalState::default();
         self.bubble.recognizing = false;
-        self.bubble.source_copied_style = None;
         if self.bubble.source.trim().is_empty() {
-            audio::stop(Some(&self.ctx));
+            audio::stop(Some(&self.wake));
             self.bubble.detected.clear();
             self.bubble.dirty = false;
             self.bubble.last_edit = None;
             self.bubble.target_lang_manual = false;
             self.bubble.target_lang = self.settings.target_language.clone();
-            self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
             self.bubble_height = 156.0;
         } else {
             self.bubble.dirty = true;
@@ -1100,7 +974,7 @@ impl GlosynApp {
         }
     }
 
-    pub fn paste_and_translate(&mut self, ctx: &egui::Context) {
+    pub fn paste_and_translate(&mut self) {
         let pasted = arboard::Clipboard::new()
             .ok()
             .and_then(|mut cb| cb.get_text().ok())
@@ -1119,7 +993,7 @@ impl GlosynApp {
             self.bubble.target_lang.clone()
         };
         self.start_translation(pasted, source, target);
-        ctx.request_repaint();
+        self.wake.send();
     }
 
     fn remember_foreground(&mut self) {
@@ -1130,11 +1004,12 @@ impl GlosynApp {
     }
 
     fn wake_callback(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
-        let ctx = self.ctx.clone();
-        std::sync::Arc::new(move || ctx.request_repaint())
+        let ctx = self.wake.clone();
+        std::sync::Arc::new(move || ctx.send())
     }
 
     fn next_capture_seq(&mut self) -> u64 {
+        self.snip.pending_capture = None;
         self.capture_seq = self.capture_seq.wrapping_add(1);
         self.capture_seq
     }
@@ -1150,12 +1025,11 @@ impl GlosynApp {
         self.minimal.recognizing = false;
     }
 
-    fn sync_system_theme(&mut self, ctx: &egui::Context) {
+    fn sync_system_theme(&mut self) {
         if self.settings.dark_mode.is_none() {
             let system_dark = platform::is_dark_mode();
             if system_dark != self.dark {
                 self.dark = system_dark;
-                theme::install_scaled(ctx, self.dark, self.settings.ui_scale);
             }
         }
         let system_tray_dark = platform::is_system_dark_mode();
@@ -1171,296 +1045,114 @@ impl GlosynApp {
         self.event_tx.clone()
     }
 
-    pub fn cancel_snip(&mut self, ctx: &egui::Context) {
+    pub fn cancel_snip(&mut self) {
         self.next_capture_seq();
         let return_mode = self.snip.return_mode;
-        self.snip.texture = None;
-        self.snip.screenshot = None;
-        self.snip.start = None;
-        self.snip.current = None;
         self.snip.busy = false;
         self.snip.anchor_in_place = false;
         if return_mode == Mode::Bubble {
             let w = self.bubble_width();
             let max_h = self.max_bubble_height();
-            position_bubble(ctx, w, self.bubble_height.clamp(110.0, max_h));
-            self.set_mode(ctx, Mode::Bubble);
+            self.window_position = position_bubble(w, self.bubble_height.clamp(110.0, max_h));
+            self.set_mode(Mode::Bubble);
         } else {
-            self.set_mode(ctx, Mode::Hidden);
+            self.set_mode(Mode::Hidden);
         }
     }
 
     pub fn start_ocr_from_snip(
         &mut self,
-        ctx: &egui::Context,
         crop: image::RgbaImage,
-        anchor_logical: Pos2,
+        anchor_logical: Point<f32>,
         monitor: &screen::MonitorInfo,
     ) {
-        let seq = self.next_capture_seq();
         let use_minimal = self.settings.screenshot_minimal();
-        self.abort_translations();
-        self.snip.texture = None;
-        self.snip.screenshot = None;
+        self.clear_bubble();
+        let seq = self.capture_seq;
         self.snip.busy = true;
         self.snip.anchor_in_place = true;
-        self.focus_grace = Instant::now();
-        self.last_focused = false;
 
         if use_minimal {
-            let next_gen = self.minimal.height_anim_gen.wrapping_add(1);
-            self.active_is_minimal = true;
             self.minimal_height = 108.0;
             self.minimal = MinimalState {
                 loading: true,
                 recognizing: true,
-                height_anim_gen: next_gen,
                 ..Default::default()
             };
-            self.minimal_scroll_generation = self.minimal_scroll_generation.wrapping_add(1);
             let min_w = self.minimal_width();
-            position_in_monitor(
-                ctx,
+            self.window_position = Some(position_in_monitor(
                 monitor,
                 anchor_logical.x,
                 anchor_logical.y,
                 min_w,
                 self.minimal_height,
-            );
-            self.set_mode(ctx, Mode::Minimal);
+            ));
+            self.set_mode(Mode::Minimal);
         } else {
-            self.active_is_minimal = false;
-            self.bubble.source.clear();
-            self.bubble.cards.clear();
-            self.bubble.detected.clear();
-            self.bubble.dirty = false;
-            self.bubble.last_edit = None;
             self.bubble.recognizing = true;
             self.bubble.show_services = false;
             self.bubble.focus_composer = false;
-            self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
             self.bubble_height = 228.0;
             let bub_w = self.bubble_width();
-            position_in_monitor(
-                ctx,
+            self.window_position = Some(position_in_monitor(
                 monitor,
                 anchor_logical.x,
                 anchor_logical.y,
                 bub_w,
                 self.bubble_height,
-            );
-            self.set_mode(ctx, Mode::Bubble);
+            ));
+            self.set_mode(Mode::Bubble);
         }
 
         let tx = self.event_sender();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Ocr {
                 seq,
                 result: crate::ocr::recognize(&crop),
             });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
-    pub(crate) fn set_mode(&mut self, ctx: &egui::Context, mode: Mode) {
-        if mode != Mode::Hidden {
-            self.hide_after = None;
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
+            if self.mode == Mode::Snip {
+                self.snip.screenshot = None;
+                self.snip.start = None;
+                self.snip.current = None;
+            }
+            self.last_focused = false;
         }
         self.mode = mode;
-        self.applied_mode = None;
-        self.last_sent_size = None;
-        self.apply_mode(ctx);
-    }
-
-    /// Only dispatch `InnerSize` when the requested dimensions actually changed,
-    /// avoiding redundant win32 resize commands every animation/streaming frame.
-    pub fn sync_window_size(&mut self, ctx: &egui::Context, mode: Mode, size: Vec2) {
-        let changed = match self.last_sent_size {
-            Some((prev_mode, prev_size)) if prev_mode == mode => {
-                (prev_size.x - size.x).abs() > 0.5 || (prev_size.y - size.y).abs() > 0.5
-            }
-            _ => true,
-        };
-        if changed {
-            self.last_sent_size = Some((mode, size));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        self.window_revision = self.window_revision.wrapping_add(1);
+        if let Some(trigger) = &self.trigger_handle {
+            trigger.set_badge_visible(mode == Mode::Badge);
         }
+        self.wake.send();
     }
 
-    /// Hide in two passes: first present a transparent frame at the old size,
-    /// then shrink the viewport. Shrinking in the same frame leaves the last
-    /// opaque swap-chain buffer on screen as a black rectangle.
-    pub(crate) fn request_hide(&mut self, ctx: &egui::Context) {
+    pub(crate) fn request_hide(&mut self) {
         self.invalidate_capture();
         if self.mode == Mode::Hidden {
             return;
         }
-        let was_badge = self.mode == Mode::Badge;
-        if let Some(trig) = &self.trigger_handle {
-            trig.set_badge_visible(false);
-        }
         audio::stop(None);
-        if !was_badge {
-            self.remember_foreground();
-        }
-        self.mode = Mode::Hidden;
+        self.restore_focus = self.mode != Mode::Badge && !self.suppress_focus_restore_once;
+        self.suppress_focus_restore_once = false;
         self.bubble.llm_profile_override = None;
-        self.reveal_pending = false;
-        self.reveal_started = None;
-        self.pending_resize_frames = 0;
-        self.resize_queued_pass = None;
-        if was_badge {
-            // Badge never activated the window; don't steal focus when dismissing it.
-            self.suppress_focus_restore_once = true;
-        }
-        // Keep apply_mode from shrinking this frame; the transparent frame is
-        // committed first, then the next update applies the 1x1 geometry.
-        self.applied_mode = Some(Mode::Hidden);
-        self.settings_refocus_at = None;
-        self.hide_after = Some(Instant::now() + Duration::from_millis(20));
+        self.set_mode(Mode::Hidden);
         if self.settings.update.auto_update
-            && matches!(
-                &self.update_state,
-                crate::updater::UpdateState::ReadyToRestart { staged, .. }
-                    if !staged.needs_elevation
-            )
+            && matches!(&self.update_state,
+            crate::updater::UpdateState::ReadyToRestart { staged, .. } if !staged.needs_elevation)
         {
-            self.apply_ready_update(ctx, true);
-        }
-        ctx.request_repaint();
-        ctx.request_repaint_after(Duration::from_millis(20));
-    }
-
-    pub fn apply_mode(&mut self, ctx: &egui::Context) {
-        if self.applied_mode == Some(self.mode) {
-            return;
-        }
-        self.applied_mode = Some(self.mode);
-        let hwnd = platform::main_window();
-        if let Some(trig) = &self.trigger_handle {
-            trig.set_badge_visible(self.mode == Mode::Badge);
-        }
-        if matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings) {
-            self.reveal_pending = true;
-            self.reveal_started = None;
-            self.pending_resize_frames = 2;
-            self.resize_queued_pass = Some(ctx.cumulative_pass_nr());
-        } else {
-            self.reveal_pending = false;
-            self.reveal_started = None;
-            self.pending_resize_frames = if matches!(self.mode, Mode::Snip | Mode::Badge) {
-                self.resize_queued_pass = Some(ctx.cumulative_pass_nr());
-                1
-            } else {
-                self.resize_queued_pass = None;
-                0
-            };
-        }
-        match self.mode {
-            Mode::Hidden => {
-                // Keep the event loop alive while hiding: a truly invisible
-                // or fully off-screen viewport stops receiving redraws on
-                // Windows, which also stops tray and global-hotkey events.
-                // Park a tiny click-through window in the top-left corner.
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, false, self.dark);
-                platform::set_window_passthrough(hwnd, true);
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1.0, 1.0)));
-                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(0.0, 0.0)));
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                let suppress_restore = std::mem::take(&mut self.suppress_focus_restore_once);
-                if !suppress_restore && self.previous_foreground != 0 {
-                    platform::focus_window(self.previous_foreground);
-                }
-            }
-            Mode::Badge => {
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-                platform::set_window_noactivate(hwnd, true);
-                let size = Vec2::splat(self.badge_size());
-                self.last_sent_size = Some((Mode::Badge, size));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                if hwnd != 0 {
-                    platform::raise_window(hwnd);
-                }
-            }
-            Mode::Bubble | Mode::Minimal => {
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-                platform::set_window_noactivate(hwnd, false);
-                platform::set_window_passthrough(hwnd, false);
-                let size = if self.mode == Mode::Minimal {
-                    let max_h = self.max_minimal_height();
-                    Vec2::new(self.minimal_width(), self.minimal_height.clamp(92.0, max_h))
-                } else {
-                    let max_h = self.max_bubble_height();
-                    Vec2::new(self.bubble_width(), self.bubble_height.clamp(110.0, max_h))
-                };
-                self.last_sent_size = Some((self.mode, size));
-                // Set the final geometry before showing, otherwise Windows
-                // briefly reveals the window at its previous size/position.
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(340.0, 90.0)));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                if hwnd != 0 {
-                    platform::focus_window(hwnd);
-                }
-            }
-            Mode::Settings => {
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-                platform::set_window_noactivate(hwnd, false);
-                platform::set_window_passthrough(hwnd, false);
-                let (size, min_size, pos) = settings_window_geometry(self.active_ui_scale());
-                self.last_sent_size = Some((Mode::Settings, size));
-                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
-                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-                if let Some(pos) = pos {
-                    screen::place_viewport(ctx, pos, None);
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                if hwnd != 0 {
-                    platform::raise_window(hwnd);
-                    platform::focus_window(hwnd);
-                }
-            }
-            Mode::Snip => {
-                self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, false, self.dark);
-                platform::set_window_noactivate(hwnd, false);
-                platform::set_window_passthrough(hwnd, false);
-                if let Some(shot) = &self.snip.screenshot {
-                    let info = &shot.monitor;
-                    let size = Vec2::new(info.logical_width(), info.logical_height());
-                    self.last_sent_size = Some((Mode::Snip, size));
-                    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
-                    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
-                    screen::place_viewport(ctx, (info.x, info.y), Some((info.width, info.height)));
-                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                        egui::WindowLevel::AlwaysOnTop,
-                    ));
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-            }
+            self.apply_ready_update(true);
         }
     }
 
-    pub fn show_bubble(&mut self, ctx: &egui::Context, text: Option<String>) {
-        self.suspend_settings(ctx);
-        self.sync_system_theme(ctx);
+    pub fn show_bubble(&mut self, text: Option<String>) {
+        self.suspend_settings();
+        self.sync_system_theme();
         self.remember_foreground();
         self.invalidate_capture();
         self.bubble.pinned = false;
@@ -1468,14 +1160,12 @@ impl GlosynApp {
         self.bubble.show_history = false;
         self.bubble.recognizing = false;
         self.bubble.focus_composer = true;
-        self.active_is_minimal = false;
         if let Some(text) = text {
             self.abort_translations();
             self.bubble.lexical = None;
             self.minimal = MinimalState::default();
             self.bubble.source = text;
             self.bubble.cards.clear();
-            self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
             self.bubble_height = 156.0;
             if self.bubble.source.trim().is_empty() {
                 self.bubble.dirty = false;
@@ -1486,19 +1176,15 @@ impl GlosynApp {
                 self.bubble.last_edit = Some(Instant::now());
             }
         } else if self.bubble.cards.is_empty() && self.bubble.source.trim().is_empty() {
-            self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
             self.bubble_height = 156.0;
         }
         let w = self.bubble_width();
         let max_h = self.max_bubble_height();
-        position_bubble(ctx, w, self.bubble_height.clamp(110.0, max_h));
-        self.focus_grace = Instant::now();
-        self.last_focused = false;
-        self.set_mode(ctx, Mode::Bubble);
+        self.window_position = position_bubble(w, self.bubble_height.clamp(110.0, max_h));
+        self.set_mode(Mode::Bubble);
     }
 
-    pub fn expand_minimal_to_bubble(&mut self, ctx: &egui::Context) {
-        self.active_is_minimal = false;
+    pub fn expand_minimal_to_bubble(&mut self) {
         self.bubble.pinned = self.minimal.pinned;
         self.bubble.recognizing = self.minimal.recognizing;
         if self.bubble.lexical.is_none() && self.minimal.dictionary.is_some() {
@@ -1507,7 +1193,6 @@ impl GlosynApp {
         self.bubble.show_services = false;
         self.bubble.show_history = false;
         self.bubble.focus_composer = true;
-        self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
         let max_h = self.max_bubble_height();
         self.bubble_height = if self.bubble.cards.is_empty() {
             156.0
@@ -1516,18 +1201,20 @@ impl GlosynApp {
         };
         let w = self.bubble_width();
         if let Some((info, origin)) = current_window_logical_origin() {
-            position_in_monitor(ctx, &info, origin.x, origin.y, w, self.bubble_height);
+            self.window_position = Some(position_in_monitor(
+                &info,
+                origin.x,
+                origin.y,
+                w,
+                self.bubble_height,
+            ));
         } else {
-            position_bubble(ctx, w, self.bubble_height);
+            self.window_position = position_bubble(w, self.bubble_height);
         }
-        self.focus_grace = Instant::now();
-        self.last_focused = false;
-        self.set_mode(ctx, Mode::Bubble);
+        self.set_mode(Mode::Bubble);
     }
 
-    pub fn collapse_bubble_to_minimal(&mut self, ctx: &egui::Context) {
-        self.active_is_minimal = true;
-        let next_gen = self.minimal.height_anim_gen.wrapping_add(1);
+    pub fn collapse_bubble_to_minimal(&mut self) {
         let dict_from_cards = self
             .bubble
             .cards
@@ -1538,27 +1225,29 @@ impl GlosynApp {
             pinned: self.bubble.pinned,
             recognizing: self.bubble.recognizing,
             dictionary: dict_from_cards,
-            height_anim_gen: next_gen,
             ..Default::default()
         };
         min_state.select_result(&self.bubble.cards);
         self.minimal_height = 112.0;
         self.minimal = min_state;
-        self.minimal_scroll_generation = self.minimal_scroll_generation.wrapping_add(1);
         let min_w = self.minimal_width();
         if let Some((info, origin)) = current_window_logical_origin() {
-            position_in_monitor(ctx, &info, origin.x, origin.y, min_w, self.minimal_height);
+            self.window_position = Some(position_in_monitor(
+                &info,
+                origin.x,
+                origin.y,
+                min_w,
+                self.minimal_height,
+            ));
         } else {
-            position_bubble(ctx, min_w, self.minimal_height);
+            self.window_position = position_bubble(min_w, self.minimal_height);
         }
-        self.focus_grace = Instant::now();
-        self.last_focused = false;
-        self.set_mode(ctx, Mode::Minimal);
+        self.set_mode(Mode::Minimal);
     }
 
-    pub fn open_with_text(&mut self, ctx: &egui::Context, text: String, minimal: bool) {
-        self.suspend_settings(ctx);
-        self.sync_system_theme(ctx);
+    pub fn open_with_text(&mut self, text: String, minimal: bool) {
+        self.suspend_settings();
+        self.sync_system_theme();
         self.remember_foreground();
         let trimmed = text.trim().to_owned();
         if trimmed.is_empty() {
@@ -1571,36 +1260,28 @@ impl GlosynApp {
         self.bubble.target_lang_manual = false;
 
         if minimal {
-            self.active_is_minimal = true;
-            self.minimal_scroll_generation = self.minimal_scroll_generation.wrapping_add(1);
-            let next_gen = self.minimal.height_anim_gen.wrapping_add(1);
             self.minimal = MinimalState {
                 loading: true,
                 pinned: if in_place { self.minimal.pinned } else { false },
-                height_anim_gen: next_gen,
                 ..Default::default()
             };
             if !in_place || self.mode != Mode::Minimal {
                 self.minimal_height = 108.0;
                 let min_w = self.minimal_width();
-                position_bubble(ctx, min_w, self.minimal_height);
-                self.set_mode(ctx, Mode::Minimal);
+                self.window_position = position_bubble(min_w, self.minimal_height);
+                self.set_mode(Mode::Minimal);
             }
         } else {
-            self.active_is_minimal = false;
             self.bubble.source = trimmed.clone();
             self.bubble.target_lang = self.settings.target_language.clone();
             self.bubble.focus_composer = true;
             if !in_place || self.mode != Mode::Bubble {
-                self.bubble.height_anim_gen = self.bubble.height_anim_gen.wrapping_add(1);
                 self.bubble_height = 280.0_f32.min(self.max_bubble_height());
                 let bub_w = self.bubble_width();
-                position_bubble(ctx, bub_w, self.bubble_height);
-                self.set_mode(ctx, Mode::Bubble);
+                self.window_position = position_bubble(bub_w, self.bubble_height);
+                self.set_mode(Mode::Bubble);
             }
         }
-        self.focus_grace = Instant::now();
-        self.last_focused = false;
         self.start_translation(trimmed, "auto".into(), String::new());
     }
 
@@ -1611,19 +1292,18 @@ impl GlosynApp {
         target_lang: String,
     ) {
         self.invalidate_capture();
-        audio::stop(Some(&self.ctx));
-        self.active_is_minimal = self.mode == Mode::Minimal;
+        audio::stop(Some(&self.wake));
+        let minimal = self.mode == Mode::Minimal;
+        self.abort_translations();
+        self.bubble.source.clone_from(&raw_text);
+        self.bubble.source_lang.clone_from(&source_lang);
+        self.minimal = MinimalState {
+            pinned: self.minimal.pinned,
+            ..Default::default()
+        };
         let prepared = translate::prepare_source(&raw_text, &self.settings);
         if let Err(err) = translate::validate_input(&prepared) {
-            self.abort_translations();
-            self.bubble.cards.clear();
-            self.bubble.lexical = None;
-            self.minimal.loading = false;
-            if self.active_is_minimal {
-                self.minimal.error = Some(err.user_message());
-            }
-            self.cancel_pending_translation();
-            self.notify(err.user_message(), true);
+            self.reject_translation(err.user_message());
             return;
         }
         let detected = langdetect::detect(&prepared);
@@ -1644,9 +1324,9 @@ impl GlosynApp {
         );
         let req = Request {
             text: prepared,
-            source_lang: source_lang.clone(),
+            source_lang,
             target_lang: resolved_target.clone(),
-            translation_only: self.active_is_minimal,
+            translation_only: minimal,
         };
 
         let cards: Vec<_> = self
@@ -1656,18 +1336,13 @@ impl GlosynApp {
             .map(CardState::new)
             .collect();
         if cards.is_empty() {
-            self.abort_translations();
-            self.bubble.cards.clear();
-            self.cancel_pending_translation();
-            self.minimal.loading = false;
-            if self.active_is_minimal {
-                self.minimal.error = Some("请先在设置中启用至少一个翻译服务。".into());
-            }
-            self.notify("请先在设置中启用至少一个翻译服务。".into(), true);
+            self.reject_translation("请先在设置中启用至少一个翻译服务。".into());
             return;
         }
-        self.bubble.source = raw_text.clone();
-        self.bubble.source_lang = source_lang;
+        let Some(runtime) = &self.runtime else {
+            self.reject_translation("异步运行时初始化失败，无法翻译。".into());
+            return;
+        };
         self.bubble.target_lang = resolved_target.clone();
         self.bubble.detected = display_detected;
         self.bubble.cards = cards;
@@ -1678,49 +1353,35 @@ impl GlosynApp {
 
         let run_id = self.next_run_id;
         self.next_run_id += 1;
-        self.abort_translations();
         self.active_run = Some(TranslationRun {
             id: run_id,
+            history_removed: false,
             source: raw_text.clone(),
             source_lang: req.source_lang.clone(),
             target_lang: resolved_target.clone(),
         });
-        self.minimal.dictionary = None;
         for card in &mut self.bubble.cards {
             card.run_id = run_id;
             card.streaming = true;
             card.started_at = Some(Instant::now());
         }
-        if self.active_is_minimal || self.mode == Mode::Minimal {
-            self.minimal.text.clear();
-            self.minimal.error = None;
-            self.minimal.dictionary = None;
-            self.minimal.copied_style = None;
-            self.minimal.loading = true;
-            self.minimal.recognizing = false;
-            self.minimal.streaming = false;
-            self.minimal.service = None;
-            self.minimal.elapsed = None;
-        }
+        self.minimal.loading = minimal;
         let wake = self.wake_callback();
-        let Some(runtime) = &self.runtime else {
-            self.cancel_pending_translation();
-            self.notify("异步运行时初始化失败，无法翻译。".into(), true);
-            return;
-        };
-        let _guard = runtime.enter();
         let mut run_settings = self.settings.clone();
-        if !(self.active_is_minimal || self.mode == Mode::Minimal) {
+        if !minimal {
             run_settings.llm_profile = self.active_llm_profile().to_owned();
         }
-        let handles = translate::run(
-            run_id,
-            req,
-            run_settings,
-            self.credentials.clone(),
-            self.run_tx.clone(),
-            wake,
-        );
+        let handles = {
+            let _guard = runtime.enter();
+            translate::run(
+                run_id,
+                req,
+                run_settings,
+                self.credentials.clone(),
+                self.run_tx.clone(),
+                wake,
+            )
+        };
         self.translation_handles.extend(handles);
 
         // Concurrent non-blocking lexical POS & word-form enrichment for single words
@@ -1730,21 +1391,36 @@ impl GlosynApp {
                 || (translate::dictionary::is_short_cjk_word_query(&raw_text)
                     && resolved_target == "en"))
         {
-            let lex_tx = self.event_tx.clone();
-            let lex_ctx = self.ctx.clone();
-            let lex_word = raw_text;
-            let lex_target = resolved_target;
-            self.lexical_handle = Some(runtime.spawn_blocking(move || {
-                let entry = if translate::dictionary::is_english_word_query(&lex_word) {
-                    translate::dictionary::lookup(&lex_word).ok()
-                } else if lex_target == "en" {
-                    translate::dictionary::lookup_cjk_pos(&lex_word)
+            self.start_lexical_lookup(run_id, None, raw_text);
+        }
+    }
+
+    fn start_lexical_lookup(&mut self, run_id: u64, card: Option<Service>, word: String) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        let handle = runtime.spawn(async move {
+            let result = translate::dictionary::in_background(move || {
+                if translate::dictionary::is_english_word_query(&word) {
+                    translate::dictionary::lookup(&word).ok()
                 } else {
-                    None
-                };
-                let _ = lex_tx.send(AppEvent::Lexical { run_id, entry });
-                lex_ctx.request_repaint();
-            }));
+                    translate::dictionary::lookup_cjk_pos(&word)
+                }
+            })
+            .await;
+            let _ = tx.send(AppEvent::Lexical {
+                run_id,
+                card,
+                result,
+            });
+            wake.send();
+        });
+        if let Some(service) = card {
+            self.translation_handles.insert(service, handle);
+        } else {
+            self.lexical_handle = Some(handle);
         }
     }
 
@@ -1784,14 +1460,16 @@ impl GlosynApp {
             handle.abort();
         }
         self.bubble.target_lang = resolved_target;
-        self.active_is_minimal = false;
         if self.active_run.is_none() {
             self.active_run = Some(TranslationRun {
                 id: run_id,
+                history_removed: false,
                 source: self.bubble.source.clone(),
                 source_lang: req.source_lang.clone(),
                 target_lang: req.target_lang.clone(),
             });
+        } else if let Some(run) = &mut self.active_run {
+            run.history_removed = false;
         }
 
         let mut settings = self.settings.clone();
@@ -1820,6 +1498,7 @@ impl GlosynApp {
             handle.abort();
         }
         if let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) {
+            card.reverse_lookup_pending = false;
             card.streaming = false;
             card.finished = true;
             if let Some(start) = card.started_at {
@@ -1829,22 +1508,42 @@ impl GlosynApp {
                 card.error = Some("已停止生成".into());
             }
         }
+        self.minimal.select_result(&self.bubble.cards);
+        self.record_finished_history();
     }
 
-    pub fn toggle_service_enabled(&mut self, name: &str) {
-        if self.settings.service_enabled(name) {
-            self.settings.services.enabled.retain(|s| s != name);
-        } else {
-            self.settings.services.enabled.push(name.to_string());
-            if name == "dictionary" {
-                translate::dictionary::warm_up();
-            }
+    fn save_quick_setting(&mut self, change: impl Fn(&mut Settings)) -> bool {
+        let mut next = self.settings.clone();
+        change(&mut next);
+        if let Err(err) = config::save(&next) {
+            self.notify(err, true);
+            return false;
         }
-        self.settings.normalize();
-        let _ = config::save(&self.settings);
+        if let Some(ui) = &mut self.settings_ui {
+            change(&mut ui.draft);
+            ui.original_draft = next.clone();
+        }
+        self.settings = next;
+        true
+    }
+
+    pub fn toggle_service_enabled(&mut self, name: &str) -> bool {
+        let enabled = !self.settings.service_enabled(name);
+        let saved = self.save_quick_setting(|settings| {
+            if !enabled {
+                settings.services.enabled.retain(|s| s != name);
+            } else if settings.services.resolve(name).is_some() && !settings.service_enabled(name) {
+                settings.services.enabled.push(name.to_owned());
+            }
+        });
+        if saved && enabled && name == "dictionary" {
+            translate::dictionary::warm_up();
+        }
+        saved
     }
 
     fn abort_translations(&mut self) {
+        self.queue_run_history();
         self.active_run = None;
         for (_, handle) in self.translation_handles.drain() {
             handle.abort();
@@ -1854,11 +1553,17 @@ impl GlosynApp {
         }
     }
 
-    fn cancel_pending_translation(&mut self) {
+    fn reject_translation(&mut self, message: String) {
         // A rejected auto-translation must not be retried on every frame. The
         // next edit sets dirty/last_edit again.
         self.bubble.dirty = false;
         self.bubble.last_edit = None;
+        self.bubble.cards.clear();
+        self.bubble.lexical = None;
+        if self.mode == Mode::Minimal {
+            self.minimal.error = Some(message.clone());
+        }
+        self.notify(message, true);
     }
 
     fn handle_run_event(&mut self, event: RunEvent) {
@@ -1874,93 +1579,70 @@ impl GlosynApp {
                 run_id, service, ..
             } => (*run_id, *service),
         };
-        let is_active = self.active_run.as_ref().is_some_and(|run| run.id == run_id);
-        let minimal_run = self.active_is_minimal && is_active;
-        let card_index = self
+        let Some(card) = self
             .bubble
             .cards
-            .iter()
-            .position(|card| card.service == service && card.run_id == run_id);
-        if card_index.is_none_or(|i| self.bubble.cards[i].is_terminal()) {
+            .iter_mut()
+            .find(|card| card.service == service && card.run_id == run_id)
+        else {
+            return;
+        };
+        if self.active_run.is_none() || card.is_terminal() {
             return;
         }
 
         match event {
             RunEvent::Started { .. } => {
-                if let Some(index) = card_index {
-                    let card = &mut self.bubble.cards[index];
-                    card.streaming = true;
-                    card.finished = false;
-                    card.started_at.get_or_insert_with(Instant::now);
-                }
+                card.streaming = true;
+                card.started_at.get_or_insert_with(Instant::now);
             }
-            RunEvent::Streaming { text, .. } => {
-                if let Some(index) = card_index {
-                    let card = &mut self.bubble.cards[index];
-                    card.text = text;
-                    card.streaming = true;
-                    card.finished = false;
-                }
+            RunEvent::Streaming { offset, text, .. } => {
+                card.text.truncate(offset);
+                card.text.push_str(&text);
             }
             RunEvent::Done { result, .. } => {
                 let text = result.text;
                 let detected = languages::canonical(&result.detected_lang).to_string();
                 let res_dict = result.dictionary;
-                if let Some(index) = card_index {
-                    let card = &mut self.bubble.cards[index];
-                    card.text = text.clone();
-                    card.detected_lang = detected.clone();
-                    card.dictionary = res_dict.clone();
-                    card.streaming = false;
-                    card.error = None;
-                    card.finished = true;
-                    card.elapsed = card.started_at.map(|s| s.elapsed());
-                }
+                card.text = text;
+                card.detected_lang = detected.clone();
+                card.dictionary = res_dict.clone();
+                card.streaming = false;
+                card.error = None;
+                card.finished = true;
+                card.elapsed = card.started_at.map(|s| s.elapsed());
                 if self.bubble.detected.is_empty() && !detected.is_empty() {
                     self.bubble.detected = detected;
                 }
-                if is_active {
-                    if let Some(dict) = res_dict {
-                        self.merge_lexical(dict, service == Service::YoudaoWeb);
-                    } else if self.bubble.lexical.is_none()
-                        && self.minimal.dictionary.is_none()
-                        && self.bubble.target_lang == "en"
-                        && translate::dictionary::is_english_word_query(&text)
-                        && !text.trim().contains(' ')
-                        && let Ok(reverse_hit) = translate::dictionary::lookup(&text)
-                    {
-                        // When CJK -> English translates into a single English word (e.g.
-                        // `"反序列化"` -> `"Deserialize"`), enrich POS & derivatives offline!
-                        self.minimal.dictionary = Some(reverse_hit.clone());
-                        self.bubble.lexical = Some(reverse_hit);
-                    }
+                if let Some(dict) = res_dict {
+                    self.merge_lexical(dict, service == Service::YoudaoWeb);
+                } else if self.bubble.lexical.is_none()
+                    && self.minimal.dictionary.is_none()
+                    && self.bubble.target_lang == "en"
+                    && translate::dictionary::is_english_word_query(&card.text)
+                    && !card.text.trim().contains(' ')
+                    && self.runtime.is_some()
+                {
+                    let word = card.text.clone();
+                    card.reverse_lookup_pending = true;
+                    self.start_lexical_lookup(run_id, Some(service), word);
                 }
-                if self.settings.history_enabled && (is_active || card_index.is_some()) {
-                    self.sync_active_run_history();
-                }
+                self.history_dirty |= self.settings.history_enabled;
             }
             RunEvent::Failed {
                 message, partial, ..
             } => {
-                if let Some(index) = card_index {
-                    let card = &mut self.bubble.cards[index];
-                    if card.text.is_empty() {
-                        card.text = partial;
-                    }
-                    card.streaming = false;
-                    card.finished = true;
-                    card.elapsed = card.started_at.map(|s| s.elapsed());
-                    card.error = if message.is_empty() {
-                        None
-                    } else {
-                        Some(message.clone())
-                    };
+                if card.text.is_empty() {
+                    card.text = partial;
                 }
+                card.streaming = false;
+                card.finished = true;
+                card.elapsed = card.started_at.map(|s| s.elapsed());
+                card.error = (!message.is_empty()).then_some(message);
             }
         }
-        if minimal_run {
-            self.minimal.select_result(&self.bubble.cards);
-        }
+        self.minimal.select_result(&self.bubble.cards);
+        self.record_finished_history();
     }
 
     fn merge_lexical(&mut self, mut entry: translate::DictionaryEntry, prefer_new: bool) {
@@ -1980,8 +1662,37 @@ impl GlosynApp {
         self.bubble.lexical = Some(entry);
     }
 
-    fn sync_active_run_history(&mut self) {
-        let Some(run) = &self.active_run else { return };
+    fn record_finished_history(&mut self) {
+        if self.history_dirty
+            && self.lexical_handle.is_none()
+            && self
+                .bubble
+                .cards
+                .iter()
+                .all(|c| c.is_terminal() && !c.reverse_lookup_pending)
+        {
+            self.queue_run_history();
+        }
+    }
+
+    fn queue_run_history(&mut self) {
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
+        }
+    }
+
+    fn enqueue_history(&mut self) -> Result<(), String> {
+        if !self.history_dirty || !self.settings.history_enabled {
+            return Ok(());
+        }
+        let Some(run) = &self.active_run else {
+            self.history_dirty = false;
+            return Ok(());
+        };
+        if run.history_removed {
+            self.history_dirty = false;
+            return Ok(());
+        }
         let Some(best) = self
             .bubble
             .cards
@@ -1999,7 +1710,7 @@ impl GlosynApp {
                 })
             })
         else {
-            return;
+            return Ok(());
         };
         let phonetic = self
             .bubble
@@ -2030,14 +1741,56 @@ impl GlosynApp {
             starred: false,
             ..Default::default()
         };
-        self.edit_history(|h| h.record(entry));
+        let writer = if let Some(writer) = &self.history_writer {
+            writer
+        } else {
+            let wake = self.wake.clone();
+            self.history_writer.insert(HistoryWriter::new(
+                crate::history::history_path(),
+                self.history.clone(),
+                move || wake.send(),
+            )?)
+        };
+        writer.record(entry)?;
+        self.history_dirty = false;
+        Ok(())
+    }
+
+    fn flush_history(&mut self) -> Result<(), String> {
+        self.enqueue_history()?;
+        if let Some(writer) = &self.history_writer {
+            writer.flush(&mut self.history)?;
+        }
+        if let Some(writer) = self.history_writer.take() {
+            writer.stop()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_history_on_exit(&mut self) -> bool {
+        if let Err(error) = self.flush_history() {
+            self.quitting = false;
+            platform::show_error(&format!("历史尚未保存，请解除文件占用后重试。\n{error}"));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn export_vocabulary(&mut self) {
+        let result = self
+            .flush_history()
+            .and_then(|_| self.history.export_starred_markdown());
+        match result {
+            Ok((p, _)) => self.notify(format!("已导出至 {}", p.display()), false),
+            Err(error) => self.notify(error, true),
+        }
     }
 
     pub(crate) fn edit_history<T>(
         &mut self,
         change: impl FnOnce(&mut HistoryStore) -> T,
     ) -> Option<T> {
-        match self.history.edit(&crate::history::history_path(), change) {
+        match self.edit_history_at(&crate::history::history_path(), change) {
             Ok(value) => Some(value),
             Err(err) => {
                 if let Some(ui) = &mut self.settings_ui {
@@ -2049,44 +1802,99 @@ impl GlosynApp {
         }
     }
 
-    fn handle_app_event(&mut self, ctx: &egui::Context, event: AppEvent) {
+    fn edit_history_at<T>(
+        &mut self,
+        path: &std::path::Path,
+        change: impl FnOnce(&mut HistoryStore) -> T,
+    ) -> Result<T, String> {
+        self.flush_history()?;
+        let tracked = self
+            .active_run
+            .as_mut()
+            .filter(|run| self.history.lookup(&run.source, &run.target_lang).is_some());
+        let result = Arc::make_mut(&mut self.history).edit(path, change)?;
+        if let Some(run) = tracked
+            && self.history.lookup(&run.source, &run.target_lang).is_none()
+        {
+            // A slower provider must not recreate an entry the user just deleted.
+            run.history_removed = true;
+        }
+        Ok(result)
+    }
+
+    fn handle_app_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::ClipboardRestored(result) => {
+                self.clipboard_restoring = false;
+                match result {
+                    Ok(()) => {
+                        self.minimal.error = None;
+                        self.notify("已恢复划词前的剪贴板".into(), false);
+                    }
+                    Err(err) => {
+                        if self.mode == Mode::Minimal {
+                            self.minimal.error = Some(err.clone());
+                        }
+                        self.notify(err, true);
+                    }
+                }
+            }
             AppEvent::Selection { seq, result } => {
                 if seq != self.capture_seq {
                     return;
                 }
                 match result {
-                    Ok(text) => self.open_with_text(ctx, text, self.settings.minimal_translation),
+                    Ok(text) => self.open_with_text(text, self.settings.minimal_translation),
                     Err(err) => {
                         if self.settings.minimal_translation {
-                            let next_gen = self.minimal.height_anim_gen.wrapping_add(1);
+                            self.clear_bubble();
                             self.minimal = MinimalState {
                                 error: Some(err),
-                                height_anim_gen: next_gen,
+                                retry: MinimalRetry::Selection,
                                 ..Default::default()
                             };
                             self.minimal_height = 96.0;
                             let min_w = self.minimal_width();
-                            position_bubble(ctx, min_w, self.minimal_height);
-                            self.focus_grace = Instant::now();
-                            self.last_focused = false;
-                            self.set_mode(ctx, Mode::Minimal);
+                            self.window_position = position_bubble(min_w, self.minimal_height);
+                            self.set_mode(Mode::Minimal);
                         } else {
-                            self.show_bubble(ctx, Some(String::new()));
+                            self.show_bubble(Some(String::new()));
                             self.notify(err, true);
                         }
                     }
                 }
             }
-            AppEvent::Lexical { run_id, entry } => {
-                if self.active_run.as_ref().is_some_and(|run| run.id == run_id)
-                    && let Some(entry) = entry
-                {
-                    self.merge_lexical(entry, false);
-                    if self.settings.history_enabled {
-                        self.sync_active_run_history();
+            AppEvent::Lexical {
+                run_id,
+                card,
+                result,
+            } => {
+                let Some(run) = &self.active_run else {
+                    return;
+                };
+                if let Some(service) = card {
+                    let Some(c) = self.bubble.cards.iter_mut().find(|c| {
+                        c.service == service && c.run_id == run_id && c.reverse_lookup_pending
+                    }) else {
+                        return;
+                    };
+                    c.reverse_lookup_pending = false;
+                } else {
+                    if run.id != run_id {
+                        return;
                     }
+                    self.lexical_handle = None;
                 }
+                match result {
+                    Ok(Some(entry)) if card.is_none() || self.bubble.lexical.is_none() => {
+                        self.merge_lexical(entry, false);
+                        self.history_dirty |= self.settings.history_enabled;
+                        self.minimal.select_result(&self.bubble.cards);
+                    }
+                    Err(error) => self.notify(error, true),
+                    _ => (),
+                }
+                self.record_finished_history();
             }
             AppEvent::UpdateChecked { manual, result } => match result {
                 Ok(Some(info)) => {
@@ -2183,7 +1991,7 @@ impl GlosynApp {
                             && self.mode == Mode::Hidden
                             && !needs_elevation)
                     {
-                        self.apply_ready_update(ctx, self.mode == Mode::Hidden);
+                        self.apply_ready_update(self.mode == Mode::Hidden);
                     } else {
                         self.notify(
                             format!(
@@ -2208,7 +2016,6 @@ impl GlosynApp {
             AppEvent::UpdateInstalled { info, result } => match result {
                 Ok(()) => {
                     self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Err(err) => {
                     self.update_state = crate::updater::UpdateState::Failed {
@@ -2226,23 +2033,21 @@ impl GlosynApp {
                 self.snip.busy = false;
                 self.bubble.recognizing = false;
                 self.minimal.recognizing = false;
-                match result {
-                    Ok(text) if text.trim().is_empty() => {
-                        self.snip.anchor_in_place = false;
-                        let msg = "没有识别到文字，请重新框选。".to_owned();
-                        if self.mode == Mode::Minimal {
-                            self.minimal.loading = false;
-                            self.minimal.error = Some(msg);
-                        } else {
-                            self.notify(msg, true);
-                        }
+                let result = result.and_then(|text| {
+                    if text.trim().is_empty() {
+                        Err("没有识别到文字，请重新框选。".into())
+                    } else {
+                        Ok(text)
                     }
-                    Ok(text) => self.open_with_text(ctx, text, self.settings.screenshot_minimal()),
+                });
+                match result {
+                    Ok(text) => self.open_with_text(text, self.settings.screenshot_minimal()),
                     Err(err) => {
                         self.snip.anchor_in_place = false;
                         if self.mode == Mode::Minimal {
                             self.minimal.loading = false;
                             self.minimal.error = Some(err);
+                            self.minimal.retry = MinimalRetry::Snip;
                         } else {
                             self.notify(err, true);
                         }
@@ -2255,32 +2060,40 @@ impl GlosynApp {
                 }
                 match result {
                     Ok(shot) => {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [shot.image.width() as usize, shot.image.height() as usize],
-                            shot.image.as_raw(),
-                        );
-                        self.snip.texture = Some(ctx.load_texture(
-                            "glosyn-snip",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
                         self.snip.screenshot = Some(shot);
                         self.snip.start = None;
                         self.snip.current = None;
                         self.snip.busy = false;
-                        self.set_mode(ctx, Mode::Snip);
+                        self.set_mode(Mode::Snip);
                     }
                     Err(err) => {
-                        self.show_bubble(ctx, Some(String::new()));
+                        self.show_bubble(Some(String::new()));
                         self.notify(err, true);
                     }
                 }
             }
             AppEvent::Wakeup { open_settings } => {
                 if open_settings {
-                    self.open_settings(ctx);
+                    self.open_settings();
                 } else {
-                    self.show_bubble(ctx, None);
+                    self.show_bubble(None);
+                }
+            }
+            AppEvent::ModelsLoaded {
+                service,
+                request_id,
+                result,
+            } => {
+                if let Some(list) = self
+                    .settings_ui
+                    .as_mut()
+                    .and_then(|ui| ui.model_lists.get_mut(&service))
+                    && matches!(list, ModelList::Loading(id) if *id == request_id)
+                {
+                    *list = match result {
+                        Ok(models) => ModelList::Ready(models.into()),
+                        Err(error) => ModelList::Failed(error),
+                    };
                 }
             }
             AppEvent::TestConnection {
@@ -2307,7 +2120,11 @@ impl GlosynApp {
                         }
                         Err(err) => {
                             state.ok = false;
-                            state.message = err.user_message();
+                            state.message = if err.is_skip() {
+                                "服务没有返回测试译文。".into()
+                            } else {
+                                err.user_message()
+                            };
                         }
                     }
                 }
@@ -2319,12 +2136,42 @@ impl GlosynApp {
         self.notice = Some(Notice {
             text,
             error,
-            created: Instant::now(),
+            expires: Instant::now() + Duration::from_secs(5),
         });
     }
 
-    fn begin_snip(&mut self, ctx: &egui::Context) {
-        self.suspend_settings(ctx);
+    pub fn copy_text(&mut self, text: &str, confirmation: &str) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => {
+                self.notice = Some(Notice {
+                    text: confirmation.to_owned(),
+                    error: false,
+                    expires: Instant::now() + Duration::from_secs(2),
+                })
+            }
+            Err(error) => self.notify(format!("复制失败：{error}"), true),
+        }
+    }
+
+    pub fn recover_clipboard(&mut self) {
+        if self.clipboard_restoring {
+            return;
+        }
+        self.clipboard_restoring = true;
+        let owner = self.tray_popup_hwnd;
+        let expected = selection::ClipboardStamp::current();
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::ClipboardRestored(selection::recover_backup(
+                owner, expected,
+            )));
+            wake.send();
+        });
+    }
+
+    pub fn begin_snip(&mut self) {
+        self.suspend_settings();
         let was_visible = self.mode != Mode::Hidden;
         self.snip.return_mode = if self.mode == Mode::Bubble {
             Mode::Bubble
@@ -2337,31 +2184,36 @@ impl GlosynApp {
             // Hide our own overlay without reordering other app windows so the
             // screenshot shows exactly what was behind Glosyn.
             self.suppress_focus_restore_once = true;
-            self.request_hide(ctx);
+            self.request_hide();
         }
         let seq = self.next_capture_seq();
+        self.snip.pending_capture = Some((seq, was_visible));
+        self.wake.send();
+    }
+
+    pub(crate) fn capture_after_hide(&mut self) {
+        let Some((seq, was_visible)) = self.snip.pending_capture.take() else {
+            return;
+        };
         let tx = self.event_tx.clone();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
-            if was_visible {
-                std::thread::sleep(Duration::from_millis(140));
-            }
+            let ready = if was_visible {
+                unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+                    .map_err(|e| format!("等待窗口隐藏失败：{e}"))
+            } else {
+                Ok(())
+            };
             let _ = tx.send(AppEvent::SnipReady {
                 seq,
-                result: screen::capture_at_cursor(),
+                result: ready.and_then(|()| screen::capture_at_cursor()),
             });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
-    fn capture_selection(&mut self, ctx: &egui::Context) {
-        // Fast path: if the passive UIA selection badge is already holding the
-        // current selection, activate it immediately without clipboard fallback.
-        if self.mode == Mode::Badge && !self.badge.text.trim().is_empty() {
-            self.activate_selection_badge(ctx);
-            return;
-        }
-        self.suspend_settings(ctx);
+    fn capture_selection(&mut self) {
+        self.suspend_settings();
         let seq = self.next_capture_seq();
         // Resolve the target before hiding: hiding our foreground window leaves
         // Windows with no foreground window to query.
@@ -2369,28 +2221,29 @@ impl GlosynApp {
         if target == 0 || platform::window_process_id(target) == std::process::id() {
             target = self.previous_foreground;
         }
-        if self.mode != Mode::Hidden {
-            // Shrink immediately before spawning the selection thread so the
-            // delayed hide timer does not race with `focus_window(target)`.
-            self.remember_foreground();
-            self.hide_after = None;
-            self.settings_refocus_at = None;
-            self.set_mode(ctx, Mode::Hidden);
+        if target != 0 && platform::window_process_id(target) != std::process::id() {
+            self.previous_foreground = target;
         }
+        if self.mode != Mode::Hidden {
+            self.set_mode(Mode::Hidden);
+        }
+        let clipboard_owner = self.tray_popup_hwnd;
         let tx = self.event_tx.clone();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Selection {
                 seq,
-                result: selection::capture_selected_text(target),
+                result: selection::capture_selected_text(target, clipboard_owner),
             });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
-    fn toggle_minimal(&mut self, ctx: &egui::Context) {
-        self.settings.minimal_translation = !self.settings.minimal_translation;
-        let _ = config::save(&self.settings);
+    fn toggle_minimal(&mut self) {
+        let minimal = !self.settings.minimal_translation;
+        if !self.save_quick_setting(|settings| settings.minimal_translation = minimal) {
+            return;
+        }
         let status = if self.settings.minimal_translation {
             "已切换为默认极简浮窗模式"
         } else {
@@ -2399,41 +2252,84 @@ impl GlosynApp {
         self.notify(status.into(), false);
 
         if self.mode == Mode::Minimal && !self.settings.minimal_translation {
-            self.expand_minimal_to_bubble(ctx);
+            self.expand_minimal_to_bubble();
         } else if self.mode == Mode::Bubble
             && self.settings.minimal_translation
             && (!self.bubble.cards.is_empty() || self.bubble.recognizing)
         {
-            self.collapse_bubble_to_minimal(ctx);
+            self.collapse_bubble_to_minimal();
         }
     }
 
-    pub fn open_settings(&mut self, ctx: &egui::Context) {
+    pub fn close_panel(&mut self) {
+        match self.mode {
+            Mode::Snip => self.cancel_snip(),
+            Mode::Settings
+                if self
+                    .settings_ui
+                    .as_ref()
+                    .is_some_and(|s| s.has_unsaved_changes()) =>
+            {
+                if let Some(s) = &mut self.settings_ui {
+                    s.confirm_discard = true;
+                }
+            }
+            Mode::Settings => self.close_settings(),
+            _ => self.request_hide(),
+        }
+    }
+
+    pub fn submit(&mut self) {
+        self.start_translation(
+            self.bubble.source.clone(),
+            self.bubble.source_lang.clone(),
+            self.bubble.target_lang.clone(),
+        );
+    }
+
+    pub fn retry_minimal(&mut self) {
+        match self.minimal.retry {
+            MinimalRetry::Selection => self.capture_selection(),
+            MinimalRetry::Snip => self.begin_snip(),
+            MinimalRetry::Translate => self.submit(),
+        }
+    }
+
+    pub fn minimal_text(&self) -> &str {
+        self.bubble
+            .cards
+            .iter()
+            .find(|c| Some(c.service) == self.minimal.service)
+            .map_or("", |c| c.text.as_str())
+    }
+
+    pub fn open_settings(&mut self) {
         self.invalidate_capture();
         if self.mode == Mode::Settings && self.settings_ui.is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.set_mode(Mode::Settings);
             return;
         }
-        audio::stop(Some(ctx));
-        let return_mode = if self.mode == Mode::Bubble {
-            Mode::Bubble
+        audio::stop(Some(&self.wake));
+        let return_mode = if matches!(self.mode, Mode::Bubble | Mode::Minimal) {
+            if let Some((x, y, _, _)) = platform::window_rect(platform::main_window()) {
+                self.window_position = Some((x, y));
+            }
+            self.mode
         } else {
             Mode::Hidden
         };
-        self.sync_system_theme(ctx);
+        self.sync_system_theme();
         self.remember_foreground();
         let ui = self
             .settings_ui
             .get_or_insert_with(|| SettingsUi::new(&self.settings, &self.credentials, return_mode));
         ui.return_mode = return_mode;
         self.dark = ui.draft.dark_mode.unwrap_or_else(platform::is_dark_mode);
-        theme::install_scaled(ctx, self.dark, ui.draft.ui_scale);
-        self.settings_refocus_at = Some(Instant::now() + Duration::from_millis(160));
-        self.set_mode(ctx, Mode::Settings);
+        self.set_mode(Mode::Settings);
     }
 
-    pub fn open_settings_about(&mut self, ctx: &egui::Context) {
-        self.open_settings(ctx);
+    pub fn open_settings_about(&mut self) {
+        self.open_settings();
         if let Some(ui) = &mut self.settings_ui {
             ui.tab = SettingsTab::About;
         }
@@ -2471,14 +2367,14 @@ impl GlosynApp {
             .map(|u| u.draft.update.mirror.clone())
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         let Some(runtime) = &self.runtime else {
             return;
         };
         runtime.spawn(async move {
             let result = crate::updater::check_for_updates(include_pre, &mirror).await;
             let _ = tx.send(AppEvent::UpdateChecked { manual, result });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
@@ -2500,7 +2396,7 @@ impl GlosynApp {
             .map(|u| u.draft.update.mirror.clone())
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -2513,7 +2409,7 @@ impl GlosynApp {
                     total: tot,
                     source: src.to_owned(),
                 });
-                prog_ctx.request_repaint();
+                prog_ctx.send();
             })
             .await;
             let _ = tx.send(AppEvent::UpdateStaged {
@@ -2521,11 +2417,11 @@ impl GlosynApp {
                 manual,
                 result: res,
             });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
-    pub fn apply_ready_update(&mut self, ctx: &egui::Context, start_hidden: bool) {
+    pub fn apply_ready_update(&mut self, start_hidden: bool) {
         let crate::updater::UpdateState::ReadyToRestart { info, staged } =
             self.update_state.clone()
         else {
@@ -2534,20 +2430,17 @@ impl GlosynApp {
         self.update_state = crate::updater::UpdateState::Installing;
         self.refresh_tray_state();
         let tx = self.event_tx.clone();
-        let wake = ctx.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let result = crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden);
             let _ = tx.send(AppEvent::UpdateInstalled { info, result });
-            wake.request_repaint();
+            wake.send();
         });
     }
 
     pub fn skip_update_version(&mut self, tag: &str) {
-        self.settings.update.skipped_version = tag.to_owned();
-        let _ = config::save(&self.settings);
-        if let Some(ui) = &mut self.settings_ui {
-            ui.draft.update.skipped_version = tag.to_owned();
-            ui.original_draft_json = serde_json::to_string(&self.settings).unwrap_or_default();
+        if !self.save_quick_setting(|settings| settings.update.skipped_version = tag.to_owned()) {
+            return;
         }
         self.update_state = crate::updater::UpdateState::UpToDate {
             checked_at: Instant::now(),
@@ -2555,8 +2448,8 @@ impl GlosynApp {
         self.refresh_tray_state();
     }
 
-    pub fn open_settings_for_service(&mut self, ctx: &egui::Context, service: Service) {
-        self.open_settings(ctx);
+    pub fn open_settings_for_service(&mut self, service: Service) {
+        self.open_settings();
         if let Some(ui) = &mut self.settings_ui {
             ui.tab = SettingsTab::Services;
             ui.expanded = Some(service);
@@ -2564,27 +2457,52 @@ impl GlosynApp {
         }
     }
 
-    pub fn close_settings(&mut self, ctx: &egui::Context) {
+    pub fn close_settings(&mut self) {
         let return_mode = self
             .settings_ui
             .as_ref()
             .map(|ui| ui.return_mode)
             .unwrap_or(Mode::Hidden);
-        self.suspend_settings(ctx);
+        self.suspend_settings();
         self.settings_ui = None;
-        if return_mode == Mode::Bubble {
-            let w = self.bubble_width();
-            let max_h = self.max_bubble_height();
-            position_bubble(ctx, w, self.bubble_height.clamp(110.0, max_h));
-            self.focus_grace = Instant::now();
-            self.last_focused = false;
-            self.set_mode(ctx, Mode::Bubble);
+        if matches!(return_mode, Mode::Bubble | Mode::Minimal) {
+            self.set_mode(return_mode);
         } else {
-            self.request_hide(ctx);
+            self.request_hide();
         }
     }
 
-    pub fn save_settings(&mut self, ctx: &egui::Context) {
+    pub fn cancel_settings_close(&mut self) {
+        if let Some(ui) = &mut self.settings_ui {
+            ui.confirm_discard = false;
+        }
+        self.wake.send();
+    }
+
+    pub fn save_and_close_settings(&mut self) {
+        self.cancel_settings_close();
+        self.save_settings();
+        if self
+            .settings_ui
+            .as_ref()
+            .is_some_and(|s| s.error.is_none() && !s.has_unsaved_changes())
+        {
+            self.close_settings();
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        if self.settings_ui.as_ref().is_some_and(|u| {
+            u.storage_draft.normalized() != u.original_storage
+                || self.settings.history_enabled != u.draft.history_enabled
+        }) && let Err(error) = self.flush_history()
+        {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some(error);
+                ui.saved_at = None;
+            }
+            return;
+        }
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
@@ -2657,14 +2575,17 @@ impl GlosynApp {
         ui.creds.clear();
         ui.configured = self.credentials.configured();
         ui.saved_at = Some(Instant::now());
-        ui.original_draft_json = serde_json::to_string(&draft).unwrap_or_default();
+        ui.original_draft = draft.clone();
         ui.original_storage = next_storage.clone();
         ui.storage_draft = next_storage;
         ui.draft = draft.clone();
         let was_auto_check = self.settings.update.auto_check;
         let was_auto_update = self.settings.update.auto_update;
+        let autostart_changed = self.settings.open_at_login != draft.open_at_login;
         self.settings = draft;
-        self.bubble.llm_profile_override = None;
+        if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
+            self.bubble.llm_profile_override = None;
+        }
 
         if self.settings.update.auto_check && !was_auto_check {
             self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(2));
@@ -2681,7 +2602,7 @@ impl GlosynApp {
 
         if storage_changed {
             if let Some(history) = migrated_history {
-                self.history = history;
+                self.history = Arc::new(history);
             }
             if config::dictionary_dir() != old_dict_dir {
                 translate::dictionary::reload();
@@ -2690,29 +2611,26 @@ impl GlosynApp {
         if self.settings.service_enabled("dictionary") {
             translate::dictionary::warm_up();
         }
-        if self.bubble.source.trim().is_empty() || !self.bubble.target_lang_manual {
+        if self.bubble.source.trim().is_empty() && !self.bubble.target_lang_manual {
             self.bubble.target_lang = self.settings.target_language.clone();
         }
         self.dark = self
             .settings
             .dark_mode
             .unwrap_or_else(platform::is_dark_mode);
-        theme::install_scaled(ctx, self.dark, self.settings.ui_scale);
-        let hwnd = platform::main_window();
-        self.dwm_rounded = platform::apply_dwm_panel_frame(hwnd, true, self.dark);
-        if self.mode == Mode::Settings {
-            let (_, min_size, _) = settings_window_geometry(self.settings.ui_scale);
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min_size));
-        }
         self.rebuild_hotkeys();
         if let Some(trig) = &self.trigger_handle {
             trig.update_config(build_trigger_config(&self.settings));
         }
-        let _ = platform::set_autostart(self.settings.open_at_login);
+        if autostart_changed
+            && let Err(error) = platform::set_autostart(self.settings.open_at_login)
+        {
+            self.notify(format!("无法更新开机启动项：{error}"), true);
+        }
         if let Some(warning) = self.hotkey_errors.first() {
             self.notify(warning.clone(), true);
         }
-        ctx.request_repaint();
+        self.wake.send();
     }
 
     fn rebuild_hotkeys(&mut self) {
@@ -2750,6 +2668,37 @@ impl GlosynApp {
         }
     }
 
+    pub fn fetch_models(&mut self, service: Service) {
+        let Some(ui) = &mut self.settings_ui else {
+            return;
+        };
+        if matches!(ui.model_lists.get(&service), Some(ModelList::Loading(_))) {
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            ui.model_lists
+                .insert(service, ModelList::Failed("异步运行时未就绪。".into()));
+            return;
+        };
+        let request_id = self.next_run_id;
+        self.next_run_id += 1;
+        ui.model_lists
+            .insert(service, ModelList::Loading(request_id));
+        let draft = ui.draft.clone();
+        let creds = self.credentials.with_edits(&ui.creds, &ui.cleared);
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let result = providers::list_openai_models(service, &draft, &creds).await;
+            let _ = tx.send(AppEvent::ModelsLoaded {
+                service,
+                request_id,
+                result,
+            });
+            wake.send();
+        });
+    }
+
     pub fn test_service(&mut self, service: Service) {
         let Some(ui) = &mut self.settings_ui else {
             return;
@@ -2772,7 +2721,7 @@ impl GlosynApp {
         );
         let settings = ui.draft.clone();
         let tx = self.event_tx.clone();
-        let wake_ctx = self.ctx.clone();
+        let wake_ctx = self.wake.clone();
         runtime.spawn(async move {
             let req = Request {
                 text: "Hello".into(),
@@ -2780,20 +2729,24 @@ impl GlosynApp {
                 target_lang: "zh-HANS".into(),
                 translation_only: false,
             };
-            let emit = |_: String| {};
-            let result = providers::translate(service, &req, &settings, &credentials, &emit)
-                .await
-                .map(|result| result.text);
+            let emit = |_, _: String| {};
+            let probe = providers::translate(service, &req, &settings, &credentials, &emit);
+            let result = match tokio::time::timeout(Duration::from_secs(30), probe).await {
+                Ok(result) => result.map(|result| result.text),
+                Err(_) => Err(TranslateError::Message(
+                    "连接测试超时，请检查接口地址后重试。".into(),
+                )),
+            };
             let _ = tx.send(AppEvent::TestConnection {
                 service,
                 request_id,
                 result,
             });
-            wake_ctx.request_repaint();
+            wake_ctx.send();
         });
     }
 
-    fn apply_hotkey(&mut self, ctx: &egui::Context, action: HotkeyAction) {
+    fn apply_hotkey(&mut self, action: HotkeyAction) {
         // Fullscreen DND: mute non-OCR hotkeys while a fullscreen game/presentation
         // is active and Glosyn is hidden, while keeping screenshot OCR reachable.
         if action != HotkeyAction::Ocr
@@ -2806,18 +2759,18 @@ impl GlosynApp {
         match action {
             HotkeyAction::Panel => {
                 if self.mode == Mode::Bubble {
-                    self.request_hide(ctx);
+                    self.request_hide();
                 } else {
-                    self.show_bubble(ctx, None);
+                    self.show_bubble(None);
                 }
             }
-            HotkeyAction::Selection => self.capture_selection(ctx),
-            HotkeyAction::Ocr => self.begin_snip(ctx),
-            HotkeyAction::Minimal => self.toggle_minimal(ctx),
+            HotkeyAction::Selection => self.capture_selection(),
+            HotkeyAction::Ocr => self.begin_snip(),
+            HotkeyAction::Minimal => self.toggle_minimal(),
         }
     }
 
-    fn poll_tray(&mut self, ctx: &egui::Context) {
+    fn poll_tray(&mut self) {
         while let Ok(TrayEvent::Action(action)) = self.tray_rx.try_recv() {
             match action {
                 platform::TrayMenuAction::Open => {
@@ -2835,60 +2788,64 @@ impl GlosynApp {
                                 || !self.settings.bubble.auto_hide));
                     if should_hide {
                         self.suppress_focus_restore_once = true;
-                        self.request_hide(ctx);
+                        self.request_hide();
                     } else {
-                        self.show_bubble(ctx, None);
+                        self.show_bubble(None);
                     }
-                    ctx.request_repaint();
+                    self.wake.send();
                 }
                 platform::TrayMenuAction::Selection => {
-                    self.capture_selection(ctx);
-                    ctx.request_repaint();
+                    self.capture_selection();
+                    self.wake.send();
                 }
                 platform::TrayMenuAction::Ocr => {
-                    self.begin_snip(ctx);
-                    ctx.request_repaint();
+                    self.begin_snip();
+                    self.wake.send();
                 }
                 platform::TrayMenuAction::Settings => {
-                    self.open_settings(ctx);
-                    ctx.request_repaint();
+                    self.open_settings();
+                    self.wake.send();
                 }
                 platform::TrayMenuAction::CheckUpdate => {
                     match self.update_state.clone() {
                         crate::updater::UpdateState::ReadyToRestart { .. } => {
-                            self.apply_ready_update(ctx, false);
+                            self.apply_ready_update(false);
                         }
                         crate::updater::UpdateState::Available(info)
                             if info.asset_url.is_some() =>
                         {
-                            self.open_settings_about(ctx);
+                            self.open_settings_about();
                             self.start_update_download(info, true);
                         }
                         crate::updater::UpdateState::Idle
                         | crate::updater::UpdateState::UpToDate { .. }
                         | crate::updater::UpdateState::Failed { .. } => {
-                            self.open_settings_about(ctx);
+                            self.open_settings_about();
                             self.check_updates(true);
                         }
                         _ => {
-                            self.open_settings_about(ctx);
+                            self.open_settings_about();
                         }
                     }
-                    ctx.request_repaint();
+                    self.wake.send();
                 }
                 platform::TrayMenuAction::Quit => {
                     self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                    ctx.request_repaint();
+                    self.wake.send();
                 }
             }
         }
     }
 }
 
-impl eframe::App for GlosynApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tray(ctx);
+impl GlosynApp {
+    pub fn drain_events(&mut self) {
+        if let Some(writer) = &self.history_writer
+            && let Err(error) = writer.poll(&mut self.history)
+        {
+            self.notify(error, true);
+        }
+        self.poll_tray();
 
         let recording = self
             .settings_ui
@@ -2915,28 +2872,18 @@ impl eframe::App for GlosynApp {
                 continue;
             }
             match trig_ev {
-                TriggerEvent::DoubleCtrl => self.capture_selection(ctx),
+                TriggerEvent::DoubleCtrl => self.capture_selection(),
                 TriggerEvent::HoverSelection {
                     text,
                     cursor_phys,
                     source_hwnd,
-                } => self.show_selection_badge(ctx, text, cursor_phys, source_hwnd),
+                } => self.show_selection_badge(text, cursor_phys, source_hwnd),
                 TriggerEvent::DismissBadge => {
                     if self.mode == Mode::Badge {
-                        self.request_hide(ctx);
+                        self.request_hide();
                     }
                 }
             }
-        }
-
-        // Cross-DPI multi-monitor adaptation: smoothly refresh typography metrics
-        // and logical sizing when dragged across monitors with different DPI scales.
-        let ppp = ctx.pixels_per_point();
-        if (ppp - self.last_pixels_per_point).abs() > 0.05 {
-            self.last_pixels_per_point = ppp;
-            let active_scale = self.active_ui_scale();
-            theme::install_scaled(ctx, self.dark, active_scale);
-            self.last_sent_size = None;
         }
 
         // Auto-dismiss the passive selection micro-badge on timeout or DPI-scaled cursor drift.
@@ -2951,7 +2898,7 @@ impl eframe::App for GlosynApp {
                 )
             });
             if timed_out || drifted {
-                self.request_hide(ctx);
+                self.request_hide();
             }
         }
 
@@ -2960,7 +2907,7 @@ impl eframe::App for GlosynApp {
                 && !recording
                 && let Some(action) = self.hotkeys.as_ref().and_then(|h| h.action(event.id))
             {
-                self.apply_hotkey(ctx, action);
+                self.apply_hotkey(action);
             }
         }
 
@@ -2968,12 +2915,12 @@ impl eframe::App for GlosynApp {
             self.handle_run_event(event);
         }
         while let Ok(event) = self.event_rx.try_recv() {
-            self.handle_app_event(ctx, event);
+            self.handle_app_event(event);
         }
 
-        if self.settings.update.auto_check {
+        if self.settings.update.auto_check && self.runtime.is_some() {
             match self.next_auto_update_check {
-                Some(due) if Instant::now() >= due => {
+                Some(due) if Instant::now() >= due && !self.update_state.is_busy() => {
                     self.check_updates(false);
                 }
                 None => {
@@ -2984,27 +2931,6 @@ impl eframe::App for GlosynApp {
         } else {
             self.next_auto_update_check = None;
         }
-
-        // Auto-hide when the bubble or minimal overlay loses focus (unless pinned).
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        if focused {
-            self.last_focused_at = Some(Instant::now());
-        }
-        let auto_hide_mode = (self.mode == Mode::Bubble && !self.bubble.pinned)
-            || (self.mode == Mode::Minimal && !self.minimal.pinned);
-        if auto_hide_mode
-            && self.settings.bubble.auto_hide
-            && !focused
-            && self.last_focused
-            && self.focus_grace.elapsed() > Duration::from_millis(260)
-        {
-            // Another window already received foreground focus on click; suppress
-            // delayed `focus_window` so we never disrupt child focus or open menus there.
-            self.remember_foreground();
-            self.suppress_focus_restore_once = true;
-            self.request_hide(ctx);
-        }
-        self.last_focused = focused;
 
         // Debounced translation while typing.
         if self.mode == Mode::Bubble
@@ -3019,91 +2945,45 @@ impl eframe::App for GlosynApp {
             self.start_translation(text, source, target);
         }
 
-        if let Some(at) = self.hide_after {
-            if Instant::now() >= at {
-                self.hide_after = None;
-                self.applied_mode = None;
-                self.apply_mode(ctx);
-                // Paint one more transparent frame at the final 1x1 size.
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(8));
-            }
-        }
-
-        if self.applied_mode.is_none() && self.mode == Mode::Bubble {
-            let w = self.bubble_width();
-            let max_h = self.max_bubble_height();
-            position_bubble(ctx, w, self.bubble_height.clamp(110.0, max_h));
-        }
-        self.apply_mode(ctx);
-        if self.mode == Mode::Settings
-            && let Some(at) = self.settings_refocus_at
-        {
-            if Instant::now() >= at {
-                self.settings_refocus_at = None;
-                // Re-assert top-level focus once after the native tray menu
-                // has fully dismissed without re-triggering the reveal animation
-                // or resetting the window's position.
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                let hwnd = platform::main_window();
-                if hwnd != 0 {
-                    platform::raise_window(hwnd);
-                    platform::focus_window(hwnd);
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(40));
-            }
-        }
-        if self.viewport_ready(ctx) {
-            match self.mode {
-                Mode::Hidden => {}
-                Mode::Badge => crate::ui::draw_badge(self, ctx),
-                Mode::Bubble => crate::ui::draw_bubble(self, ctx),
-                Mode::Minimal => crate::ui::draw_minimal(self, ctx),
-                Mode::Settings => crate::ui::draw_settings(self, ctx),
-                Mode::Snip => crate::ui::draw_snip(self, ctx),
-            }
-        }
-
-        if let Some(notice) = &self.notice
-            && notice.created.elapsed() > Duration::from_secs(5)
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| Instant::now() >= n.expires)
         {
             self.notice = None;
         }
-        let skeleton_animating = self.bubble.recognizing
-            || self.minimal.recognizing
-            || self
-                .bubble
-                .cards
-                .iter()
-                .any(|card| card.streaming && card.text.is_empty())
-            || (self.minimal.loading && self.minimal.text.is_empty());
-        if self.quitting {
-            ctx.request_repaint();
-        } else if self.mode == Mode::Badge {
-            ctx.request_repaint_after(Duration::from_millis(90));
-        } else if self.mode == Mode::Hidden {
-            // All background event sources wake the viewport directly; keep a
-            // gentle 250ms fallback tick in case eframe drops a hidden repaint.
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if skeleton_animating {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.bubble.dirty
-            && let Some(last) = self.bubble.last_edit
-        {
-            let remaining = Duration::from_millis(660).saturating_sub(last.elapsed());
-            ctx.request_repaint_after(remaining.max(Duration::from_millis(20)));
-        } else if let Some(notice) = &self.notice {
-            let remaining = Duration::from_secs(5).saturating_sub(notice.created.elapsed());
-            ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
-        }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // The whole window is transparent; panels paint their own glass.
-        [0.0, 0.0, 0.0, 0.0]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let debounce = self
+            .bubble
+            .last_edit
+            .filter(|_| self.mode == Mode::Bubble && self.bubble.dirty)
+            .map(|t| t + Duration::from_millis(651));
+        let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
+        [
+            self.next_auto_update_check
+                .filter(|_| !self.update_state.is_busy()),
+            debounce,
+            badge,
+            self.notice.as_ref().map(|n| n.expires),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn activation_changed(&mut self, focused: bool) {
+        if focused {
+            self.last_focused_at = Some(Instant::now());
+        }
+        let transient = (self.mode == Mode::Bubble && !self.bubble.pinned)
+            || (self.mode == Mode::Minimal && !self.minimal.pinned);
+        if !focused && self.last_focused && transient && self.settings.bubble.auto_hide {
+            self.suppress_focus_restore_once = true;
+            self.request_hide();
+        }
+        self.last_focused = focused;
     }
 }
 
@@ -3140,6 +3020,7 @@ fn build_hotkeys(settings: &Settings) -> Option<Hotkeys> {
     let mut hotkeys = Hotkeys {
         manager: GlobalHotKeyManager::new().ok()?,
         registered: Vec::new(),
+        released: Vec::new(),
         suspended: false,
         map: HashMap::new(),
         effective: HashMap::new(),
@@ -3272,6 +3153,10 @@ fn validate_hotkeys(settings: &Settings) -> Result<(), String> {
     validate_hotkey_group(&entries, "")
 }
 
+pub(crate) fn same_shortcut(left: &str, right: &str) -> bool {
+    parse_hotkey(left).is_some_and(|l| Some(l) == parse_hotkey(right))
+}
+
 fn parse_hotkey(text: &str) -> Option<(Modifiers, Code)> {
     let mut modifiers = Modifiers::empty();
     let mut code = None;
@@ -3397,7 +3282,7 @@ fn build_tray_menu_state(
     }
 }
 
-fn current_window_logical_origin() -> Option<(screen::MonitorInfo, Pos2)> {
+fn current_window_logical_origin() -> Option<(screen::MonitorInfo, Point<f32>)> {
     let hwnd = platform::main_window();
     let (left, top, right, bottom) = platform::window_rect(hwnd)?;
     if right - left < 80 || bottom - top < 40 {
@@ -3405,7 +3290,7 @@ fn current_window_logical_origin() -> Option<(screen::MonitorInfo, Pos2)> {
     }
     let info = screen::monitor_at_point((left + right) / 2, (top + bottom) / 2)?;
     let (lx, ly) = info.physical_to_logical(left, top);
-    Some((info, Pos2::new(lx, ly)))
+    Some((info, gpui_kit::point(lx, ly)))
 }
 
 fn active_monitor_work_height() -> Option<f32> {
@@ -3421,12 +3306,12 @@ fn clamp_in_monitor(
     desired_y: f32,
     width: f32,
     height: f32,
-) -> Pos2 {
+) -> Point<f32> {
     let left = info.logical_work_x() + 12.0;
     let top = info.logical_work_y() + 12.0;
     let right = info.logical_work_x() + info.logical_work_width() - width - 12.0;
     let bottom = info.logical_work_y() + info.logical_work_height() - height - 12.0;
-    Pos2::new(
+    gpui_kit::point(
         desired_x.clamp(left, right.max(left)),
         desired_y.clamp(top, bottom.max(top)),
     )
@@ -3460,52 +3345,21 @@ fn badge_cursor_drifted(
     (dx * dx + dy * dy).sqrt() > 110.0 * scale
 }
 
-pub fn position_bubble(ctx: &egui::Context, width: f32, height: f32) {
-    let Some(info) = screen::monitor_at_cursor() else {
-        return;
-    };
+pub fn position_bubble(width: f32, height: f32) -> Option<(i32, i32)> {
+    let info = screen::monitor_at_cursor()?;
     let (cx, cy) = screen::cursor_position().unwrap_or((info.work_x, info.work_y));
     let (lx, ly) = info.physical_to_logical(cx, cy);
-    position_in_monitor(ctx, &info, lx + 16.0, ly + 16.0, width, height);
+    Some(position_in_monitor(
+        &info,
+        lx + 16.0,
+        ly + 16.0,
+        width,
+        height,
+    ))
 }
 
-pub fn position_in_monitor(
-    ctx: &egui::Context,
-    info: &screen::MonitorInfo,
-    desired_x: f32,
-    desired_y: f32,
-    width: f32,
-    height: f32,
-) {
-    let pos = clamp_in_monitor(info, desired_x, desired_y, width, height);
-    screen::place_viewport(ctx, info.physical_position(pos), None);
-}
-
-fn settings_window_geometry(ui_scale: f32) -> (Vec2, Vec2, Option<(i32, i32)>) {
-    let scale = theme::clamp_scale(ui_scale);
-    let desired_w = (780.0 * scale.max(1.0)).round();
-    let desired_h = (620.0 * scale.max(1.0)).round();
-    let base_min_w = (680.0 * scale.clamp(0.92, 1.15)).round();
-    let base_min_h = (460.0 * scale.clamp(0.92, 1.15)).round();
-    let Some(info) = screen::monitor_at_cursor() else {
-        return (
-            Vec2::new(desired_w, desired_h),
-            Vec2::new(base_min_w, base_min_h),
-            None,
-        );
-    };
-    let avail_w = (info.logical_work_width() - 28.0).max(560.0);
-    let avail_h = (info.logical_work_height() - 28.0).max(400.0);
-    let width = desired_w.min(avail_w);
-    let height = desired_h.min(avail_h);
-    let min_size = Vec2::new(width.min(base_min_w), height.min(base_min_h));
-    let x = info.logical_work_x() + (info.logical_work_width() - width).max(0.0) * 0.5;
-    let y = info.logical_work_y() + (info.logical_work_height() - height).max(0.0) * 0.5;
-    (
-        Vec2::new(width, height),
-        min_size,
-        Some(info.physical_position(Pos2::new(x, y))),
-    )
+fn position_in_monitor(info: &screen::MonitorInfo, x: f32, y: f32, w: f32, h: f32) -> (i32, i32) {
+    info.physical_position(clamp_in_monitor(info, x, y, w, h))
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -3524,20 +3378,21 @@ impl MinimalState {
         self.service = best.map(|c| c.service);
         self.elapsed = best.and_then(|c| c.elapsed);
         self.streaming = best.is_some_and(|c| c.streaming);
-        self.text.clear();
         self.error = None;
         self.loading = false;
-        if let Some(card) = best {
-            self.text.push_str(&card.text);
-        } else if self.recognizing || cards.iter().any(|c| !c.is_terminal()) {
+        if best.is_some() {
+            return;
+        }
+        if self.recognizing || cards.iter().any(|c| !c.is_terminal()) {
             self.loading = true;
-        } else {
+        } else if !cards.is_empty() {
             let mut errors = cards.iter().filter_map(|c| c.error.as_ref());
             self.error = errors
                 .clone()
                 .find(|msg| !msg.starts_with("未配置"))
                 .or_else(|| errors.next())
-                .cloned();
+                .cloned()
+                .or_else(|| self.dictionary.is_none().then(|| NO_TRANSLATION.to_owned()));
         }
     }
 }
@@ -3567,13 +3422,13 @@ mod tests {
 
     #[test]
     fn saving_unrelated_settings_preserves_registered_hotkey() {
-        let mut app = GlosynApp::for_test(egui::Context::default());
+        let mut app = GlosynApp::for_test();
         app.settings = with_hotkeys("Ctrl+Alt+Shift+F11", "", "", "");
         app.hotkeys = build_hotkeys(&app.settings);
         let panel = HotkeyAction::Panel;
-        assert!(app.effective_hotkeys().unwrap().contains_key(&panel));
+        assert!(app.hotkeys.as_ref().unwrap().effective.contains_key(&panel));
         app.rebuild_hotkeys();
-        assert!(app.effective_hotkeys().unwrap().contains_key(&panel));
+        assert!(app.hotkeys.as_ref().unwrap().effective.contains_key(&panel));
         let occupied = with_hotkeys("Ctrl+Alt+Shift+F10", "", "", "");
         let other = build_hotkeys(&occupied).unwrap();
         assert!(other.errors.is_empty());
@@ -3581,14 +3436,14 @@ mod tests {
         app.rebuild_hotkeys();
         assert!(!app.hotkey_errors.is_empty());
         assert_eq!(
-            app.effective_hotkeys().unwrap()[&panel],
+            app.hotkeys.as_ref().unwrap().effective[&panel],
             "Ctrl+Alt+Shift+F11"
         );
     }
 
     #[test]
     fn opening_history_replays_saved_text_without_starting_a_run() {
-        let mut app = GlosynApp::for_test(egui::Context::default());
+        let mut app = GlosynApp::for_test();
         app.load_history_entry(HistoryEntry {
             source: "hello".into(),
             translation: "保存的译文".into(),
@@ -3604,11 +3459,11 @@ mod tests {
 
     #[test]
     fn editing_source_rejects_old_completions_and_lexical_results() {
-        let ctx = egui::Context::default();
-        let mut app = GlosynApp::for_test(ctx.clone());
+        let mut app = GlosynApp::for_test();
         app.settings.history_enabled = false;
         app.active_run = Some(TranslationRun {
             id: 1,
+            history_removed: false,
             source: "alpha".into(),
             source_lang: "en".into(),
             target_lang: "zh-HANS".into(),
@@ -3627,20 +3482,18 @@ mod tests {
                 dictionary: None,
             }),
         });
-        app.handle_app_event(
-            &ctx,
-            AppEvent::Lexical {
-                run_id: 1,
-                entry: Some(translate::DictionaryEntry::default()),
-            },
-        );
+        app.handle_app_event(AppEvent::Lexical {
+            run_id: 1,
+            card: None,
+            result: Ok(Some(translate::DictionaryEntry::default())),
+        });
         assert!(app.history.entries.is_empty() && app.bubble.cards.is_empty());
         assert!(app.bubble.lexical.is_none() && app.bubble.dirty);
     }
 
     #[test]
     fn offline_only_minimal_translation_finishes_without_a_network_lexical_task() {
-        let mut app = GlosynApp::for_test(egui::Context::default());
+        let mut app = GlosynApp::for_test();
         app.settings.services.enabled = vec![Service::Dictionary.name()];
         app.settings.history_enabled = false;
         app.mode = Mode::Minimal;
@@ -3656,7 +3509,7 @@ mod tests {
         while let Ok(event) = app.run_rx.try_recv() {
             app.handle_run_event(event);
         }
-        assert!(app.minimal.dictionary.is_some() && !app.minimal.text.is_empty());
+        assert!(app.minimal.dictionary.is_some() && !app.minimal_text().is_empty());
         assert_eq!(app.minimal.service, Some(Service::Dictionary));
         assert!(!app.minimal.loading);
     }
@@ -3674,7 +3527,7 @@ mod tests {
             ..Default::default()
         };
         for online_first in [false, true] {
-            let mut app = GlosynApp::for_test(egui::Context::default());
+            let mut app = GlosynApp::for_test();
             if online_first {
                 app.merge_lexical(online.clone(), true);
             }
@@ -3710,8 +3563,7 @@ mod tests {
 
     #[test]
     fn clearing_source_resets_dirty_and_stale_cards() {
-        let ctx = egui::Context::default();
-        let mut app = GlosynApp::for_test(ctx);
+        let mut app = GlosynApp::for_test();
         app.bubble.source = "hello".into();
         app.on_source_edited();
         assert!(app.bubble.dirty);
@@ -3728,13 +3580,12 @@ mod tests {
 
     #[test]
     fn minimal_waits_for_remaining_services_before_showing_error() {
-        let ctx = egui::Context::default();
-        let mut app = GlosynApp::for_test(ctx);
+        let mut app = GlosynApp::for_test();
         app.mode = Mode::Minimal;
-        app.active_is_minimal = true;
         app.settings.history_enabled = false;
         app.active_run = Some(TranslationRun {
             id: 7,
+            history_removed: false,
             source: "hello".into(),
             source_lang: "en".into(),
             target_lang: "zh-HANS".into(),
@@ -3767,140 +3618,9 @@ mod tests {
                 dictionary: None,
             }),
         });
-        assert_eq!(app.minimal.text, "你好");
+        assert_eq!(app.minimal_text(), "你好");
         assert!(app.minimal.error.is_none());
         assert!(!app.minimal.loading);
-    }
-
-    #[test]
-    fn renders_all_views_cleanly_without_id_clashes() {
-        let ctx = egui::Context::default();
-        theme::install(&ctx, true);
-        let mut app = GlosynApp::for_test(ctx.clone());
-
-        // 1. Bubble with identifier translation, LLM profile bar, history drawer & error card
-        app.settings.services.enabled.push("openai".into());
-        app.history.record(HistoryEntry {
-            source: "ephemeral".into(),
-            translation: "短暂的".into(),
-            phonetic: "ɪˈfemərəl".into(),
-            starred: true,
-            ..Default::default()
-        });
-        app.bubble.show_history = true;
-        app.bubble.source = "获取用户配置".into();
-        let mut ok_card = CardState::new(Service::IndexTranslate);
-        ok_card.text = "Get user configuration".into();
-        ok_card.finished = true;
-        let mut dict_card = CardState::new(Service::Dictionary);
-        dict_card.text = "/ɡet/\nv. 获取".into();
-        dict_card.dictionary = Some(translate::DictionaryEntry {
-            headword: "configured".into(),
-            base_lemma: Some("configure".into()),
-            meanings: "vt. 配置\nn. 配置项".into(),
-            phonetic: "kənˈfɪɡjərd".into(),
-            uk_phonetic: "kənˈfɪɡəd".into(),
-            us_phonetic: "kənˈfɪɡjərd".into(),
-            pos_items: vec![
-                translate::PosItem::simple("vt.", "配置；设定"),
-                translate::PosItem::simple("n.", "配置项"),
-            ],
-            word_forms: vec![("过去式".into(), "configured".into())],
-            derivatives: vec![("n.".into(), "configuration 配置".into())],
-        });
-        dict_card.finished = true;
-        let mut err_card = CardState::new(Service::OpenAI);
-        err_card.error = Some("未配置，请先在设置中填写密钥。".into());
-        err_card.finished = true;
-        app.bubble.cards = vec![ok_card, dict_card, err_card];
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_bubble(&mut app, c);
-        });
-        app.bubble.history_starred_only = true;
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_bubble(&mut app, c);
-        });
-
-        // 1b. Selection micro-badge view
-        app.mode = Mode::Badge;
-        app.badge.text = "selected".into();
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_badge(&mut app, c);
-        });
-
-        // 2. Minimal view (with lexical dictionary entry & naming conversion)
-        app.mode = Mode::Minimal;
-        app.minimal.text = "Get user configuration".into();
-        app.minimal.dictionary = app.bubble.cards[1].dictionary.clone();
-        app.minimal.service = Some(Service::IndexTranslate);
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_minimal(&mut app, c);
-        });
-
-        // 3. Settings tabs and update states at 122% scale
-        app.mode = Mode::Settings;
-        app.settings.ui_scale = 1.22;
-        theme::install_scaled(&ctx, true, 1.22);
-        app.update_state = crate::updater::UpdateState::Available(crate::updater::ReleaseInfo {
-            tag: "v0.1.0".into(),
-            version: "0.1.0".into(),
-            prerelease: false,
-            published_at: "2026-11-30".into(),
-            html_url: "https://github.com/pastchais/glosyn/releases/tag/v0.1.0".into(),
-            notes: "- 新增词性与词形展示\n- 支持自动与手动更新".into(),
-            asset_url: Some(
-                "https://github.com/pastchais/glosyn/releases/download/v0.1.1/glosyn.exe".into(),
-            ),
-            asset_name: "glosyn.exe".into(),
-            sums_name: None,
-            inline_asset_sha256: None,
-            inline_exe_sha256: None,
-        });
-        app.settings_ui = Some(SettingsUi::new(
-            &app.settings,
-            &app.credentials,
-            Mode::Bubble,
-        ));
-        for tab in [
-            SettingsTab::General,
-            SettingsTab::Services,
-            SettingsTab::Hotkeys,
-            SettingsTab::About,
-        ] {
-            if let Some(ui) = &mut app.settings_ui {
-                ui.tab = tab;
-                ui.expanded = Some(Service::OpenAI);
-            }
-            let _ = ctx.run(egui::RawInput::default(), |c| {
-                crate::ui::draw_settings(&mut app, c);
-            });
-        }
-        // 4. Snip view with active selection and 3.5x magnifier loupe
-        app.mode = Mode::Snip;
-        let dummy_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([30, 40, 60, 255]));
-        let color_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], dummy_img.as_raw());
-        app.snip.texture =
-            Some(ctx.load_texture("test-snip", color_img, egui::TextureOptions::LINEAR));
-        app.snip.screenshot = Some(screen::Screenshot {
-            image: dummy_img,
-            monitor: screen::MonitorInfo {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                work_x: 0,
-                work_y: 0,
-                work_width: 1920,
-                work_height: 1032,
-                scale: 1.5,
-                is_primary: true,
-            },
-        });
-        app.snip.start = Some(Pos2::new(20.0, 20.0));
-        app.snip.current = Some(Pos2::new(160.0, 90.0));
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_snip(&mut app, c);
-        });
     }
 
     #[test]
@@ -3917,13 +3637,8 @@ mod tests {
     }
 
     #[test]
-    fn reveal_opacity_starts_above_zero_and_language_swap_handles_auto() {
-        let ctx = egui::Context::default();
-        let mut app = GlosynApp::for_test(ctx.clone());
-        app.reveal_pending = true;
-        let first_alpha = app.reveal_opacity(&ctx);
-        assert!((0.24..=1.0).contains(&first_alpha));
-
+    fn language_swap_handles_auto() {
+        let mut app = GlosynApp::for_test();
         app.bubble.source_lang = "auto".into();
         app.bubble.target_lang = "zh-HANS".into();
         app.bubble.detected = "en".into();
@@ -3978,79 +3693,17 @@ mod tests {
         cards[1].text = "complete".into();
         cards[1].finished = true;
         state.select_result(&cards);
-        assert_eq!(state.text, "partial");
+        assert_eq!(state.service, Some(Service::OpenAI));
         cards[0].error = Some("interrupted".into());
         cards[0].streaming = false;
         cards[0].finished = true;
         state.select_result(&cards);
-        assert_eq!(state.text, "complete");
         assert_eq!(state.service, Some(Service::Google));
     }
 
     #[test]
-    fn empty_bubble_height_converges_without_downward_creep() {
-        let ctx = egui::Context::default();
-        theme::install(&ctx, true);
-        let mut app = GlosynApp::for_test(ctx.clone());
-        app.mode = Mode::Bubble;
-        app.bubble.cards.clear();
-        app.bubble.source.clear();
-
-        // Simulate initial oversized 480x420 viewport feeding back `app.bubble_height`
-        // across 40 consecutive frames over 2 seconds.
-        let mut sim_h = 420.0_f32;
-        for step in 0..40 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(480.0, sim_h),
-                )),
-                time: Some(step as f64 * 0.05),
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |c| {
-                crate::ui::draw_bubble(&mut app, c);
-            });
-            sim_h = app.bubble_height;
-        }
-        let settled = app.bubble_height;
-        assert!(
-            (110.0..=230.0).contains(&settled),
-            "unexpected empty bubble height: {settled}"
-        );
-
-        // Run 15 more frames and verify zero upward/downward drift.
-        for step in 40..55 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    Pos2::ZERO,
-                    Vec2::new(480.0, sim_h),
-                )),
-                time: Some(step as f64 * 0.05),
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |c| {
-                crate::ui::draw_bubble(&mut app, c);
-            });
-            sim_h = app.bubble_height;
-        }
-        assert!((app.bubble_height - settled).abs() < 0.01);
-
-        // Also verify source identifier strip renders cleanly when translating code -> Chinese.
-        app.bubble.source = "getUserProfile".into();
-        let mut cn_card = CardState::new(Service::IndexTranslate);
-        cn_card.text = "获取用户个人资料".into();
-        cn_card.finished = true;
-        app.bubble.cards = vec![cn_card];
-        let _ = ctx.run(egui::RawInput::default(), |c| {
-            crate::ui::draw_bubble(&mut app, c);
-        });
-    }
-
-    #[test]
     fn bubble_temp_llm_profile_overrides_without_mutating_saved_default() {
-        let ctx = egui::Context::default();
-        let mut app = GlosynApp::for_test(ctx.clone());
+        let mut app = GlosynApp::for_test();
         assert_eq!(app.settings.llm_profile, "standard");
         assert_eq!(app.active_llm_profile(), "standard");
         assert!(app.bubble.llm_profile_override.is_none());
@@ -4069,7 +3722,7 @@ mod tests {
         app.mode = Mode::Bubble;
         app.set_temp_llm_profile("natural");
         assert_eq!(app.active_llm_profile(), "natural");
-        app.request_hide(&ctx);
+        app.request_hide();
         assert_eq!(app.active_llm_profile(), "standard");
         assert!(app.bubble.llm_profile_override.is_none());
     }

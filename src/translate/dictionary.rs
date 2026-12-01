@@ -20,10 +20,17 @@ struct RawEntry {
 
 type DictMap = HashMap<String, RawEntry>;
 
-static ENTRIES: OnceLock<RwLock<Option<Arc<DictMap>>>> = OnceLock::new();
+struct Dictionary {
+    words: DictMap,
+    reverse: OnceLock<GlossIndex>,
+}
 
-fn slot() -> &'static RwLock<Option<Arc<DictMap>>> {
-    ENTRIES.get_or_init(|| RwLock::new(None))
+type GlossIndex = HashMap<String, Vec<(usize, Arc<str>)>>;
+type Generation = OnceLock<Arc<Dictionary>>;
+
+fn slot() -> &'static RwLock<Arc<Generation>> {
+    static ENTRIES: OnceLock<RwLock<Arc<Generation>>> = OnceLock::new();
+    ENTRIES.get_or_init(Default::default)
 }
 
 fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut DictMap) {
@@ -34,27 +41,42 @@ fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut 
         .flexible(true)
         .from_reader(reader);
     let mut translation_column = None;
+    let mut first_record = true;
     for record in csv_reader.records().flatten() {
         let word = record.get(0).unwrap_or("").trim();
-        if word.eq_ignore_ascii_case("word") {
+        let Some(second) = record.get(1) else {
+            continue;
+        };
+        if word.is_empty() {
+            continue;
+        }
+        if std::mem::take(&mut first_record)
+            && word.eq_ignore_ascii_case("word")
+            && [
+                "phonetic",
+                "definition",
+                "translation",
+                "meaning",
+                "meanings",
+            ]
+            .iter()
+            .any(|name| second.trim().eq_ignore_ascii_case(name))
+        {
             translation_column = record
                 .iter()
                 .position(|s| s.trim().eq_ignore_ascii_case("translation"));
             continue;
         }
-        if word.is_empty() {
-            continue;
-        }
         let (raw_phonetic, raw_meanings) = if record.len() >= 3 {
             (
-                record.get(1).unwrap_or("").trim(),
+                second.trim(),
                 record
                     .get(translation_column.unwrap_or(2))
                     .unwrap_or("")
                     .trim(),
             )
         } else {
-            ("", record.get(1).unwrap_or("").trim())
+            ("", second.trim())
         };
         if raw_meanings.is_empty() {
             continue;
@@ -110,17 +132,16 @@ fn build_dictionary_from_dir(dir: &Path) -> DictMap {
     map
 }
 
-fn entries() -> Arc<DictMap> {
-    if let Ok(guard) = slot().read()
-        && let Some(existing) = guard.as_ref()
-    {
-        return Arc::clone(existing);
-    }
-    let built = Arc::new(build_dictionary_from_dir(&crate::config::dictionary_dir()));
-    if let Ok(mut guard) = slot().write() {
-        return guard.get_or_insert_with(|| Arc::clone(&built)).clone();
-    }
-    built
+fn entries() -> Arc<Dictionary> {
+    let generation = Arc::clone(&slot().read().expect("dictionary generation"));
+    generation
+        .get_or_init(|| {
+            Arc::new(Dictionary {
+                words: build_dictionary_from_dir(&crate::config::dictionary_dir()),
+                reverse: OnceLock::new(),
+            })
+        })
+        .clone()
 }
 
 /// Strip surrounding punctuation/quotes from selected words (`"record,"` -> `"record"`).
@@ -187,15 +208,26 @@ pub fn warm_up() {
     });
 }
 
-/// Reload the base + custom dictionary asynchronously after changing `dictionary_dir`.
+pub async fn in_background<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    static QUERIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    // Hold the permit in the blocking job so aborting its async caller cannot free it early.
+    let permit = QUERIES
+        .acquire()
+        .await
+        .expect("dictionary semaphore stays open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|e| format!("离线查词失败：{e}"))
+}
+
+/// In-flight readers finish on their original generation.
 pub fn reload() {
-    let dir = crate::config::dictionary_dir();
-    std::thread::spawn(move || {
-        let rebuilt = Arc::new(build_dictionary_from_dir(&dir));
-        if let Ok(mut guard) = slot().write() {
-            *guard = Some(rebuilt);
-        }
-    });
+    *slot().write().expect("dictionary generation") = Arc::default();
 }
 
 fn irregular_lemma(word: &str) -> Option<(&'static str, &'static str)> {
@@ -495,41 +527,66 @@ fn discover_offline_word_forms(lemma: &str, map: &DictMap) -> Vec<(String, Strin
     if lemma.len() < 2 || lemma.contains(' ') {
         return Vec::new();
     }
+    let Some(base) = map.get(lemma) else {
+        return Vec::new();
+    };
+    let mut noun = false;
+    let mut verb = false;
+    for (pos, _) in base.meanings.lines().filter_map(super::split_pos_line) {
+        noun |= pos == "n.";
+        verb |= pos.starts_with('v');
+    }
     let mut forms = Vec::new();
-    let plural_cands = if let Some(stem) = lemma.strip_suffix('y') {
-        vec![format!("{stem}ies"), format!("{lemma}s")]
-    } else {
-        vec![format!("{lemma}s"), format!("{lemma}es")]
-    };
-    for p in plural_cands {
-        if map.contains_key(&p) {
-            forms.push(("复数/三单".to_owned(), p));
-            break;
+    let mut add = |label: &str, candidates: Vec<String>| {
+        if let Some(word) = candidates.into_iter().find(|s| {
+            map.get(s).is_some_and(|entry| {
+                extract_stub_lemma(&entry.meanings).is_none_or(|base| base == lemma)
+            })
+        }) {
+            forms.push((label.to_owned(), word));
         }
+    };
+    let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
+    let consonant_y = lemma.strip_suffix('y').filter(|s| !s.ends_with(vowel));
+    if noun || verb {
+        let plural = if let Some(stem) = consonant_y {
+            format!("{stem}ies")
+        } else if ["s", "x", "z", "ch", "sh"]
+            .iter()
+            .any(|end| lemma.ends_with(end))
+        {
+            format!("{lemma}es")
+        } else {
+            format!("{lemma}s")
+        };
+        add("复数/三单", vec![plural]);
     }
-    let past_cands = if lemma.ends_with('e') {
-        vec![format!("{lemma}d")]
-    } else if let Some(stem) = lemma.strip_suffix('y') {
-        vec![format!("{stem}ied"), format!("{lemma}ed")]
-    } else {
-        vec![format!("{lemma}ed")]
-    };
-    for ed in past_cands {
-        if map.contains_key(&ed) {
-            forms.push(("过去式/分词".to_owned(), ed));
-            break;
+    if verb {
+        let last = lemma.chars().last().unwrap();
+        let mut past = if let Some(stem) = consonant_y {
+            vec![format!("{stem}ied")]
+        } else if lemma.ends_with('e') {
+            vec![format!("{lemma}d")]
+        } else {
+            vec![format!("{lemma}ed")]
+        };
+        let mut present = if let Some(stem) = lemma.strip_suffix("ie") {
+            vec![format!("{stem}ying")]
+        } else if let Some(stem) = lemma.strip_suffix('e').filter(|s| !s.ends_with('e')) {
+            vec![format!("{stem}ing"), format!("{lemma}ing")]
+        } else {
+            vec![format!("{lemma}ing")]
+        };
+        if last.is_ascii_lowercase()
+            && !vowel(last)
+            && !matches!(last, 'w' | 'x' | 'y')
+            && lemma[..lemma.len() - 1].ends_with(vowel)
+        {
+            past.push(format!("{lemma}{last}ed"));
+            present.push(format!("{lemma}{last}ing"));
         }
-    }
-    let ing_cands = if let Some(no_e) = lemma.strip_suffix('e') {
-        vec![format!("{no_e}ing"), format!("{lemma}ing")]
-    } else {
-        vec![format!("{lemma}ing")]
-    };
-    for ing in ing_cands {
-        if map.contains_key(&ing) {
-            forms.push(("现在分词".to_owned(), ing));
-            break;
-        }
+        add("过去式/分词", past);
+        add("现在分词", present);
     }
     forms
 }
@@ -540,7 +597,8 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         return Err(TranslateError::Skip);
     }
     let key = cleaned.to_ascii_lowercase();
-    let map = entries();
+    let dictionary = entries();
+    let map = &dictionary.words;
 
     if let Some(exact) = map.get(&key) {
         let mut meanings = exact.meanings.clone();
@@ -563,8 +621,8 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         }
 
         let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
-        let word_forms = discover_offline_word_forms(target_for_rel, &map);
-        let derivatives = discover_offline_derivatives(target_for_rel, &map);
+        let word_forms = discover_offline_word_forms(target_for_rel, map);
+        let derivatives = discover_offline_derivatives(target_for_rel, map);
         return Ok(DictionaryEntry {
             headword: cleaned,
             base_lemma,
@@ -583,12 +641,12 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         if let Some(base) = map.get(&lemma) {
             let pos_items = parse_pos_items(&base.meanings);
             let mut word_forms = vec![(relation.to_owned(), cleaned.clone())];
-            for (lbl, wf) in discover_offline_word_forms(&lemma, &map) {
+            for (lbl, wf) in discover_offline_word_forms(&lemma, map) {
                 if !word_forms.iter().any(|(_, existing)| existing == &wf) {
                     word_forms.push((lbl, wf));
                 }
             }
-            let derivatives = discover_offline_derivatives(&lemma, &map);
+            let derivatives = discover_offline_derivatives(&lemma, map);
             return Ok(DictionaryEntry {
                 headword: cleaned,
                 base_lemma: Some(lemma),
@@ -606,64 +664,68 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     Err(TranslateError::Skip)
 }
 
-/// Offline CJK -> English POS reverse lookup: given a short Chinese term (e.g. `"配置"`, `"记录"`),
-/// scans ECDICT for high-signal English words whose gloss matches the exact Chinese term,
-/// grouping results by POS (`v.`, `n.`, `adj.`, `adv.`).
+const REVERSE_POS: [&str; 7] = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
+
+fn build_gloss_index(words: &DictMap) -> GlossIndex {
+    let mut index = GlossIndex::new();
+    for (eng_word, raw) in words {
+        if eng_word.len() < 2 || eng_word.len() > 18 || eng_word.contains([' ', '-', '\'']) {
+            continue;
+        }
+        let word: Arc<str> = Arc::from(eng_word.as_str());
+        for line in raw.meanings.lines() {
+            let Some((pos, rest)) = super::split_pos_line(line) else {
+                continue;
+            };
+            let pos = match pos.as_str() {
+                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.",
+                other => other,
+            };
+            let Some(rank) = REVERSE_POS.iter().position(|&p| p == pos) else {
+                continue;
+            };
+            for term in rest
+                .split([',', '，', '、', ';', '；', '(', '（', ')', '）', ']'])
+                .map(str::trim)
+            {
+                if is_short_cjk_word_query(term) && clean_lookup_word(term) == term {
+                    index
+                        .entry(term.to_owned())
+                        .or_default()
+                        .push((rank, word.clone()));
+                }
+            }
+        }
+    }
+    for hits in index.values_mut() {
+        hits.sort_unstable_by(|(a, x), (b, y)| (a, x.len(), x).cmp(&(b, y.len(), y)));
+        hits.dedup();
+    }
+    index
+}
+
 pub fn lookup_cjk_pos(cjk_word: &str) -> Option<DictionaryEntry> {
     let term = clean_lookup_word(cjk_word);
     if !is_short_cjk_word_query(term) {
         return None;
     }
-    let map = entries();
-    let mut by_pos: HashMap<String, Vec<String>> = HashMap::new();
-
-    for (eng_word, raw) in map.iter() {
-        if eng_word.len() < 2 || eng_word.len() > 18 || eng_word.contains([' ', '-', '\'']) {
-            continue;
-        }
-        if !raw.meanings.contains(term) {
-            continue;
-        }
-        for line in raw.meanings.lines() {
-            let Some((pos, rest)) = super::split_pos_line(line) else {
-                continue;
-            };
-            let canonical_pos = match pos.as_str() {
-                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.".to_owned(),
-                other => other.to_owned(),
-            };
-            let exact_gloss_match = rest
-                .split([',', '，', ';', '；', '(', '（', ')', '）', ']'])
-                .map(str::trim)
-                .any(|seg| seg == term);
-            if exact_gloss_match {
-                by_pos
-                    .entry(canonical_pos)
-                    .or_default()
-                    .push(eng_word.clone());
-            }
-        }
-    }
-
-    if by_pos.is_empty() {
-        return None;
-    }
-
-    let order = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
+    let dictionary = entries();
+    let hits = dictionary
+        .reverse
+        .get_or_init(|| build_gloss_index(&dictionary.words))
+        .get(term)?;
     let mut pos_items = Vec::new();
     let mut lines = Vec::new();
-    for &pos_key in &order {
-        if let Some(mut words) = by_pos.remove(pos_key) {
-            words.sort_by_key(|w| (w.len(), w.clone()));
-            words.dedup();
-            words.truncate(5);
-            let joined = words.join(" / ");
-            lines.push(format!("{pos_key} {joined}"));
-            pos_items.push(PosItem::simple(pos_key, joined));
-        }
-    }
-    if pos_items.is_empty() {
-        return None;
+    for group in hits.chunk_by(|a, b| a.0 == b.0) {
+        let pos = REVERSE_POS[group[0].0];
+        let joined = group
+            .iter()
+            .take(5)
+            .map(|(_, word)| word.as_ref())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        lines.push(format!("{pos} {joined}"));
+        pos_items.push(PosItem::simple(pos, joined));
     }
     Some(DictionaryEntry {
         headword: term.to_owned(),
@@ -702,11 +764,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn word_forms_follow_the_lemma_even_when_an_unrelated_word_exists() {
+        let mut map = DictMap::new();
+        parse_csv_into("bus,n. 公共汽车\nbuss,n. 接吻\nbuses,bus的复数\nstop,v. 停止\nstopped,stop的过去式\nrun,v. 跑\nrunning,run的现在分词\n".as_bytes(), b',', false, &mut map);
+        for (lemma, form) in [("bus", "buses"), ("stop", "stopped"), ("run", "running")] {
+            assert!(
+                discover_offline_word_forms(lemma, &map)
+                    .iter()
+                    .any(|(_, word)| word == form)
+            );
+        }
+    }
+
+    #[test]
     fn original_ecdict_uses_translation_column_and_respects_target_language() {
-        let csv = "word,phonetic,definition,translation,pos\nhello,,a greeting,你好,int.\n";
+        let csv = "word,phonetic,definition,translation,pos\nword,,a lexical unit,单词,n.\nworld,,the earth,世界,n.\n";
         let mut map = DictMap::new();
         parse_csv_into(csv.as_bytes(), b',', false, &mut map);
-        assert_eq!(map["hello"].meanings, "你好");
+        assert_eq!(map["word"].meanings, "单词");
+        assert_eq!(map["world"].meanings, "世界");
+        let mut custom = DictMap::new();
+        parse_csv_into(
+            "# comment\nword\t词语\n".as_bytes(),
+            b'\t',
+            true,
+            &mut custom,
+        );
+        assert_eq!(custom["word"].meanings, "词语");
+        parse_csv_into("word,wɜːd,meaning\n".as_bytes(), b',', true, &mut custom);
+        assert_eq!(custom["word"].meanings, "meaning");
         let req = Request {
             text: "hello".into(),
             source_lang: "en".into(),
@@ -742,6 +828,7 @@ mod tests {
         .unwrap();
 
         let map = build_dictionary_from_dir(&tmp_dir);
+        assert!(map["word"].meanings.contains('词'));
         assert_eq!(
             map.get("glosyn_custom_term").map(|e| e.meanings.as_str()),
             Some("n. 自定义词库测试释义")
@@ -778,6 +865,11 @@ mod tests {
 
     #[test]
     fn reverse_looks_up_cjk_verb_and_noun_entries() {
+        let mut words = DictMap::new();
+        parse_csv_into("record,n. 记录、档案\n".as_bytes(), b',', false, &mut words);
+        let index = build_gloss_index(&words);
+        assert_eq!(index["档案"][0].1.as_ref(), "record");
+        assert!(!index.contains_key("案"));
         let entry = lookup_cjk_pos("记录").expect("cjk lookup 记录");
         assert!(entry.pos_items.iter().any(|i| i.pos == "n."));
         assert!(entry.pos_items.iter().any(|i| i.pos == "v."));

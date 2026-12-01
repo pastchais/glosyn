@@ -29,8 +29,9 @@ static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?
 static LINE_COMMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)(^|[^:])//[^\n]*").unwrap());
 static HASH_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*#[^\n]*$").unwrap());
-static IDENTIFIER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]\b").unwrap());
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?P<url>(?:\b[A-Za-z][A-Za-z0-9+.-]*://|[?&#])[^\s<>"']+)|\b[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]\b"#).unwrap()
+});
 
 #[cfg(test)]
 pub fn prepare(text: &str, cfg: &IdentifierSettings) -> String {
@@ -153,6 +154,9 @@ fn split_identifiers(text: &str, protected_terms: &[String]) -> String {
     IDENTIFIER
         .replace_all(text, |caps: &regex::Captures| {
             let m = caps.get(0).unwrap();
+            if caps.name("url").is_some() {
+                return m.as_str().to_owned();
+            }
             let prefix = &text[..m.start()];
             let suffix = &text[m.end()..];
             // Do not split hostnames, path segments, emails, or version prefixes (`v0.2.0`).
@@ -256,6 +260,8 @@ mod tests {
 
     #[test]
     fn splits_camel_snake_and_kebab_identifiers_when_enabled() {
+        let url = "https://example.com/aPath?userId=42&sortOrder=asc#mySection";
+        assert_eq!(prepare(url, &IdentifierSettings::default()), url);
         let cfg = IdentifierSettings {
             auto_split: true,
             ..Default::default()

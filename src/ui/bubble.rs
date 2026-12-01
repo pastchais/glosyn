@@ -1,2152 +1,1120 @@
-use std::time::{Duration, Instant};
-
-use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Frame, Label, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+use super::*;
+use crate::{
+    audio::VoiceAccent,
+    history, languages, naming,
+    translate::{DictionaryEntry, LlmProfile},
 };
+use gpui_kit::base::SelectableText;
+use std::{rc::Rc, sync::Weak};
 
-use crate::app::{CardState, GlosynApp, Mode};
-use crate::audio::VoiceAccent;
-use crate::history::{self, HistoryEntry};
-use crate::languages;
-use crate::naming;
-use crate::theme::{Palette, service_color};
-use crate::translate::{self, LlmProfile, Service};
+#[derive(Default)]
+pub(super) struct HistoryList {
+    snapshot: Weak<history::HistoryStore>,
+    query: String,
+    starred_only: bool,
+    starred_count: usize,
+    indices: Rc<[usize]>,
+    scroll: UniformListScrollHandle,
+}
 
-use super::{
-    Icon, check_timed_feedback, consume_app_shortcut, draw_dictionary_entry, draw_naming_pills,
-    icon_button, icon_button_active, is_identifier_like, keep_window_in_work_area, logo, mono_pill,
-    paint_card_edge, paint_hairline, paint_icon, paint_window_frame, paint_window_shell,
-    pulsing_dot, skeleton, speaker_button, status_dot, sz, tip_with_hk, toggle_speak,
-};
-use crate::config;
-
-pub fn draw_bubble(app: &mut GlosynApp, ctx: &egui::Context) {
-    let history_filter_id = egui::Id::new("bubble-history-search");
-
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) {
-        if app.bubble.show_history || app.bubble.show_services {
-            // Progressive dismissal: close open transient drawers before hiding the panel.
-            app.bubble.show_history = false;
-            app.bubble.show_services = false;
-            app.bubble.focus_composer = true;
-        } else {
-            app.request_hide(ctx);
+impl HistoryList {
+    fn filter(&mut self, store: &Arc<history::HistoryStore>, query: &str, starred_only: bool) {
+        let filter_changed = self.query != query || self.starred_only != starred_only;
+        let snapshot = Arc::downgrade(store);
+        if !filter_changed && self.snapshot.ptr_eq(&snapshot) {
             return;
         }
-    }
-
-    if consume_app_shortcut(ctx, app.settings.hotkeys.active_combo(config::HK_APP_PIN)) {
-        app.bubble.pinned = !app.bubble.pinned;
-    }
-    if consume_app_shortcut(
-        ctx,
-        app.settings.hotkeys.active_combo(config::HK_APP_HISTORY),
-    ) {
-        app.bubble.show_history = !app.bubble.show_history;
-        if app.bubble.show_history {
-            app.bubble.show_services = false;
+        if filter_changed {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-    }
-    let copy_primary_triggered = app
-        .bubble
-        .cards
-        .iter()
-        .any(|card| !card.text.trim().is_empty())
-        && consume_app_shortcut(
-            ctx,
-            app.settings
-                .hotkeys
-                .active_combo(config::HK_APP_COPY_PRIMARY),
-        );
-    let mut visible = app.bubble.cards.iter_mut().filter(|c| !c.is_suppressed());
-    let copy_target = if copy_primary_triggered {
-        visible.find(|c| !c.text.trim().is_empty())
-    } else {
-        super::numbered_copy_index(
-            ctx,
-            app.settings
-                .hotkeys
-                .active_combo(config::HK_APP_COPY_NUMBERED),
-        )
-        .and_then(|index| visible.nth(index))
-    };
-    if let Some(card) = copy_target
-        && !card.text.trim().is_empty()
-    {
-        ctx.copy_text(card.text.clone());
-        card.copied_at = Some(Instant::now());
-        card.copied_style = None;
-    }
-
-    let reveal = app.reveal_opacity(ctx);
-    let p = app.palette();
-    let radius = app.panel_corner_radius(16);
-    let card_radius = app.card_corner_radius(12);
-    let bubble_width = app.bubble_width();
-    let inner_width = (bubble_width - 28.0).max(260.0);
-    let max_bubble_height = app.max_bubble_height();
-    let screen_rect = ctx.screen_rect();
-    paint_window_shell(
-        &ctx.layer_painter(egui::LayerId::background()),
-        screen_rect,
-        &p,
-        radius,
-        reveal,
-    );
-
-    let mut open_settings = false;
-    let mut collapse_to_minimal = false;
-    let visible_count = app
-        .bubble
-        .cards
-        .iter()
-        .filter(|card| !card.is_suppressed())
-        .count();
-    let has_middle_content = app.bubble.recognizing || !app.bubble.cards.is_empty();
-    let show_update_bar = match &app.update_state {
-        crate::updater::UpdateState::Available(info) => {
-            info.asset_url.is_some()
-                && app.dismissed_update_tag.as_deref() != Some(info.tag.as_str())
-        }
-        crate::updater::UpdateState::Downloading { .. }
-        | crate::updater::UpdateState::ReadyToRestart { .. }
-        | crate::updater::UpdateState::Installing => true,
-        _ => false,
-    };
-    let show_status_row = visible_count > 0 || app.bubble.pinned;
-    let show_bottom_bar = show_status_row || show_update_bar;
-
-    // 1. Anchored Top Zone: Header + Optional Drawers + Composer + Optional AI Style Bar
-    let top_resp = egui::TopBottomPanel::top("bubble-top-zone")
-        .frame(Frame::NONE.inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 12,
-            bottom: if !has_middle_content && !show_bottom_bar {
-                12
-            } else {
-                8
-            },
-        }))
-        .show_separator_line(false)
-        .show(ctx, |ui| {
-            ui.set_opacity(reveal);
-            ui.set_width(inner_width);
-            bubble_top_zone(
-                app,
-                ctx,
-                ui,
-                &p,
-                card_radius,
-                history_filter_id,
-                &mut open_settings,
-                &mut collapse_to_minimal,
-            );
-        });
-    let top_h = top_resp.response.rect.height();
-
-    if app.mode != Mode::Bubble {
-        paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
-        return;
-    }
-    if open_settings {
-        app.open_settings(ctx);
-        return;
-    }
-    if collapse_to_minimal {
-        app.collapse_bubble_to_minimal(ctx);
-        return;
-    }
-
-    // 2. Anchored bottom status & inline update bar.
-    enum BubbleUpdateAction {
-        Download(Box<crate::updater::ReleaseInfo>),
-        Apply,
-        Dismiss(String),
-        OpenAbout,
-    }
-    let mut update_action: Option<BubbleUpdateAction> = None;
-    let bottom_h = if show_bottom_bar {
-        let bottom_resp = egui::TopBottomPanel::bottom("bubble-bottom-status")
-            .frame(Frame::NONE.inner_margin(Margin {
-                left: 14,
-                right: 14,
-                top: 0,
-                bottom: 8,
-            }))
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.set_opacity(reveal);
-                ui.set_width(inner_width);
-                let prev_y = ui.spacing().item_spacing.y;
-                ui.spacing_mut().item_spacing.y = 0.0;
-                paint_hairline(ui, &p);
-                ui.add_space(7.0);
-                ui.spacing_mut().item_spacing.y = prev_y;
-                let s_status = sz(ui, 11.0);
-                if show_update_bar {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        match &app.update_state {
-                            crate::updater::UpdateState::Available(info) => {
-                                status_dot(ui, p.green, 6.5);
-                                let lbl = ui
-                                    .add(
-                                        Label::new(
-                                            RichText::new(format!("发现新版本 {}", info.tag))
-                                                .size(s_status)
-                                                .color(p.fg),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("查看更新详情");
-                                if lbl.clicked() {
-                                    update_action = Some(BubbleUpdateAction::OpenAbout);
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    if icon_button(ui, Icon::Close, p.clear, "本次暂不提示")
-                                        .clicked()
-                                    {
-                                        update_action =
-                                            Some(BubbleUpdateAction::Dismiss(info.tag.clone()));
-                                    }
-                                    if mini_tag_button(
-                                        ui,
-                                        "立即更新",
-                                        p.accent_text,
-                                        p.accent_soft,
-                                        p.accent_border,
-                                    )
-                                    .clicked()
-                                    {
-                                        update_action = Some(BubbleUpdateAction::Download(
-                                            Box::new(info.clone()),
-                                        ));
-                                    }
-                                });
-                            }
-                            crate::updater::UpdateState::Downloading {
-                                info,
-                                downloaded,
-                                total,
-                                source,
-                            } => {
-                                pulsing_dot(ui, p.accent, 6.5);
-                                let pct_txt = if let Some(tot) = total
-                                    && *tot > 0
-                                {
-                                    let pct = (*downloaded as f64 / *tot as f64 * 100.0)
-                                        .clamp(0.0, 100.0);
-                                    format!("{pct:.0}%")
-                                } else {
-                                    format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0))
-                                };
-                                let title = if source.is_empty() {
-                                    format!("正在下载 {}…", info.tag)
-                                } else {
-                                    format!("正在通过 {} 下载 {}…", source, info.tag)
-                                };
-                                ui.label(RichText::new(title).size(s_status).color(p.accent_text));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(pct_txt)
-                                            .size(s_status)
-                                            .family(FontFamily::Monospace)
-                                            .color(p.muted),
-                                    );
-                                });
-                            }
-                            crate::updater::UpdateState::ReadyToRestart { info, .. } => {
-                                status_dot(ui, p.green, 6.5);
-                                ui.label(
-                                    RichText::new(format!("新版本 {} 已就绪", info.tag))
-                                        .size(s_status)
-                                        .color(p.fg),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if mini_tag_button(
-                                        ui,
-                                        "立即重启",
-                                        p.accent_text,
-                                        p.accent_soft,
-                                        p.accent_border,
-                                    )
-                                    .clicked()
-                                    {
-                                        update_action = Some(BubbleUpdateAction::Apply);
-                                    }
-                                });
-                            }
-                            crate::updater::UpdateState::Installing => {
-                                pulsing_dot(ui, p.accent, 6.5);
-                                ui.label(
-                                    RichText::new("正在替换程序并重启…")
-                                        .size(s_status)
-                                        .color(p.accent_text),
-                                );
-                            }
-                            _ => {}
-                        }
-                    });
-                    if show_status_row {
-                        ui.add_space(5.0);
-                    }
-                }
-                if show_status_row {
-                    ui.horizontal(|ui| {
-                        if visible_count > 0 {
-                            if let Some(first) = app.settings.hotkeys.numbered_copy(1) {
-                                let max_key = visible_count.min(9);
-                                let kbd_label = if max_key == 1 {
-                                    first
-                                } else {
-                                    format!("{first}–{max_key}")
-                                };
-                                mono_pill(ui, &kbd_label, p.muted, p.pill);
-                                ui.label(RichText::new("复制译文").size(s_status).color(p.clear));
-                            } else if let Some(hk) = app
-                                .settings
-                                .hotkeys
-                                .active_combo(config::HK_APP_COPY_PRIMARY)
-                            {
-                                mono_pill(ui, hk, p.muted, p.pill);
-                                ui.label(
-                                    RichText::new("复制首选译文").size(s_status).color(p.clear),
-                                );
-                            }
-                        }
-                        if app.bubble.pinned {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new("已固定").size(s_status).color(p.accent_text),
-                                );
-                            });
-                        }
-                    });
-                }
-            });
-        bottom_resp.response.rect.height()
-    } else {
-        0.0
-    };
-    if let Some(act) = update_action {
-        match act {
-            BubbleUpdateAction::Download(info) => app.start_update_download(*info, true),
-            BubbleUpdateAction::Apply => app.apply_ready_update(ctx, false),
-            BubbleUpdateAction::Dismiss(tag) => app.dismissed_update_tag = Some(tag),
-            BubbleUpdateAction::OpenAbout => {
-                app.open_settings_about(ctx);
-                paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
-                return;
-            }
-        }
-    }
-
-    // 3. Result Cards Stream: measure ONLY intrinsic child heights (never `CentralPanel`'s
-    //    greedy `ui.min_rect().height()`), preventing viewport-height positive feedback loops.
-    let max_cards_h = (max_bubble_height - top_h - bottom_h - 4.0).max(96.0);
-    let mut middle_content_h = 0.0_f32;
-    let mut configure_request: Option<Service> = None;
-
-    if has_middle_content {
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.inner_margin(Margin {
-                left: 14,
-                right: 14,
-                top: 1,
-                bottom: 2,
-            }))
-            .show(ctx, |ui| {
-                ui.set_opacity(reveal);
-                ui.set_width(inner_width);
-
-                let cur_visible_count = app
-                    .bubble
-                    .cards
-                    .iter()
-                    .filter(|card| !card.is_suppressed())
-                    .count();
-
-                if app.bubble.recognizing {
-                    let s_ocr = sz(ui, 12.5);
-                    let ocr_card = Frame::NONE
-                        .fill(p.card)
-                        .corner_radius(card_radius)
-                        .inner_margin(Margin::symmetric(13, 11))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                pulsing_dot(ui, p.accent, 7.0);
-                                ui.label(
-                                    RichText::new("正在识别截图文字…")
-                                        .size(s_ocr)
-                                        .color(p.accent_text),
-                                );
-                            });
-                            ui.add_space(8.0);
-                            skeleton(ui, &p, 0.4);
-                        });
-                    paint_card_edge(ui, ocr_card.response.rect, &p, card_radius);
-                    middle_content_h = ocr_card.response.rect.height() + 8.0;
-                } else if cur_visible_count == 0 {
-                    let start_y = ui.cursor().top();
-                    ui.add_space(8.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("当前服务暂无可用译文")
-                                .size(sz(ui, 12.5))
-                                .color(p.muted),
-                        );
-                    });
-                    ui.add_space(10.0);
-                    middle_content_h = (ui.cursor().top() - start_y).max(0.0);
-                } else {
-                    let mut copy_request: Option<String> = None;
-                    let mut speak_request: Option<(String, String, VoiceAccent)> = None;
-                    let mut lookup_request: Option<String> = None;
-                    let mut retry_request: Option<Service> = None;
-                    let mut stop_request: Option<Service> = None;
-                    let source_word_for_audio = app.bubble.source.trim().to_owned();
-                    let any_card_has_dict = app
-                        .bubble
-                        .cards
-                        .iter()
-                        .any(|c| !c.is_suppressed() && c.dictionary.is_some());
-
-                    let scroll_out = egui::ScrollArea::vertical()
-                        .id_salt("bubble-cards-scroll")
-                        .max_height(max_cards_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let card_count = app.bubble.cards.len();
-                            let mut visible_idx = 0usize;
-                            for index in 0..card_count {
-                                if app.bubble.cards[index].is_suppressed() {
-                                    continue;
-                                }
-                                let svc = app.bubble.cards[index].service;
-                                let action = draw_card(
-                                    ui,
-                                    &mut app.bubble.cards[index],
-                                    visible_idx,
-                                    &source_word_for_audio,
-                                    &p,
-                                    card_radius,
-                                    &app.settings,
-                                );
-                                visible_idx += 1;
-                                if let Some(text) = action.copy {
-                                    copy_request = Some(text);
-                                }
-                                if let Some(req) = action.speak {
-                                    speak_request = Some(req);
-                                }
-                                if let Some(word) = action.lookup {
-                                    lookup_request = Some(word);
-                                }
-                                if action.retry {
-                                    retry_request = Some(svc);
-                                }
-                                if action.stop {
-                                    stop_request = Some(svc);
-                                }
-                                if action.configure {
-                                    configure_request = Some(svc);
-                                }
-                                if index + 1 < card_count {
-                                    ui.add_space(7.0);
-                                }
-                            }
-
-                            // When no enabled provider card natively emitted a dictionary entry
-                            // (e.g. only Bilibili/OpenAI enabled, or CJK->EN word translation),
-                            // render the lexical POS & word-form supplement card automatically.
-                            if !any_card_has_dict && let Some(lex) = &app.bubble.lexical {
-                                ui.add_space(7.0);
-                                let lex_frame = Frame::NONE
-                                    .fill(p.card)
-                                    .corner_radius(card_radius)
-                                    .inner_margin(Margin::symmetric(13, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            status_dot(ui, service_color(Service::Dictionary), 7.0);
-                                            ui.label(
-                                                RichText::new("词性与词形")
-                                                    .size(sz(ui, 12.5))
-                                                    .strong()
-                                                    .color(p.fg),
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-                                        let dict_act = draw_dictionary_entry(
-                                            ui,
-                                            lex,
-                                            "bubble:lex",
-                                            false,
-                                            app.settings.dict_sense_limit,
-                                            &p,
-                                        );
-                                        if let Some((id, accent)) = dict_act.speak {
-                                            speak_request =
-                                                Some((id, source_word_for_audio.clone(), accent));
-                                        }
-                                        if let Some(word) = dict_act.lookup {
-                                            lookup_request = Some(word);
-                                        }
-                                    });
-                                paint_card_edge(ui, lex_frame.response.rect, &p, card_radius);
-                            }
-
-                            ui.add_space(2.0);
-                        });
-                    middle_content_h = scroll_out.content_size.y;
-
-                    if let Some(text) = copy_request {
-                        ctx.copy_text(text);
-                    }
-                    if let Some((target_id, text, accent)) = speak_request {
-                        toggle_speak(&target_id, text, accent, &app.settings, ctx);
-                    }
-                    if let Some(service) = stop_request {
-                        app.stop_card(service);
-                    }
-                    if let Some(service) = retry_request {
-                        app.retry_card(service);
-                    }
-                    if let Some(word) = lookup_request {
-                        app.bubble.source = word.clone();
-                        let src =
-                            if app.bubble.source_lang == "auto" || app.bubble.source_lang == "en" {
-                                app.bubble.source_lang.clone()
-                            } else {
-                                "auto".to_owned()
-                            };
-                        let tgt = app.bubble.target_lang.clone();
-                        app.start_translation(word, src, tgt);
-                    }
-                }
-            });
-    }
-
-    paint_window_frame(ctx, screen_rect, &p, radius, reveal, app.dwm_rounded);
-
-    if let Some(service) = configure_request {
-        app.open_settings_for_service(ctx, service);
-        return;
-    }
-    if app.mode != Mode::Bubble {
-        return;
-    }
-
-    let middle_pad = if middle_content_h > 0.5 { 4.0 } else { 0.0 };
-    let desired = (top_h + bottom_h + middle_pad + middle_content_h.min(max_cards_h))
-        .ceil()
-        .clamp(108.0, max_bubble_height);
-    let anim_id = egui::Id::new(("bubble-window-height", app.bubble.height_anim_gen));
-    let animated = ctx
-        .animate_value_with_time(anim_id, desired, 0.14)
-        .clamp(108.0, max_bubble_height);
-    let prev = app.bubble_height;
-    app.bubble_height = animated;
-    app.sync_window_size(ctx, Mode::Bubble, Vec2::new(bubble_width, animated));
-    if animated > prev + 0.5 || (animated - desired).abs() > 0.5 {
-        keep_window_in_work_area(ctx, bubble_width, animated);
+        self.snapshot = snapshot;
+        self.query = query.to_owned();
+        self.starred_only = starred_only;
+        self.starred_count = store.starred_count();
+        let q = query.to_lowercase();
+        self.indices = store
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let matches = (!starred_only || entry.starred)
+                    && (q.is_empty()
+                        || entry.source.to_lowercase().contains(&q)
+                        || entry.translation.to_lowercase().contains(&q));
+                matches.then_some(i)
+            })
+            .collect();
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bubble_top_zone(
-    app: &mut GlosynApp,
-    ctx: &egui::Context,
-    ui: &mut Ui,
-    p: &Palette,
-    card_radius: u8,
-    history_filter_id: egui::Id,
-    open_settings: &mut bool,
-    collapse_to_minimal: &mut bool,
-) {
-    // Slim top edge drag zone above the header row.
-    let top_drag_rect = Rect::from_min_size(
-        Pos2::new(ui.min_rect().left(), ui.min_rect().top() - 12.0),
-        Vec2::new(ui.available_width(), 12.0),
-    );
-    if ui
-        .interact(
-            top_drag_rect,
-            ui.id().with("bubble-top-drag"),
-            Sense::drag(),
+fn history_row(
+    model: &Entity<GlosynApp>,
+    store: &Arc<history::HistoryStore>,
+    index: usize,
+    height: f32,
+    cx: &App,
+) -> Div {
+    let entry = &store.entries[index];
+    // Resolve actions against the row the user saw even if a newer snapshot reorders the list.
+    let on_entry = |f: fn(&mut GlosynApp, &history::HistoryEntry)| {
+        let store = Arc::clone(store);
+        action(model, move |m| f(m, &store.entries[index]))
+    };
+    let preview = |s: &str| {
+        s.chars()
+            .take(160)
+            .take_while(|c| !matches!(c, '\r' | '\n'))
+            .collect::<String>()
+    };
+    row()
+        .h(px(height))
+        .w_full()
+        .child(
+            v_flex()
+                .id(("entry", index))
+                .flex_1()
+                .min_w_0()
+                .cursor_pointer()
+                .on_click(on_entry(|m, e| m.load_history_entry(e.clone())))
+                .child(title(preview(&entry.source)).truncate())
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(preview(&entry.translation)),
+                ),
         )
-        .drag_started()
-    {
-        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
+        .child(
+            div()
+                .text_xs()
+                .child(history::format_relative_time(entry.timestamp)),
+        )
+        .child(
+            favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
+                m.edit_history(|h| h.toggle_star(&e.source, &e.target_lang, None));
+            })),
+        )
+        .child(
+            tool(("remove", index), "trash", "删除记录").on_click(on_entry(|m, e| {
+                m.edit_history(|h| h.remove(&e.source, &e.target_lang));
+            })),
+        )
+}
 
-    let enabled_count = app.settings.services.enabled.len();
-    let has_results = app.bubble.cards.iter().any(|c| !c.is_suppressed());
+fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
+    SelectableText::new(id, value)
+}
 
-    // Integrated Slim Header: Logo + Inline Language Route Capsule + Non-overlapping Drag Gap + Action Rail
-    let mut left_end_x = ui.min_rect().left();
-    let mut right_start_x = ui.min_rect().right();
-    let header_resp = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let logo_rect = ui.cursor().min;
-        logo(ui, p, 20.0);
-        let logo_drag = Rect::from_min_size(logo_rect, Vec2::splat(22.0));
-        if ui
-            .interact(logo_drag, ui.id().with("bubble-logo-drag"), Sense::drag())
-            .drag_started()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+fn pos_badge(pos: &str, cx: &App) -> Div {
+    let color = if pos.starts_with('v') || pos == "aux." {
+        cx.theme().success
+    } else if pos.starts_with('n') || pos == "pl." {
+        cx.theme().accent_foreground
+    } else if pos.starts_with('a') {
+        rgb(0xc98719).into()
+    } else {
+        cx.theme().muted_foreground
+    };
+    div()
+        .flex_shrink_0()
+        .px_1()
+        .rounded(px(4.))
+        .text_xs()
+        .text_color(color)
+        .bg(color.opacity(0.12))
+        .child(pos.to_owned())
+}
 
-        let capsule_right = draw_inline_lang_capsule(app, ui, p);
-        left_end_x = capsule_right + 4.0;
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_button(ui, Icon::Close, p.muted, "隐藏窗口 (Esc)").clicked() {
-                app.request_hide(ctx);
-            }
-            if icon_button(ui, Icon::Gear, p.muted, "偏好设置").clicked() {
-                *open_settings = true;
-            }
-            let pin_tip = tip_with_hk(
-                if app.bubble.pinned {
-                    "取消固定"
-                } else {
-                    "固定窗口"
-                },
-                app.settings.hotkeys.active_combo(config::HK_APP_PIN),
-            );
-            let pin = icon_button_active(
-                ui,
-                if app.bubble.pinned {
-                    Icon::PinActive
-                } else {
-                    Icon::Pin
-                },
-                app.bubble.pinned,
-                p,
-                &pin_tip,
-            );
-            if pin.clicked() {
-                app.bubble.pinned = !app.bubble.pinned;
-            }
-            if has_results && icon_button(ui, Icon::Compress, p.muted, "收起为极简浮窗").clicked()
-            {
-                *collapse_to_minimal = true;
-            }
-            let hist_tip = tip_with_hk(
-                "本地历史与生词本",
-                app.settings.hotkeys.active_combo(config::HK_APP_HISTORY),
-            );
-            if icon_button_active(ui, Icon::Clock, app.bubble.show_history, p, &hist_tip).clicked()
-            {
-                app.bubble.show_history = !app.bubble.show_history;
-                if app.bubble.show_history {
-                    app.bubble.show_services = false;
-                }
-            }
-
-            let pill_resp = services_toggle_pill(ui, enabled_count, app.bubble.show_services, p);
-            right_start_x = pill_resp.rect.left() - 4.0;
-            if pill_resp.clicked() {
-                app.bubble.show_services = !app.bubble.show_services;
-                if app.bubble.show_services {
-                    app.bubble.show_history = false;
-                }
-            }
-        });
-    });
-
-    // Only make the true unoccupied gap between capsule and action buttons draggable.
-    if right_start_x > left_end_x + 8.0 {
-        let gap_rect = Rect::from_min_max(
-            Pos2::new(left_end_x, header_resp.response.rect.top()),
-            Pos2::new(right_start_x, header_resp.response.rect.bottom()),
-        );
-        if ui
-            .interact(
-                gap_rect,
-                ui.id().with("bubble-header-gap-drag"),
-                Sense::drag(),
-            )
-            .drag_started()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-    }
-
-    if app.mode != Mode::Bubble || *open_settings || *collapse_to_minimal {
-        return;
-    }
-
-    // Collapsible Local History & Starred Vocabulary Drawer
-    if app.bubble.show_history {
-        ui.add_space(8.0);
-        draw_history_drawer(app, ctx, ui, p, card_radius, history_filter_id);
-    }
-
-    // Collapsible Quick Service Drawer: toggling any chip immediately re-runs
-    // translation for active input; `Esc` closes the drawer progressively.
-    if app.bubble.show_services {
-        ui.add_space(8.0);
-        Frame::NONE
-            .fill(p.composer)
-            .corner_radius(card_radius)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    let order = app.settings.services.order.clone();
-                    let mut toggled: Option<String> = None;
-                    for name in order {
-                        let Some(svc) = app.settings.services.resolve(&name) else {
-                            continue;
-                        };
-                        let active = app.settings.service_enabled(&name);
-                        if service_chip(ui, svc, svc.label(&app.settings.services), active, p)
-                            .clicked()
-                        {
-                            toggled = Some(name);
-                        }
-                    }
-                    if let Some(name) = toggled {
-                        app.toggle_service_enabled(&name);
-                        if !app.bubble.source.trim().is_empty() {
-                            let text = app.bubble.source.clone();
-                            let source = app.bubble.source_lang.clone();
-                            let target = app.bubble.target_lang.clone();
-                            app.start_translation(text, source, target);
-                        } else {
-                            app.bubble.cards.clear();
-                        }
-                    }
-                });
-            });
-    }
-
-    if let Some(notice) = &app.notice {
-        ui.add_space(6.0);
-        let s_notice = sz(ui, 12.0);
-        let (fg, bg) = if notice.error {
-            (p.red, p.red.gamma_multiply(0.14))
+impl Panel {
+    pub(super) fn translation(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let model = self.model.clone();
+        let m = model.read(cx);
+        let mode = self.mode;
+        let compact = mode == Mode::Minimal;
+        let mut top = v_flex().flex_shrink_0();
+        let mut content = v_flex();
+        let mut bottom = v_flex().flex_shrink_0();
+        let limit = if compact {
+            m.max_minimal_height()
         } else {
-            (p.green, p.green_soft)
+            m.max_bubble_height()
         };
-        Frame::NONE
-            .fill(bg)
-            .corner_radius(8)
-            .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.35)))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(&notice.text).size(s_notice).color(fg));
-            });
-    }
-
-    ui.add_space(8.0);
-
-    // Recessed Input Well
-    draw_composer(app, ctx, ui, p, card_radius);
-
-    // Compact Translation Style Bar (temporary per-panel override whenever any
-    // prompt-capable engine is enabled, including Bilibili Index and LLMs)
-    let has_style_engine = app.settings.services.active().any(|service| {
-        matches!(
-            service,
-            Service::IndexTranslate
-                | Service::OpenAI
-                | Service::Custom(_)
-                | Service::SiliconFlow
-                | Service::Zhipu
-        )
-    });
-    if has_style_engine {
-        ui.add_space(7.0);
-        draw_llm_profile_bar(app, ui, p);
-    }
-}
-
-fn draw_inline_lang_capsule(app: &mut GlosynApp, ui: &mut Ui, p: &Palette) -> f32 {
-    let scale = crate::theme::ui_scale(ui.ctx());
-    let s_lang = sz(ui, 12.0);
-    let has_results = app.bubble.cards.iter().any(|c| !c.is_suppressed());
-    let right_reserve = (if has_results { 206.0 } else { 178.0 }) * scale;
-    let max_capsule = (ui.available_width() - right_reserve).max(168.0);
-    let src_combo_w = ((max_capsule - 34.0) * 0.54)
-        .round()
-        .clamp(76.0, (112.0 * scale).round());
-    let tgt_combo_w = ((max_capsule - 34.0) * 0.44)
-        .round()
-        .clamp(66.0, (88.0 * scale).round());
-
-    let resp = Frame::NONE
-        .fill(p.pill)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding = Vec2::new(5.0, 2.0);
-            ui.spacing_mut().interact_size.y = (22.0 * scale).round().max(20.0);
-            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
-
-            let source_label = if app.bubble.source_lang == "auto" {
-                if !app.bubble.source.trim().is_empty() && !app.bubble.detected.is_empty() {
-                    format!("自动（{}）", languages::short_name(&app.bubble.detected))
-                } else {
-                    "自动检测".to_owned()
-                }
+        let revision = m.window_revision;
+        if compact {
+            let result = m.minimal_text();
+            let drag_height = px(16.);
+            let cursor = w.mouse_position();
+            let highlighted = if crate::platform::window_is_moving(crate::platform::main_window()) {
+                self.mini_drag_from_bar
             } else {
-                languages::short_name(&app.bubble.source_lang).to_owned()
+                w.is_window_hovered() && cursor.y >= px(0.) && cursor.y < drag_height
             };
-
-            egui::ComboBox::from_id_salt("source-language")
-                .width(src_combo_w)
-                .truncate()
-                .selected_text(RichText::new(source_label).size(s_lang).color(p.fg))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(app.bubble.source_lang == "auto", "自动检测")
-                        .clicked()
-                    {
-                        app.bubble.source_lang = "auto".into();
-                        if !app.bubble.source.trim().is_empty() {
-                            let text = app.bubble.source.clone();
-                            let target = app.bubble.target_lang.clone();
-                            app.start_translation(text, "auto".into(), target);
-                        }
-                    }
-                    for lang in languages::list() {
-                        if ui
-                            .selectable_label(
-                                app.bubble.source_lang == lang,
-                                languages::name(&lang),
-                            )
-                            .clicked()
-                        {
-                            app.bubble.source_lang = lang.clone();
-                            if !app.bubble.source.trim().is_empty() {
-                                let text = app.bubble.source.clone();
-                                let target = app.bubble.target_lang.clone();
-                                app.start_translation(text, lang, target);
-                            }
-                        }
-                    }
-                });
-
-            let detected_canon = languages::canonical(&app.bubble.detected);
-            let detected_swappable = app.bubble.source_lang == "auto"
-                && !detected_canon.is_empty()
-                && languages::list().iter().any(|l| l == detected_canon);
-            let can_swap = app.bubble.source_lang != "auto" || detected_swappable;
-            let swap_side = (22.0 * scale).round().max(20.0);
-            let (swap_rect, swap_resp) =
-                ui.allocate_exact_size(Vec2::splat(swap_side), Sense::click());
-            if can_swap && swap_resp.hovered() {
-                ui.painter()
-                    .rect_filled(swap_rect, CornerRadius::same(6), p.hover);
-            }
-            paint_icon(
-                ui.painter(),
-                swap_rect.center(),
-                Icon::Swap,
-                if can_swap { p.accent_text } else { p.clear },
+            top = top.child(
+                div()
+                    .id("mini-drag")
+                    .h(drag_height)
+                    .cursor(CursorStyle::OpenHand)
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_hover(|_, w, _| w.refresh())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.mini_drag_from_bar = true),
+                    )
+                    .child(
+                        div()
+                            .w(px(32.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(cx.theme().muted_foreground.opacity(0.42))
+                            .when(highlighted, |bar| {
+                                bar.w(px(48.)).h(px(4.)).bg(cx.theme().accent_foreground)
+                            }),
+                    ),
             );
-            let swap_tip = if can_swap {
-                "交换源语言与目标语言"
-            } else {
-                "识别出源语言或手动指定源语言后可交换"
-            };
-            let swap_resp = swap_resp
-                .on_hover_text(swap_tip)
-                .on_hover_cursor(if can_swap {
-                    egui::CursorIcon::PointingHand
+            content = content
+                .px(px(16.))
+                .pt(px(2.))
+                .pb(px(12.))
+                .gap_2()
+                .text_size(rems(15. / 14.));
+            if let Some(err) = &m.minimal.error {
+                content = content
+                    .child(div().text_color(cx.theme().danger).child(err.clone()))
+                    .child(
+                        command("retry", "重试").on_click(action(&model, GlosynApp::retry_minimal)),
+                    );
+            } else if m.minimal.loading || m.minimal.recognizing {
+                content = content.child(if m.minimal.recognizing {
+                    "正在识别截图文字…"
                 } else {
-                    egui::CursorIcon::Default
+                    "正在翻译…"
                 });
-            if can_swap && swap_resp.clicked() {
-                let _ = app.swap_languages();
+            } else if !result.is_empty()
+                && (m.minimal.service != Some(crate::translate::Service::Dictionary)
+                    || m.minimal.dictionary.is_none())
+            {
+                content = content.child(text("minimal-result", result.to_owned()));
             }
-
-            let target_label = languages::short_name(&app.bubble.target_lang);
-            egui::ComboBox::from_id_salt("target-language")
-                .width(tgt_combo_w)
-                .truncate()
-                .selected_text(RichText::new(target_label).size(s_lang).color(p.fg))
-                .show_ui(ui, |ui| {
-                    for lang in languages::list() {
-                        if ui
-                            .selectable_label(
-                                app.bubble.target_lang == lang,
-                                languages::name(&lang),
-                            )
-                            .clicked()
-                        {
-                            app.bubble.target_lang = lang.to_owned();
-                            app.bubble.target_lang_manual = true;
-                            if !app.bubble.source.trim().is_empty() {
-                                let text = app.bubble.source.clone();
-                                let source = app.bubble.source_lang.clone();
-                                app.start_translation(text, source, lang.to_owned());
-                            }
-                        }
-                    }
-                });
-        });
-    resp.response.rect.right()
-}
-
-fn services_toggle_pill(ui: &mut Ui, count: usize, active: bool, p: &Palette) -> egui::Response {
-    let scale = crate::theme::ui_scale(ui.ctx());
-    let count_str = count.to_string();
-    let s_num = sz(ui, 11.5);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(count_str, FontId::new(s_num, FontFamily::Monospace), p.fg);
-    let height = (25.0 * scale).round().max(galley.size().y + 8.0);
-    let width = (galley.size().x + 31.0).max((44.0 * scale).round());
-    let desired = Vec2::new(width, height);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let fill = if active {
-        p.accent_soft
-    } else if resp.hovered() {
-        p.hover
-    } else {
-        p.pill
-    };
-    let stroke = if active { p.accent_border } else { p.border };
-    let fg = if active {
-        p.accent_text
-    } else if resp.hovered() {
-        p.fg
-    } else {
-        p.muted
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0_f32, stroke),
-        StrokeKind::Inside,
-    );
-    paint_icon(
-        painter,
-        Pos2::new(rect.left() + 12.5, rect.center().y),
-        Icon::Sliders,
-        fg,
-    );
-    painter.galley(
-        Pos2::new(
-            rect.left() + 22.0 + (rect.width() - 26.0 - galley.size().x).max(0.0) * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        fg,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("快速启停并发翻译服务")
-}
-
-fn service_chip(
-    ui: &mut Ui,
-    svc: Service,
-    label: &str,
-    active: bool,
-    p: &Palette,
-) -> egui::Response {
-    let font = FontId::new(sz(ui, 11.5), FontFamily::Proportional);
-    let galley = ui.painter().layout(
-        label.to_owned(),
-        font,
-        if active { p.accent_text } else { p.muted },
-        (ui.max_rect().width() - 26.0).floor().max(1.0),
-    );
-    let height = (galley.size().y + 8.0).max(24.0);
-    let size = Vec2::new(galley.size().x + 26.0, height);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if active {
-        p.accent_soft
-    } else if resp.hovered() {
-        p.hover
-    } else {
-        p.pill
-    };
-    let border = if active {
-        p.accent_border
-    } else if resp.hovered() {
-        p.border_strong
-    } else {
-        p.border
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    let dot_color = if active { service_color(svc) } else { p.clear };
-    painter.circle_filled(
-        Pos2::new(rect.left() + 10.0, rect.center().y),
-        3.0,
-        dot_color,
-    );
-    let text_color = if active {
-        p.accent_text
-    } else if resp.hovered() {
-        p.fg
-    } else {
-        p.muted
-    };
-    painter.galley(
-        Pos2::new(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        text_color,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn draw_composer(
-    app: &mut GlosynApp,
-    ctx: &egui::Context,
-    ui: &mut Ui,
-    p: &Palette,
-    card_radius: u8,
-) {
-    let composer_id = egui::Id::new("bubble-composer");
-    let composer_focused = ui.memory(|m| m.has_focus(composer_id));
-    let source_copied =
-        check_timed_feedback(ctx, app.bubble.source_copied_at, Duration::from_secs(1));
-    let source_copied_full = source_copied && app.bubble.source_copied_style.is_none();
-    let scale = crate::theme::ui_scale(ctx);
-
-    Frame::NONE
-        .fill(p.composer)
-        .corner_radius(card_radius)
-        .stroke(Stroke::new(
-            if composer_focused { 1.3_f32 } else { 1.0_f32 },
-            if composer_focused {
-                p.accent_border
+            if let Some(d) = &m.minimal.dictionary {
+                content = content.child(self.dictionary("minimal", d, cx));
+            }
+            let candidate = if naming::is_identifier_like(result) {
+                result
             } else {
-                p.border
-            },
-        ))
-        .inner_margin(Margin {
-            left: 12,
-            right: 12,
-            top: 10,
-            bottom: 8,
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let prev_spacing_y = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let ctrl_enter_only = app.settings.hotkeys.app.submit_with_ctrl_enter;
-            let submit = composer_focused
-                && !ui.input(|i| {
-                    i.events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Ime(_)))
-                })
-                && ui.input_mut(|i| {
-                    let ctrl_enter = i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter);
-                    if ctrl_enter_only {
-                        ctrl_enter
-                    } else {
-                        let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                        enter || ctrl_enter
-                    }
-                });
-            let mut changed = false;
-            let s_composer = sz(ui, 15.5);
-            egui::ScrollArea::vertical()
-                .id_salt("bubble-composer-scroll")
-                .max_height(136.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let edit = TextEdit::multiline(&mut app.bubble.source)
-                        .id(composer_id)
-                        .frame(false)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(RichText::new("输入或粘贴要翻译的文字…").color(p.clear))
-                        .font(FontId::new(s_composer, FontFamily::Proportional));
-                    let response = ui.add(edit);
-                    if app.bubble.focus_composer {
-                        response.request_focus();
-                        app.bubble.focus_composer = false;
-                    }
-                    changed = response.changed();
-                });
-            if changed {
-                app.on_source_edited();
+                &m.bubble.source
+            };
+            if naming::is_convertible_source(candidate) && !m.settings.copy_formats.is_empty() {
+                content = content.child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt(px(8.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(naming_buttons(
+                            &model,
+                            "minimal",
+                            candidate,
+                            &m.settings.copy_formats,
+                        )),
+                );
             }
-
-            let mut click_translate = false;
-            let mut click_paste = false;
-            let mut click_star = false;
-            let has_text = !app.bubble.source.trim().is_empty();
-            let is_starred = has_text
-                && app
-                    .history
-                    .is_starred(&app.bubble.source, &app.bubble.target_lang);
-            let char_count = app.bubble.source.chars().count();
-
-            ui.add_space(6.0);
-            paint_hairline(ui, p);
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.y = prev_spacing_y;
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if has_text {
-                    if speaker_button(ui, "source", p, "朗读原文").clicked() {
-                        toggle_speak(
-                            "source",
-                            app.bubble.source.clone(),
-                            VoiceAccent::Auto,
-                            &app.settings,
-                            ctx,
+            let mut dock = row()
+                .px(px(13.))
+                .h(px(42.))
+                .bg(cx.theme().sidebar)
+                .border_t_1()
+                .border_color(cx.theme().border);
+            if let Some(n) = &m.notice {
+                dock = dock.child(notice(n, cx));
+            } else if let Some(svc) = m.minimal.service {
+                dock = dock.child(style::dot(style::service_color(svc))).child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(svc.label(&m.settings.services).to_owned()),
+                );
+            }
+            if let Some(elapsed) = m.minimal.elapsed.filter(|_| m.notice.is_none()) {
+                dock = dock.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{}ms", elapsed.as_millis())),
+                );
+            }
+            bottom = bottom.child(
+                dock.child(drag_gap().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.mini_drag_from_bar = false),
+                ))
+                .child(speak_button(
+                    "minimal".into(),
+                    result.to_owned(),
+                    VoiceAccent::Auto,
+                    m,
+                ))
+                .child(star(&model, m, cx))
+                .child(copy_button(&model, "minimal-copy", result.to_owned()))
+                .child(
+                    tool("expand", "maximize-2", "展开完整面板")
+                        .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
+                )
+                .child(
+                    pin(m.minimal.pinned, cx)
+                        .on_click(action(&model, |m| m.minimal.pinned = !m.minimal.pinned)),
+                )
+                .child(
+                    tool("close", "x", "关闭").on_click(action(&model, GlosynApp::request_hide)),
+                ),
+            );
+        } else {
+            top = top
+                .px(px(14.))
+                .pt(px(12.))
+                .pb(px(12.))
+                .gap(px(16.))
+                .child(self.bubble_header(cx));
+            if m.bubble.show_services {
+                let mut services = row().p_2().rounded(px(8.)).bg(cx.theme().muted).flex_wrap();
+                for name in &m.settings.services.order {
+                    if let Some(s) = m.settings.services.resolve(name) {
+                        let name = name.clone();
+                        services = services.child(
+                            command(
+                                format!("svc-{name}"),
+                                s.label(&m.settings.services).to_owned(),
+                            )
+                            .selected(m.settings.service_enabled(&name))
+                            .on_click(action(&model, move |m| {
+                                if m.toggle_service_enabled(&name)
+                                    && !m.bubble.source.trim().is_empty()
+                                {
+                                    m.submit();
+                                }
+                            })),
                         );
                     }
-                    let copy_icon = if source_copied_full {
-                        Icon::Check
-                    } else {
-                        Icon::Copy
-                    };
-                    let copy_color = if source_copied_full { p.green } else { p.muted };
-                    if icon_button(ui, copy_icon, copy_color, "复制原文").clicked() {
-                        ctx.copy_text(app.bubble.source.clone());
-                        app.bubble.source_copied_at = Some(Instant::now());
-                        app.bubble.source_copied_style = None;
-                    }
-                    let star_icon = if is_starred {
-                        Icon::StarFilled
-                    } else {
-                        Icon::Star
-                    };
-                    let star_color = if is_starred { p.amber } else { p.muted };
-                    let star_tip = if is_starred {
-                        "从生词本移除"
-                    } else {
-                        "收藏至生词本"
-                    };
-                    if icon_button(ui, star_icon, star_color, star_tip).clicked() {
-                        click_star = true;
-                    }
-
-                    let over_limit = char_count > translate::MAX_INPUT_RUNES;
-                    let badge_text = if char_count > 300 {
-                        format!("{char_count}/{}", translate::MAX_INPUT_RUNES)
-                    } else {
-                        format!("{char_count} 字符")
-                    };
-                    mono_pill(
-                        ui,
-                        &badge_text,
-                        if over_limit { p.red } else { p.muted },
-                        if over_limit {
-                            p.red.gamma_multiply(0.16)
-                        } else {
-                            p.pill
-                        },
-                    );
-                } else if paste_action_chip(ui, p).clicked() {
-                    click_paste = true;
                 }
-
-                let s_sub_btn = sz(ui, 11.0);
-                let s_clr_btn = sz(ui, 11.5);
-                let btn_h = (22.0 * scale).round().max(22.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let highlight_submit = has_text && app.bubble.dirty;
-                    let submit_btn = egui::Button::new(
-                        RichText::new(if app.viewing_saved_translation() {
+                top = top.child(services);
+            }
+            if m.bubble.show_history {
+                top = top.child(
+                    div()
+                        .bg(cx.theme().muted)
+                        .rounded(px(8.))
+                        .p_2()
+                        .child(self.history(w, cx)),
+                );
+            }
+            let m = model.read(cx);
+            let has_text = !m.bubble.source.is_empty();
+            let mut actions = row().pt_1().border_t_1().border_color(cx.theme().border);
+            if has_text {
+                actions = actions
+                    .child(speak_button(
+                        "source".into(),
+                        m.bubble.source.clone(),
+                        VoiceAccent::Auto,
+                        m,
+                    ))
+                    .child(copy_button(&model, "source-copy", m.bubble.source.clone()))
+                    .child(star(&model, m, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(m.bubble.source.chars().count().to_string()),
+                    );
+            } else {
+                actions = actions.child(
+                    command("paste", "粘贴并翻译")
+                        .icon(Icon::empty().path("icons/clipboard.svg"))
+                        .on_click(action(&model, GlosynApp::paste_and_translate)),
+                );
+            }
+            actions = actions
+                .child(div().flex_1())
+                .when(has_text, |r| {
+                    r.child(
+                        command("clear", "清空")
+                            .ghost()
+                            .on_click(action(&model, GlosynApp::clear_bubble)),
+                    )
+                })
+                .child(
+                    command(
+                        "submit",
+                        if m.viewing_saved_translation() {
                             "↵ 重新翻译"
                         } else {
                             "↵ 翻译"
-                        })
-                        .size(s_sub_btn)
-                        .family(FontFamily::Monospace)
-                        .color(if highlight_submit {
-                            p.accent_text
-                        } else if has_text {
-                            p.fg
-                        } else {
-                            p.clear
-                        }),
-                    )
-                    .fill(if highlight_submit {
-                        p.accent_soft
-                    } else {
-                        p.pill
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if highlight_submit {
-                            p.accent_border
-                        } else {
-                            p.border
                         },
-                    ))
-                    .corner_radius(6)
-                    .min_size(Vec2::new((54.0 * scale).round(), btn_h));
-                    let submit_tip = if ctrl_enter_only {
-                        "立即翻译 (Ctrl+Enter，Enter 换行)"
-                    } else {
-                        "立即翻译 (Enter / Ctrl+Enter，Shift+Enter 换行)"
-                    };
-                    if ui
-                        .add_enabled(has_text, submit_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(submit_tip)
-                        .clicked()
-                    {
-                        click_translate = true;
-                    }
-
-                    if !app.bubble.source.is_empty() {
-                        let clear_btn =
-                            egui::Button::new(RichText::new("清空").size(s_clr_btn).color(p.muted))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(6)
-                                .min_size(Vec2::new((38.0 * scale).round(), btn_h));
-                        if ui
-                            .add(clear_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("清空原文与译文结果")
-                            .clicked()
-                        {
-                            app.clear_bubble();
-                        }
-                    }
-                });
-            });
-
-            // Direct Developer Identifier Conversion Strip on source text whenever
-            // the user enters or selects a compound code identifier / English phrase,
-            // so naming conversion works immediately even when translating into Chinese.
-            if !app.settings.copy_formats.is_empty()
-                && naming::is_convertible_source(&app.bubble.source)
-            {
-                ui.add_space(6.0);
-                paint_hairline(ui, p);
-                ui.add_space(6.0);
-                if let Some((style, formatted)) = draw_naming_pills(
-                    ui,
-                    &app.bubble.source,
-                    &app.settings.copy_formats,
-                    source_copied,
-                    app.bubble.source_copied_style.as_deref(),
-                    p,
-                ) {
-                    ctx.copy_text(formatted);
-                    app.bubble.source_copied_at = Some(Instant::now());
-                    app.bubble.source_copied_style = Some(style);
+                    )
+                    .selected(has_text && m.bubble.dirty)
+                    .disabled(!has_text)
+                    .on_click(action(&model, GlosynApp::submit)),
+                );
+            if let Some(input) = &self.composer {
+                let mut well = v_flex()
+                    .gap_1()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(12.))
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Textarea::new(input)
+                            .text_size(rems(15. / 14.))
+                            .appearance(false)
+                            .bordered(false),
+                    )
+                    .child(actions);
+                if naming::is_convertible_source(&m.bubble.source) {
+                    well = well.child(naming_buttons(
+                        &model,
+                        "source",
+                        &m.bubble.source,
+                        &m.settings.copy_formats,
+                    ));
                 }
+                top = top.child(well);
             }
-
-            if click_star {
-                app.toggle_current_star();
-            }
-            if click_paste {
-                app.paste_and_translate(ctx);
-            } else if submit || click_translate {
-                let text = app.bubble.source.clone();
-                let source = app.bubble.source_lang.clone();
-                let target = app.bubble.target_lang.clone();
-                if !text.trim().is_empty() {
-                    app.start_translation(text, source, target);
-                }
-            }
-        });
-}
-
-fn paste_action_chip(ui: &mut Ui, p: &Palette) -> egui::Response {
-    let label = "粘贴并翻译";
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::new(sz(ui, 11.5), FontFamily::Proportional),
-        p.muted,
-    );
-    let height = (galley.size().y + 7.0).max(22.0);
-    let size = Vec2::new(galley.size().x + 28.0, height);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() { p.hover } else { p.pill };
-    let border = if resp.hovered() {
-        p.border_strong
-    } else {
-        p.border
-    };
-    let fg = if resp.hovered() { p.fg } else { p.muted };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    paint_icon(
-        painter,
-        Pos2::new(rect.left() + 11.0, rect.center().y),
-        Icon::Paste,
-        fg,
-    );
-    painter.galley(
-        Pos2::new(rect.left() + 21.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("读取剪贴板文本并立即翻译")
-}
-
-fn draw_llm_profile_bar(app: &mut GlosynApp, ui: &mut Ui, p: &Palette) {
-    let scale = crate::theme::ui_scale(ui.ctx());
-    let current = LlmProfile::from_code(app.active_llm_profile());
-    let is_temp = app.bubble.llm_profile_override.is_some();
-    let mut picked: Option<LlmProfile> = None;
-    let mut reset_default = false;
-    let s = sz(ui, 11.0);
-    let pill_h = (21.0 * scale).round();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        ui.label(RichText::new("翻译风格").size(s).color(p.clear));
-        for prof in LlmProfile::all() {
-            let active = *prof == current;
-            let btn =
-                egui::Button::new(RichText::new(prof.short_label()).size(s).color(if active {
-                    p.accent_text
-                } else {
-                    p.muted
-                }))
-                .fill(if active { p.accent_soft } else { p.pill })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if active { p.accent_border } else { p.border },
-                ))
-                .corner_radius(6)
-                .min_size(Vec2::new((36.0 * scale).round(), pill_h));
-            if ui
-                .add(btn)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "临时切换为{}：{}（仅当前面板生效，不改设置默认值）",
-                    prof.label(),
-                    prof.description()
-                ))
-                .clicked()
-                && !active
-            {
-                picked = Some(*prof);
-            }
-        }
-        if is_temp {
-            let default_lbl = LlmProfile::from_code(&app.settings.llm_profile).short_label();
-            let reset_btn =
-                egui::Button::new(RichText::new("恢复默认").size(sz(ui, 10.5)).color(p.muted))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(5)
-                    .min_size(Vec2::new(0.0, pill_h));
-            if ui
-                .add(reset_btn)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("恢复设置中的默认风格（{default_lbl}）"))
-                .clicked()
-            {
-                reset_default = true;
-            }
-        }
-    });
-    if reset_default {
-        app.reset_temp_llm_profile();
-        if !app.bubble.source.trim().is_empty() {
-            let text = app.bubble.source.clone();
-            let source = app.bubble.source_lang.clone();
-            let target = app.bubble.target_lang.clone();
-            app.start_translation(text, source, target);
-        }
-    } else if let Some(next) = picked {
-        app.set_temp_llm_profile(next.code());
-        if !app.bubble.source.trim().is_empty() {
-            let text = app.bubble.source.clone();
-            let source = app.bubble.source_lang.clone();
-            let target = app.bubble.target_lang.clone();
-            app.start_translation(text, source, target);
-        }
-    }
-}
-
-fn draw_history_drawer(
-    app: &mut GlosynApp,
-    ctx: &egui::Context,
-    ui: &mut Ui,
-    p: &Palette,
-    card_radius: u8,
-    filter_id: egui::Id,
-) {
-    let mut load_entry: Option<HistoryEntry> = None;
-    let mut toggle_star_key: Option<(String, String)> = None;
-    let mut remove_key: Option<(String, String)> = None;
-    let mut do_export = false;
-    let mut do_clear = false;
-
-    Frame::NONE
-        .fill(p.composer)
-        .corner_radius(card_radius)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let prev_spacing_y = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let total_count = app.history.entries.len();
-            let starred_count = app.history.starred_count();
-            let unstarred = app.history.unstarred_count();
-            let s_tab = sz(ui, 11.5);
-            let s_act = sz(ui, 11.0);
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (only_star, label) in [
-                    (false, format!("最近记录 ({total_count})")),
-                    (true, format!("★ 生词本 ({starred_count})")),
-                ] {
-                    let active = app.bubble.history_starred_only == only_star;
-                    let btn =
-                        egui::Button::new(RichText::new(label).size(s_tab).color(if active {
-                            p.accent_text
-                        } else {
-                            p.muted
-                        }))
-                        .fill(if active { p.accent_soft } else { p.pill })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if active { p.accent_border } else { p.border },
-                        ))
-                        .corner_radius(6)
-                        .min_size(Vec2::new(0.0, 22.0));
-                    if ui
-                        .add(btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.bubble.history_starred_only = only_star;
-                    }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if app.bubble.history_starred_only {
-                        let exp_btn = egui::Button::new(
-                            RichText::new("导出 Markdown")
-                                .size(s_act)
-                                .color(if starred_count > 0 { p.fg } else { p.clear }),
-                        )
-                        .fill(p.pill)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(6);
-                        if ui
-                            .add_enabled(starred_count > 0, exp_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(
-                                "导出为 vocabulary.md 并复制到剪贴板（适配 Obsidian / Anki）",
-                            )
-                            .clicked()
-                        {
-                            do_export = true;
-                        }
-                    } else {
-                        let clr_btn = egui::Button::new(
-                            RichText::new("清空未收藏")
-                                .size(s_act)
-                                .color(if unstarred > 0 { p.muted } else { p.clear }),
-                        )
-                        .fill(p.pill)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(6);
-                        if ui
-                            .add_enabled(unstarred > 0, clr_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            do_clear = true;
-                        }
-                    }
-                });
-            });
-
-            // Instant filter search bar (shown whenever entries exist or query is non-empty)
-            if total_count > 0 || !app.bubble.history_query.is_empty() {
-                ui.add_space(6.0);
-                Frame::NONE
-                    .fill(p.card)
-                    .corner_radius(7)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            paint_icon(ui.painter(), icon_rect.center(), Icon::Search, p.clear);
-                            let clear_reserve = if app.bubble.history_query.is_empty() {
-                                0.0
-                            } else {
-                                22.0
-                            };
-                            ui.add(
-                                TextEdit::singleline(&mut app.bubble.history_query)
-                                    .id(filter_id)
-                                    .frame(false)
-                                    .desired_width((ui.available_width() - clear_reserve).max(80.0))
-                                    .font(FontId::new(sz(ui, 12.0), FontFamily::Proportional))
-                                    .hint_text(
-                                        RichText::new("搜索原文或译文关键词…").color(p.clear),
-                                    ),
-                            );
-                            if !app.bubble.history_query.is_empty() {
-                                let (x_rect, x_resp) =
-                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                                paint_icon(
-                                    ui.painter(),
-                                    x_rect.center(),
-                                    Icon::Close,
-                                    if x_resp.hovered() { p.fg } else { p.clear },
-                                );
-                                if x_resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("清除搜索词")
-                                    .clicked()
-                                {
-                                    app.bubble.history_query.clear();
-                                }
-                            }
-                        });
-                    });
-            }
-
-            ui.add_space(6.0);
-            paint_hairline(ui, p);
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.y = prev_spacing_y;
-
-            let needle = app.bubble.history_query.trim().to_lowercase();
-            let filtered: Vec<&HistoryEntry> = app
-                .history
-                .entries
-                .iter()
-                .filter(|e| !app.bubble.history_starred_only || e.starred)
-                .filter(|e| {
-                    needle.is_empty()
-                        || e.source.to_lowercase().contains(&needle)
-                        || e.translation.to_lowercase().contains(&needle)
-                })
-                .collect();
-
-            if filtered.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(if !needle.is_empty() {
-                            "没有匹配的词条或记录"
-                        } else if app.bubble.history_starred_only {
-                            "生词本为空，点击输入框底部的 ☆ 即可收藏词条"
-                        } else {
-                            "暂无本地翻译记录"
-                        })
-                        .size(s_tab)
-                        .color(p.clear),
+            if m.settings.services.active().any(|s| {
+                matches!(
+                    s,
+                    crate::translate::Service::IndexTranslate
+                        | crate::translate::Service::OpenAI
+                        | crate::translate::Service::Custom(_)
+                        | crate::translate::Service::SiliconFlow
+                        | crate::translate::Service::Zhipu
+                )
+            }) {
+                let mut profiles = row().flex_wrap().child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("翻译风格"),
+                );
+                for p in LlmProfile::all() {
+                    profiles = profiles.child(
+                        command(p.code(), p.short_label())
+                            .h(px(28.))
+                            .selected(m.active_llm_profile() == p.code())
+                            .tooltip(p.description())
+                            .on_click(action(&model, move |m| m.set_temp_llm_profile(p.code()))),
                     );
-                    ui.add_space(6.0);
+                }
+                if m.bubble.llm_profile_override.is_some() {
+                    profiles = profiles.child(
+                        command("default", "恢复默认")
+                            .ghost()
+                            .on_click(action(&model, GlosynApp::reset_temp_llm_profile)),
+                    );
+                }
+                top = top.child(profiles);
+            }
+            let count = m.bubble.cards.iter().filter(|c| !c.is_suppressed()).count();
+            if m.bubble.recognizing {
+                content = content.child(style::surface(cx).p_3().child("正在识别截图文字…"));
+            }
+            if count > 0 || m.bubble.lexical.is_some() {
+                content = content
+                    .px(px(14.))
+                    .py_1()
+                    .gap_2()
+                    .child(self.result_cards(cx));
+                if let Some(d) = &m.bubble.lexical
+                    && !m.bubble.cards.iter().any(|c| c.dictionary.is_some())
+                {
+                    content = content.child(
+                        style::surface(cx)
+                            .p_3()
+                            .child(self.dictionary("lexical", d, cx)),
+                    );
+                }
+            } else if !m.bubble.cards.is_empty() {
+                content = content.child(div().px_3().py_2().child(crate::app::NO_TRANSLATION));
+            }
+            if count > 0 || m.notice.is_some() {
+                let hk = m.settings.hotkeys.numbered_copy(1).or_else(|| {
+                    m.settings
+                        .hotkeys
+                        .active_combo(crate::config::HK_APP_COPY_PRIMARY)
+                        .map(str::to_owned)
                 });
-            } else {
-                let s_row = sz(ui, 12.0);
-                let s_time = sz(ui, 10.5);
-                egui::ScrollArea::vertical()
-                    .id_salt("bubble-history-scroll")
-                    .max_height(168.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for item in filtered.into_iter().take(80) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let star_icon = if item.starred {
-                                    Icon::StarFilled
-                                } else {
-                                    Icon::Star
-                                };
-                                let star_col = if item.starred { p.amber } else { p.clear };
-                                let row_star_tip = if item.starred {
-                                    "从生词本移除"
-                                } else {
-                                    "收藏至生词本"
-                                };
-                                if icon_button(ui, star_icon, star_col, row_star_tip).clicked() {
-                                    toggle_star_key =
-                                        Some((item.source.clone(), item.target_lang.clone()));
-                                }
-
-                                let time_str = history::format_relative_time(item.timestamp);
-                                let reserve_right = 56.0;
-                                let row_w = (ui.available_width() - reserve_right).max(60.0);
-                                let src_one = item.source.lines().next().unwrap_or("").trim();
-                                let dst_one = item.translation.lines().next().unwrap_or("").trim();
-                                let summary = format!("{src_one}  →  {dst_one}");
-                                let row_btn = ui
-                                    .add_sized(
-                                        [row_w, 24.0],
-                                        egui::Button::new(
-                                            RichText::new(summary).size(s_row).color(p.fg),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .truncate(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if row_btn.clicked() {
-                                    load_entry = Some(item.clone());
-                                }
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let (del_rect, del_resp) =
-                                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                                    if del_resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            del_rect,
-                                            CornerRadius::same(5),
-                                            p.hover,
-                                        );
-                                    }
-                                    paint_icon(
-                                        ui.painter(),
-                                        del_rect.center(),
-                                        Icon::Close,
-                                        if del_resp.hovered() { p.red } else { p.clear },
-                                    );
-                                    if del_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("删除此条记录")
-                                        .clicked()
-                                    {
-                                        remove_key =
-                                            Some((item.source.clone(), item.target_lang.clone()));
-                                    }
-                                    ui.label(
-                                        RichText::new(time_str)
-                                            .size(s_time)
-                                            .family(FontFamily::Monospace)
-                                            .color(p.clear),
-                                    );
-                                });
-                            });
-                        }
+                let mut status = row()
+                    .px(px(14.))
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .border_t_1()
+                    .border_color(cx.theme().border);
+                if let Some(n) = &m.notice {
+                    status = status.child(notice(n, cx));
+                } else if let Some(hk) = hk {
+                    status = status
+                        .child(
+                            div()
+                                .bg(cx.theme().secondary)
+                                .rounded(px(4.))
+                                .px_1()
+                                .font_family("Consolas")
+                                .child(hk),
+                        )
+                        .child("复制译文");
+                }
+                bottom = bottom.child(status.when(count > 0, |r| {
+                    r.child(div().flex_1()).child(format!("{count} 个结果"))
+                }));
+            }
+            bottom = bottom.child(self.update_status(cx));
+        }
+        if crate::selection::has_backup() {
+            let restoring = model.read(cx).clipboard_restoring;
+            bottom = bottom.child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        command("restore-clipboard", "恢复划词前的剪贴板")
+                            .disabled(restoring)
+                            .on_click(action(&model, GlosynApp::recover_clipboard)),
+                    )
+                    .child(
+                        command("keep-clipboard", "保留当前内容")
+                            .disabled(restoring)
+                            .on_click(action(&model, |m| {
+                                crate::selection::discard_backup();
+                                m.minimal.error = None;
+                                m.notice = None;
+                            })),
+                    ),
+            );
+        }
+        // Measure intrinsic content independently of the viewport. Only the result region scrolls.
+        let sizes = std::rc::Rc::new(std::cell::Cell::new([0.; 3]));
+        let measure = |part: usize| {
+            let sizes = sizes.clone();
+            move |b: Vec<Bounds<Pixels>>, _: &mut Window, _: &mut App| {
+                let mut s = sizes.get();
+                s[part] = b.first().map_or(0., |b| f32::from(b.size.height));
+                sizes.set(s);
+            }
+        };
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(top)
+                    .on_children_prepainted(measure(0)),
+            )
+            .child(
+                div()
+                    .on_children_prepainted(measure(1))
+                    .id("translation-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content.flex_shrink_0()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(bottom)
+                    .on_children_prepainted(measure(2)),
+            )
+            .on_children_prepainted(move |_, w, cx| {
+                let wanted = sizes
+                    .get()
+                    .iter()
+                    .sum::<f32>()
+                    .ceil()
+                    .clamp(if compact { 92. } else { 108. }, limit);
+                if model.read(cx).mode == mode
+                    && (f32::from(w.viewport_size().height) - wanted).abs() > 1.
+                {
+                    let model = model.clone();
+                    w.defer(cx, move |w, cx| {
+                        crate::desktop::fit_translation_height(&model, revision, wanted, w, cx)
                     });
-            }
-        });
+                }
+            })
+    }
 
-    if let Some((src, tgt)) = toggle_star_key {
-        app.edit_history(|h| h.toggle_star(&src, &tgt, None));
-    }
-    if let Some((src, tgt)) = remove_key {
-        app.edit_history(|h| h.remove(&src, &tgt));
-    }
-    if do_clear {
-        app.edit_history(|h| h.clear_unstarred());
-    }
-    if do_export {
-        match app.history.export_starred_markdown() {
-            Ok((path, md)) => {
-                ctx.copy_text(md);
-                app.notify(format!("已导出至 {} 并复制到剪贴板", path.display()), false);
+    fn bubble_header(&self, cx: &Context<Self>) -> Div {
+        let model = &self.model;
+        let m = model.read(cx);
+        let opts = |auto: bool| {
+            auto.then_some("auto".to_owned())
+                .into_iter()
+                .chain(languages::list())
+                .map(|l| (l.clone(), languages::name(&l).to_owned()))
+                .collect()
+        };
+        let source = if m.bubble.source_lang == "auto" {
+            if m.bubble.detected.is_empty() {
+                "自动检测".to_owned()
+            } else {
+                format!("自动（{}）", languages::short_name(&m.bubble.detected))
             }
-            Err(err) => app.notify(err, true),
+        } else {
+            languages::short_name(&m.bubble.source_lang).to_owned()
+        };
+        let route = row()
+            .gap_0()
+            .h(rems(2.1))
+            .flex_shrink_0()
+            .items_center()
+            .px_1()
+            .rounded(px(8.))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(choice(
+                command("source-language", source).min_w(rems(5.7)).px_2(),
+                opts(true),
+                m.bubble.source_lang.clone(),
+                model,
+                |m, v| {
+                    m.bubble.source_lang = v.into();
+                    if !m.bubble.source.is_empty() {
+                        m.submit();
+                    }
+                },
+            ))
+            .child(
+                tool("swap", "arrow-left-right", "交换语言").on_click(action(model, |m| {
+                    m.swap_languages();
+                })),
+            )
+            .child(choice(
+                command(
+                    "target-language",
+                    languages::short_name(&m.bubble.target_lang),
+                )
+                .min_w(rems(5.4))
+                .px_2(),
+                opts(false),
+                m.bubble.target_lang.clone(),
+                model,
+                |m, v| {
+                    m.bubble.target_lang = v.into();
+                    m.bubble.target_lang_manual = true;
+                    if !m.bubble.source.is_empty() {
+                        m.submit();
+                    }
+                },
+            ));
+        let toolbar = row()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .ml_auto()
+            .child(
+                command("services", m.settings.services.enabled.len().to_string())
+                    .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                    .selected(m.bubble.show_services)
+                    .on_click(action(model, |m| {
+                        m.bubble.show_services = !m.bubble.show_services;
+                        m.bubble.show_history = false;
+                    })),
+            )
+            .child(
+                toggle_tool(
+                    "history",
+                    m.bubble.show_history,
+                    ("clock", "本地历史与生词本"),
+                    ("book-open", "收起历史与生词本"),
+                    cx,
+                )
+                .on_click(action(model, |m| {
+                    m.bubble.show_history = !m.bubble.show_history;
+                    m.bubble.show_services = false;
+                })),
+            )
+            .when(m.bubble.cards.iter().any(|c| !c.is_suppressed()), |r| {
+                r.child(
+                    tool("minimal", "minimize-2", "收起为极简浮窗")
+                        .on_click(action(model, GlosynApp::collapse_bubble_to_minimal)),
+                )
+            })
+            .child(
+                pin(m.bubble.pinned, cx)
+                    .on_click(action(model, |m| m.bubble.pinned = !m.bubble.pinned)),
+            )
+            .child(
+                tool("settings", "settings", "偏好设置")
+                    .on_click(action(model, GlosynApp::open_settings)),
+            )
+            .child(tool("close", "x", "隐藏窗口").on_click(action(model, GlosynApp::request_hide)));
+        row()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .child(style::logo(m.dark, 20.))
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(route),
+            )
+            .child(drag_gap().min_w(px(8.)))
+            .child(toolbar)
+    }
+
+    fn update_status(&self, cx: &Context<Self>) -> Div {
+        use crate::updater::UpdateState;
+        let m = self.model.read(cx);
+        let bar = row().px_3().py_1().text_xs();
+        match &m.update_state {
+            UpdateState::Available(info)
+                if m.dismissed_update_tag.as_deref() != Some(&info.tag)
+                    && info.asset_url.is_some() =>
+            {
+                let tag = info.tag.clone();
+                let info = info.clone();
+                bar.child(style::dot(cx.theme().success))
+                    .child(format!("发现新版本 {}", info.tag))
+                    .child(div().flex_1())
+                    .child(
+                        command("install", "立即更新").on_click(action(&self.model, move |m| {
+                            m.start_update_download(info.clone(), true)
+                        })),
+                    )
+                    .child(
+                        tool("dismiss", "x", "本次暂不提示")
+                            .on_click(action(&self.model, move |m| {
+                                m.dismissed_update_tag = Some(tag.clone())
+                            })),
+                    )
+            }
+            UpdateState::Downloading { downloaded, .. } => {
+                bar.child(format!("正在下载更新 · {} KiB", downloaded / 1024))
+            }
+            UpdateState::ReadyToRestart { .. } => bar.child(
+                command("restart", "重启更新")
+                    .on_click(action(&self.model, |m| m.apply_ready_update(false))),
+            ),
+            UpdateState::Installing => bar.child("正在安装更新…"),
+            _ => div(),
         }
     }
-    if let Some(entry) = load_entry {
-        app.load_history_entry(entry);
-    }
-}
 
-struct CardAction {
-    copy: Option<String>,
-    speak: Option<(String, String, VoiceAccent)>,
-    lookup: Option<String>,
-    retry: bool,
-    stop: bool,
-    configure: bool,
-}
-
-fn format_elapsed(elapsed: Duration) -> String {
-    let ms = elapsed.as_millis();
-    if ms < 100 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.2}s", elapsed.as_secs_f32())
-    }
-}
-
-fn needs_configuration_hint(error: &str) -> bool {
-    error.contains("未配置")
-        || error.contains("凭据")
-        || error.contains("凭证")
-        || error.contains("密钥")
-        || error.contains("权限")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_card(
-    ui: &mut Ui,
-    card: &mut CardState,
-    visible_idx: usize,
-    source_word: &str,
-    p: &Palette,
-    card_radius: u8,
-    settings: &config::Settings,
-) -> CardAction {
-    let copy_formats = &settings.copy_formats;
-    let mut action = CardAction {
-        copy: None,
-        speak: None,
-        lookup: None,
-        retry: false,
-        stop: false,
-        configure: false,
-    };
-    let copied_recently = check_timed_feedback(ui.ctx(), card.copied_at, Duration::from_secs(1));
-    let copied_full_text = copied_recently && card.copied_style.is_none();
-    let source_already_shows_same_naming = !copy_formats.is_empty()
-        && naming::is_convertible_source(source_word)
-        && naming::same_words(source_word, &card.text);
-    let show_naming_strip = !card.collapsed
-        && !card.streaming
-        && card.error.is_none()
-        && !source_already_shows_same_naming
-        && is_identifier_like(&card.text)
-        && !copy_formats.is_empty();
-
-    let outer = Frame::NONE
-        .fill(p.card)
-        .corner_radius(card_radius)
-        .inner_margin(Margin::ZERO)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let prev_spacing_y = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut toggle_collapse = false;
-            let svc_dot = service_color(card.service);
-
-            // Unified Card Interior
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 13,
-                    right: 11,
-                    top: 9,
-                    bottom: if card.collapsed || show_naming_strip {
-                        9
-                    } else {
-                        11
-                    },
-                })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = prev_spacing_y;
-                    let mut left_end_x = ui.min_rect().left();
-                    let mut right_start_x = ui.min_rect().right();
-                    let s_title = sz(ui, 12.5);
-                    let s_meta = sz(ui, 11.0);
-
-                    // Single-line compact header with inline actions
-                    let header_row = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if card.streaming {
-                            pulsing_dot(ui, svc_dot, 7.0);
+    fn result_cards(&self, cx: &Context<Self>) -> Div {
+        let model = self.model.clone();
+        let m = model.read(cx);
+        let mut content = v_flex().gap_2();
+        for card in m.bubble.cards.iter().filter(|c| !c.is_suppressed()) {
+            let svc = card.service;
+            let id = svc.name();
+            let mut head = row()
+                .child(style::dot(style::service_color(svc)))
+                .child(
+                    tool(
+                        format!("fold-{id}"),
+                        if card.collapsed {
+                            "chevron-right"
                         } else {
-                            status_dot(ui, svc_dot, 7.0);
+                            "chevron-down"
+                        },
+                        "展开或折叠",
+                    )
+                    .on_click(action(&model, move |m| {
+                        if let Some(c) = m.bubble.cards.iter_mut().find(|c| c.service == svc) {
+                            c.collapsed = !c.collapsed;
                         }
-                        let title = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(card.service.label(&settings.services))
-                                        .size(s_title)
-                                        .strong()
-                                        .color(p.fg),
-                                )
-                                .frame(false)
-                                .truncate(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if title.clicked() {
-                            toggle_collapse = true;
-                        }
-                        if card.streaming {
-                            ui.label(
-                                RichText::new("流式生成中…")
-                                    .size(s_meta)
-                                    .color(p.accent_text),
-                            );
-                        } else if let Some(elapsed) = card.elapsed
-                            && card.error.is_none()
-                        {
-                            ui.label(
-                                RichText::new(format_elapsed(elapsed))
-                                    .size(s_meta)
-                                    .family(FontFamily::Monospace)
-                                    .color(p.clear),
-                            );
-                        }
-                        left_end_x = ui.cursor().min.x;
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            let chev = if card.collapsed {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronUp
-                            };
-                            if icon_button(ui, chev, p.muted, "折叠/展开").clicked() {
-                                toggle_collapse = true;
-                            }
-                            if card.streaming {
-                                if icon_button(ui, Icon::Stop, p.muted, "停止生成").clicked() {
-                                    action.stop = true;
-                                }
-                            } else if !card.text.is_empty() {
-                                let copy_icon = if copied_full_text {
-                                    Icon::Check
-                                } else {
-                                    Icon::Copy
-                                };
-                                let copy_color = if copied_full_text { p.green } else { p.muted };
-                                if icon_button(ui, copy_icon, copy_color, "复制译文").clicked()
-                                {
-                                    card.copied_at = Some(Instant::now());
-                                    card.copied_style = None;
-                                    action.copy = Some(card.text.clone());
-                                }
-                                let card_audio_id = format!("card:{}", card.service.name());
-                                if speaker_button(ui, &card_audio_id, p, "朗读译文").clicked() {
-                                    action.speak =
-                                        Some((card_audio_id, card.text.clone(), VoiceAccent::Auto));
-                                }
-                                if let Some(combo) = settings.hotkeys.numbered_copy(visible_idx + 1)
-                                {
-                                    ui.add_space(2.0);
-                                    mono_pill(ui, &combo, p.muted, p.pill);
-                                }
-                            }
-                            right_start_x = ui.min_rect().left();
-                        });
-                    });
-
-                    // Click only the true unoccupied middle gap of header to toggle collapse
-                    let hr = header_row.response.rect;
-                    let mid_left = left_end_x + 4.0;
-                    let mid_right = right_start_x - 4.0;
-                    if mid_right - mid_left > 12.0 {
-                        let mid = Rect::from_min_max(
-                            Pos2::new(mid_left, hr.top()),
-                            Pos2::new(mid_right, hr.bottom()),
-                        );
-                        if ui
-                            .interact(
-                                mid,
-                                ui.id().with(("card-hdr", card.service)),
-                                Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            toggle_collapse = true;
-                        }
-                    }
-
-                    if toggle_collapse {
-                        card.collapsed = !card.collapsed;
-                    }
-
-                    if card.collapsed {
-                        if let Some(error) = &card.error {
-                            ui.add_space(3.0);
-                            ui.add(
-                                Label::new(RichText::new(error).size(sz(ui, 12.0)).color(p.red))
-                                    .truncate(),
-                            );
-                        } else if !card.text.trim().is_empty() {
-                            let one_line = card
-                                .text
-                                .lines()
-                                .map(str::trim)
-                                .find(|l| !l.is_empty())
-                                .unwrap_or("");
-                            if !one_line.is_empty() {
-                                ui.add_space(3.0);
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(one_line).size(sz(ui, 12.5)).color(p.muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        }
-                    } else {
-                        ui.add_space(6.0);
-                        if card.text.is_empty() && card.streaming {
-                            skeleton(ui, p, visible_idx as f32 * 0.75);
-                        } else if let Some(entry) = &card.dictionary
-                            && !card.streaming
-                        {
-                            let prefix = format!("card:{}", card.service.name());
-                            let dict_act = draw_dictionary_entry(
-                                ui,
-                                entry,
-                                &prefix,
-                                false,
-                                settings.dict_sense_limit,
-                                p,
-                            );
-                            if let Some((id, accent)) = dict_act.speak {
-                                action.speak = Some((id, source_word.to_owned(), accent));
-                            }
-                            if let Some(word) = dict_act.lookup {
-                                action.lookup = Some(word);
-                            }
-                        } else if !card.text.is_empty() {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&card.text).size(sz(ui, 15.0)).color(p.fg),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        }
-
-                        if let Some(error) = &card.error {
-                            let s_err = sz(ui, 12.0);
-                            let s_btn = sz(ui, 11.5);
-                            if !card.text.is_empty() {
-                                ui.add_space(6.0);
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                ui.label(RichText::new(error).size(s_err).color(p.red));
-                                if needs_configuration_hint(error) {
-                                    let cfg_btn = egui::Button::new(
-                                        RichText::new("去配置").size(s_btn).color(p.accent_text),
-                                    )
-                                    .fill(p.accent_soft)
-                                    .stroke(Stroke::new(1.0_f32, p.accent_border))
-                                    .corner_radius(6);
-                                    if ui
-                                        .add(cfg_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("打开翻译服务设置并填写密钥")
-                                        .clicked()
-                                    {
-                                        action.configure = true;
-                                    }
-                                }
-                                let retry_btn = egui::Button::new(
-                                    RichText::new("重试").size(s_btn).color(p.fg),
-                                )
-                                .fill(p.pill)
-                                .stroke(Stroke::new(1.0_f32, p.border_strong))
-                                .corner_radius(6);
-                                if ui
-                                    .add(retry_btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    action.retry = true;
-                                }
-                            });
-                        }
-                    }
-                });
-
-            // Dedicated Developer Naming Conversion Strip
-            if show_naming_strip {
-                paint_hairline(ui, p);
-                Frame::NONE
-                    .fill(p.sidebar)
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: card_radius,
-                        se: card_radius,
-                    })
-                    .inner_margin(Margin::symmetric(13, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = prev_spacing_y;
-                        if let Some((style, formatted)) = draw_naming_pills(
-                            ui,
-                            &card.text,
-                            copy_formats,
-                            copied_recently,
-                            card.copied_style.as_deref(),
-                            p,
-                        ) {
-                            action.copy = Some(formatted);
-                            card.copied_at = Some(Instant::now());
-                            card.copied_style = Some(style);
-                        }
-                    });
+                    })),
+                )
+                .child(title(svc.label(&m.settings.services).to_owned()))
+                .child(div().flex_1())
+                .when_some(card.elapsed, |r, t| {
+                    r.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} ms", t.as_millis())),
+                    )
+                })
+                .child(speak_button(
+                    format!("speak-{id}"),
+                    card.text.clone(),
+                    VoiceAccent::Auto,
+                    m,
+                ))
+                .child(copy_button(&model, format!("copy-{id}"), card.text.clone()));
+            if card.streaming || !card.finished {
+                head = head.child(
+                    tool(format!("stop-{id}"), "square", "停止")
+                        .on_click(action(&model, move |m| m.stop_card(svc))),
+                );
+            } else if svc != crate::translate::Service::SavedResult {
+                head = head.child(
+                    tool(format!("retry-{id}"), "rotate-cw", "重新翻译")
+                        .on_click(action(&model, move |m| m.retry_card(svc))),
+                );
             }
-        });
-
-    paint_card_edge(ui, outer.response.rect, p, card_radius);
-    action
-}
-
-fn mini_tag_button(
-    ui: &mut Ui,
-    text: &str,
-    fg: Color32,
-    bg: Color32,
-    border: Color32,
-) -> egui::Response {
-    let font_id = egui::FontId::proportional(sz(ui, 11.0));
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font_id, fg);
-    let h = (galley.size().y + 6.0).ceil().max(20.0);
-    let w = (galley.size().x + 14.0).ceil();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let fill = if resp.hovered() {
-        bg.gamma_multiply(1.25)
-    } else {
-        bg
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(5),
-        fill,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        fg,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn draw_card_naming_strip_is_full_width_and_flush_with_hairline() {
-        let ctx = egui::Context::default();
-        crate::theme::install_scaled(&ctx, false, 1.0);
-        let p = crate::theme::palette(false);
-        let settings = config::Settings::default();
-        let mut card = CardState::new(Service::IndexTranslate);
-        card.text = "Get user config".into();
-        card.finished = true;
-
-        let card_width = 452.0;
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(card_width, 600.0),
-            )),
-            ..Default::default()
-        };
-        let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default()
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    ui.set_width(card_width);
-                    draw_card(ui, &mut card, 0, "获取用户配置", &p, 8, &settings);
-                });
-        });
-
-        let sidebar_rect = output.shapes.iter().find_map(|cs| match &cs.shape {
-            egui::Shape::Rect(r) if r.fill == p.sidebar => Some(r.rect),
-            _ => None,
-        });
-        let strip = sidebar_rect.expect("naming strip footer should be rendered");
-        assert!(
-            (strip.width() - card_width).abs() <= 1.0,
-            "naming strip width {} should match card width {}",
-            strip.width(),
-            card_width
-        );
-
-        let hairline_y = output
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == p.border && (points[0].y - points[1].y).abs() < 0.1 =>
-                {
-                    Some(points[0].y)
+            let mut body = style::surface(cx)
+                .flex()
+                .flex_col()
+                .px(px(13.))
+                .gap_1()
+                .py_2()
+                .child(head);
+            if !card.collapsed {
+                if let Some(err) = &card.error {
+                    body =
+                        body.child(div().text_color(cx.theme().danger).child(err.clone()))
+                            .child(command(format!("configure-{id}"), "服务设置").on_click(
+                                action(&model, move |m| m.open_settings_for_service(svc)),
+                            ));
                 }
-                _ => None,
-            })
-            .find(|&y| (strip.top() - y).abs() <= 2.0);
-        assert!(
-            hairline_y.is_some(),
-            "hairline should sit flush against naming strip top ({})",
-            strip.top()
-        );
+                if !card.text.is_empty()
+                    && (svc != crate::translate::Service::Dictionary || card.dictionary.is_none())
+                {
+                    body = body.child(
+                        div()
+                            .text_size(rems(15. / 14.))
+                            .child(text(format!("result-{id}"), card.text.clone())),
+                    );
+                }
+                if let Some(d) = &card.dictionary {
+                    body = body.child(self.dictionary(&id, d, cx));
+                } else if card.text.is_empty() && !card.finished {
+                    body = body.child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("正在翻译…"),
+                    );
+                }
+            }
+            if !card.collapsed
+                && !card.streaming
+                && naming::is_identifier_like(&card.text)
+                && !naming::same_words(&m.bubble.source, &card.text)
+            {
+                body = body.child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().sidebar)
+                        .child(naming_buttons(
+                            &model,
+                            &id,
+                            &card.text,
+                            &m.settings.copy_formats,
+                        )),
+                );
+            }
+            content = content.child(body);
+        }
+        content
     }
 
-    #[test]
-    fn draw_card_hides_duplicate_naming_strip_when_matching_source() {
-        let ctx = egui::Context::default();
-        crate::theme::install_scaled(&ctx, false, 1.0);
-        let p = crate::theme::palette(false);
-        let settings = config::Settings::default();
-        let mut card = CardState::new(Service::IndexTranslate);
-        card.text = "Glosyn".into();
-        card.finished = true;
-
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(452.0, 600.0))),
-            ..Default::default()
-        };
-        let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default()
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    ui.set_width(452.0);
-                    draw_card(ui, &mut card, 0, "Glosyn", &p, 8, &settings);
-                });
-        });
-
-        let has_sidebar_strip = output
-            .shapes
+    fn dictionary(&self, prefix: &str, d: &DictionaryEntry, cx: &Context<Self>) -> Div {
+        let m = self.model.read(cx);
+        let mut out = v_flex().gap_1();
+        let mut head = row().flex_wrap().child(title(d.headword.clone()));
+        for (key, label, phonetic, accent) in [
+            ("us", "美", &d.us_phonetic, VoiceAccent::Us),
+            ("uk", "英", &d.uk_phonetic, VoiceAccent::Uk),
+        ] {
+            if !phonetic.is_empty() {
+                head = head.child(
+                    speak_button(format!("{prefix}-{key}"), d.headword.clone(), accent, m)
+                        .label(format!("{label} /{phonetic}/"))
+                        .secondary(),
+                );
+            }
+        }
+        if d.uk_phonetic.is_empty() && d.us_phonetic.is_empty() && !d.phonetic.is_empty() {
+            head = head.child(
+                speak_button(
+                    format!("{prefix}-ipa"),
+                    d.headword.clone(),
+                    VoiceAccent::Auto,
+                    m,
+                )
+                .label(format!("/{}/", d.phonetic))
+                .secondary(),
+            );
+        }
+        if let Some(lemma) = &d.base_lemma {
+            head = head.child(
+                div()
+                    .px_1()
+                    .rounded(px(4.))
+                    .text_xs()
+                    .bg(cx.theme().accent)
+                    .text_color(cx.theme().accent_foreground)
+                    .child(format!("原型 {lemma}")),
+            );
+        }
+        out = out.child(head);
+        let compact = self.mode == Mode::Minimal;
+        for (i, p) in d
+            .resolved_pos_items()
             .iter()
-            .any(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == p.sidebar));
-        assert!(
-            !has_sidebar_strip,
-            "duplicate naming strip should be suppressed when card matches source identifier"
+            .take(if compact { 5 } else { usize::MAX })
+            .enumerate()
+        {
+            let id = format!("{prefix}-{}-{i}", d.headword);
+            let entries = p.resolved_senses();
+            let expanded = self.expanded_senses.contains(&id);
+            let label = crate::translate::pos_chinese_label(&p.pos);
+            if entries.len() > 1 && !p.pos.is_empty() {
+                out = out.child(
+                    row().child(pos_badge(&p.pos, cx)).child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    ),
+                );
+            }
+            for (j, sense) in entries
+                .iter()
+                .take(if expanded || m.settings.dict_sense_limit == 0 {
+                    usize::MAX
+                } else {
+                    m.settings.dict_sense_limit
+                })
+                .enumerate()
+            {
+                let mut line = row().items_start();
+                if entries.len() > 1 {
+                    line = line.child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .rounded(px(4.))
+                            .bg(cx.theme().secondary)
+                            .child((j + 1).to_string()),
+                    );
+                } else if !p.pos.is_empty() {
+                    line = line.child(pos_badge(&p.pos, cx));
+                }
+                if !sense.detail_pos.is_empty() {
+                    line = line.child(pos_badge(&sense.detail_pos, cx));
+                }
+                line = line.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(format!("{id}-{j}"), sense.meaning.clone())),
+                );
+                if !compact && (!sense.example_en.is_empty() || !sense.example_zh.is_empty()) {
+                    let tag = format!("{id}-ex-{j}");
+                    let show = self.expanded_senses.contains(&tag);
+                    line = line.child(
+                        command(tag.clone(), if show { "收起例句" } else { "例句" })
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_senses.remove(&tag) {
+                                    this.expanded_senses.insert(tag.clone());
+                                }
+                                cx.notify();
+                            })),
+                    );
+                    out = out.child(line);
+                    if show {
+                        out =
+                            out.child(div().pl_3().text_color(cx.theme().muted_foreground).child(
+                                format!(
+                                    "{}\n{}",
+                                    sense.example_en.replace("<b>", "").replace("</b>", ""),
+                                    sense.example_zh
+                                ),
+                            ));
+                    }
+                } else {
+                    out = out.child(line);
+                }
+            }
+            if m.settings.dict_sense_limit > 0 && entries.len() > m.settings.dict_sense_limit {
+                out = out.child(
+                    command(
+                        id.clone(),
+                        if expanded {
+                            "收起释义".into()
+                        } else {
+                            format!(
+                                "更多释义（{}）",
+                                entries.len() - m.settings.dict_sense_limit
+                            )
+                        },
+                    )
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_senses.remove(&id) {
+                            this.expanded_senses.insert(id.clone());
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        let mut forms = row().flex_wrap().child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("词形"),
+        );
+        for (i, (label, val)) in d.word_forms.iter().enumerate() {
+            let val = val.clone();
+            forms = forms.child(
+                command(format!("{prefix}-form-{i}"), format!("{label} · {val}"))
+                    .tooltip("复制词形")
+                    .on_click(action(&self.model, move |m| {
+                        m.copy_text(&val, "词形已复制")
+                    })),
+            );
+        }
+        if !d.word_forms.is_empty() {
+            out = out.child(forms.border_t_1().border_color(cx.theme().border).pt_1());
+        }
+        if !d.derivatives.is_empty() {
+            out = out.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("同根词"),
+            );
+        }
+        for (i, (pos, desc)) in d.derivatives.iter().enumerate() {
+            let (word, gloss) = desc.split_once(char::is_whitespace).unwrap_or((desc, ""));
+            let word = word.to_owned();
+            out = out.child(
+                row()
+                    .flex_wrap()
+                    .when(!pos.is_empty(), |r| r.child(pos_badge(pos, cx)))
+                    .child(
+                        command(format!("{prefix}-word-{i}"), word.clone())
+                            .on_click(action(&self.model, move |m| {
+                                m.open_with_text(word.clone(), m.mode == Mode::Minimal)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(gloss.trim().to_owned()),
+                    ),
+            );
+        }
+        out
+    }
+
+    fn history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let model = self.model.clone();
+        let m = model.read(cx);
+        let starred = m.bubble.history_starred_only;
+        let query = m.bubble.history_query.clone();
+        let store = Arc::clone(&m.history);
+        let row_height = 44. * m.active_ui_scale();
+        self.history_list.filter(&store, &query, starred);
+        let search = self.field(
+            "history-filter".into(),
+            query,
+            FieldKind::Text("搜索原文或译文"),
+            window,
+            cx,
+            |m, v| m.bubble.history_query = v,
+        );
+        let out = v_flex()
+            .gap_1()
+            .child(
+                row()
+                    .child(
+                        command("recent", format!("历史 {}", store.entries.len()))
+                            .selected(!starred)
+                            .on_click(action(&model, |m| m.bubble.history_starred_only = false)),
+                    )
+                    .child(
+                        command(
+                            "stars",
+                            format!("生词本 {}", self.history_list.starred_count),
+                        )
+                        .icon(Icon::empty().path(if starred {
+                            "icons/star-filled.svg"
+                        } else {
+                            "icons/star.svg"
+                        }))
+                        .selected(starred)
+                        .on_click(action(&model, |m| m.bubble.history_starred_only = true)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        tool("export", "download", "导出生词本")
+                            .on_click(action(&model, GlosynApp::export_vocabulary)),
+                    )
+                    .child(
+                        tool("clear-history", "list-x", "清空未收藏历史").on_click(action(
+                            &model,
+                            |m| {
+                                m.edit_history(|h| h.clear_unstarred());
+                            },
+                        )),
+                    ),
+            )
+            .child(search);
+        let indices = Rc::clone(&self.history_list.indices);
+        let count = indices.len();
+        if count == 0 {
+            return out.child(
+                div()
+                    .py_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("暂无记录"),
+            );
+        }
+        out.child(
+            uniform_list("history-rows", count, move |range, _, cx| {
+                range
+                    .map(|i| history_row(&model, &store, indices[i], row_height, cx))
+                    .collect()
+            })
+            .track_scroll(&self.history_list.scroll)
+            .h(px(row_height * count.min(3) as f32))
+            .w_full(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_scroll(&self) -> ScrollHandle {
+        self.history_list.scroll.0.borrow().base_handle.clone()
+    }
+}
+
+fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles: &[String]) -> Div {
+    let candidates = naming::format_candidates(source, styles);
+    if candidates.is_empty() {
+        return div();
+    }
+    let mut items = row().flex_wrap().child(div().text_xs().child("命名转换"));
+    for (style, value) in candidates {
+        let preview = value.clone();
+        items = items.child(
+            div()
+                .id(format!("{prefix}-preview-{style}"))
+                .tooltip(move |w, cx| {
+                    let width = (w.viewport_size().width - px(24.)).clamp(px(1.), px(320.));
+                    gpui_kit::component::tooltip::Tooltip::new(preview.clone())
+                        .max_w(width)
+                        .whitespace_normal()
+                        .build(w, cx)
+                })
+                .child(
+                    command(format!("{prefix}-name-{style}"), naming::label(&style)).on_click(
+                        action(model, move |m| m.copy_text(&value, "已复制转换结果")),
+                    ),
+                ),
         );
     }
+    items
 }

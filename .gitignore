@@ -1,5 +1,7 @@
 /target
 /dist
+/.audit-target
+/.measure
 *.log
 .unipi/
 .codex/

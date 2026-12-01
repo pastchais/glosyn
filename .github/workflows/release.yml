@@ -93,7 +93,7 @@ jobs:
           $notesLines = @(
             "## Glosyn $tag (Windows x64)"
             ""
-            "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust and egui."
+            "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust, GPUI and GPUI Kit."
             ""
             "### Usage"
             "1. Download ``glosyn.exe`` and run it directly (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."

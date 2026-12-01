@@ -6,7 +6,7 @@ fn is_han(c: char) -> bool {
 }
 
 fn is_kana(c: char) -> bool {
-    matches!(c as u32, 0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
+    matches!(c as u32, 0x3041..=0x3096 | 0x309D..=0x309F | 0x30A1..=0x30FA | 0x30FD..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D)
 }
 
 fn is_hangul(c: char) -> bool {
@@ -53,7 +53,7 @@ pub fn detect(text: &str) -> String {
     let mut el = 0usize;
     let mut latin = 0usize;
 
-    for c in text.chars() {
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
         if is_kana(c) {
             kana += 1;
         } else if is_han(c) {
@@ -75,31 +75,65 @@ pub fn detect(text: &str) -> String {
         }
     }
 
-    if kana > 0 {
-        return "ja".into();
-    }
+    // Han characters are shared by Chinese and Japanese. Kana contributes to
+    // the Japanese score alongside Han, without outweighing an entire Latin passage.
+    let han_language = if kana == 0 {
+        "zh"
+    } else if kana * 6 >= zh + kana {
+        "ja"
+    } else {
+        "unknown"
+    };
     let counts = [
-        ("zh", zh),
+        (han_language, zh + kana),
         ("ko", ko),
         ("ru", ru),
         ("ar", ar),
         ("th", th),
         ("he", he),
         ("el", el),
+        ("latin", latin),
     ];
-    let mut best = ("unknown", 0usize);
-    for (name, count) in counts {
-        if count > best.1 {
-            best = (name, count);
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    let (script, count) = counts.into_iter().max_by_key(|(_, n)| *n).unwrap();
+    if total == 0 || count * 4 < total * 3 {
+        return "unknown".into();
+    }
+    if script == "latin" && count == total {
+        // A trigram classifier has little evidence for short greetings and UI commands.
+        let common_english = text
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .all(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "hello"
+                        | "world"
+                        | "goodbye"
+                        | "good"
+                        | "morning"
+                        | "thanks"
+                        | "thank"
+                        | "you"
+                        | "welcome"
+                        | "please"
+                        | "file"
+                        | "folder"
+                        | "settings"
+                        | "error"
+                        | "warning"
+                        | "save"
+                        | "cancel"
+                )
+            });
+        if common_english
+            || whatlang::detect(text)
+                .is_some_and(|info| info.lang() == whatlang::Lang::Eng && info.is_reliable())
+        {
+            return "en".into();
         }
     }
-    if best.1 > 0 {
-        return best.0.into();
-    }
-    if latin > 0 {
-        return "latin".into();
-    }
-    "unknown".into()
+    script.into()
 }
 
 #[cfg(test)]
@@ -107,10 +141,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_direction_handles_mixed_text_and_latin_languages() {
+        let target =
+            |text, configured| crate::languages::resolve_target(&detect(text), "", configured);
+        assert_eq!(
+            target("The error code is 未找到文件。", "zh-HANS"),
+            "zh-HANS"
+        );
+        assert_eq!(target("This is an English sentence.", "en"), "zh-HANS");
+        assert_eq!(target("Bonjour tout le monde", "en"), "en");
+        assert_eq!(detect("中文・中文"), "zh");
+        assert_eq!(detect("日本語です"), "ja");
+        assert_eq!(
+            target("这是一段中文文字里面引用了一个あ字符", "zh-HANS"),
+            "zh-HANS"
+        );
+    }
+
+    #[test]
     fn detects_scripts() {
         assert_eq!(detect("你好世界"), "zh");
         assert_eq!(detect("こんにちは"), "ja");
-        assert_eq!(detect("hello"), "latin");
+        assert_eq!(detect("hello"), "en");
         assert_eq!(detect("안녕하세요"), "ko");
     }
 }

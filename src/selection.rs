@@ -8,7 +8,10 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE,
+    SetLastError,
+};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -168,6 +171,55 @@ struct SavedFormat {
     handle: HANDLE,
 }
 
+// Each handle is a private, unlocked copy. Ownership moves to one thread at a time.
+unsafe impl Send for SavedFormat {}
+
+static RECOVERY: std::sync::Mutex<Option<Backup>> = std::sync::Mutex::new(None);
+
+pub fn has_backup() -> bool {
+    RECOVERY.try_lock().map_or(true, |slot| slot.is_some())
+}
+
+pub fn discard_backup() {
+    *RECOVERY.lock().expect("clipboard recovery") = None;
+}
+
+pub fn recover_backup(owner: isize, expected: ClipboardStamp) -> Result<(), String> {
+    let mut slot = RECOVERY.lock().expect("clipboard recovery");
+    let backup = slot.as_ref().ok_or("没有待恢复的剪贴板备份")?;
+    restore_clipboard(backup, expected, HWND(owner as *mut _))?;
+    *slot = None;
+    Ok(())
+}
+
+fn keep_backup(backup: Backup, reason: &str) -> String {
+    *RECOVERY.lock().expect("clipboard recovery") = Some(backup);
+    format!("{reason} 划词前的剪贴板已备份，可在面板中恢复。")
+}
+
+fn finish_copy(backup: Backup, stamp: ClipboardStamp, owner: HWND) -> Result<(), String> {
+    restore_clipboard(&backup, stamp, owner).map_err(|err| keep_backup(backup, &err))
+}
+
+fn focused_process(target: isize) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetGUIThreadInfo(0, &mut info).is_ok()
+            && !info.hwndFocus.is_invalid()
+            && GetAncestor(info.hwndFocus, GA_ROOT).0 as isize == target
+        {
+            return crate::platform::window_process_id(info.hwndFocus.0 as isize);
+        }
+    }
+    0
+}
+
 struct Backup {
     formats: Vec<SavedFormat>,
     sequence: u32,
@@ -185,88 +237,88 @@ impl Drop for SavedFormat {
     }
 }
 
+fn duplicate_format(format: u32, data: HANDLE) -> Result<SavedFormat, String> {
+    unsafe {
+        if format == CF_BITMAP {
+            return CopyImage(data, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0))
+                .map(|handle| SavedFormat { format, handle })
+                .map_err(|err| format!("无法备份剪贴板图片：{err}"));
+        }
+        let global = HGLOBAL(data.0);
+        let size = GlobalSize(global);
+        // Metafiles can contain nested handles; a shallow copy would dangle.
+        if size == 0 || matches!(format, 3 | 9 | 14 | 0x80..=0x8f | 0x200..=0x3ff) {
+            return Err(format!(
+                "剪贴板包含无法备份的格式（{format}），为避免丢失内容已取消本次划词。"
+            ));
+        }
+        let copy =
+            GlobalAlloc(GMEM_MOVEABLE, size).map_err(|err| format!("无法备份剪贴板内存：{err}"))?;
+        let saved = SavedFormat {
+            format,
+            handle: HANDLE(copy.0),
+        };
+        let ptr = GlobalLock(global);
+        if ptr.is_null() {
+            return Err(format!("无法读取剪贴板格式 {format}"));
+        }
+        let dst = GlobalLock(copy);
+        if dst.is_null() {
+            let _ = GlobalUnlock(global);
+            return Err(format!("无法备份剪贴板格式 {format}"));
+        }
+        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst.cast::<u8>(), size);
+        let _ = GlobalUnlock(copy);
+        let _ = GlobalUnlock(global);
+        Ok(saved)
+    }
+}
+
+struct OpenClipboardGuard;
+impl Drop for OpenClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 fn read_clipboard() -> std::result::Result<Backup, String> {
     unsafe {
         OpenClipboard(None).map_err(|err| format!("无法打开剪贴板：{err}"))?;
+        let _open = OpenClipboardGuard;
         let mut backup = Backup {
             formats: Vec::new(),
             sequence: 0,
         };
-        let mut format = 0u32;
+        let mut format = 0;
         loop {
+            SetLastError(ERROR_SUCCESS);
             format = EnumClipboardFormats(format);
             if format == 0 {
+                let error = GetLastError();
+                if error != ERROR_SUCCESS {
+                    return Err(format!("枚举剪贴板格式失败：{error:?}"));
+                }
                 break;
             }
-            let data = match GetClipboardData(format) {
-                Ok(data) => data,
-                Err(err) => {
-                    let _ = CloseClipboard();
-                    return Err(format!("无法备份剪贴板格式 {format}：{err}"));
-                }
-            };
-            if format == CF_BITMAP {
-                let copy = CopyImage(data, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0));
-                match copy {
-                    Ok(handle) => backup.formats.push(SavedFormat { format, handle }),
-                    Err(err) => {
-                        let _ = CloseClipboard();
-                        return Err(format!("无法备份剪贴板图片：{err}"));
-                    }
-                }
-                continue;
-            }
-            let global = HGLOBAL(data.0);
-            let size = GlobalSize(global);
-            if size == 0 {
-                // Palettes, metafiles and owner-drawn formats are not global
-                // memory. Refuse to touch the clipboard rather than lose them.
-                let _ = CloseClipboard();
-                return Err(format!(
-                    "剪贴板包含无法备份的格式（{format}），为避免丢失内容已取消本次划词。"
-                ));
-            }
-            let copy = match GlobalAlloc(GMEM_MOVEABLE, size) {
-                Ok(copy) => copy,
-                Err(err) => {
-                    let _ = CloseClipboard();
-                    return Err(format!("无法备份剪贴板内存：{err}"));
-                }
-            };
-            let saved = SavedFormat {
-                format,
-                handle: HANDLE(copy.0),
-            };
-            let ptr = GlobalLock(global);
-            if ptr.is_null() {
-                let _ = CloseClipboard();
-                return Err(format!("无法读取剪贴板格式 {format}"));
-            }
-            let dst = GlobalLock(copy);
-            if dst.is_null() {
-                let _ = GlobalUnlock(global);
-                let _ = CloseClipboard();
-                return Err(format!("无法备份剪贴板格式 {format}"));
-            }
-            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst.cast::<u8>(), size);
-            let _ = GlobalUnlock(copy);
-            let _ = GlobalUnlock(global);
-            backup.formats.push(saved);
+            let data = GetClipboardData(format)
+                .map_err(|e| format!("无法读取剪贴板格式 {format}：{e}"))?;
+            backup.formats.push(duplicate_format(format, data)?);
         }
         backup.sequence = GetClipboardSequenceNumber();
-        let _ = CloseClipboard();
         Ok(backup)
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ClipboardStamp {
+pub(crate) struct ClipboardStamp {
     sequence: u32,
     owner_pid: u32,
 }
 
 impl ClipboardStamp {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         let hwnd = unsafe { GetClipboardOwner() }
             .map(|h| h.0 as isize)
             .unwrap_or(0);
@@ -282,7 +334,7 @@ impl ClipboardStamp {
 }
 
 fn restore_clipboard(
-    backup: Backup,
+    backup: &Backup,
     captured: ClipboardStamp,
     own_window: HWND,
 ) -> std::result::Result<(), String> {
@@ -294,23 +346,25 @@ fn restore_clipboard(
             }
             thread::sleep(Duration::from_millis(20));
         }
-        // Compare while holding the clipboard open, immediately before replacing its contents.
+        let _open = OpenClipboardGuard;
         if ClipboardStamp::current() != captured {
-            let _ = CloseClipboard();
-            return Ok(());
+            return Err("剪贴板在恢复前发生变化，已保留最新内容。".into());
         }
+        let copies = backup
+            .formats
+            .iter()
+            .map(|saved| duplicate_format(saved.format, saved.handle))
+            .collect::<Result<Vec<_>, _>>()?;
         if let Err(err) = EmptyClipboard() {
-            let _ = CloseClipboard();
             return Err(format!("无法清空剪贴板：{err}"));
         }
         let mut failure = None;
-        for saved in backup.formats {
+        for saved in copies {
             match SetClipboardData(saved.format, Some(saved.handle)) {
                 Ok(_) => std::mem::forget(saved), // Windows now owns this handle.
                 Err(err) => failure = Some(format!("无法恢复剪贴板格式 {}：{err}", saved.format)),
             }
         }
-        let _ = CloseClipboard();
         failure.map_or(Ok(()), Err)
     }
 }
@@ -348,7 +402,7 @@ fn wait_for_input_release(timeout: Duration) -> bool {
     !keys_held()
 }
 
-fn send_ctrl_c() -> bool {
+fn send_ctrl_c() -> u32 {
     let keyboard = |key: u16, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -371,13 +425,27 @@ fn send_ctrl_c() -> bool {
         keyboard(VK_C, true),
         keyboard(VK_CONTROL, true),
     ];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if (1..4).contains(&sent) {
+        let release = if sent == 2 {
+            &inputs[2..]
+        } else {
+            &inputs[3..]
+        };
+        unsafe {
+            SendInput(release, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+    sent
 }
 
 /// Capture the current selection: tries Windows UI Automation first without
 /// touching the clipboard, then falls back to simulated Ctrl+C + clipboard
 /// backup/restore for apps that do not expose TextPattern selections.
-pub fn capture_selected_text(target: isize) -> std::result::Result<String, String> {
+pub fn capture_selected_text(
+    target: isize,
+    clipboard_owner: isize,
+) -> std::result::Result<String, String> {
     let foreground_changed = || {
         let current = crate::platform::foreground_window();
         target != 0
@@ -396,13 +464,16 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
     let _capture = CLIPBOARD_CAPTURE
         .try_lock()
         .map_err(|_| "上一次划词尚未完成，请稍后重试。".to_owned())?;
+    if has_backup() {
+        return Err("上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into());
+    }
     let target = if target == 0 {
         crate::platform::foreground_window()
     } else {
         target
     };
     let target_pid = crate::platform::window_process_id(target);
-    let own_window = HWND(crate::platform::main_window() as *mut _);
+    let own_window = HWND(clipboard_owner as *mut _);
     if own_window.0.is_null() || target_pid == 0 || target_pid == std::process::id() {
         return Err("无法确认划词来源，请手动复制后重试。".into());
     }
@@ -450,8 +521,11 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
     {
         return Err("窗口或剪贴板已改变，请重新划词。".into());
     }
-    if !send_ctrl_c() {
-        return Err("无法发送复制快捷键，请手动复制后重试。".to_owned());
+    let focus_pid = focused_process(target);
+    match send_ctrl_c() {
+        0 | 1 => return Err("无法发送复制快捷键，请手动复制后重试。".into()),
+        2 | 3 => return Err(keep_backup(backup, "复制快捷键未完整发送。")),
+        _ => (),
     }
 
     let deadline = Instant::now() + Duration::from_millis(1200);
@@ -463,10 +537,11 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
         if stamp.sequence == before_sequence {
             continue;
         }
-        if !stamp.belongs_to_capture(before_sequence, target_pid)
+        if !(stamp.belongs_to_capture(before_sequence, target_pid)
+            || stamp.belongs_to_capture(before_sequence, focus_pid))
             || observed.is_some_and(|first| first != stamp)
         {
-            return Err("剪贴板来源已改变，已保留最新内容。".into());
+            return Err(keep_backup(backup, "无法确认复制来源，已保留最新内容。"));
         }
         observed = Some(stamp);
         if clipboard.is_none() {
@@ -478,7 +553,7 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
             let trimmed = text.trim().to_owned();
             if !trimmed.is_empty() && ClipboardStamp::current() == stamp {
                 drop(clipboard);
-                restore_clipboard(backup, stamp, own_window)?;
+                finish_copy(backup, stamp, own_window)?;
                 return Ok(trimmed);
             }
         }
@@ -486,9 +561,34 @@ pub fn capture_selected_text(target: isize) -> std::result::Result<String, Strin
 
     drop(clipboard);
     if let Some(stamp) = observed {
-        restore_clipboard(backup, stamp, own_window)?;
+        finish_copy(backup, stamp, own_window)?;
+    } else {
+        return Err(keep_backup(backup, "未等到目标窗口完成复制。"));
     }
     Err("未读取到选中文字，请确认当前窗口允许复制。".to_owned())
+}
+
+#[cfg(test)]
+pub(crate) fn verify_clipboard_copy(expected: String) -> impl FnOnce() {
+    let backup = read_clipboard().expect("back up the desktop clipboard before the copy test");
+    move || {
+        let stamp = ClipboardStamp::current();
+        let matches = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .is_ok_and(|v| v == expected);
+        if matches && stamp.sequence != backup.sequence {
+            restore_clipboard(
+                &backup,
+                stamp,
+                HWND(crate::platform::main_window() as *mut _),
+            )
+            .unwrap();
+        }
+        assert!(
+            matches,
+            "the copy action must write the displayed version information"
+        );
+    }
 }
 
 #[cfg(test)]

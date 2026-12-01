@@ -73,43 +73,13 @@ impl MonitorInfo {
         )
     }
 
-    pub fn physical_position(&self, pos: egui::Pos2) -> (i32, i32) {
+    pub fn physical_position(&self, pos: gpui_kit::Point<f32>) -> (i32, i32) {
         let scale = self.scale.max(0.5);
         (
             (pos.x * scale).round() as i32,
             (pos.y * scale).round() as i32,
         )
     }
-}
-
-/// Absolute desktop coordinates must keep their units when the window crosses a DPI boundary.
-pub fn place_viewport(ctx: &egui::Context, (x, y): (i32, i32), size: Option<(u32, u32)>) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    };
-    let hwnd = crate::platform::main_window();
-    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
-    if size.is_none() {
-        flags |= SWP_NOSIZE;
-    }
-    let (w, h) = size.unwrap_or_default();
-    if hwnd != 0
-        && unsafe { SetWindowPos(HWND(hwnd as *mut _), None, x, y, w as i32, h as i32, flags) }
-            .is_ok()
-    {
-        return;
-    }
-    let scale = ctx.pixels_per_point();
-    if size.is_some() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-            egui::vec2(w as f32, h as f32) / scale,
-        ));
-    }
-    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-        x as f32 / scale,
-        y as f32 / scale,
-    )));
 }
 
 #[derive(Clone)]
@@ -168,19 +138,22 @@ fn cached_monitors() -> Option<Vec<MonitorInfo>> {
     static CACHE: OnceLock<Mutex<(Instant, Vec<MonitorInfo>)>> = OnceLock::new();
     let cache =
         CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), Vec::new())));
-    if let Ok(mut guard) = cache.lock() {
+    let started = Instant::now();
+    {
+        let guard = cache.lock().ok()?;
         if guard.0.elapsed() < Duration::from_millis(500) && !guard.1.is_empty() {
             return Some(guard.1.clone());
         }
-        if let Ok(monitors) = Monitor::all() {
-            let list: Vec<MonitorInfo> = monitors.iter().filter_map(info).collect();
-            if !list.is_empty() {
-                *guard = (Instant::now(), list.clone());
-                return Some(list);
-            }
-        }
     }
-    None
+    let list: Vec<_> = Monitor::all().ok()?.iter().filter_map(info).collect();
+    if list.is_empty() {
+        return None;
+    }
+    let mut guard = cache.lock().ok()?;
+    if guard.0 <= started {
+        *guard = (started, list);
+    }
+    Some(guard.1.clone())
 }
 
 /// Monitor containing the given physical screen point, falling back to primary.
@@ -270,7 +243,7 @@ mod tests {
         let (lx, ly) = m.physical_to_logical(2120, 200);
         assert_eq!(lx, 1060.0);
         assert_eq!(ly, 100.0);
-        assert_eq!(m.physical_position(egui::pos2(lx, ly)), (2120, 200));
+        assert_eq!(m.physical_position(gpui_kit::point(lx, ly)), (2120, 200));
         assert_eq!(m.logical_work_height(), 696.0);
     }
 }

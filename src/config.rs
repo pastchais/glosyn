@@ -25,7 +25,7 @@ pub const DEFAULT_ORDER: &[&str] = &[
     "dictionary",
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ServiceSettings {
     pub enabled: Vec<String>,
@@ -37,7 +37,7 @@ pub struct ServiceSettings {
     pub custom: Vec<CustomService>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomService {
     pub id: Uuid,
     pub name: String,
@@ -45,7 +45,7 @@ pub struct CustomService {
     pub api: OpenAISettings,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OpenAISettings {
     #[serde(rename = "baseURL")]
@@ -53,13 +53,13 @@ pub struct OpenAISettings {
     pub model: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ModelSettings {
     pub model: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct IdentifierSettings {
     pub auto_split: bool,
@@ -68,7 +68,7 @@ pub struct IdentifierSettings {
     pub strip_markdown: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppHotkeySettings {
     pub submit_with_ctrl_enter: bool,
@@ -80,7 +80,7 @@ pub struct AppHotkeySettings {
     pub copy_numbered: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HotkeySettings {
     pub panel: String,
@@ -96,6 +96,9 @@ pub struct HotkeySettings {
 }
 
 pub const UPDATE_MIRROR_AUTO: &str = "auto";
+pub const OPENAI_MODEL: &str = "gpt-4o-mini";
+pub const SILICONFLOW_MODEL: &str = "tencent/Hunyuan-MT-7B";
+pub const ZHIPU_MODEL: &str = "glm-4.7-flash";
 pub const UPDATE_MIRROR_DIRECT: &str = "direct";
 pub const UPDATE_MIRROR_PRESETS: &[(&str, &str)] = &[
     (UPDATE_MIRROR_AUTO, "自动优选（国内自动加速）"),
@@ -110,7 +113,7 @@ fn default_update_mirror() -> String {
     UPDATE_MIRROR_AUTO.to_owned()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpdateSettings {
     pub auto_check: bool,
@@ -134,7 +137,7 @@ impl Default for UpdateSettings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BubbleSettings {
     pub auto_hide: bool,
@@ -142,11 +145,19 @@ pub struct BubbleSettings {
 
 pub const DEFAULT_DICT_SENSE_LIMIT: usize = 3;
 
+pub fn clamp_ui_scale(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.85, 1.35)
+    } else {
+        1.0
+    }
+}
+
 fn default_dict_sense_limit() -> usize {
     DEFAULT_DICT_SENSE_LIMIT
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub services: ServiceSettings,
@@ -182,10 +193,10 @@ impl Default for ServiceSettings {
             order: DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
             openai: OpenAISettings::builtin(),
             siliconflow: ModelSettings {
-                model: "tencent/Hunyuan-MT-7B".into(),
+                model: SILICONFLOW_MODEL.into(),
             },
             zhipu: ModelSettings {
-                model: "glm-4.7-flash".into(),
+                model: ZHIPU_MODEL.into(),
             },
             custom: Vec::new(),
         }
@@ -248,6 +259,9 @@ impl ServiceSettings {
             if custom.name.trim().is_empty() {
                 return Err((service, "请填写服务名称。".into()));
             }
+            if custom.api.model.trim().is_empty() {
+                return Err((service, "请填写模型名称。".into()));
+            }
             custom.api.endpoint().map_err(|err| (service, err))?;
         }
         Ok(())
@@ -258,13 +272,18 @@ impl OpenAISettings {
     fn builtin() -> Self {
         Self {
             base_url: "https://api.openai.com/v1".into(),
-            model: "gpt-4o-mini".into(),
+            model: OPENAI_MODEL.into(),
         }
     }
     pub fn endpoint(&self) -> Result<reqwest::Url, String> {
-        if self.model.trim().is_empty() {
-            return Err("请填写模型名称。".into());
-        }
+        self.resource_url("chat/completions")
+    }
+
+    pub fn models_endpoint(&self) -> Result<reqwest::Url, String> {
+        self.resource_url("models")
+    }
+
+    fn resource_url(&self, resource: &str) -> Result<reqwest::Url, String> {
         let mut url = reqwest::Url::parse(self.base_url.trim())
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
@@ -292,12 +311,8 @@ impl OpenAISettings {
             return Err("请从接口地址中移除凭据，并在 API Key 栏填写密钥。".into());
         }
         let path = url.path().trim_end_matches('/');
-        let path = if path.ends_with("/chat/completions") {
-            path.to_owned()
-        } else {
-            format!("{path}/chat/completions")
-        };
-        url.set_path(&path);
+        let base = path.strip_suffix("/chat/completions").unwrap_or(path);
+        url.set_path(&format!("{base}/{resource}"));
         Ok(url)
     }
 }
@@ -529,7 +544,23 @@ fn same_win_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::OnceCell<tempfile::TempDir> = const { std::cell::OnceCell::new() };
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_data_dir() {
+    TEST_DATA_DIR.with(|dir| {
+        dir.get_or_init(|| tempfile::tempdir().unwrap());
+    });
+}
+
 pub fn default_data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_DATA_DIR.with(|dir| dir.get().map(|d| d.path().to_owned())) {
+        return path;
+    }
     dirs::data_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -861,17 +892,8 @@ impl Settings {
             self.services.openai.base_url = OpenAISettings::builtin().base_url;
         }
         self.services.openai.model = self.services.openai.model.trim().to_string();
-        if self.services.openai.model.is_empty() {
-            self.services.openai.model = OpenAISettings::builtin().model;
-        }
         self.services.siliconflow.model = self.services.siliconflow.model.trim().to_string();
-        if self.services.siliconflow.model.is_empty() {
-            self.services.siliconflow.model = "tencent/Hunyuan-MT-7B".into();
-        }
         self.services.zhipu.model = self.services.zhipu.model.trim().to_string();
-        if self.services.zhipu.model.is_empty() {
-            self.services.zhipu.model = "glm-4.7-flash".into();
-        }
 
         let valid_langs = crate::languages::list();
         if self.target_language != "auto" && !valid_langs.iter().any(|l| l == &self.target_language)
@@ -1060,6 +1082,31 @@ mod tests {
         back.normalize();
         assert_eq!(back.services.enabled, s.services.enabled);
         assert_eq!(back.services.order, s.services.order);
+    }
+
+    #[test]
+    fn blank_builtin_models_roundtrip_and_resolve_only_when_used() {
+        use crate::translate::Service;
+        let mut settings = Settings::default();
+        settings.services.openai.model.clear();
+        settings.services.siliconflow.model.clear();
+        settings.services.zhipu.model.clear();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save_to(&settings, &path).unwrap();
+        let services = load_from(&path).unwrap().unwrap().services;
+        for (service, raw, expected) in [
+            (Service::OpenAI, services.openai.model, OPENAI_MODEL),
+            (
+                Service::SiliconFlow,
+                services.siliconflow.model,
+                SILICONFLOW_MODEL,
+            ),
+            (Service::Zhipu, services.zhipu.model, ZHIPU_MODEL),
+        ] {
+            assert!(raw.is_empty());
+            assert_eq!(service.model_name(&raw), expected);
+        }
     }
 
     #[test]

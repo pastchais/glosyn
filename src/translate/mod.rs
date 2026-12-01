@@ -2,7 +2,7 @@ pub mod dictionary;
 pub mod providers;
 pub mod source;
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -54,12 +54,12 @@ impl PosItem {
 
     /// Return distinct senses for this POS item, preferring authoritative structured
     /// senses and otherwise splitting top-level semicolon-delimited clauses.
-    pub fn resolved_senses(&self) -> Vec<SenseItem> {
+    pub fn resolved_senses(&self) -> Cow<'_, [SenseItem]> {
         if !self.senses.is_empty() {
-            return self.senses.clone();
+            return Cow::Borrowed(&self.senses);
         }
         let parts = split_top_level_senses(&self.meaning);
-        if parts.len() >= 2 {
+        Cow::Owned(if parts.len() >= 2 {
             parts
                 .into_iter()
                 .map(|meaning| SenseItem {
@@ -77,7 +77,7 @@ impl PosItem {
                     ..Default::default()
                 }]
             }
-        }
+        })
     }
 }
 
@@ -279,11 +279,11 @@ impl DictionaryEntry {
         }
     }
 
-    pub fn resolved_pos_items(&self) -> Vec<PosItem> {
+    pub fn resolved_pos_items(&self) -> Cow<'_, [PosItem]> {
         if !self.pos_items.is_empty() {
-            self.pos_items.clone()
+            Cow::Borrowed(&self.pos_items)
         } else {
-            parse_pos_items(&self.meanings)
+            Cow::Owned(parse_pos_items(&self.meanings))
         }
     }
 
@@ -385,6 +385,19 @@ pub enum Service {
 }
 
 impl Service {
+    pub fn model_name(self, configured: &str) -> &str {
+        let name = configured.trim();
+        if !name.is_empty() {
+            return name;
+        }
+        match self {
+            Self::OpenAI => crate::config::OPENAI_MODEL,
+            Self::SiliconFlow => crate::config::SILICONFLOW_MODEL,
+            Self::Zhipu => crate::config::ZHIPU_MODEL,
+            _ => "",
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "index-translate" => Self::IndexTranslate,
@@ -483,6 +496,7 @@ pub enum RunEvent {
     Streaming {
         run_id: u64,
         service: Service,
+        offset: usize,
         text: String,
     },
     Done {
@@ -549,9 +563,7 @@ pub fn split_text(text: &str) -> Vec<String> {
             }
         }
         let chunk: String = chars[start..end].iter().collect();
-        if !chunk.trim().is_empty() {
-            chunks.push(chunk);
-        }
+        chunks.push(chunk);
         start = end;
     }
     chunks
@@ -719,7 +731,16 @@ pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) ->
     let mut mappings = Vec::new();
     let mut keep_terms = Vec::new();
     for rule in parse_glossary(raw_glossary) {
-        if !lower_text.contains(&rule.source.to_lowercase()) {
+        let term = rule.source.to_lowercase();
+        let word_char = |c: char| {
+            c == '_' || c.is_ascii_alphanumeric() || (c.is_alphabetic() && (c as u32) <= 0x024f)
+        };
+        let bounded_start = term.starts_with(word_char);
+        let bounded_end = term.ends_with(word_char);
+        if !lower_text.match_indices(&term).any(|(i, matched)| {
+            !(bounded_start && lower_text[..i].ends_with(word_char)
+                || bounded_end && lower_text[i + matched.len()..].starts_with(word_char))
+        }) {
             continue;
         }
         match rule.target {
@@ -912,7 +933,21 @@ pub fn run(
     tx: UnboundedSender<RunEvent>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Vec<(Service, tokio::task::JoinHandle<()>)> {
-    let chunks = split_text(&req.text);
+    let mut boundary = String::new();
+    let chunks: Vec<_> = split_text(&req.text)
+        .into_iter()
+        .filter_map(|raw| {
+            let rest = raw.trim_start();
+            boundary.push_str(&raw[..raw.len() - rest.len()]);
+            let body = rest.trim_end();
+            if body.is_empty() {
+                return None;
+            }
+            let before = std::mem::take(&mut boundary);
+            boundary.push_str(&rest[body.len()..]);
+            Some((before, body.to_owned()))
+        })
+        .collect();
     let mut handles = Vec::new();
     for service in settings.services.active() {
         let req = req.clone();
@@ -929,26 +964,36 @@ pub fn run(
                 let mut completed = String::new();
                 let mut detected = String::new();
                 let mut dictionary = None;
-                for chunk in chunks {
+                let mut chunks = chunks.into_iter().peekable();
+                while let Some((before, chunk)) = chunks.next() {
                     let chunk_req = Request {
                         text: chunk,
                         ..req.clone()
                     };
-                    let prefix = completed.clone();
-                    let tx_stream = tx.clone();
-                    let wake_stream = wake.clone();
-                    let emit = move |partial: String| {
-                        let text = if prefix.is_empty() {
-                            partial
+                    let start = completed.len();
+                    let separator = if start == 0 { "" } else { before.as_str() };
+                    let emit = |offset: usize, mut text: String| {
+                        if text.is_empty() {
+                            return;
+                        }
+                        let offset = if offset == 0 {
+                            text.insert_str(0, separator);
+                            start
                         } else {
-                            format!("{prefix}\n{partial}")
+                            start + separator.len() + offset
                         };
-                        let _ = tx_stream.send(RunEvent::Streaming {
+                        if offset >= MAX_RESULT_BYTES {
+                            return;
+                        }
+                        let len = truncate_utf8(&text, MAX_RESULT_BYTES - offset).len();
+                        text.truncate(len);
+                        let _ = tx.send(RunEvent::Streaming {
                             run_id,
                             service,
+                            offset,
                             text,
                         });
-                        wake_stream();
+                        wake();
                     };
                     match providers::translate(service, &chunk_req, &settings, &creds, &emit).await
                     {
@@ -959,9 +1004,7 @@ pub fn run(
                             if result.dictionary.is_some() {
                                 dictionary = result.dictionary;
                             }
-                            if !completed.is_empty() {
-                                completed.push('\n');
-                            }
+                            completed.push_str(separator);
                             completed.push_str(&result.text);
                             if completed.len() > MAX_RESULT_BYTES {
                                 let partial =
@@ -974,6 +1017,10 @@ pub fn run(
                                 });
                                 wake();
                                 return;
+                            }
+                            if chunks.peek().is_some() {
+                                // The final chunk text can differ from its preview (e.g. trimmed quotes).
+                                emit(0, result.text);
                             }
                         }
                         Err(err) if err.is_skip() => {
@@ -1051,6 +1098,8 @@ mod tests {
 
     #[test]
     fn matches_only_relevant_glossary_rules_and_applies_profile() {
+        assert!(matched_glossary_prompt("rapid response", "api = 接口", true).is_empty());
+        assert!(!matched_glossary_prompt("通过API调用", "api = 接口", true).is_empty());
         let raw = "# comment\nswapchain = 交换链\nViewport\nunused_term = 不会注入";
         let prompt = matched_glossary_prompt("Resize the viewport swapchain", raw, false);
         assert!(prompt.contains("`swapchain` -> `交换链`"));

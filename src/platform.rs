@@ -176,7 +176,7 @@ static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 
 /// Keep a second process from adding a duplicate tray icon and hotkeys. The
 /// named mutex handle is intentionally kept alive until shutdown or self-update.
-pub fn ensure_single_instance() -> bool {
+pub fn ensure_single_instance() -> Result<bool, String> {
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -188,94 +188,104 @@ pub fn ensure_single_instance() -> bool {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
-                    false
+                    Ok(false)
                 } else {
                     INSTANCE_MUTEX.store(handle.0 as isize, Ordering::SeqCst);
-                    true
+                    Ok(true)
                 }
             }
-            Err(_) => true,
+            Err(err) => Err(format!("无法检查已运行的实例：{err}")),
         }
     }
 }
 
 /// Wait up to `timeout_ms` for a previous Glosyn process to terminate during
 /// an in-place self-update handoff.
-pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
-    use windows::Win32::Foundation::CloseHandle;
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     if pid == 0 || pid == std::process::id() {
-        return;
+        return Err("更新交接的进程编号无效。".into());
     }
     unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(handle, timeout_ms);
-            let _ = CloseHandle(handle);
+        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(handle) => handle,
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(e) => return Err(format!("无法检查旧版进程：{e}")),
+        };
+        let wait = WaitForSingleObject(handle, timeout_ms);
+        let error = windows::core::Error::from_win32();
+        let _ = CloseHandle(handle);
+        match wait {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err("旧版进程未在时限内退出。请关闭旧版后重新启动程序。".into()),
+            _ => Err(format!("等待旧版进程失败：{error}")),
         }
     }
 }
 
-/// HWND of Glosyn's main viewport, verified against the current process ID so
-/// unrelated windows sharing the "Glosyn" title are never targeted.
+static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_main_window(hwnd: isize) {
+    MAIN_WINDOW.store(hwnd, std::sync::atomic::Ordering::Release);
+}
+
 pub fn main_window() -> isize {
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    };
-    use windows::core::BOOL;
-
-    static CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
-    let cached = CACHED_HWND.load(Ordering::Relaxed);
-    if cached != 0 && unsafe { IsWindow(Some(HWND(cached as *mut core::ffi::c_void))).as_bool() } {
-        return cached;
-    }
-
-    struct SearchState {
-        pid: u32,
-        found: isize,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid != state.pid {
-            return BOOL(1);
-        }
-        let mut buf = [0u16; 32];
-        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "Glosyn" {
-            state.found = hwnd.0 as isize;
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-
-    let mut state = SearchState {
-        pid: std::process::id(),
-        found: 0,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut _ as isize));
-    }
-    if state.found != 0 {
-        CACHED_HWND.store(state.found, Ordering::Relaxed);
-    }
-    state.found
+    MAIN_WINDOW.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Whether either physical Windows (`Super`) key is currently held down.
-pub fn is_win_key_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
+pub fn window_is_moving(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok()
+        && info.flags.contains(GUI_INMOVESIZE)
+        && info.hwndMoveSize.0 as isize == hwnd
+}
+
+pub fn place_window(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_SHOWWINDOW, SetWindowPos,
+        },
+    };
+    if hwnd != 0 {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd as *mut _),
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+pub fn show_error(message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::{HSTRING, w},
+    };
     unsafe {
-        (GetAsyncKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000 != 0)
-            || (GetAsyncKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000 != 0)
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Glosyn"),
+            MB_ICONERROR | MB_OK,
+        );
     }
 }
 
@@ -382,55 +392,23 @@ pub fn window_process_id(hwnd: isize) -> u32 {
     pid
 }
 
-/// Toggle click-through & no-activate extended styles on the main viewport so
-/// the parked 1x1 hidden window never intercepts corner clicks or steals focus.
-pub fn set_window_passthrough(hwnd: isize, passthrough: bool) {
+/// GPUI creates its Windows PopUp as an overlapped tool window. Remove its
+/// non-client frame so the client surface covers the full panel, including tiny badges.
+pub fn configure_popup(hwnd: isize, no_activate: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_NOACTIVATE,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
     };
     if hwnd == 0 {
         return;
     }
     unsafe {
         let w = HWND(hwnd as *mut core::ffi::c_void);
-        let cur = GetWindowLongPtrW(w, GWL_EXSTYLE);
-        let flags = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
-        let next = if passthrough {
-            cur | flags | (WS_EX_LAYERED.0 as isize)
-        } else {
-            cur & !flags
-        };
-        if next != cur {
-            let _ = SetWindowLongPtrW(w, GWL_EXSTYLE, next);
-            let _ = SetWindowPos(
-                w,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-    }
-}
-
-/// Configure non-activating clickability on the viewport (used by the floating
-/// selection micro-badge so hovering/appearing never steals editor focus).
-pub fn set_window_noactivate(hwnd: isize, no_activate: bool) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
-    };
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        let w = HWND(hwnd as *mut core::ffi::c_void);
+        let style = GetWindowLongPtrW(w, GWL_STYLE);
+        let borderless = (style & !((WS_CAPTION | WS_THICKFRAME).0 as isize)) | WS_POPUP.0 as isize;
+        let _ = SetWindowLongPtrW(w, GWL_STYLE, borderless);
         let cur = GetWindowLongPtrW(w, GWL_EXSTYLE);
         let mut next = cur & !(WS_EX_TRANSPARENT.0 as isize);
         if no_activate {
@@ -440,16 +418,16 @@ pub fn set_window_noactivate(hwnd: isize, no_activate: bool) {
         }
         if next != cur {
             let _ = SetWindowLongPtrW(w, GWL_EXSTYLE, next);
-            let _ = SetWindowPos(
-                w,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
+        let _ = SetWindowPos(
+            w,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -460,8 +438,8 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     if hwnd == 0 {
         return false;
@@ -469,6 +447,15 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
     unsafe {
         let w = HWND(hwnd as *mut core::ffi::c_void);
         let dark_flag: i32 = i32::from(dark);
+        // These popups resize to their content. DWM's window transition can leave
+        // an outline of the previous rectangle around the new client surface.
+        let disable_transitions = 1i32;
+        let _ = DwmSetWindowAttribute(
+            w,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disable_transitions).cast(),
+            std::mem::size_of_val(&disable_transitions) as u32,
+        );
         let _ = DwmSetWindowAttribute(
             w,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -487,15 +474,7 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         )
         .is_ok();
-        let border_color: u32 = if !rounded {
-            DWMWA_COLOR_NONE
-        } else if dark {
-            // BGR COLORREF: subtle obsidian edge
-            0x0032_2D2A
-        } else {
-            // BGR COLORREF: subtle warm paper edge
-            0x00D4_D7DA
-        };
+        let border_color = DWMWA_COLOR_NONE;
         let _ = DwmSetWindowAttribute(
             w,
             DWMWA_BORDER_COLOR,
@@ -606,28 +585,6 @@ pub fn is_fullscreen_busy() -> bool {
     }
 }
 
-/// Raise Glosyn's own window above other apps without changing its size.
-pub fn raise_window(hwnd: isize) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-    };
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            HWND(hwnd as *mut core::ffi::c_void),
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
 /// Bring a raw HWND back to the foreground, if it still exists.
 pub fn focus_window(hwnd: isize) -> bool {
     use windows::Win32::Foundation::HWND;
@@ -720,8 +677,8 @@ fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
     }
 }
 
-/// Create a tiny hidden non-winit Win32 window on the current thread to host
-/// `TrackPopupMenu` safely without re-entering winit's `WndProc`.
+/// Create a tiny hidden Win32 window on the current thread to host
+/// `TrackPopupMenu` safely without re-entering the renderer’s window procedure.
 pub fn create_tray_popup_host() -> isize {
     use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WINDOW_STYLE};
     use windows::core::PCWSTR;

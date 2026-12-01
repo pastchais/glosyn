@@ -28,7 +28,7 @@ pub async fn translate(
     req: &Request,
     settings: &Settings,
     creds: &Credentials,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
     match service {
         Service::IndexTranslate => index_translate(req, settings, emit).await,
@@ -98,7 +98,12 @@ pub async fn translate(
             )
             .await
         }
-        Service::Dictionary => dictionary::translate(req),
+        Service::Dictionary => {
+            let req = req.clone();
+            dictionary::in_background(move || dictionary::translate(&req))
+                .await
+                .map_err(TranslateError::Message)?
+        }
         Service::SavedResult => Err(TranslateError::Skip),
     }
 }
@@ -132,13 +137,15 @@ fn timeout_error() -> TranslateError {
     TranslateError::GenerationTimeout
 }
 
+const STATUS_DETAIL_CHARS: usize = 200;
+
 fn status_error(provider: &str, status: reqwest::StatusCode, body: &str) -> TranslateError {
     match status.as_u16() {
         401 | 403 => TranslateError::Auth,
         429 => TranslateError::Message("请求过于频繁，请稍后重试。".into()),
         456 => TranslateError::Quota,
         _ => {
-            let detail = body.chars().take(200).collect::<String>();
+            let detail = body.chars().take(STATUS_DETAIL_CHARS).collect::<String>();
             TranslateError::Message(format!("{provider}: 服务返回错误（HTTP {status}）{detail}"))
         }
     }
@@ -191,12 +198,45 @@ fn finish_reason(value: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Byte offset in the current chunk, followed by newly received UTF-8 text.
+type StreamCallback<'a> = dyn Fn(usize, String) + Send + Sync + 'a;
+
+const MAX_MODEL_RESPONSE_BYTES: usize = super::MAX_RESULT_BYTES * 2;
+
+fn append_response_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TranslateError> {
+    if bytes.len() > MAX_MODEL_RESPONSE_BYTES - buffer.len() {
+        return Err(TranslateError::Message("响应体积过大，已停止生成。".into()));
+    }
+    buffer.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn consume_sse_chunk(
+    buffer: &mut Vec<u8>,
+    chunk: &[u8],
+    mut consume_line: impl FnMut(&str) -> Result<bool, TranslateError>,
+) -> Result<bool, TranslateError> {
+    for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+        if let Some(line) = part.strip_suffix(b"\n") {
+            append_response_bytes(buffer, line)?;
+            let done = consume_line(String::from_utf8_lossy(buffer).trim_end_matches('\r'))?;
+            buffer.clear();
+            if done {
+                return Ok(true);
+            }
+        } else {
+            append_response_bytes(buffer, part)?;
+        }
+    }
+    Ok(false)
+}
+
 fn process_sse_line(
     provider: &str,
     line: &str,
     text: &mut String,
     finish: &mut Option<String>,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<bool, TranslateError> {
     if line.trim().is_empty() {
         return Ok(false);
@@ -222,11 +262,12 @@ fn process_sse_line(
         )));
     }
     if let Some(delta) = extract_json_chat(&value) {
+        let offset = text.len();
         text.push_str(&delta);
         if text.len() > super::MAX_RESULT_BYTES {
             return Err(TranslateError::Message("译文过长，已停止生成。".into()));
         }
-        emit(text.clone());
+        emit(offset, delta);
     }
     if let Some(reason) = finish_reason(&value) {
         *finish = Some(reason);
@@ -234,16 +275,7 @@ fn process_sse_line(
     Ok(false)
 }
 
-async fn chat_completion(
-    provider: &str,
-    endpoint: &str,
-    api_key: Option<&str>,
-    source: &str,
-    payload: Value,
-    emit: &(dyn Fn(String) + Send + Sync),
-) -> Result<String, TranslateError> {
-    let url = reqwest::Url::parse(endpoint)
-        .map_err(|_| TranslateError::Message("翻译服务接口地址无效。".into()))?;
+fn model_client(url: &reqwest::Url) -> Result<reqwest::Client, TranslateError> {
     // Local model requests must reach the machine hosting the app, even with a system proxy.
     let loopback = url.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost")
@@ -252,17 +284,28 @@ async fn chat_completion(
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
-    let client = if loopback {
-        static LOCAL: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
-        LOCAL
-            .get_or_init(|| reqwest::Client::builder().no_proxy().build())
-            .as_ref()
-            .map_err(|e| TranslateError::Message(format!("无法连接本地模型：{e}")))?
-            .clone()
-    } else {
-        client()
-    };
-    let mut request = client
+    if !loopback {
+        return Ok(client());
+    }
+    static LOCAL: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
+    LOCAL
+        .get_or_init(|| reqwest::Client::builder().no_proxy().build())
+        .as_ref()
+        .cloned()
+        .map_err(|e| TranslateError::Message(format!("无法连接本地模型：{e}")))
+}
+
+async fn chat_completion(
+    provider: &str,
+    endpoint: &str,
+    api_key: Option<&str>,
+    source: &str,
+    payload: Value,
+    emit: &StreamCallback<'_>,
+) -> Result<String, TranslateError> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|_| TranslateError::Message("翻译服务接口地址无效。".into()))?;
+    let mut request = model_client(&url)?
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&payload);
@@ -276,12 +319,23 @@ async fn chat_completion(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = tokio::time::timeout(Duration::from_secs(10), response.text())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        return Err(status_error(provider, status, &body));
+        let mut body = Vec::new();
+        let preview_bytes = STATUS_DETAIL_CHARS * 4;
+        let mut stream = response.bytes_stream();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while body.len() < preview_bytes
+                && let Some(Ok(bytes)) = stream.next().await
+            {
+                let take = bytes.len().min(preview_bytes - body.len());
+                body.extend_from_slice(&bytes[..take]);
+            }
+        })
+        .await;
+        return Err(status_error(
+            provider,
+            status,
+            &String::from_utf8_lossy(&body),
+        ));
     }
 
     let content_type = response
@@ -300,7 +354,6 @@ async fn chat_completion(
 
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
-    let mut raw: Vec<u8> = Vec::new();
     let mut text = String::new();
     let mut finish: Option<String> = None;
     let mut done = false;
@@ -314,37 +367,38 @@ async fn chat_completion(
         };
         let bytes =
             item.map_err(|e| TranslateError::Message(format!("{provider}: 读取响应失败（{e}）")))?;
-        buffer.extend_from_slice(&bytes);
-        if sse.is_none()
-            && let Some(first) = buffer.iter().find(|b| !b.is_ascii_whitespace())
-        {
+        let mut chunk = bytes.as_ref();
+        if sse.is_none() {
+            let first = chunk
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(chunk.len());
+            append_response_bytes(&mut buffer, &chunk[..first])?;
+            chunk = &chunk[first..];
+            let Some(first) = chunk.first() else {
+                continue;
+            };
             sse = Some(*first != b'{');
+            buffer.clear();
         }
         if sse == Some(true) {
-            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&buffer[..pos])
-                    .trim_end_matches('\r')
-                    .to_string();
-                buffer.drain(..=pos);
-                if process_sse_line(provider, &line, &mut text, &mut finish, emit)? {
-                    done = true;
-                    break;
-                }
-            }
-        } else if sse == Some(false) {
-            raw.extend_from_slice(&buffer);
-            buffer.clear();
-            if raw.len() > super::MAX_RESULT_BYTES * 2 {
-                return Err(TranslateError::Message("响应体积过大，已停止生成。".into()));
-            }
+            done = consume_sse_chunk(&mut buffer, chunk, |line| {
+                process_sse_line(provider, line, &mut text, &mut finish, emit)
+            })?;
+        } else {
+            append_response_bytes(&mut buffer, chunk)?;
         }
     }
 
     if sse == Some(true) && !done && !buffer.is_empty() {
-        let tail = String::from_utf8_lossy(&buffer)
-            .trim_end_matches('\r')
-            .to_string();
-        done = process_sse_line(provider, &tail, &mut text, &mut finish, emit)?;
+        let tail = String::from_utf8_lossy(&buffer);
+        done = process_sse_line(
+            provider,
+            tail.trim_end_matches('\r'),
+            &mut text,
+            &mut finish,
+            emit,
+        )?;
     }
     if sse == Some(true) && !done && finish.as_deref().is_none_or(str::is_empty) {
         return Err(TranslateError::Message(format!(
@@ -353,10 +407,7 @@ async fn chat_completion(
     }
 
     if sse != Some(true) {
-        if raw.is_empty() && !buffer.is_empty() {
-            raw = buffer;
-        }
-        let value: Value = serde_json::from_slice(&raw)
+        let value: Value = serde_json::from_slice(&buffer)
             .map_err(|e| TranslateError::Message(format!("{provider}: 无法解析响应（{e}）")))?;
         if let Some(err) = value.get("error") {
             return Err(TranslateError::Message(format!(
@@ -403,7 +454,7 @@ async fn chat_completion(
 async fn index_translate(
     req: &Request,
     settings: &Settings,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
     let prompt = index_translate_prompt(req, settings);
     let payload = json!({
@@ -433,23 +484,19 @@ async fn openai(
     req: &Request,
     settings: &Settings,
     creds: &Credentials,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
-    let (api, key) = if let Service::Custom(id) = service {
-        let custom = settings
-            .services
-            .custom
-            .iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| TranslateError::Message("自定义翻译服务已移除。".into()))?;
-        (&custom.api, creds.get(&service.name()))
-    } else {
+    let (api, key) = openai_config(service, settings, creds)?;
+    if service == Service::OpenAI {
         creds.require(&[keys::OPENAI_KEY])?;
-        (&settings.services.openai, creds.get(keys::OPENAI_KEY))
-    };
+    }
     let endpoint = api.endpoint().map_err(TranslateError::Message)?;
+    let model = service.model_name(&api.model);
+    if model.is_empty() {
+        return Err(TranslateError::Message("请填写模型名称。".into()));
+    }
     let payload = json!({
-        "model": api.model.trim(),
+        "model": model,
         "messages": translation_messages(req, settings),
         "temperature": 0.1,
         "stream": true
@@ -469,14 +516,84 @@ async fn openai(
     })
 }
 
+fn openai_config<'a>(
+    service: Service,
+    settings: &'a Settings,
+    creds: &Credentials,
+) -> Result<(&'a crate::config::OpenAISettings, String), TranslateError> {
+    match service {
+        Service::OpenAI => Ok((&settings.services.openai, creds.get(keys::OPENAI_KEY))),
+        Service::Custom(id) => settings
+            .services
+            .custom
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (&s.api, creds.get(&service.name())))
+            .ok_or_else(|| TranslateError::Message("自定义翻译服务已移除。".into())),
+        _ => Err(TranslateError::Message("该服务不支持获取模型列表。".into())),
+    }
+}
+
+pub async fn list_openai_models(
+    service: Service,
+    settings: &Settings,
+    creds: &Credentials,
+) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Model {
+        id: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+
+    let (api, key) = openai_config(service, settings, creds).map_err(|e| e.user_message())?;
+    let endpoint = api.models_endpoint()?;
+    let mut request = model_client(&endpoint)
+        .map_err(|e| e.user_message())?
+        .get(endpoint)
+        .timeout(Duration::from_secs(15));
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("获取模型失败：{}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(match status.as_u16() {
+            404 | 405 => "此接口未提供模型列表，可手动填写模型名。".into(),
+            _ => status_error("获取模型", status, "").user_message(),
+        });
+    }
+    let result: Models = response
+        .json()
+        .await
+        .map_err(|_| "模型列表格式无效，需要 data 数组和模型 id。".to_owned())?;
+    let mut models: Vec<_> = result
+        .data
+        .into_iter()
+        .map(|m| m.id.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    if models.is_empty() {
+        return Err("接口未返回可用模型。".into());
+    }
+    Ok(models)
+}
+
 async fn siliconflow(
     req: &Request,
     settings: &Settings,
     key: &str,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
-    let model = settings.services.siliconflow.model.clone();
-    let default_model = "tencent/Hunyuan-MT-7B";
+    let model = Service::SiliconFlow.model_name(&settings.services.siliconflow.model);
+    let default_model = crate::config::SILICONFLOW_MODEL;
     let messages = if model.trim_start_matches("Pro/") == default_model {
         vec![ChatMessage {
             role: "user".into(),
@@ -513,9 +630,9 @@ async fn zhipu(
     req: &Request,
     settings: &Settings,
     key: &str,
-    emit: &(dyn Fn(String) + Send + Sync),
+    emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
-    let model = settings.services.zhipu.model.clone();
+    let model = Service::Zhipu.model_name(&settings.services.zhipu.model);
     let mut payload = json!({
         "model": model,
         "messages": translation_messages(req, settings),
@@ -562,10 +679,18 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
         &params,
     )
     .map_err(|e| TranslateError::Message(format!("Google: {e}")))?;
-    let response = tokio::time::timeout(Duration::from_secs(15), client().get(url).send())
+    let response = client()
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
         .await
-        .map_err(|_| TranslateError::Message("Google: 请求超时（可能需要代理）".into()))?
-        .map_err(|_| TranslateError::Message("Google: 网络不可达（可能需要代理）".into()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                timeout_error()
+            } else {
+                TranslateError::Message("Google: 网络不可达（可能需要代理）".into())
+            }
+        })?;
     if !response.status().is_success() {
         let status = response.status();
         return Err(TranslateError::Message(format!(
@@ -573,7 +698,11 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
         )));
     }
     let value: Value = response.json().await.map_err(|e| {
-        TranslateError::Message(format!("Google: 无法解析响应（{}）", e.without_url()))
+        if e.is_timeout() {
+            timeout_error()
+        } else {
+            TranslateError::Message(format!("Google: 无法解析响应（{}）", e.without_url()))
+        }
     })?;
     let mut text = String::new();
     if let Some(items) = value.get(0).and_then(Value::as_array) {
@@ -1289,28 +1418,12 @@ async fn youdao_web(
     let lexical = if dict_seed.is_empty() {
         None
     } else if req.target_lang == languages::ZH_HANS && dictionary::allows_english_lookup(req) {
-        youdao_lookup(&http, word, dict_seed)
-            .await
-            .ok()
-            .map(|entry| (entry, "en"))
+        youdao_lookup(&http, word, dict_seed).await.ok()
     } else if req.target_lang == "en" && dictionary::is_short_cjk_word_query(word) {
-        youdao_lookup_cjk(&http, word, dict_seed)
-            .await
-            .ok()
-            .map(|entry| (entry, "zh-HANS"))
+        youdao_lookup_cjk(&http, word, dict_seed).await.ok()
     } else {
         None
     };
-    if !req.translation_only
-        && let Some((entry, detected)) = &lexical
-    {
-        return Ok(ProviderResult {
-            text: entry.display_text(),
-            detected_lang: (*detected).into(),
-            dictionary: Some(entry.clone()),
-        });
-    }
-
     for attempt in 0..2 {
         let keys = get_youdao_web_keys(&http, bootstrap_key, attempt > 0).await?;
         let mut form = youdao_web_base_params("webfanyi", &keys.secret_key);
@@ -1385,7 +1498,7 @@ async fn youdao_web(
         return Ok(ProviderResult {
             text,
             detected_lang: detected,
-            dictionary: lexical.map(|(entry, _)| entry),
+            dictionary: lexical,
         });
     }
     Err(TranslateError::Message(
@@ -1913,6 +2026,44 @@ async fn volcengine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_budget_applies_to_unfinished_lines_and_resets_at_newlines() {
+        let mut pending = vec![b' '; MAX_MODEL_RESPONSE_BYTES - 1];
+        let mut lengths = Vec::new();
+        let done = consume_sse_chunk(&mut pending, b"a\nb\r\nend\nunused", |line| {
+            lengths.push(line.len());
+            Ok(line == "end")
+        })
+        .unwrap();
+        assert!(done && pending.is_empty());
+        assert_eq!(lengths, [MAX_MODEL_RESPONSE_BYTES, 1, 3]);
+        pending.resize(MAX_MODEL_RESPONSE_BYTES, b' ');
+        assert!(consume_sse_chunk(&mut pending, b"a", |_| Ok(false)).is_err());
+        assert_eq!(pending.len(), MAX_MODEL_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn streaming_callback_emits_each_byte_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let delivered = AtomicUsize::new(0);
+        let mut text = String::new();
+        let mut finish = None;
+        for _ in 0..4096 {
+            process_sse_line(
+                "test",
+                r#"data: {"choices":[{"delta":{"content":"word"}}]}"#,
+                &mut text,
+                &mut finish,
+                &|offset, part| {
+                    assert_eq!(delivered.fetch_add(part.len(), Ordering::Relaxed), offset);
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(text.len(), 16_384);
+        assert_eq!(delivered.into_inner(), text.len());
+    }
 
     #[test]
     fn deepl_and_tencent_use_the_official_wire_formats() {

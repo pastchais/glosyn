@@ -1,281 +1,395 @@
 use super::*;
-use egui::{Event, Key, Modifiers as EguiMods, PointerButton, RawInput, Rect};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-fn frame(app: &mut GlosynApp, modifiers: EguiMods, mut events: Vec<Event>) -> egui::FullOutput {
-    let releases: Vec<_> = events
-        .iter()
-        .filter_map(|e| match e {
-            Event::Key {
-                key,
-                physical_key,
-                modifiers,
-                pressed: true,
-                ..
-            } => Some(Event::Key {
-                key: *key,
-                physical_key: *physical_key,
-                modifiers: *modifiers,
-                pressed: false,
-                repeat: false,
+fn offline_app() -> GlosynApp {
+    let mut app = GlosynApp::for_test();
+    app.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+    app.settings.history_enabled = false;
+    app.settings.services.enabled = vec![Service::Dictionary.name()];
+    app
+}
+
+fn finish_dictionary(app: &mut GlosynApp) {
+    let job = app
+        .translation_handles
+        .remove(&Service::Dictionary)
+        .unwrap();
+    app.runtime.as_ref().unwrap().block_on(job).unwrap();
+    while let Ok(event) = app.run_rx.try_recv() {
+        app.handle_run_event(event);
+    }
+}
+
+#[test]
+fn retry_card_finishes_in_minimal_after_collapse() {
+    let mut app = offline_app();
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    app.retry_card(Service::Dictionary);
+    app.collapse_bubble_to_minimal();
+    finish_dictionary(&mut app);
+    assert!(!app.minimal.loading);
+    assert_eq!(app.minimal.service, Some(Service::Dictionary));
+    assert!(app.minimal.dictionary.is_some());
+}
+
+#[test]
+fn explicit_card_retry_records_a_previously_deleted_translation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    assert!(
+        app.edit_history_at(&path, |h| h.remove("hello", "zh-HANS"))
+            .unwrap()
+    );
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    app.retry_card(Service::Dictionary);
+    finish_dictionary(&mut app);
+    app.flush_history().unwrap();
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .lookup("hello", "zh-HANS")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_skipped_offline_sentence_has_a_terminal_message() {
+    let mut app = offline_app();
+    app.open_with_text("The motor is running at full speed.".into(), true);
+    finish_dictionary(&mut app);
+    assert!(app.bubble.cards[0].is_suppressed());
+    assert!(!app.minimal.loading && app.minimal.error.is_some());
+}
+
+#[test]
+fn busy_updater_parks_an_expired_timer() {
+    let mut app = offline_app();
+    app.mode = Mode::Hidden;
+    app.settings.update.auto_check = true;
+    app.next_auto_update_check = Some(Instant::now() - Duration::from_secs(1));
+    app.update_state = crate::updater::UpdateState::Checking;
+    app.drain_events();
+    assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
+    app.update_state = crate::updater::UpdateState::Idle;
+    assert!(app.next_deadline().is_some_and(|due| due <= Instant::now()));
+}
+
+#[test]
+fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
+    let mut app = offline_app();
+    app.settings.minimal_translation = true;
+    app.open_with_text("hello".into(), true);
+    finish_dictionary(&mut app);
+    app.handle_app_event(AppEvent::Selection {
+        seq: app.capture_seq,
+        result: Err("selection unavailable".into()),
+    });
+    assert_eq!(app.minimal.retry, MinimalRetry::Selection);
+    assert!(
+        app.active_run.is_none() && app.bubble.source.is_empty() && app.minimal_text().is_empty()
+    );
+
+    app.open_with_text("hello".into(), true);
+    let monitor = screen::MonitorInfo {
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        work_x: 0,
+        work_y: 0,
+        work_width: 800,
+        work_height: 600,
+        scale: 1.,
+        is_primary: true,
+    };
+    app.start_ocr_from_snip(
+        image::RgbaImage::new(20, 20),
+        gpui_kit::point(10., 10.),
+        &monitor,
+    );
+    for result in [Ok(" ".into()), Err("OCR unavailable".into())] {
+        app.handle_app_event(AppEvent::Ocr {
+            seq: app.capture_seq,
+            result,
+        });
+        assert_eq!(app.minimal.retry, MinimalRetry::Snip);
+        assert!(
+            app.minimal.error.is_some()
+                && app.bubble.source.is_empty()
+                && app.bubble.cards.is_empty()
+        );
+    }
+
+    app.settings.services.enabled.clear();
+    app.open_with_text("world".into(), true);
+    assert_eq!(app.minimal.retry, MinimalRetry::Translate);
+    assert!(app.minimal.error.is_some());
+    app.settings
+        .services
+        .enabled
+        .push(Service::Dictionary.name());
+    app.retry_minimal();
+    finish_dictionary(&mut app);
+    assert_eq!(app.active_run.as_ref().unwrap().source, "world");
+    assert!(!app.minimal_text().is_empty());
+}
+
+#[test]
+#[ignore = "opens a controlled copy-only window on an interactive Windows desktop"]
+fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+    use windows::Win32::System::DataExchange::GetClipboardOwner;
+
+    struct CopyWindow(Child);
+    impl Drop for CopyWindow {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("hwnd");
+    let previous = platform::foreground_window();
+    let fixture = CopyWindow(Command::new("powershell.exe")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW hides the helper's console.
+        .args(["-NoProfile", "-STA", "-Command", r#"
+            Add-Type -AssemblyName System.Windows.Forms
+            $form = New-Object System.Windows.Forms.Form
+            $form.Text = 'Glosyn clipboard regression'
+            $form.KeyPreview = $true
+            $form.Add_Shown({ [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND, $form.Handle.ToInt64().ToString()) })
+            $form.Add_KeyDown({ param($sender, $key)
+                if ($key.Control -and $key.KeyCode -eq 'C') {
+                    if ([IO.File]::Exists($env:GLOSYN_TEST_HWND + '.external')) {
+                        [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND + '.copy', 'copy')
+                    } else { [Windows.Forms.Clipboard]::SetText('glosyn clipboard fixture') }
+                    $key.Handled = $true
+                }
+            })
+            [void]$form.ShowDialog()
+        "#]).env("GLOSYN_TEST_HWND", &ready).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let hwnd = loop {
+        if let Ok(s) = std::fs::read_to_string(&ready)
+            && let Ok(hwnd) = s.parse::<isize>()
+        {
+            break hwnd;
+        }
+        assert!(Instant::now() < deadline, "copy-only window did not open");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+
+    let mut app = offline_app();
+    app.mode = Mode::Hidden;
+    app.tray_popup_hwnd = platform::create_tray_popup_host();
+    assert_ne!(app.tray_popup_hwnd, 0);
+    assert_eq!(platform::main_window(), 0);
+    assert_eq!(platform::window_process_id(hwnd), fixture.0.id());
+    platform::focus_window(hwnd);
+    assert_eq!(platform::foreground_window(), hwnd);
+    assert!(selection::capture_via_uia_non_invasive(hwnd).is_none());
+    let clipboard_text = || arboard::Clipboard::new().unwrap().get_text().ok();
+    let before = clipboard_text();
+    app.capture_selection();
+    let AppEvent::Selection { result, .. } =
+        app.event_rx.recv_timeout(Duration::from_secs(7)).unwrap()
+    else {
+        panic!("expected a selection")
+    };
+    assert_eq!(result.unwrap(), "glosyn clipboard fixture");
+    assert_eq!(
+        unsafe { GetClipboardOwner().unwrap() }.0 as isize,
+        app.tray_popup_hwnd
+    );
+    assert!(
+        clipboard_text() == before,
+        "previous clipboard text was not restored"
+    );
+    std::fs::write(ready.with_extension("external"), "").unwrap();
+    assert!(platform::focus_window(hwnd));
+    assert_eq!(platform::foreground_window(), hwnd);
+    app.capture_selection();
+    let due = Instant::now() + Duration::from_secs(5);
+    while !ready.with_extension("copy").exists() {
+        if let Ok(AppEvent::Selection { result, .. }) = app.event_rx.try_recv() {
+            panic!("capture completed before the controlled copy: {result:?}");
+        }
+        assert!(Instant::now() < due, "fixture did not receive Ctrl+C");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let copied = |text: &str| arboard::Clipboard::new().unwrap().set_text(text).unwrap();
+    copied("independent copy");
+    let AppEvent::Selection { result, .. } =
+        app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected selection")
+    };
+    assert!(result.is_err() && selection::has_backup());
+    assert_eq!(clipboard_text().as_deref(), Some("independent copy"));
+    let previous_stamp = selection::ClipboardStamp::current();
+    copied("newer independent copy");
+    assert!(selection::recover_backup(app.tray_popup_hwnd, previous_stamp).is_err());
+    assert_eq!(clipboard_text().as_deref(), Some("newer independent copy"));
+    selection::recover_backup(app.tray_popup_hwnd, selection::ClipboardStamp::current()).unwrap();
+    assert!(!selection::has_backup());
+    assert_eq!(clipboard_text(), before);
+    if previous != 0 && platform::foreground_window() == hwnd {
+        platform::focus_window(previous);
+    }
+}
+
+#[test]
+fn history_writes_once_for_completed_and_interrupted_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for outcome in ["finished", "interrupted", "deleted"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut app = offline_app();
+        app.settings.history_enabled = true;
+        let writes = Arc::new(AtomicUsize::new(0));
+        let completed = writes.clone();
+        app.history_writer = Some(
+            HistoryWriter::new(path.clone(), app.history.clone(), move || {
+                completed.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap(),
+        );
+        app.active_run = Some(TranslationRun {
+            id: 1,
+            history_removed: false,
+            source: "sample".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+        });
+        for service in [Service::Google, Service::IndexTranslate] {
+            let mut card = CardState::new(service);
+            card.run_id = 1;
+            app.bubble.cards.push(card);
+        }
+        let done = |service, text: &str| RunEvent::Done {
+            run_id: 1,
+            service,
+            result: Box::new(translate::ProviderResult {
+                text: text.into(),
+                ..Default::default()
             }),
-            _ => None,
-        })
-        .collect();
-    events.extend(releases);
-    let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 740.0))),
-        modifiers,
-        events,
-        ..Default::default()
-    };
-    app.ctx.clone().run(input, |ctx| match app.mode {
-        Mode::Bubble => crate::ui::draw_bubble(app, ctx),
-        Mode::Minimal => crate::ui::draw_minimal(app, ctx),
-        Mode::Settings => crate::ui::draw_settings(app, ctx),
-        _ => unreachable!(),
-    })
-}
-
-fn label_position(output: &egui::FullOutput, label: &str) -> Pos2 {
-    output
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.visual_bounding_rect().center())
+        };
+        app.handle_run_event(done(Service::IndexTranslate, "secondary"));
+        assert!(app.history_dirty && !path.exists());
+        if outcome == "deleted" {
+            assert!(
+                app.edit_history_at(&path, |h| h.remove("sample", "zh-HANS"))
+                    .unwrap()
+            );
+            assert!(app.active_run.as_ref().unwrap().history_removed);
+            // Keep test writes isolated even if a late completion is mistakenly queued.
+            app.history_writer =
+                Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+            app.handle_run_event(done(Service::Google, "late"));
+            app.flush_history().unwrap();
+            assert!(
+                app.history.entries.is_empty()
+                    && HistoryStore::try_load_from(&path)
+                        .unwrap()
+                        .entries
+                        .is_empty()
+            );
+            continue;
+        }
+        let interrupted = outcome == "interrupted";
+        if interrupted {
+            app.on_source_edited();
+        } else {
+            app.lexical_handle = Some(app.runtime.as_ref().unwrap().spawn(async {}));
+            app.handle_run_event(done(Service::Google, "preferred"));
+            assert!(app.history_dirty && !path.exists());
+            app.handle_app_event(AppEvent::Lexical {
+                run_id: 1,
+                card: None,
+                result: Ok(Some(translate::DictionaryEntry {
+                    phonetic: "ipa".into(),
+                    ..Default::default()
+                })),
+            });
+        }
+        app.flush_history().unwrap();
+        let stored = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(stored.entries.len(), 1);
+        assert_eq!(
+            stored.entries[0].translation,
+            if interrupted {
+                "secondary"
+            } else {
+                "preferred"
             }
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            let labels: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(text) => Some(text.galley.text()),
-                    _ => None,
-                })
-                .collect();
-            panic!("missing label {label} in {labels:?}")
-        })
-}
-
-fn pointer(pos: Pos2, pressed: bool) -> Event {
-    Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: EguiMods::NONE,
-    }
-}
-
-fn click(app: &mut GlosynApp, pos: Pos2) {
-    frame(
-        app,
-        EguiMods::NONE,
-        vec![Event::PointerMoved(pos), pointer(pos, true)],
-    );
-    frame(app, EguiMods::NONE, vec![pointer(pos, false)]);
-}
-
-#[test]
-fn settings_add_drag_remove_and_restore_custom_service_order() {
-    let mut app = GlosynApp::for_test(egui::Context::default());
-    app.mode = Mode::Settings;
-    let mut state = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
-    state.tab = SettingsTab::Services;
-    state.draft.services.order = vec![Service::Google.name(), Service::OpenAI.name()];
-    app.settings_ui = Some(state);
-    let out = frame(&mut app, EguiMods::NONE, vec![]);
-    click(&mut app, label_position(&out, "添加自定义服务"));
-    let custom = &mut app.settings_ui.as_mut().unwrap().draft.services.custom[0];
-    custom.api.base_url = "http://localhost:11434/v1".into();
-    custom.api.model = "sample".into();
-    let added = custom.id;
-    let service = Service::Custom(added);
-    frame(&mut app, EguiMods::NONE, vec![]);
-    let grip = |s| {
-        app.ctx
-            .read_response(egui::Id::new(("service-grip", s)))
-            .unwrap()
-            .rect
-    };
-    let start = grip(service).center();
-    let end = grip(Service::Google).center_top();
-    frame(
-        &mut app,
-        EguiMods::NONE,
-        vec![Event::PointerMoved(start), pointer(start, true)],
-    );
-    frame(&mut app, EguiMods::NONE, vec![Event::PointerMoved(end)]);
-    frame(&mut app, EguiMods::NONE, vec![pointer(end, false)]);
-    let state = app.settings_ui.as_ref().unwrap();
-    assert_eq!(
-        state.draft.services.order,
-        [
-            service.name(),
-            Service::Google.name(),
-            Service::OpenAI.name()
-        ]
-    );
-    let fixture = tempfile::tempdir().unwrap();
-    let path = fixture.path().join("settings.json");
-    config::save_to(&state.draft, &path).unwrap();
-    assert_eq!(
-        config::load_from(&path)
-            .unwrap()
-            .unwrap()
-            .services
-            .active()
-            .next(),
-        Some(service)
-    );
-
-    let out = frame(&mut app, EguiMods::NONE, vec![]);
-    click(&mut app, label_position(&out, "移除服务"));
-    let draft = &app.settings_ui.as_ref().unwrap().draft;
-    assert!(draft.services.resolve(&service.name()).is_none());
-    assert!(!draft.service_enabled(&service.name()));
-    assert!(!draft.services.order.contains(&service.name()));
-    assert_eq!(
-        config::load_from(&path)
-            .unwrap()
-            .unwrap()
-            .services
-            .resolve(&service.name()),
-        Some(service)
-    );
-}
-
-fn key_event(key: Key, modifiers: EguiMods) -> Event {
-    Event::Key {
-        key,
-        physical_key: None,
-        modifiers,
-        pressed: true,
-        repeat: false,
-    }
-}
-
-fn copied(output: &egui::FullOutput) -> Option<&str> {
-    output
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|cmd| match cmd {
-            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
-            _ => None,
-        })
-}
-
-#[test]
-fn both_windows_use_recorded_copy_bindings_and_preserve_native_copy() {
-    let mut app = GlosynApp::for_test(egui::Context::default());
-    for (service, text) in [(Service::Google, "first"), (Service::OpenAI, "second")] {
-        let mut card = CardState::new(service);
-        card.text = text.into();
-        card.finished = true;
-        app.bubble.cards.push(card);
-    }
-    let ctrl_shift = EguiMods::CTRL | EguiMods::SHIFT;
-    assert_eq!(
-        copied(&frame(&mut app, ctrl_shift, vec![Event::Copy])),
-        Some("first")
-    );
-    assert_eq!(
-        copied(&frame(&mut app, EguiMods::CTRL, vec![Event::Copy])),
-        None
-    );
-
-    app.mode = Mode::Settings;
-    let mut state = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
-    state.tab = SettingsTab::Hotkeys;
-    state.recording = Some(config::HK_APP_COPY_PRIMARY.into());
-    app.settings_ui = Some(state);
-    frame(
-        &mut app,
-        EguiMods::ALT,
-        vec![key_event(Key::J, EguiMods::ALT)],
-    );
-    app.settings_ui.as_mut().unwrap().recording = Some(config::HK_APP_COPY_NUMBERED.into());
-    frame(
-        &mut app,
-        EguiMods::ALT,
-        vec![key_event(Key::Num1, EguiMods::ALT)],
-    );
-    app.settings = app.settings_ui.take().unwrap().draft;
-    assert_eq!(app.settings.hotkeys.app.copy_primary, "Alt+J");
-    assert_eq!(
-        app.settings.hotkeys.numbered_copy(9).as_deref(),
-        Some("Alt+9")
-    );
-    app.mode = Mode::Bubble;
-    assert_eq!(
-        copied(&frame(&mut app, ctrl_shift, vec![Event::Copy])),
-        None
-    );
-    assert_eq!(
-        copied(&frame(
-            &mut app,
-            EguiMods::CTRL,
-            vec![key_event(Key::Num2, EguiMods::CTRL)]
-        )),
-        None
-    );
-    assert_eq!(
-        copied(&frame(
-            &mut app,
-            EguiMods::ALT,
-            vec![key_event(Key::Num2, EguiMods::ALT)]
-        )),
-        Some("second")
-    );
-    for mode in [Mode::Bubble, Mode::Minimal] {
-        app.mode = mode;
-        app.minimal.text = "first".into();
-        app.settings
-            .hotkeys
-            .set_enabled(config::HK_APP_COPY_PRIMARY, true);
-        assert_eq!(
-            copied(&frame(
-                &mut app,
-                EguiMods::ALT,
-                vec![key_event(Key::J, EguiMods::ALT)]
-            )),
-            Some("first")
         );
-        app.settings
-            .hotkeys
-            .set_enabled(config::HK_APP_COPY_PRIMARY, false);
         assert_eq!(
-            copied(&frame(
-                &mut app,
-                EguiMods::ALT,
-                vec![key_event(Key::J, EguiMods::ALT)]
-            )),
-            None
+            stored.entries[0].phonetic,
+            if interrupted { "" } else { "ipa" }
+        );
+        assert_eq!(
+            app.history.entries[0].translation,
+            stored.entries[0].translation
         );
     }
 }
 
 #[test]
-fn naming_button_shows_the_style_and_copies_the_full_identifier() {
-    let mut app = GlosynApp::for_test(egui::Context::default());
-    app.bubble.source = "get user configuration".into();
-    frame(&mut app, EguiMods::NONE, vec![]);
-    let out = frame(&mut app, EguiMods::NONE, vec![]);
-    let pos = label_position(&out, "小驼峰");
-    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("getUserConfiguration"))));
-    frame(
-        &mut app,
-        EguiMods::NONE,
-        vec![Event::PointerMoved(pos), pointer(pos, true)],
-    );
-    assert_eq!(
-        copied(&frame(&mut app, EguiMods::NONE, vec![pointer(pos, false)])),
-        Some("getUserConfiguration")
-    );
+fn streaming_across_chunks_reconciles_the_cleaned_prefix() {
+    let mut app = offline_app();
+    let rt = app.runtime.as_ref().unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    app.settings.services.enabled.clear();
+    app.settings.services.add_custom();
+    let custom = app.settings.services.custom.last_mut().unwrap();
+    custom.api.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    custom.api.model = "local".into();
+    let server = rt.spawn(async move {
+        for pieces in [vec!["\"one", "\""], vec!["二", "三"]] {
+            let (mut socket, _, _) = receive_request(&listener).await;
+            let mut reply = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for piece in pieces {
+                let json = serde_json::json!({"choices":[{"delta":{"content":piece}}]});
+                reply.push_str(&format!("data: {json}\n\n"));
+            }
+            reply.push_str("data: [DONE]\n\n");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    app.mode = Mode::Minimal;
+    app.start_translation("word ".repeat(400), "en".into(), "fr".into());
+    let rt = app.runtime.take().unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut previews = Vec::new();
+            while !app.bubble.cards[0].finished {
+                let event = app.run_rx.recv().await.unwrap();
+                let streaming = matches!(event, RunEvent::Streaming { .. });
+                app.handle_run_event(event);
+                if streaming {
+                    previews.push(app.minimal_text().to_owned());
+                }
+            }
+            assert_eq!(previews, ["\"one", "\"one\"", "one", "one 二", "one 二三"]);
+            assert_eq!(app.minimal_text(), "one 二三");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    });
 }
 
 async fn receive_request(listener: &TcpListener) -> (TcpStream, String, serde_json::Value) {
@@ -301,27 +415,120 @@ async fn receive_request(listener: &TcpListener) -> (TcpStream, String, serde_js
 }
 
 #[test]
+fn model_discovery_uses_the_draft_endpoint_and_key_and_rejects_stale_replies() {
+    let mut app = GlosynApp::for_test();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let url = format!(
+        "http://{}/proxy/v1/chat/completions/?region=local",
+        listener.local_addr().unwrap()
+    );
+    app.open_settings();
+    let ui = app.settings_ui.as_mut().unwrap();
+    let service = ui.draft.services.add_custom();
+    let custom = ui.draft.services.custom.last_mut().unwrap();
+    custom.api.base_url = url;
+    custom.api.model.clear();
+    ui.creds.insert(service.name(), "draft-key".into());
+    let server = runtime.spawn(async move {
+        for (status, payload) in [("200 OK", r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}"#), ("401 Unauthorized", "{}"), ("200 OK", r#"{"data":[]}"#)] {
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") { assert!(socket.read_line(&mut headers).await.unwrap() > 0); }
+            assert!(headers.starts_with("GET /proxy/v1/models?region=local HTTP/1.1"));
+            assert!(headers.to_ascii_lowercase().contains("authorization: bearer draft-key\r\n"));
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    app.runtime = Some(runtime);
+    for i in 0..3 {
+        app.fetch_models(service);
+        let ModelList::Loading(id) = app.settings_ui.as_ref().unwrap().model_lists[&service] else {
+            panic!("model fetch did not start")
+        };
+        app.handle_app_event(AppEvent::ModelsLoaded {
+            service,
+            request_id: id.wrapping_sub(1),
+            result: Ok(vec!["old".into()]),
+        });
+        assert!(matches!(
+            app.settings_ui.as_ref().unwrap().model_lists[&service],
+            ModelList::Loading(_)
+        ));
+        let result = app.event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.handle_app_event(result);
+        let state = &app.settings_ui.as_ref().unwrap().model_lists[&service];
+        match i {
+            0 => assert!(matches!(state, ModelList::Ready(ids) if ids.as_ref() == ["a", "z"])),
+            1 => assert!(matches!(state, ModelList::Failed(error) if error.contains("凭据"))),
+            _ => assert!(
+                matches!(state, ModelList::Failed(error) if error.contains("未返回可用模型"))
+            ),
+        }
+    }
+    app.runtime.as_ref().unwrap().block_on(server).unwrap();
+    assert!(app.settings.services.custom.is_empty());
+    assert!(
+        app.settings_ui.as_ref().unwrap().draft.services.custom[0]
+            .api
+            .model
+            .is_empty()
+    );
+}
+
+#[test]
+fn changing_the_bubble_style_restarts_only_a_nonempty_changed_translation() {
+    let mut app = GlosynApp::for_test();
+    app.mode = Mode::Bubble;
+    app.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+    app.settings.services.enabled = vec![Service::Dictionary.name()];
+    app.bubble.source = "  ".into();
+    app.set_temp_llm_profile("technical");
+    assert!(app.active_run.is_none());
+
+    app.bubble.source = "hello".into();
+    app.set_temp_llm_profile("academic");
+    let academic = app
+        .active_run
+        .as_ref()
+        .expect("new style starts a translation")
+        .id;
+    app.set_temp_llm_profile("academic");
+    assert_eq!(app.active_run.as_ref().unwrap().id, academic);
+    app.reset_temp_llm_profile();
+    let default = app.active_run.as_ref().unwrap().id;
+    assert!(default > academic);
+    assert_eq!(app.active_llm_profile(), app.settings.llm_profile);
+    app.handle_run_event(RunEvent::Streaming {
+        run_id: academic,
+        service: Service::Dictionary,
+        offset: 0,
+        text: "stale".into(),
+    });
+    assert!(app.bubble.cards[0].text.is_empty());
+    app.reset_temp_llm_profile();
+    assert_eq!(app.active_run.as_ref().unwrap().id, default);
+}
+
+#[test]
 fn editing_hiding_and_opening_settings_invalidate_previous_ocr() {
-    let ctx = egui::Context::default();
     for action in ["edit", "hide", "settings"] {
-        let mut app = GlosynApp::for_test(ctx.clone());
+        let mut app = GlosynApp::for_test();
         app.bubble.source = "new text".into();
         app.snip.busy = true;
         app.bubble.recognizing = true;
         let seq = app.next_capture_seq();
         match action {
             "edit" => app.on_source_edited(),
-            "hide" => app.request_hide(&ctx),
-            _ => app.open_settings(&ctx),
+            "hide" => app.request_hide(),
+            _ => app.open_settings(),
         }
         let mode = app.mode;
-        app.handle_app_event(
-            &ctx,
-            AppEvent::Ocr {
-                seq,
-                result: Ok("old result".into()),
-            },
-        );
+        app.handle_app_event(AppEvent::Ocr {
+            seq,
+            result: Ok("old result".into()),
+        });
         assert_eq!(app.mode, mode);
         assert_eq!(app.bubble.source, "new text");
         assert!(!app.snip.busy);
@@ -330,24 +537,140 @@ fn editing_hiding_and_opening_settings_invalidate_previous_ocr() {
 
 #[test]
 fn settings_draft_survives_reopen_and_a_panel_shortcut_until_discarded() {
-    let ctx = egui::Context::default();
-    let mut app = GlosynApp::for_test(ctx.clone());
-    app.open_settings(&ctx);
+    let mut app = GlosynApp::for_test();
+    app.open_settings();
     app.settings_ui.as_mut().unwrap().draft.glossary = "unsaved".into();
-    app.open_settings(&ctx);
+    app.open_settings();
     assert_eq!(app.visible_settings().unwrap().draft.glossary, "unsaved");
-    app.apply_hotkey(&ctx, HotkeyAction::Panel);
+    app.apply_hotkey(HotkeyAction::Panel);
     assert_eq!(app.mode, Mode::Bubble);
     assert!(app.visible_settings().is_none());
-    app.open_settings(&ctx);
+    app.open_settings();
     assert_eq!(app.visible_settings().unwrap().draft.glossary, "unsaved");
-    app.close_settings(&ctx);
+    app.close_settings();
     assert!(app.settings_ui.is_none());
 }
 
 #[test]
+fn saved_draft_preserves_panel_changes_and_the_current_translation_target() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    for key in config::KNOWN_HOTKEY_IDS {
+        app.settings.hotkeys.set_enabled(key, false);
+    }
+    app.start_translation("配置".into(), "auto".into(), String::new());
+    finish_dictionary(&mut app);
+    let translated = app.bubble.cards[0].text.clone();
+    assert!(!translated.is_empty());
+    assert_eq!(app.bubble.target_lang, "en");
+    app.settings
+        .services
+        .enabled
+        .push(Service::IndexTranslate.name());
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.glossary = "CPU".into();
+    app.apply_hotkey(HotkeyAction::Panel);
+    app.toggle_service_enabled(&Service::IndexTranslate.name());
+    app.apply_hotkey(HotkeyAction::Minimal);
+    app.open_settings();
+    assert!(
+        !app.visible_settings()
+            .unwrap()
+            .draft
+            .service_enabled(&Service::IndexTranslate.name())
+    );
+    app.save_settings();
+    assert!(app.visible_settings().unwrap().error.is_none());
+    assert!(!app.visible_settings().unwrap().has_unsaved_changes());
+    let saved = config::load_from(&config::settings_path())
+        .unwrap()
+        .unwrap();
+    assert!(!saved.service_enabled(&Service::IndexTranslate.name()));
+    assert!(saved.minimal_translation);
+    assert_eq!(saved.glossary, "CPU");
+    assert_eq!(app.bubble.target_lang, "en");
+    assert_eq!(app.bubble.cards[0].text, translated);
+}
+
+#[test]
+fn failed_minimal_shortcut_preserves_disk_mode_and_error() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    config::save(&app.settings).unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(config::settings_path())
+        .unwrap();
+    app.apply_hotkey(HotkeyAction::Minimal);
+    drop(locked);
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    assert!(!app.settings.minimal_translation);
+    assert_eq!(app.mode, Mode::Bubble);
+    assert!(
+        !config::load_from(&config::settings_path())
+            .unwrap()
+            .unwrap()
+            .minimal_translation
+    );
+}
+
+#[test]
+fn in_place_ocr_result_hides_on_first_blur_in_both_modes() {
+    for minimal in [false, true] {
+        let mut app = offline_app();
+        app.settings.ocr_minimal = Some(minimal);
+        app.set_mode(if minimal { Mode::Minimal } else { Mode::Bubble });
+        app.snip.busy = true;
+        app.snip.anchor_in_place = true;
+        app.activation_changed(true);
+        let revision = app.window_revision;
+        app.handle_app_event(AppEvent::Ocr {
+            seq: app.capture_seq,
+            result: Ok("hello".into()),
+        });
+        assert_eq!(app.window_revision, revision);
+        app.activation_changed(false);
+        assert_eq!(app.mode, Mode::Hidden);
+    }
+}
+
+#[test]
+fn panel_shortcut_releases_capture_pixels_and_selection() {
+    let mut app = GlosynApp::for_test();
+    let monitor = screen::MonitorInfo {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        work_x: 0,
+        work_y: 0,
+        work_width: 100,
+        work_height: 100,
+        scale: 1.,
+        is_primary: true,
+    };
+    app.snip.screenshot = Some(screen::Screenshot {
+        image: image::RgbaImage::new(100, 100),
+        monitor,
+    });
+    app.snip.start = Some(gpui_kit::point(1., 1.));
+    app.snip.current = Some(gpui_kit::point(10., 10.));
+    app.set_mode(Mode::Snip);
+    app.apply_hotkey(HotkeyAction::Panel);
+    app.apply_hotkey(HotkeyAction::Panel);
+    assert_eq!(app.mode, Mode::Hidden);
+    assert!(
+        app.snip.screenshot.is_none() && app.snip.start.is_none() && app.snip.current.is_none()
+    );
+}
+
+#[test]
 fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
-    let mut app = GlosynApp::for_test(egui::Context::default());
+    let mut app = GlosynApp::for_test();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -381,7 +704,7 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
             assert_eq!(app.bubble.cards[0].service, high);
             assert!(app.bubble.cards[0].error.is_some());
             assert_eq!(app.bubble.cards[0].text, "partial");
-            assert!(app.minimal.text.is_empty());
+            assert!(app.minimal_text().is_empty());
             let mut second = sockets.remove("1").unwrap();
             second.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\ndata: [DONE]").await.unwrap();
             second.shutdown().await.unwrap();
@@ -392,14 +715,14 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
             }
             assert!(app.bubble.cards[1].error.is_none());
             assert_eq!(app.minimal.service, Some(low));
-            assert_eq!(app.minimal.text, "complete");
+            assert_eq!(app.minimal_text(), "complete");
         }).await.unwrap();
     });
 }
 
 #[test]
 fn custom_models_route_independent_requests_and_prefer_the_highest_ranked_result() {
-    let mut app = GlosynApp::for_test(egui::Context::default());
+    let mut app = GlosynApp::for_test();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let address = listener.local_addr().unwrap();
@@ -456,7 +779,7 @@ fn custom_models_route_independent_requests_and_prefer_the_highest_ranked_result
                     if done { break; }
                 }
                 assert_eq!(app.minimal.service, Some(service));
-                assert_eq!(app.minimal.text, text);
+                assert_eq!(app.minimal_text(), text);
             }
         }).await.expect("local models completed");
     });

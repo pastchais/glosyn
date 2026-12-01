@@ -24,7 +24,7 @@ struct SpeakJob {
     text: String,
     accent: VoiceAccent,
     allow_youdao_audio: bool,
-    ctx: egui::Context,
+    ctx: crate::desktop::Wake,
 }
 
 static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
@@ -46,13 +46,13 @@ pub fn is_playing(target_id: &str) -> bool {
 }
 
 /// Stop any in-progress speech or dictionary audio stream immediately.
-pub fn stop(ctx: Option<&egui::Context>) {
+pub fn stop(ctx: Option<&crate::desktop::Wake>) {
     CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut guard) = active_slot().lock() {
         *guard = None;
     }
     if let Some(c) = ctx {
-        c.request_repaint();
+        c.send();
     }
 }
 
@@ -63,7 +63,7 @@ pub fn toggle_speak(
     text: String,
     accent: VoiceAccent,
     allow_youdao_audio: bool,
-    ctx: egui::Context,
+    ctx: crate::desktop::Wake,
 ) {
     if is_playing(target_id) {
         stop(Some(&ctx));
@@ -77,7 +77,7 @@ pub fn toggle_speak(
     if let Ok(mut guard) = active_slot().lock() {
         *guard = Some((seq, target_id.to_owned()));
     }
-    ctx.request_repaint();
+    ctx.send();
 
     let tx = AUDIO_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<SpeakJob>();
@@ -179,7 +179,7 @@ fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
     })
 }
 
-fn play_mp3_in_memory(bytes: &[u8], seq: u64, ctx: &egui::Context) -> bool {
+fn play_mp3_in_memory(bytes: &[u8], seq: u64) -> bool {
     let run = || -> windows::core::Result<bool> {
         let stream = InMemoryRandomAccessStream::new()?;
         let out = stream.GetOutputStreamAt(0)?;
@@ -206,7 +206,6 @@ fn play_mp3_in_memory(bytes: &[u8], seq: u64, ctx: &egui::Context) -> bool {
                 return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(32));
-            ctx.request_repaint_after(Duration::from_millis(36));
             let state = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
             if state == MediaPlaybackState::Playing {
                 saw_playing = true;
@@ -252,7 +251,7 @@ fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
             && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
         {
             if CURRENT_GEN.load(Ordering::SeqCst) == job.seq {
-                played_online = play_mp3_in_memory(&mp3, job.seq, &job.ctx);
+                played_online = play_mp3_in_memory(&mp3, job.seq);
             } else {
                 played_online = true;
             }
@@ -274,7 +273,6 @@ fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(45));
-                        job.ctx.request_repaint_after(Duration::from_millis(60));
                         let speaking = tts.is_speaking().unwrap_or(false);
                         if !speaking && started.elapsed() >= min_hold {
                             break;
@@ -294,7 +292,7 @@ fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
             cleared = true;
         }
         if cleared {
-            job.ctx.request_repaint();
+            job.ctx.send();
         }
     }
 

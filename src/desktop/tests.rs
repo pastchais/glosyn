@@ -1,0 +1,1162 @@
+use super::{Wake, application, drive};
+use crate::{
+    app::{GlosynApp, Mode, SettingsTab},
+    platform,
+    translate::Service,
+};
+use gpui_kit::EntityInputHandler;
+use gpui_kit::{AppContext, AsyncApp, Entity, Keystroke};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM},
+    UI::WindowsAndMessaging::{
+        HTCAPTION, SendMessageW, SetCursorPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_NCHITTEST,
+    },
+};
+
+fn mouse_message(msg: u32, buttons: usize, x: i32, y: i32) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+    let hwnd = HWND(platform::main_window() as *mut _);
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            msg,
+            WPARAM(buttons),
+            LPARAM(((y << 16) | x) as isize),
+        )
+        .unwrap();
+    }
+}
+
+fn client_point(x: f32, y: f32) -> (i32, i32) {
+    let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let scale = crate::screen::monitor_at_point(l, t).unwrap().scale;
+    ((x * scale).round() as i32, (y * scale).round() as i32)
+}
+
+fn pointer(msg: u32, buttons: usize, x: f32, y: f32) {
+    let (x, y) = client_point(x, y);
+    mouse_message(msg, buttons, x, y);
+}
+
+fn click(x: f32, y: f32) {
+    pointer(WM_MOUSEMOVE, 0, x, y);
+    pointer(WM_LBUTTONDOWN, 1, x, y);
+    pointer(WM_LBUTTONUP, 0, x, y);
+}
+
+fn press(key: &'static str, cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        cx.windows()[0]
+            .update(cx, |_, w, cx| {
+                w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            })
+            .unwrap();
+    });
+}
+
+fn wheel(x: f32, y: f32, notches: i16) {
+    let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let (x, y) = client_point(x, y);
+    mouse_message(
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL,
+        ((notches * 120) as u16 as usize) << 16,
+        l + x,
+        t + y,
+    );
+}
+
+async fn check_glossary_scroll(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    let (editor, page) = cx.update(|cx| {
+        cx.windows()[0]
+            .update(cx, |_, w, cx| {
+                let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
+                let panel = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<crate::ui::Panel>()
+                    .unwrap();
+                panel.read(cx).glossary_controls()
+            })
+            .unwrap()
+    });
+    wheel(550., 280., -70);
+    wait_for(cx, "scroll to glossary", |_| {
+        page.offset().y < gpui_kit::px(-200.)
+    })
+    .await;
+    check_window(model, Mode::Settings, "glossary-example", cx).await;
+    let short = editor.read_with(cx, |v, _| v.input_bounds());
+    let terms = (0..30)
+        .map(|i| format!("{i} {} = 术语", "some word ".repeat(10)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    model.update(cx, |m, _| {
+        m.settings_ui.as_mut().unwrap().draft.glossary = terms;
+        m.wake.send();
+    });
+    wait_for(cx, "glossary grows for wrapped entries", |cx| {
+        editor.read(cx).input_bounds().size.height > short.size.height
+    })
+    .await;
+    // SetValue leaves the caret at the end. Scroll the editor independently of its page.
+    let bounds = editor.read_with(cx, |v, _| v.input_bounds());
+    let point = bounds.center();
+    let offset = editor.read_with(cx, |v, _| v.scroll_offset().y);
+    let page_before = page.offset().y;
+    wheel(
+        point.x.into(),
+        point.y.into(),
+        if offset < gpui_kit::px(-10.) { 4 } else { -4 },
+    );
+    wait_for(cx, "wheel scrolls the glossary editor", |cx| {
+        editor.read(cx).scroll_offset().y != offset
+    })
+    .await;
+    assert_eq!(page.offset().y, page_before);
+    check_window(model, Mode::Settings, "glossary-overflow", cx).await;
+    model.update(cx, |m, _| {
+        m.settings_ui.as_mut().unwrap().draft.glossary.clear();
+        m.wake.send();
+    });
+}
+
+async fn check_composition(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    let win = cx.update(|cx| cx.windows()[0]);
+    let editor = win
+        .update(cx, |_, w, cx| {
+            let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
+            let panel = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<crate::ui::Panel>()
+                .unwrap();
+            panel.read(cx).composer_for_test()
+        })
+        .unwrap();
+    for key in ["escape", "enter"] {
+        win.update(cx, |_, w, cx| {
+            editor.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(Some(0..5), "pinyin", None, w, cx)
+            });
+            model.update(cx, |_, cx| cx.notify());
+        })
+        .unwrap();
+        assert_eq!(
+            editor.read_with(cx, |input, _| input.value().to_string()),
+            "pinyin"
+        );
+        assert_eq!(model.read_with(cx, |m, _| m.bubble.source.clone()), "hello");
+        press(key, cx);
+        model.read_with(cx, |m, _| {
+            assert_eq!(m.mode, Mode::Bubble);
+            assert!(m.bubble.cards.is_empty());
+        });
+        win.update(cx, |_, w, cx| {
+            editor.update(cx, |input, cx| {
+                let len = input.value().encode_utf16().count();
+                input.replace_text_in_range(Some(0..len), "hello", w, cx);
+            });
+        })
+        .unwrap();
+    }
+    win.update(cx, |_, w, cx| {
+        editor.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(Some(0..5), "nihao", None, w, cx);
+            input.replace_text_in_range(None, "你好", w, cx);
+        });
+    })
+    .unwrap();
+    assert_eq!(model.read_with(cx, |m, _| m.bubble.source.clone()), "你好");
+}
+
+async fn check_history_scroll(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    model.update(cx, |m, _| {
+        std::sync::Arc::make_mut(&mut m.history).entries = (0..200)
+            .map(|i| crate::history::HistoryEntry {
+                source: format!("entry {i}"),
+                translation: format!("{} needle-{i:03}", "x".repeat(32 * 1024)),
+                ..Default::default()
+            })
+            .collect();
+        m.bubble.show_history = true;
+        m.wake.send();
+    });
+    check_window(model, Mode::Bubble, "history-list", cx).await;
+    let list = cx.update(|cx| {
+        cx.windows()[0]
+            .update(cx, |_, w, cx| {
+                let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
+                let panel = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<crate::ui::Panel>()
+                    .unwrap();
+                panel.read(cx).history_scroll()
+            })
+            .unwrap()
+    });
+    let bounds = list.bounds();
+    let x = f32::from(bounds.left()) + 38.;
+    let y = f32::from(bounds.top()) + 16.;
+    assert!(list.max_offset().y > gpui_kit::px(8000.));
+    wheel(x, y, -10);
+    wait_for(cx, "scroll history rows", |_| {
+        list.offset().y < gpui_kit::px(-100.)
+    })
+    .await;
+    model.update(cx, |m, _| {
+        m.bubble.history_query = "NEEDLE-199".into();
+        m.wake.send();
+    });
+    wait_for(cx, "filter long translations and reset scroll", |_| {
+        list.max_offset().y == gpui_kit::px(0.) && list.offset().y == gpui_kit::px(0.)
+    })
+    .await;
+    let bounds = list.bounds();
+    click(
+        f32::from(bounds.left()) + 38.,
+        f32::from(bounds.top()) + 16.,
+    );
+    wait_for(cx, "open the full filtered record", |cx| {
+        let m = model.read(cx);
+        !m.bubble.show_history
+            && m.bubble.source == "entry 199"
+            && m.bubble.cards[0].text.ends_with("needle-199")
+    })
+    .await;
+    model.update(cx, |m, _| {
+        m.clear_bubble();
+        m.bubble.history_query.clear();
+        m.history = Default::default();
+        m.wake.send();
+    });
+    check_window(model, Mode::Bubble, "history-closed", cx).await;
+}
+
+fn mini_bar_pixels(hwnd: isize) -> image::RgbaImage {
+    let (l, t, r, _) = platform::window_rect(hwnd).unwrap();
+    let mon = xcap::Monitor::from_point(l, t).unwrap();
+    let (width, y) = client_point(60., 8.);
+    let x = (l + (r - l - width) / 2 - mon.x().unwrap()) as u32;
+    mon.capture_region(x, (t + y - mon.y().unwrap()) as u32, width as u32, 1)
+        .unwrap()
+}
+
+async fn check_title_drag(x: f32, y: f32, check_bar: bool, cx: &mut AsyncApp) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCMOUSELEAVE;
+    let hwnd = platform::main_window();
+    let (left, top, right, bottom) = platform::window_rect(hwnd).unwrap();
+    let mon = crate::screen::monitor_at_point(left, top).unwrap();
+    let dx = if right + 30 < mon.work_x + mon.work_width as i32 {
+        30
+    } else {
+        -30
+    };
+    let dy = if bottom + 20 < mon.work_y + mon.work_height as i32 {
+        20
+    } else {
+        -20
+    };
+    let original = crate::screen::cursor_position().unwrap();
+    let (x, y) = client_point(x, y);
+    let (x, y) = (left + x, top + y);
+    unsafe { SetCursorPos(x, y).unwrap() };
+    cx.background_executor()
+        .timer(Duration::from_millis(120))
+        .await;
+    let hit = unsafe {
+        SendMessageW(
+            HWND(hwnd as *mut _),
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((y << 16) | (x & 0xffff)) as isize)),
+        )
+    };
+    assert_eq!(hit.0, HTCAPTION as isize, "title drag at {x},{y}");
+    if check_bar {
+        let expect_highlight = y - top < client_point(0., 16.).1;
+        wait_for(cx, "painted drag indicator before the press", |_| {
+            mini_bar_pixels(hwnd)
+                .pixels()
+                .any(|p| p[2].saturating_sub(p[0]) > 100)
+                == expect_highlight
+        })
+        .await;
+    }
+    let bar_before = check_bar.then(|| mini_bar_pixels(hwnd));
+    // The OS move loop owns the UI thread until the mouse button is released.
+    let bar_during = cx
+        .background_executor()
+        .spawn(async move {
+            let button = |flags| unsafe {
+                SendInput(
+                    &[INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dwFlags: flags,
+                                ..Default::default()
+                            },
+                        },
+                    }],
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+            assert_eq!(button(MOUSEEVENTF_LEFTDOWN), 1);
+            std::thread::sleep(Duration::from_millis(90));
+            unsafe { SetCursorPos(x + dx / 2, y + dy / 2).unwrap() };
+            std::thread::sleep(Duration::from_millis(70));
+            unsafe { SetCursorPos(x + dx, y + dy).unwrap() };
+            std::thread::sleep(Duration::from_millis(70));
+            if check_bar {
+                // Windows can deliver a caption-leave during native mouse capture.
+                mouse_message(WM_NCMOUSELEAVE, 0, 0, 0);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let moving = platform::window_is_moving(hwnd);
+            let pixels = check_bar.then(|| mini_bar_pixels(hwnd));
+            assert_eq!(button(MOUSEEVENTF_LEFTUP), 1);
+            (pixels, moving)
+        })
+        .await;
+    wait_for(cx, "native title drag finished moving the window", |_| {
+        !platform::window_is_moving(hwnd)
+            && platform::window_rect(hwnd).is_some_and(|(l, t, r, b)| {
+                (l - left).abs() >= 10
+                    && (t - top).abs() >= 5
+                    && r - l == right - left
+                    && b - t == bottom - top
+            })
+    })
+    .await;
+    unsafe { SetCursorPos(original.0, original.1).unwrap() };
+    if let (Some(before), (Some(during), moving)) = (bar_before, bar_during) {
+        let colors = |row: &image::RgbaImage| {
+            let mut counts = std::collections::BTreeMap::new();
+            for p in row.pixels() {
+                *counts.entry([p[0], p[1], p[2]]).or_insert(0) += 1;
+            }
+            counts
+        };
+        assert!(
+            before == during,
+            "native drag at relative y {} changed the indicator, moving {moving}, before {:?}, during {:?}",
+            y - top,
+            colors(&before),
+            colors(&during)
+        );
+    }
+}
+
+fn services_scroll(cx: &mut AsyncApp) -> gpui_kit::ScrollHandle {
+    cx.update(|cx| {
+        cx.windows()[0]
+            .update(cx, |_, w, cx| {
+                let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
+                let panel = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<crate::ui::Panel>()
+                    .unwrap();
+                panel.read(cx).settings_scroll_handle(SettingsTab::Services)
+            })
+            .unwrap()
+    })
+}
+
+async fn check_service_reordering(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    let order = |m: &GlosynApp| m.settings_ui.as_ref().unwrap().draft.services.order[..2].to_vec();
+    let before = model.read_with(cx, |m, _| order(m));
+    for (start_y, end_y, expected) in [
+        (115., 187., [&before[1], &before[0]]),
+        (175., 101., [&before[0], &before[1]]),
+    ] {
+        pointer(WM_MOUSEMOVE, 0, 246., start_y);
+        pointer(WM_LBUTTONDOWN, 1, 246., start_y);
+        pointer(WM_MOUSEMOVE, 1, 246., start_y + 7.);
+        wait_for(cx, "service drag started", |cx| cx.has_active_drag()).await;
+        pointer(WM_MOUSEMOVE, 1, 350., end_y);
+        cx.background_executor()
+            .timer(Duration::from_millis(90))
+            .await;
+        pointer(WM_LBUTTONUP, 0, 350., end_y);
+        wait_for(cx, "service moved across adjacent item", |cx| {
+            order(model.read(cx)).iter().eq(expected)
+        })
+        .await;
+    }
+    let first = before[0].clone();
+    pointer(WM_MOUSEMOVE, 0, 246., 115.);
+    pointer(WM_LBUTTONDOWN, 1, 246., 115.);
+    pointer(WM_MOUSEMOVE, 1, 246., 124.);
+    wait_for(cx, "drag across pages started", |cx| cx.has_active_drag()).await;
+    let viewport = services_scroll(cx);
+    let y = f32::from(viewport.bounds().bottom()) - 5.;
+    let previous = crate::screen::cursor_position().unwrap();
+    let (left, top, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let (edge_x, edge_y) = client_point(350., y);
+    // A window bounds change makes GPUI resample the actual cursor during the drag.
+    unsafe { SetCursorPos(left + edge_x, top + edge_y).unwrap() };
+    pointer(WM_MOUSEMOVE, 1, 350., y);
+    wait_for(cx, "held drag scrolls to the last service", |_| {
+        viewport.offset().y == -viewport.max_offset().y
+    })
+    .await;
+    // The page has bottom padding, so release over the bottom half of the last card.
+    pointer(WM_MOUSEMOVE, 1, 350., y - 20.);
+    pointer(WM_LBUTTONUP, 0, 350., y - 20.);
+    wait_for(cx, "service moved to the end", |cx| {
+        model
+            .read(cx)
+            .settings_ui
+            .as_ref()
+            .unwrap()
+            .draft
+            .services
+            .order
+            .last()
+            == Some(&first)
+    })
+    .await;
+    unsafe { SetCursorPos(previous.0, previous.1).unwrap() };
+}
+
+async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmGetWindowAttribute,
+    };
+    let hwnd = platform::main_window();
+    for (x, dark) in [(660., false), (617., true)] {
+        pointer(WM_LBUTTONDOWN, 1, x, 111.);
+        pointer(WM_LBUTTONUP, 0, x, 111.);
+        wait_for(cx, "live color scheme", |cx| model.read(cx).dark == dark).await;
+        assert_eq!(platform::main_window(), hwnd);
+        let mut color = 0u32;
+        // Win10 does not expose the per-window border color attribute.
+        if unsafe {
+            DwmGetWindowAttribute(
+                HWND(hwnd as *mut _),
+                DWMWA_BORDER_COLOR,
+                (&raw mut color).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            assert_eq!(color, DWMWA_COLOR_NONE);
+        }
+    }
+}
+
+async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (method, status, json) in [
+            (
+                "GET /v1/models",
+                "200 OK",
+                r#"{"data":[{"id":"example-a"},{"id":"example-b"}]}"#,
+            ),
+            (
+                "POST /v1/chat/completions",
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"你好"}}]}"#,
+            ),
+            ("POST /v1/chat/completions", "401 Unauthorized", "{}"),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&socket);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert!(request.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header.starts_with(&format!("{method} HTTP/1.1\r\n")));
+            let header = header.to_ascii_lowercase();
+            assert!(header.contains("authorization: bearer unsaved-test-key\r\n"));
+            if let Some(len) = header
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+            {
+                let mut body = vec![0; len.parse().unwrap()];
+                request.read_exact(&mut body).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["model"], "example-a");
+            }
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+        }
+    });
+    let svc = model.update(cx, |m, _| {
+        let s = m.settings_ui.as_mut().unwrap();
+        let svc = s.draft.services.add_custom();
+        s.creds.insert(svc.name(), "unsaved-test-key".into());
+        s.draft.services.move_service(&svc.name(), 0);
+        let api = &mut s.draft.services.custom.last_mut().unwrap().api;
+        api.base_url = url;
+        api.model.clear();
+        s.expanded = Some(svc);
+        m.wake.send();
+        svc
+    });
+    let viewport = services_scroll(cx);
+    wheel(510., 300., 80);
+    wait_for(cx, "scroll to custom model controls", |_| {
+        viewport.offset().y == gpui_kit::px(0.)
+    })
+    .await;
+    check_window(model, Mode::Settings, "models-fetch", cx).await;
+    click(703., 224.);
+    wait_for(cx, "fetch model list from custom endpoint", |cx| {
+        matches!(
+            model
+                .read(cx)
+                .settings_ui
+                .as_ref()
+                .unwrap()
+                .model_lists
+                .get(&svc),
+            Some(crate::app::ModelList::Ready(_))
+        )
+    })
+    .await;
+    check_window(model, Mode::Settings, "models-ready", cx).await;
+    click(605., 224.);
+    check_window(model, Mode::Settings, "models-menu", cx).await;
+    press("down", cx);
+    press("enter", cx);
+    wait_for(cx, "model selected in the draft only", |cx| {
+        let m = model.read(cx);
+        m.settings.services.custom.is_empty()
+            && m.settings_ui.as_ref().unwrap().draft.services.custom[0]
+                .api
+                .model
+                .starts_with("example-")
+    })
+    .await;
+    for (ok, name, color) in [
+        (true, "service-test-success", [5u8, 150, 105]),
+        (false, "service-test-error", [220u8, 38, 38]),
+    ] {
+        click(268., 295.);
+        wait_for(cx, "connection test completes before saving", |cx| {
+            let m = model.read(cx);
+            m.settings.services.custom.is_empty()
+                && m.settings_ui
+                    .as_ref()
+                    .unwrap()
+                    .tests
+                    .get(&svc)
+                    .is_some_and(|state| {
+                        !state.running
+                            && state.ok == ok
+                            && state.message.contains(if ok { "你好" } else { "凭据" })
+                    })
+        })
+        .await;
+        let image = check_window(model, Mode::Settings, name, cx).await;
+        let (x, band) = client_point(198., 36.);
+        let footer = image::imageops::crop_imm(
+            &image,
+            x as u32,
+            image.height() - band as u32,
+            image.width() / 2,
+            band as u32,
+        );
+        assert!(
+            footer
+                .to_image()
+                .pixels()
+                .any(|p| (0..3).all(|i| color[i].abs_diff(p[i]) <= 3)),
+            "{name}: test result missing from the visible settings footer"
+        );
+    }
+    server.join().unwrap();
+    click(605., 224.);
+    check_window(model, Mode::Settings, "service-test-change-model", cx).await;
+    click(585., 279.);
+    wait_for(
+        cx,
+        "changing the draft model invalidates its previous test",
+        |cx| {
+            let s = model.read(cx).settings_ui.as_ref().unwrap();
+            s.draft.services.custom[0].api.model == "example-b" && !s.tests.contains_key(&svc)
+        },
+    )
+    .await;
+}
+
+async fn wait_for(
+    cx: &mut AsyncApp,
+    description: &str,
+    mut ready: impl FnMut(&mut gpui_kit::App) -> bool,
+) {
+    let start = Instant::now();
+    while !cx.update(&mut ready) {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "timed out waiting for {description}"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(40))
+            .await;
+    }
+}
+
+async fn check_window(
+    model: &Entity<GlosynApp>,
+    mode: Mode,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> image::RgbaImage {
+    check_window_when(model, mode, name, cx, |_| true).await
+}
+
+async fn check_window_when(
+    model: &Entity<GlosynApp>,
+    mode: Mode,
+    name: &str,
+    cx: &mut AsyncApp,
+    frame_ready: impl Fn(&image::RgbaImage) -> bool,
+) -> image::RgbaImage {
+    wait_for(cx, name, |cx| {
+        model.read(cx).mode == mode && cx.windows().len() == 1 && platform::main_window() != 0
+    })
+    .await;
+    let started = Instant::now();
+    let mut previous = None;
+    loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        let bounds =
+            platform::window_rect(platform::main_window()).expect("native window rectangle");
+        let (l, t, r, b) = bounds;
+        let mon = xcap::Monitor::from_point(l, t).unwrap();
+        let (x, y) = ((l - mon.x().unwrap()) as u32, (t - mon.y().unwrap()) as u32);
+        let (w, h) = ((r - l) as u32, (b - t) as u32);
+        assert!(
+            w >= 26 && h >= 26 && x + w <= mon.width().unwrap() && y + h <= mon.height().unwrap(),
+            "{name} outside monitor: {bounds:?}"
+        );
+        let image = mon.capture_region(x, y, w, h).unwrap();
+        let expected = model.read_with(cx, |m, _| {
+            if m.dark {
+                [19u8, 20, 23]
+            } else {
+                [240, 239, 236]
+            }
+        });
+        let mut background = 0;
+        let mut text = 0;
+        for pixel in image.pixels().step_by(7) {
+            if (0..3).all(|i| expected[i].abs_diff(pixel[i]) <= 4) {
+                background += 1;
+            }
+            if (0..3).all(|i| expected[i].abs_diff(pixel[i]) >= 100) {
+                text += 1;
+            }
+        }
+        let (layout_width, layout_height) = cx.update(|cx| {
+            cx.windows()[0]
+                .update(cx, |_, win, _| {
+                    let sz = win.viewport_size();
+                    (
+                        (f32::from(sz.width) * win.scale_factor()).round() as u32,
+                        (f32::from(sz.height) * win.scale_factor()).round() as u32,
+                    )
+                })
+                .unwrap()
+        });
+        let logo = mode != Mode::Badge
+            || image
+                .pixels()
+                .any(|p| p[2] > 190 && p[0] < 140 && p[1] < 170);
+        let painted = background > w * h / 7 / 25
+            && text >= 3
+            && logo
+            && layout_width.abs_diff(w) <= 2
+            && layout_height.abs_diff(h) <= 2;
+        let ready = painted && previous == Some(bounds) && frame_ready(&image);
+        if ready || started.elapsed() > Duration::from_secs(6) {
+            if let Some(path) = std::env::var_os("GLOSYN_TEST_SCREENSHOTS") {
+                image
+                    .save(std::path::Path::new(&path).join(format!("{name}.png")))
+                    .unwrap();
+            }
+            assert!(
+                ready,
+                "{name}: {bounds:?}, GPUI {layout_width}×{layout_height}, background {background}, text {text}, logo {logo}, cursor {:?}",
+                crate::screen::cursor_position()
+            );
+            return image;
+        }
+        previous = painted.then_some(bounds);
+    }
+}
+
+async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut AsyncApp) {
+    let previous = crate::screen::cursor_position().unwrap();
+    let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let (x, y) = client_point(32., 8.);
+    // Hover beyond the painted bar to exercise the full native caption hitbox.
+    unsafe { SetCursorPos(l + x, t + y).unwrap() };
+    let blue_pixels = |image: &image::RgbaImage| {
+        image
+            .rows()
+            .nth(y as usize)
+            .unwrap()
+            .filter(|p| p[2].saturating_sub(p[0]) > 100)
+            .count()
+    };
+    let minimum_width = client_point(44., 0.).0 as usize;
+    let hovered = check_window_when(
+        model,
+        Mode::Minimal,
+        &format!("minimal-hover-{label}"),
+        cx,
+        |image| blue_pixels(image) >= minimum_width,
+    )
+    .await;
+    let mon = crate::screen::monitor_at_point(l, t).unwrap();
+    let outside = if t - 16 >= mon.y {
+        (l + x, t - 16)
+    } else {
+        let (_, _, _, b) = platform::window_rect(platform::main_window()).unwrap();
+        (l + x, b + 16)
+    };
+    unsafe { SetCursorPos(outside.0, outside.1).unwrap() };
+    let outside_image = check_window_when(
+        model,
+        Mode::Minimal,
+        &format!("minimal-exit-{label}"),
+        cx,
+        |image| blue_pixels(image) == 0,
+    )
+    .await;
+    unsafe { SetCursorPos(l + x, t + y).unwrap() };
+    check_window_when(
+        model,
+        Mode::Minimal,
+        &format!("minimal-reenter-{label}"),
+        cx,
+        |image| blue_pixels(image) == blue_pixels(&hovered),
+    )
+    .await;
+    unsafe { SetCursorPos(l + x, t + client_point(0., 30.).1).unwrap() };
+    let idle = check_window_when(
+        model,
+        Mode::Minimal,
+        &format!("minimal-{label}"),
+        cx,
+        |image| blue_pixels(image) == 0,
+    )
+    .await;
+    let strip = |image: &image::RgbaImage| {
+        image
+            .rows()
+            .nth(y as usize)
+            .unwrap()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strip(&outside_image),
+        strip(&idle),
+        "window exit restores idle bar geometry and color"
+    );
+    unsafe { SetCursorPos(previous.0, previous.1).unwrap() };
+}
+
+async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    let identifier = "load_pending_internationalization_preferences_and_application_configuration";
+    model.update(cx, |m, _| {
+        m.bubble.source = identifier.into();
+        m.wake.send();
+    });
+    check_window(model, Mode::Minimal, "conversion", cx).await;
+    let previous = crate::screen::cursor_position().unwrap();
+    let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let (x, y) = client_point(86., 65.);
+    unsafe { SetCursorPos(l + x, t + y).unwrap() };
+    cx.background_executor()
+        .timer(Duration::from_millis(850))
+        .await;
+    check_window(model, Mode::Minimal, "conversion-preview", cx).await;
+    let verify =
+        crate::selection::verify_clipboard_copy(crate::naming::format(identifier, "lowerCamel"));
+    click(86., 65.);
+    wait_for(cx, "copy full identifier", |cx| {
+        model
+            .read(cx)
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text == "已复制转换结果")
+    })
+    .await;
+    verify();
+    unsafe { SetCursorPos(previous.0, previous.1).unwrap() };
+    model.update(cx, |m, _| {
+        m.bubble.source = "hello".into();
+        m.notice = None;
+        m.wake.send();
+    });
+}
+
+#[test]
+#[ignore = "opens native windows on an interactive Windows desktop"]
+fn native_panels_and_tray_lifecycle() {
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            m.settings.history_enabled = false;
+            m.settings.bubble.auto_hide = false;
+            m.settings.update.auto_check = false;
+            m.runtime = Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            m.mode = Mode::Hidden;
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            wait_for(cx, "idle tray", |cx| {
+                cx.windows().is_empty() && cx.graphical_environment().is_none()
+            })
+            .await;
+            let mut panel_hwnd = None;
+            for (dark, label) in [(true, "dark"), (false, "light")] {
+                model.update(cx, |m, _| {
+                    m.settings.dark_mode = Some(dark);
+                    m.dark = dark;
+                    m.show_bubble(Some(String::new()));
+                });
+                let empty =
+                    check_window(&model, Mode::Bubble, &format!("bubble-{label}"), cx).await;
+                assert_eq!(
+                    *panel_hwnd.get_or_insert_with(platform::main_window),
+                    platform::main_window()
+                );
+                if dark {
+                    click(409., 26.);
+                    wait_for(cx, "pin empty panel", |cx| model.read(cx).bubble.pinned).await;
+                    let pinned = check_window(&model, Mode::Bubble, "empty-pinned", cx).await;
+                    assert_eq!(
+                        pinned.dimensions(),
+                        empty.dimensions(),
+                        "pinning an empty panel changes its bounds"
+                    );
+                    press("ctrl-p", cx);
+                    check_history_scroll(&model, cx).await;
+                    check_title_drag(285., 24., false, cx).await;
+                    model.update(cx, |m, _| {
+                        let mut card = crate::app::CardState::new(Service::IndexTranslate);
+                        card.text = "中".into();
+                        card.finished = true;
+                        m.bubble.cards = vec![card];
+                        m.wake.send();
+                    });
+                    let short = check_window(&model, Mode::Bubble, "languages-short", cx).await;
+                    model.update(cx, |m, _| {
+                        m.bubble.detected = "es".into();
+                        m.bubble.target_lang = "pt".into();
+                        m.wake.send();
+                    });
+                    let long = check_window(&model, Mode::Bubble, "languages-full", cx).await;
+                    assert_eq!(
+                        short.height(),
+                        long.height(),
+                        "long language names pushed the toolbar onto another line"
+                    );
+                    let hwnd = platform::main_window();
+                    let (l, t, _, b) = platform::window_rect(hwnd).unwrap();
+                    platform::place_window(hwnd, l, t, client_point(338., 0.).0, b - t);
+                    let narrow = check_window(&model, Mode::Bubble, "languages-narrow", cx).await;
+                    assert_eq!(narrow.width(), client_point(338., 0.).0 as u32);
+                    click(242., 27.);
+                    check_window(&model, Mode::Bubble, "languages-menu", cx).await;
+                    press("down", cx);
+                    press("enter", cx);
+                    wait_for(cx, "narrow language picker selection", |cx| {
+                        model.read(cx).bubble.target_lang_manual
+                            && model.read(cx).bubble.target_lang != "pt"
+                    })
+                    .await;
+                }
+                model.update(cx, |m, _| {
+                    let mut card = crate::app::CardState::new(Service::Dictionary);
+                    card.text = "你好；喂。".into();
+                    card.finished = true;
+                    m.bubble.cards = vec![card];
+                    m.minimal.service = Some(Service::Dictionary);
+                    m.bubble.source = "hello".into();
+                    m.minimal.pinned = true;
+                    std::sync::Arc::make_mut(&mut m.history).entries =
+                        vec![crate::history::HistoryEntry {
+                            source: m.bubble.source.clone(),
+                            target_lang: m.bubble.target_lang.clone(),
+                            starred: true,
+                            ..Default::default()
+                        }];
+                    m.set_mode(Mode::Minimal);
+                });
+                check_window(&model, Mode::Minimal, &format!("minimal-{label}"), cx).await;
+                assert_eq!(panel_hwnd, Some(platform::main_window()));
+                if dark {
+                    check_title_drag(110., 8., true, cx).await;
+                    let (l, t, _, b) = platform::window_rect(platform::main_window()).unwrap();
+                    let scale = crate::screen::monitor_at_point(l, t).unwrap().scale;
+                    check_title_drag(115., (b - t) as f32 / scale - 20., true, cx).await;
+                }
+                check_mini_hover(&model, label, cx).await;
+                if dark {
+                    check_conversion_preview(&model, cx).await;
+                }
+                model.update(cx, |m, _| m.open_settings());
+                check_window(&model, Mode::Settings, &format!("settings-{label}"), cx).await;
+                assert_eq!(panel_hwnd, Some(platform::main_window()));
+                if dark {
+                    check_title_drag(300., 22., false, cx).await;
+                    check_theme_preview(&model, cx).await;
+                }
+            }
+            model.update(cx, |m, _| {
+                m.settings.services.enabled = vec![Service::Dictionary.name()]
+            });
+            model.update(cx, |m, _| m.show_bubble(Some("hello".into())));
+            check_window(&model, Mode::Bubble, "bubble", cx).await;
+            model.update(cx, |m, _| {
+                m.bubble.cards.clear();
+                m.bubble.dirty = false;
+            });
+            check_composition(&model, cx).await;
+            model.update(cx, |m, _| m.show_bubble(Some("hello".into())));
+            let win = cx.update(|cx| cx.windows()[0]);
+            win.update(cx, |_, w, cx| {
+                w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+            })
+            .unwrap();
+            wait_for(cx, "offline dictionary", |cx| {
+                model
+                    .read(cx)
+                    .bubble
+                    .cards
+                    .iter()
+                    .any(|c| c.finished && c.dictionary.is_some())
+            })
+            .await;
+            model.update(cx, |m, _| m.collapse_bubble_to_minimal());
+            check_window(&model, Mode::Minimal, "minimal", cx).await;
+            model.update(cx, |m, _| m.open_settings());
+            check_window(&model, Mode::Settings, "settings", cx).await;
+            check_glossary_scroll(&model, cx).await;
+            for tab in [
+                SettingsTab::Services,
+                SettingsTab::Hotkeys,
+                SettingsTab::About,
+            ] {
+                model.update(cx, |m, _| {
+                    m.settings_ui.as_mut().unwrap().tab = tab;
+                    m.wake.send();
+                });
+                check_window(&model, Mode::Settings, &format!("settings-{tab:?}"), cx).await;
+                if tab == SettingsTab::Services {
+                    check_service_reordering(&model, cx).await;
+                    check_model_picker(&model, cx).await;
+                }
+                if tab == SettingsTab::About {
+                    let verify = crate::selection::verify_clipboard_copy(format!(
+                        "v{} ({})  /  Windows {}  /  MIT License",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("GLOSYN_GIT_HASH"),
+                        std::env::consts::ARCH
+                    ));
+                    pointer(WM_LBUTTONDOWN, 1, 485., 158.);
+                    pointer(WM_LBUTTONUP, 0, 485., 158.);
+                    wait_for(cx, "copy version feedback", |cx| {
+                        model
+                            .read(cx)
+                            .notice
+                            .as_ref()
+                            .is_some_and(|n| n.text == "版本信息已复制" && !n.error)
+                    })
+                    .await;
+                    verify();
+                    check_window(&model, Mode::Settings, "version-copied", cx).await;
+                    wait_for(cx, "copy feedback expires", |cx| {
+                        model.read(cx).notice.is_none()
+                    })
+                    .await;
+                }
+            }
+            model.update(cx, |m, _| {
+                let s = m.settings_ui.as_mut().unwrap();
+                s.draft.fullscreen_dnd = !s.draft.fullscreen_dnd;
+                s.draft.ui_scale = 1.22;
+                s.tab = SettingsTab::General;
+                m.wake.send();
+            });
+            cx.update(|cx| {
+                cx.windows()[0]
+                    .update(cx, |_, w, cx| {
+                        w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx)
+                    })
+                    .unwrap()
+            });
+            wait_for(cx, "unsaved settings confirmation", |cx| {
+                model
+                    .read(cx)
+                    .settings_ui
+                    .as_ref()
+                    .is_some_and(|s| s.confirm_discard)
+            })
+            .await;
+            let hwnd = platform::main_window();
+            let (l, t, _, _) = platform::window_rect(hwnd).unwrap();
+            let (w, h) = client_point(395., 430.);
+            platform::place_window(hwnd, l, t, w, h);
+            check_window(&model, Mode::Settings, "confirm-narrow", cx).await;
+            click(32., 110.);
+            press("escape", cx);
+            wait_for(cx, "Escape resumes editing the same draft", |cx| {
+                model.read(cx).settings_ui.as_ref().is_some_and(|s| {
+                    s.tab == SettingsTab::General && !s.confirm_discard && s.has_unsaved_changes()
+                })
+            })
+            .await;
+            press("escape", cx);
+            check_window(&model, Mode::Settings, "confirm-continue", cx).await;
+            click(220., 236.);
+            wait_for(cx, "continue editing", |cx| {
+                model
+                    .read(cx)
+                    .settings_ui
+                    .as_ref()
+                    .is_some_and(|s| !s.confirm_discard && s.has_unsaved_changes())
+            })
+            .await;
+            press("escape", cx);
+            check_window(&model, Mode::Settings, "confirm-discard", cx).await;
+            click(135., 236.);
+            check_window(&model, Mode::Minimal, "return-to-mini", cx).await;
+            assert_eq!(hwnd, platform::main_window());
+            assert!(model.read_with(cx, |m, _| m.settings_ui.is_none()));
+            model.update(cx, |m, _| m.request_hide());
+            wait_for(cx, "close and release DirectX", |cx| {
+                cx.windows().is_empty() && cx.graphical_environment().is_none()
+            })
+            .await;
+            let pos = crate::screen::cursor_position().unwrap();
+            let previous = platform::foreground_window();
+            model.update(cx, |m, _| {
+                m.show_selection_badge("hello".into(), pos, previous)
+            });
+            check_window(&model, Mode::Badge, "badge", cx).await;
+            assert_ne!(platform::main_window(), platform::foreground_window());
+            model.update(cx, |m, _| {
+                let revision = m.window_revision;
+                m.show_selection_badge("world".into(), pos, previous);
+                assert_eq!(m.window_revision, revision);
+                assert_eq!(m.badge.text, "world");
+            });
+            use windows::Win32::UI::WindowsAndMessaging::{
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            };
+            mouse_message(WM_LBUTTONDOWN, 1, 15, 15);
+            mouse_message(WM_LBUTTONUP, 0, 15, 15);
+            wait_for(cx, "badge click", |cx| {
+                matches!(model.read(cx).mode, Mode::Bubble | Mode::Minimal)
+            })
+            .await;
+            check_window(&model, model.read_with(cx, |m, _| m.mode), "reopened", cx).await;
+            let monitor = crate::screen::monitor_at_cursor().unwrap();
+            let color = image::Rgba([34, 71, 97, 255]);
+            let frame = image::RgbaImage::from_pixel(monitor.width, monitor.height, color);
+            model.update(cx, |m, _| {
+                m.snip.return_mode = Mode::Bubble;
+                m.snip.screenshot = Some(crate::screen::Screenshot {
+                    image: frame,
+                    monitor: monitor.clone(),
+                });
+                m.set_mode(Mode::Snip);
+            });
+            wait_for(cx, "capture overlay", |cx| {
+                model.read(cx).mode == Mode::Snip
+                    && platform::window_rect(platform::main_window()).is_some_and(|(l, t, r, b)| {
+                        r - l == monitor.width as i32 && b - t == monitor.height as i32
+                    })
+            })
+            .await;
+            mouse_message(WM_LBUTTONDOWN, 1, 50, 50);
+            mouse_message(WM_MOUSEMOVE, 1, 310, 190);
+            wait_for(cx, "selection started", |cx| {
+                model.read(cx).snip.start.is_some()
+                    && model.read(cx).snip.current.is_some_and(|p| p.x > 150.)
+            })
+            .await;
+            let display = xcap::Monitor::from_point(monitor.x, monitor.y).unwrap();
+            wait_for(cx, "undimmed selection and dimmed surround", |_| {
+                let image = display.capture_region(0, 0, 160, 105).unwrap();
+                image.get_pixel(105, 95) == &color && image.get_pixel(15, 15)[2] < 65
+            })
+            .await;
+            if let Some(path) = std::env::var_os("GLOSYN_TEST_SCREENSHOTS") {
+                display
+                    .capture_image()
+                    .unwrap()
+                    .save(std::path::Path::new(&path).join("snip.png"))
+                    .unwrap();
+            }
+            mouse_message(WM_RBUTTONDOWN, 2, 310, 190);
+            mouse_message(WM_RBUTTONUP, 0, 310, 190);
+            wait_for(cx, "right click resets selection", |cx| {
+                model.read(cx).mode == Mode::Snip && model.read(cx).snip.start.is_none()
+            })
+            .await;
+            cx.update(|cx| {
+                cx.windows()[0]
+                    .update(cx, |_, w, cx| {
+                        w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx)
+                    })
+                    .unwrap()
+            });
+            wait_for(cx, "escape cancels capture", |cx| {
+                model.read(cx).mode == Mode::Bubble && model.read(cx).snip.screenshot.is_none()
+            })
+            .await;
+            model.update(cx, |m, _| {
+                m.quitting = true;
+                m.wake.send();
+            });
+            result.set(true);
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}

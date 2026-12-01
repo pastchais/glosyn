@@ -96,8 +96,7 @@ fn is_cjk_or_fullwidth(c: char) -> bool {
 }
 
 /// Windows Media OCR inserts spaces between individual CJK characters.
-/// Strip spaces adjacent to CJK/fullwidth characters while preserving spaces
-/// between Latin/ASCII words.
+/// Strip OCR spacing within CJK runs while retaining boundaries with Latin text.
 pub(crate) fn clean_cjk_spaces(line: &str) -> String {
     let chars: Vec<char> = line.trim().chars().collect();
     let mut out = String::with_capacity(line.len());
@@ -112,7 +111,7 @@ pub(crate) fn clean_cjk_spaces(line: &str) -> String {
             }
             let next = chars.get(next_idx).copied();
             let drop_space = match (prev, next) {
-                (Some(p), Some(n)) => is_cjk_or_fullwidth(p) || is_cjk_or_fullwidth(n),
+                (Some(p), Some(n)) => is_cjk_or_fullwidth(p) && is_cjk_or_fullwidth(n),
                 _ => true,
             };
             if !drop_space {
@@ -137,8 +136,8 @@ mod tests {
         assert_eq!(clean_cjk_spaces("hello   world"), "hello world");
         assert_eq!(
             clean_cjk_spaces("使 用 Rust 开 发 Windows 应 用"),
-            "使用Rust开发Windows应用"
+            "使用 Rust 开发 Windows 应用"
         );
-        assert_eq!(clean_cjk_spaces("Open AI 翻 译 测 试"), "Open AI翻译测试");
+        assert_eq!(clean_cjk_spaces("Open AI 翻 译 测 试"), "Open AI 翻译测试");
     }
 }

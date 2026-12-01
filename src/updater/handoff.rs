@@ -6,20 +6,24 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, PAGE_READONLY,
     UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW,
-    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess,
+    PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{GUID, PCWSTR, w};
+use windows::core::{GUID, PCWSTR, PWSTR, w};
 
 use super::{
     MAX_ZIP_BYTES, ReleaseInfo, current_version, extract_executable_bytes, github_client,
@@ -42,30 +46,71 @@ struct Signals {
 }
 
 impl Signals {
-    fn connect(id: &str, create: bool) -> Result<Self, String> {
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("更新会话无效".into());
-        }
-        let event = |suffix| {
-            let name = wide(OsStr::new(&format!("Local\\GlosynUpdate-{id}-{suffix}")));
-            let handle = unsafe {
-                if create {
-                    CreateEventW(None, true, false, PCWSTR(name.as_ptr()))
-                } else {
-                    OpenEventW(
-                        EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
-                        false,
-                        PCWSTR(name.as_ptr()),
-                    )
-                }
-            }
-            .map_err(|e| format!("打开更新会话失败：{e}"))?;
+    fn new() -> Result<Self, String> {
+        let event = || {
+            let handle =
+                unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?;
             Ok::<_, String>(unsafe { OwnedHandle::from_raw_handle(handle.0) })
         };
         Ok(Self {
-            ready: event("ready")?,
-            commit: event("commit")?,
-            cancel: event("cancel")?,
+            ready: event()?,
+            commit: event()?,
+            cancel: event()?,
+        })
+    }
+
+    fn handles(&self) -> [usize; 3] {
+        [&self.ready, &self.commit, &self.cancel].map(|h| h.as_raw_handle() as usize)
+    }
+
+    fn from_parent(pid: u32, handles: [usize; 3], executable: &Path) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStringExt;
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+                false,
+                pid,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let parent = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                native(&parent),
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let image = OsString::from_wide(&path[..len as usize]);
+        if std::fs::canonicalize(image).map_err(|e| e.to_string())?
+            != executable.canonicalize().map_err(|e| e.to_string())?
+        {
+            return Err("更新发起进程不匹配。".into());
+        }
+        let duplicate = |raw: usize, access| {
+            let mut copy = HANDLE::default();
+            unsafe {
+                DuplicateHandle(
+                    native(&parent),
+                    HANDLE(raw as *mut _),
+                    GetCurrentProcess(),
+                    &mut copy,
+                    access,
+                    false,
+                    DUPLICATE_HANDLE_OPTIONS(0),
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>(unsafe { OwnedHandle::from_raw_handle(copy.0) })
+        };
+        Ok(Self {
+            ready: duplicate(handles[0], EVENT_MODIFY_STATE.0)?,
+            commit: duplicate(handles[1], SYNCHRONIZATION_SYNCHRONIZE.0)?,
+            cancel: duplicate(handles[2], SYNCHRONIZATION_SYNCHRONIZE.0)?,
         })
     }
 
@@ -142,9 +187,13 @@ pub(super) fn install_elevated(
         return Err("发布版本标签无效".into());
     }
     let id = format!("{:032x}", GUID::new().map_err(|e| e.to_string())?.to_u128());
-    let signals = Signals::connect(&id, true)?;
+    let signals = Signals::new()?;
     let (_mapping, len) = share_archive(&id, archive)?;
-    let args = OsString::from(format!("--install-update {id} {tag} {len}"));
+    let [ready, commit, cancel] = signals.handles();
+    let pid = std::process::id();
+    let args = OsString::from(format!(
+        "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel}"
+    ));
     let (file, args) = (wide(exe.as_os_str()), wide(&args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -203,22 +252,31 @@ async fn official_release(tag: &str, client: &reqwest::Client) -> Result<Release
     release_from_official_sums(client, tag).await
 }
 
-pub fn run_install_helper(mut args: impl Iterator<Item = OsString>) -> i32 {
-    let (Some(id), Some(tag), Some(len), None) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
+pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
+    let args: Vec<_> = args.collect();
+    let [id, tag, len, pid, ready, commit, cancel] = args.as_slice() else {
         return 2;
     };
     let (Some(id), Some(tag)) = (id.to_str(), tag.to_str()) else {
         return 2;
     };
-    if !valid_tag(tag) {
+    if !valid_tag(tag) || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return 2;
     }
-    let Ok(signals) = Signals::connect(id, false) else {
+    let Some(pid) = pid.to_str().and_then(|v| v.parse().ok()) else {
+        return 2;
+    };
+    let [Some(ready), Some(commit), Some(cancel)] = [ready, commit, cancel].map(|v| {
+        v.to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|h| *h != 0 && *h <= isize::MAX as usize)
+    }) else {
         return 2;
     };
     let Ok(current) = std::env::current_exe() else {
+        return 2;
+    };
+    let Ok(signals) = Signals::from_parent(pid, [ready, commit, cancel], &current) else {
         return 2;
     };
     let Some(len) = len.to_str().and_then(|s| s.parse().ok()) else {
@@ -258,13 +316,20 @@ mod tests {
         use std::io::Write;
         for commit in [false, true] {
             let id = format!("{:032x}", GUID::new().unwrap().to_u128());
-            let signals = Signals::connect(&id, true).unwrap();
+            let signals = Signals::new().unwrap();
+            let handles = signals.handles();
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(b"portable archive").unwrap();
             let (_mapping, size) = share_archive(&id, file.path()).unwrap();
             let helper = std::thread::spawn(move || {
                 assert_eq!(read_shared_archive(&id, size).unwrap(), b"portable archive");
-                Signals::connect(&id, false).unwrap().await_launch()
+                Signals::from_parent(
+                    std::process::id(),
+                    handles,
+                    &std::env::current_exe().unwrap(),
+                )
+                .unwrap()
+                .await_launch()
             });
             assert_eq!(
                 unsafe { WaitForSingleObject(native(&signals.ready), 5000) },
