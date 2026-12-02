@@ -608,8 +608,14 @@ impl Panel {
                 }
             },
         );
+        // Source-text preprocessors applied before sending requests to translators
+        // (translation results automatically render Markdown in the UI):
+        // - auto_split: splits camelCase / snake_case / kebab-case identifiers into natural words.
+        // - strip_markdown: removes source Markdown syntax markers while preserving prose and code.
+        // - strip_code_comments: strips `//`, `/* */`, and leading `#` comment delimiters while keeping text & URLs.
+        // - flatten_newlines: merges intra-paragraph hard line wraps while keeping blank-line paragraphs.
         let preprocess = group(
-            "文本预处理",
+            "原文预处理",
             [
                 toggle(
                     &m,
@@ -619,7 +625,7 @@ impl Panel {
                 ),
                 toggle(
                     &m,
-                    "清理 Markdown 语法标记",
+                    "清理原文 Markdown 标记",
                     d.identifier.strip_markdown,
                     |d, v| d.identifier.strip_markdown = v,
                 ),

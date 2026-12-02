@@ -1,4 +1,5 @@
 mod bubble;
+mod markdown;
 mod settings;
 mod snip;
 pub(crate) mod style;

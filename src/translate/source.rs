@@ -14,21 +14,26 @@ use regex::Regex;
 use crate::config::IdentifierSettings;
 
 static PARA_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n+").unwrap());
-static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)```[^\n]*\n.*?```").unwrap());
-static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`]*)`").unwrap());
-static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
-static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap());
-static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s{0,3}#{1,6}\s*").unwrap());
-static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s{0,3}>\s?").unwrap());
+static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]{0,3}#{1,6}[ \t]+").unwrap());
+static TRAILING_HEADING_HASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]+#+[ \t]*$").unwrap());
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(?:>[ \t]?)+").unwrap());
 static LIST: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s{0,3}([-*+]|\d+[.)])\s+").unwrap());
-static EMPHASIS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\*\*|__)(.*?)(\*\*|__)").unwrap());
-static ITALIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\*|_)([^*_\n]+)(\*|_)").unwrap());
+    LazyLock::new(|| Regex::new(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?").unwrap());
+static HORIZONTAL_RULE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$").unwrap()
+});
+static STRIKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"~~([^\s~](?:[^~\n]*?[^\s~])?)~~").unwrap());
+static BOLD_ITALIC_STAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*").unwrap());
+static BOLD_STAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*").unwrap());
+static ITALIC_STAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*([^\s*](?:[^*\n]*?[^\s*])?)\*").unwrap());
+static BARE_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\b(?:https?|ftp|mailto):[^\s<>"')]+"#).unwrap());
 static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-static LINE_COMMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)(^|[^:])//[^\n]*").unwrap());
-static HASH_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\s*#[^\n]*$").unwrap());
 static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?P<url>(?:\b[A-Za-z][A-Za-z0-9+.-]*://|[?&#])[^\s<>"']+)|\b[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]\b"#).unwrap()
 });
@@ -47,11 +52,11 @@ pub fn prepare_with_protected(
         .replace("\r\n", "\n")
         .replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n");
 
-    if cfg.strip_markdown {
-        out = strip_markdown(&out);
-    }
     if cfg.strip_code_comments {
         out = strip_comments(&out);
+    }
+    if cfg.strip_markdown {
+        out = strip_markdown(&out);
     }
     if cfg.auto_split {
         out = split_identifiers(&out, protected_terms);
@@ -209,22 +214,437 @@ fn split_identifiers(text: &str, protected_terms: &[String]) -> String {
         .to_string()
 }
 
-fn strip_markdown(text: &str) -> String {
-    let mut out = FENCE.replace_all(text, " ").to_string();
-    out = INLINE_CODE.replace_all(&out, "$1").to_string();
-    out = IMAGE.replace_all(&out, "$1").to_string();
-    out = LINK.replace_all(&out, "$1").to_string();
-    out = HEADING.replace_all(&out, "").to_string();
-    out = QUOTE.replace_all(&out, "").to_string();
-    out = LIST.replace_all(&out, "").to_string();
-    out = EMPHASIS.replace_all(&out, "$2").to_string();
-    ITALIC.replace_all(&out, "$2").to_string()
+fn fence_opener(line: &str) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = rest.chars().take_while(|&c| c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_closer(line: &str, ch: char, min_len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let len = rest.chars().take_while(|&c| c == ch).count();
+    len >= min_len && rest[len..].trim_matches([' ', '\t']).is_empty()
+}
+
+fn extract_inline_code(line: &str, placeholders: &mut Vec<String>) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+            out.push_str("\\`");
+            i += 2;
+            continue;
+        }
+        if bytes[i] != b'`' {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let run_start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let ticks = i - run_start;
+        let mut scan = i;
+        let mut found = None;
+        while scan < bytes.len() {
+            if bytes[scan] == b'`' {
+                let close_start = scan;
+                while scan < bytes.len() && bytes[scan] == b'`' {
+                    scan += 1;
+                }
+                if scan - close_start == ticks {
+                    found = Some((close_start, scan));
+                    break;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+        if let Some((close_start, close_end)) = found {
+            let mut inner = &line[i..close_start];
+            if inner.len() >= 2
+                && inner.starts_with(' ')
+                && inner.ends_with(' ')
+                && inner.bytes().any(|b| b != b' ')
+            {
+                inner = &inner[1..inner.len() - 1];
+            }
+            let idx = placeholders.len();
+            placeholders.push(inner.to_string());
+            out.push('\u{E000}');
+            out.push_str(&idx.to_string());
+            out.push('\u{E001}');
+            i = close_end;
+        } else {
+            out.push_str(&line[run_start..i]);
+        }
+    }
+    out
+}
+
+fn strip_links_and_images(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = s[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        let is_image = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if is_image || bytes[i] == b'[' {
+            let label_start = if is_image { i + 2 } else { i + 1 };
+            let mut j = label_start;
+            let mut bracket_depth = 1usize;
+            while j < bytes.len() && bracket_depth > 0 {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                match bytes[j] {
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if bracket_depth == 0 && j < bytes.len() && bytes[j] == b'(' {
+                let label_end = j - 1;
+                let mut k = j + 1;
+                let mut paren_depth = 1usize;
+                while k < bytes.len() && paren_depth > 0 {
+                    if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                        k += 2;
+                        continue;
+                    }
+                    match bytes[k] {
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if paren_depth == 0 {
+                    let label = strip_links_and_images(&s[label_start..label_end]);
+                    out.push_str(&label);
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn strip_underscore_emphasis(s: &str, count: usize) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = s[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        let prev = s[..i].chars().next_back();
+        if bytes[i] == b'_' && prev.is_none_or(|c| !is_ascii_word_char(c)) {
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'_' {
+                run_end += 1;
+            }
+            if run_end - i == count {
+                let content_start = run_end;
+                let mut scan = content_start;
+                let mut matched = None;
+                while scan < bytes.len() {
+                    if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                        scan += 2;
+                        continue;
+                    }
+                    if bytes[scan] == b'_' {
+                        let close_start = scan;
+                        while scan < bytes.len() && bytes[scan] == b'_' {
+                            scan += 1;
+                        }
+                        let after = s[scan..].chars().next();
+                        if scan - close_start == count
+                            && after.is_none_or(|c| !is_ascii_word_char(c))
+                        {
+                            let inner = &s[content_start..close_start];
+                            if !inner.is_empty()
+                                && inner.chars().next().is_some_and(|c| !c.is_whitespace())
+                                && inner
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| !c.is_whitespace())
+                            {
+                                matched = Some((inner, scan));
+                                break;
+                            }
+                        }
+                    } else {
+                        scan += 1;
+                    }
+                }
+                if let Some((inner, next_i)) = matched {
+                    out.push_str(inner);
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn unescape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && matches!(
+                next,
+                '\\' | '`'
+                    | '*'
+                    | '_'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '#'
+                    | '+'
+                    | '-'
+                    | '.'
+                    | '!'
+                    | '~'
+                    | '>'
+                    | '|'
+            )
+        {
+            out.push(chars.next().unwrap());
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn strip_inline_markdown(line: &str) -> String {
+    let mut placeholders = Vec::new();
+    let mut out = extract_inline_code(line, &mut placeholders);
+    out = strip_links_and_images(&out);
+    out = BARE_URL
+        .replace_all(&out, |caps: &regex::Captures| {
+            let idx = placeholders.len();
+            placeholders.push(caps[0].to_string());
+            format!("\u{E000}{idx}\u{E001}")
+        })
+        .into_owned();
+    out = STRIKE.replace_all(&out, "$1").into_owned();
+    out = BOLD_ITALIC_STAR.replace_all(&out, "$1").into_owned();
+    out = BOLD_STAR.replace_all(&out, "$1").into_owned();
+    out = ITALIC_STAR.replace_all(&out, "$1").into_owned();
+    out = strip_underscore_emphasis(&out, 3);
+    out = strip_underscore_emphasis(&out, 2);
+    out = strip_underscore_emphasis(&out, 1);
+    out = unescape_markdown(&out);
+    for (idx, value) in placeholders.into_iter().enumerate() {
+        let token = format!("\u{E000}{idx}\u{E001}");
+        out = out.replace(&token, &value);
+    }
+    out
+}
+
+/// Remove Markdown syntax markers while preserving prose, code identifiers, and URLs.
+pub(crate) fn strip_markdown(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for raw_line in normalized.split('\n') {
+        if let Some((ch, min_len)) = in_fence {
+            if is_fence_closer(raw_line, ch, min_len) {
+                in_fence = None;
+            } else {
+                lines.push(raw_line.to_string());
+            }
+            continue;
+        }
+        if let Some(opener) = fence_opener(raw_line) {
+            in_fence = Some(opener);
+            continue;
+        }
+        if HORIZONTAL_RULE.is_match(raw_line) {
+            if lines.last().is_some_and(|l| !l.is_empty()) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+        let mut line = QUOTE.replace(raw_line, "").into_owned();
+        if HEADING.is_match(&line) {
+            line = HEADING.replace(&line, "").into_owned();
+            line = TRAILING_HEADING_HASH.replace(&line, "").into_owned();
+        }
+        line = LIST.replace(&line, "").into_owned();
+        let cleaned = strip_inline_markdown(&line);
+        let cleaned = cleaned.trim_end().to_string();
+        if cleaned.is_empty() && lines.last().is_some_and(|l| l.is_empty()) {
+            continue;
+        }
+        lines.push(cleaned);
+    }
+
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn strip_block_comment_delimiters(comment: &str) -> String {
+    let inner = comment
+        .strip_prefix("/*")
+        .unwrap_or(comment)
+        .trim_start_matches(['*', '!']);
+    let inner = inner
+        .strip_suffix("*/")
+        .unwrap_or(inner)
+        .trim_end_matches('*');
+    if !inner.contains('\n') {
+        return inner.trim().to_string();
+    }
+    let mut lines: Vec<String> = inner
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('*') {
+                let rest = rest.trim_start_matches('*');
+                rest.strip_prefix(' ')
+                    .or_else(|| rest.strip_prefix('\t'))
+                    .unwrap_or(rest)
+                    .trim_end()
+                    .to_string()
+            } else {
+                trimmed.trim_end().to_string()
+            }
+        })
+        .collect();
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn strip_line_comment_delimiters(line: &str) -> String {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+        let rest = trimmed.trim_start_matches('/');
+        let rest = rest.strip_prefix('!').unwrap_or(rest);
+        return rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('\t'))
+            .unwrap_or(rest)
+            .to_string();
+    }
+    if trimmed.starts_with('#') {
+        let rest = trimmed.trim_start_matches('#');
+        if rest.is_empty() {
+            return String::new();
+        }
+        if let Some(stripped) = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t')) {
+            return stripped.to_string();
+        }
+    }
+    // Strip an inline `//` delimiter preceded by whitespace or `;`, never touching `https://`.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let preceded_by_colon = i > 0 && bytes[i - 1] == b':';
+            let preceded_by_boundary = i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b';');
+            if !preceded_by_colon && preceded_by_boundary {
+                let mut end = i + 2;
+                while end < bytes.len() && bytes[end] == b'/' {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'!' {
+                    end += 1;
+                }
+                while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
+                    end += 1;
+                }
+                let left = line[..i].trim_end();
+                let right = &line[end..];
+                return if right.is_empty() {
+                    left.to_string()
+                } else if left.is_empty() {
+                    right.to_string()
+                } else {
+                    format!("{left} {right}")
+                };
+            }
+        }
+        i += 1;
+    }
+    line.to_string()
 }
 
 fn strip_comments(text: &str) -> String {
-    let mut out = BLOCK_COMMENT.replace_all(text, " ").to_string();
-    out = LINE_COMMENT.replace_all(&out, "$1").to_string();
-    HASH_COMMENT.replace_all(&out, "").to_string()
+    let without_blocks = BLOCK_COMMENT.replace_all(text, |caps: &regex::Captures| {
+        strip_block_comment_delimiters(&caps[0])
+    });
+    without_blocks
+        .split('\n')
+        .map(strip_line_comment_delimiters)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -238,10 +658,92 @@ mod tests {
             ..Default::default()
         };
         let out = prepare("## 标题\n\n**粗体**和[链接](https://example.com)", &cfg);
-        assert!(out.contains("标题"));
-        assert!(out.contains("粗体"));
-        assert!(out.contains("链接"));
-        assert!(!out.contains("##"));
+        assert_eq!(out, "标题\n\n粗体和链接");
+
+        let breakdown = "类型脚本\n\n- **类型 (Type)**: 指变量或数据可以存储的值种类。\n- **脚本 (Script)**: 指按顺序执行的指令。";
+        let cleaned = strip_markdown(breakdown);
+        assert_eq!(
+            cleaned,
+            "类型脚本\n\n类型 (Type): 指变量或数据可以存储的值种类。\n脚本 (Script): 指按顺序执行的指令。"
+        );
+    }
+
+    #[test]
+    fn strip_markdown_preserves_snake_case_urls_math_and_fenced_content() {
+        let cfg = IdentifierSettings {
+            strip_markdown: true,
+            auto_split: true,
+            ..Default::default()
+        };
+        assert_eq!(prepare("get_user_name", &cfg), "get user name");
+        assert_eq!(
+            prepare(
+                "See https://example.com/a_b_c and `foo_bar` with 2 * 3 + x_y_z.",
+                &IdentifierSettings {
+                    strip_markdown: true,
+                    auto_split: false,
+                    ..Default::default()
+                },
+            ),
+            "See https://example.com/a_b_c and foo_bar with 2 * 3 + x_y_z."
+        );
+        assert_eq!(
+            strip_markdown(
+                "> > 引用\n- [x] 已完成 ~~旧方案~~ 与 ***重点***\n---\n```rust\nlet a_b = 1 * 2;\n```"
+            ),
+            "引用\n已完成 旧方案 与 重点\n\nlet a_b = 1 * 2;"
+        );
+        assert_eq!(
+            strip_markdown("参考 [Rust](https://en.wikipedia.org/wiki/Rust_(lang)) 文档"),
+            "参考 Rust 文档"
+        );
+    }
+
+    #[test]
+    fn strip_comments_removes_delimiters_without_deleting_comment_text_or_urls() {
+        let cfg = IdentifierSettings {
+            strip_code_comments: true,
+            auto_split: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare("/// Translate the selected text", &cfg),
+            "Translate the selected text"
+        );
+        assert_eq!(
+            prepare(
+                "/**\n * Compute popup height\n * without extra reflow.\n */",
+                &IdentifierSettings {
+                    strip_code_comments: true,
+                    flatten_newlines: true,
+                    auto_split: false,
+                    ..Default::default()
+                },
+            ),
+            "Compute popup height without extra reflow."
+        );
+        assert_eq!(
+            prepare("# Retry on transient error\n#include <stdio.h>", &cfg),
+            "Retry on transient error\n#include <stdio.h>"
+        );
+        assert_eq!(
+            prepare("https://example.com/a//b // trailing note", &cfg),
+            "https://example.com/a//b trailing note"
+        );
+    }
+
+    #[test]
+    fn strip_comments_and_markdown_compose_for_doc_comments() {
+        let cfg = IdentifierSettings {
+            strip_code_comments: true,
+            strip_markdown: true,
+            auto_split: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare("/// ## Overview\n/// - **Fast** lookup", &cfg),
+            "Overview\nFast lookup"
+        );
     }
 
     #[test]

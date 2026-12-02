@@ -81,7 +81,7 @@ fn history_row(
                     div()
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
-                        .child(preview(&entry.translation)),
+                        .child(markdown::preview_text(&entry.translation)),
                 ),
         )
         .child(
@@ -103,6 +103,38 @@ fn history_row(
 
 fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
+}
+
+fn result_copy_button(
+    model: &Entity<GlosynApp>,
+    id: impl Into<ElementId>,
+    value: String,
+    anchor: Anchor,
+) -> AnyElement {
+    if !markdown::looks_like_markdown(&value) {
+        return copy_button(model, id, value).into_any_element();
+    }
+    let plain = markdown::plain_text(&value);
+    let raw = value;
+    let model = model.clone();
+    tool(id, "copy", "复制（可选纯文本或 Markdown）")
+        .w_auto()
+        .px_1p5()
+        .dropdown_caret(true)
+        .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
+            let plain = plain.clone();
+            let raw = raw.clone();
+            menu.item(
+                PopupMenuItem::new("复制为纯文本")
+                    .on_click(action(&model, move |m| m.copy_text(&plain, "已复制纯文本"))),
+            )
+            .item(
+                PopupMenuItem::new("复制为 Markdown").on_click(action(&model, move |m| {
+                    m.copy_text(&raw, "已复制 Markdown")
+                })),
+            )
+        })
+        .into_any_element()
 }
 
 fn pos_badge(pos: &str, cx: &App) -> Div {
@@ -196,7 +228,7 @@ impl Panel {
                 && (m.minimal.service != Some(crate::translate::Service::Dictionary)
                     || m.minimal.dictionary.is_none())
             {
-                content = content.child(text("minimal-result", result.to_owned()));
+                content = content.child(markdown::render_result("minimal-result", result, cx));
             }
             if let Some(d) = &m.minimal.dictionary {
                 content = content.child(self.dictionary("minimal", d, cx));
@@ -252,12 +284,17 @@ impl Panel {
                 ))
                 .child(speak_button(
                     "minimal".into(),
-                    result.to_owned(),
+                    markdown::plain_text(result),
                     VoiceAccent::Auto,
                     m,
                 ))
                 .child(star(&model, m, cx))
-                .child(copy_button(&model, "minimal-copy", result.to_owned()))
+                .child(result_copy_button(
+                    &model,
+                    "minimal-copy",
+                    result.to_owned(),
+                    Anchor::BottomRight,
+                ))
                 .child(
                     tool("expand", "maximize-2", "展开完整面板")
                         .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
@@ -743,11 +780,16 @@ impl Panel {
                 })
                 .child(speak_button(
                     format!("speak-{id}"),
-                    card.text.clone(),
+                    markdown::plain_text(&card.text),
                     VoiceAccent::Auto,
                     m,
                 ))
-                .child(copy_button(&model, format!("copy-{id}"), card.text.clone()));
+                .child(result_copy_button(
+                    &model,
+                    format!("copy-{id}"),
+                    card.text.clone(),
+                    Anchor::TopRight,
+                ));
             if card.streaming || !card.finished {
                 head = head.child(
                     tool(format!("stop-{id}"), "square", "停止")
@@ -777,11 +819,9 @@ impl Panel {
                 if !card.text.is_empty()
                     && (svc != crate::translate::Service::Dictionary || card.dictionary.is_none())
                 {
-                    body = body.child(
-                        div()
-                            .text_size(rems(15. / 14.))
-                            .child(text(format!("result-{id}"), card.text.clone())),
-                    );
+                    body = body.child(div().w_full().min_w_0().text_size(rems(15. / 14.)).child(
+                        markdown::render_result(&format!("result-{id}"), &card.text, cx),
+                    ));
                 }
                 if let Some(d) = &card.dictionary {
                     body = body.child(self.dictionary(&id, d, cx));

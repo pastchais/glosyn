@@ -1,0 +1,583 @@
+use std::sync::{LazyLock, OnceLock};
+
+use gpui_kit::{
+    AnyElement, App, HighlightStyle, IntoElement, Overflow, SharedString, StyleRefinement, Styled,
+    base::SelectableText,
+    component::{
+        ActiveTheme,
+        text::{MarkdownExtensions, SelectionFormat, TextView, TextViewStyle},
+    },
+    px, rems,
+};
+use regex::Regex;
+
+static FENCE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(`{3,}|~{3,})").unwrap());
+static HEADING_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}#{1,6}[ \t]+\S").unwrap());
+static BULLET_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}[-*+][ \t]+\S").unwrap());
+static ORDERED_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}\d+[.)][ \t]+\S").unwrap());
+static QUOTE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]{0,3}>[ \t]*\S").unwrap());
+static HR_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$").unwrap()
+});
+static TABLE_SEP_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$").unwrap()
+});
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static BOLD_STAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\*[^\s*](?:[^*\n]*?[^\s*])?\*\*").unwrap());
+static STRIKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"~~[^\s~](?:[^~\n]*?[^\s~])?~~").unwrap());
+static MD_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]\n]+\]\((?:https?|mailto):[^)\s]+\)").unwrap());
+
+fn safe_markdown_extensions() -> MarkdownExtensions {
+    static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
+    EXT.get_or_init(|| MarkdownExtensions::default().raw_html(false))
+        .clone()
+}
+
+fn has_single_star_italic(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'*'
+            && (i == 0 || bytes[i - 1] != b'*')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] != b'*'
+        {
+            let content_start = i + 1;
+            let mut j = content_start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'*'
+                    && (j == 0 || bytes[j - 1] != b'*')
+                    && (j + 1 >= bytes.len() || bytes[j + 1] != b'*')
+                {
+                    let inner = &line[content_start..j];
+                    if !inner.is_empty()
+                        && inner.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && inner
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| !c.is_whitespace())
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_bounded_double_underscore(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'_' && bytes[i + 1] == b'_' {
+            let prev = line[..i].chars().next_back();
+            let before_ok = prev.is_none_or(|c| !is_word(c));
+            let after_open_ok = i + 2 < bytes.len() && bytes[i + 2] != b'_';
+            if before_ok && after_open_ok {
+                let start = i + 2;
+                let mut j = start;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == b'_' && bytes[j + 1] == b'_' {
+                        let after = line[j + 2..].chars().next();
+                        if after.is_none_or(|c| !is_word(c)) {
+                            let inner = &line[start..j];
+                            if !inner.is_empty()
+                                && inner.chars().next().is_some_and(|c| !c.is_whitespace())
+                                && inner
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| !c.is_whitespace())
+                            {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when `text` contains recognizable Markdown formatting that benefits
+/// from rich rendering while leaving plain translations, file paths, and math comparisons intact.
+pub(super) fn looks_like_markdown(text: &str) -> bool {
+    if !text.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'_' | b'`' | b'#' | b'~' | b'[' | b'>' | b'-' | b'+' | b'|' | b'.' | b')'
+        )
+    }) {
+        return false;
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut non_empty_lines = 0usize;
+    let mut bullet_lines = 0usize;
+    let mut ordered_lines = 0usize;
+    let mut quote_lines = 0usize;
+    let mut prose_quote = false;
+    let mut prev_had_pipe = false;
+
+    for line in normalized.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            prev_had_pipe = false;
+            continue;
+        }
+        non_empty_lines += 1;
+        if FENCE_LINE.is_match(line) || HEADING_LINE.is_match(line) {
+            return true;
+        }
+        if prev_had_pipe && TABLE_SEP_LINE.is_match(line) {
+            return true;
+        }
+        prev_had_pipe = line.contains('|');
+
+        if BULLET_LINE.is_match(line) {
+            bullet_lines += 1;
+        }
+        if ORDERED_LINE.is_match(line) {
+            ordered_lines += 1;
+        }
+        if QUOTE_LINE.is_match(line) {
+            quote_lines += 1;
+            let body = trimmed.trim_start_matches('>').trim_start();
+            // Avoid mistaking numeric comparisons like `> 50% of users` for a blockquote.
+            if body.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
+                prose_quote = true;
+            }
+        }
+        if BOLD_STAR.is_match(line)
+            || INLINE_CODE.is_match(line)
+            || STRIKE.is_match(line)
+            || MD_LINK.is_match(line)
+            || has_single_star_italic(line)
+            || has_bounded_double_underscore(line)
+        {
+            return true;
+        }
+    }
+
+    bullet_lines >= 2
+        || (bullet_lines >= 1 && non_empty_lines >= 2)
+        || ordered_lines >= 2
+        || quote_lines >= 2
+        || prose_quote
+}
+
+fn fence_opener(line: &str) -> Option<(char, usize)> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let ch = rest.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = rest.chars().take_while(|&c| c == ch).count();
+    if len < 3 || (ch == '`' && rest[len..].contains('`')) {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_closer(line: &str, ch: char, min_len: usize) -> bool {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let len = rest.chars().take_while(|&c| c == ch).count();
+    len >= min_len && rest[len..].trim_matches([' ', '\t']).is_empty()
+}
+
+fn is_unicode_punct(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c as u32,
+            0x2000..=0x206F
+                | 0x3000..=0x303F
+                | 0xFE10..=0xFE6F
+                | 0xFF01..=0xFF0F
+                | 0xFF1A..=0xFF20
+                | 0xFF3B..=0xFF40
+                | 0xFF5B..=0xFF65
+        )
+}
+
+/// Work around CommonMark's strict flanking rule when `**...**` borders punctuation on the
+/// inside and CJK/letter characters on the outside (e.g. `**类型（Type）**是指` or `这是**“类型”**`).
+fn fix_cjk_emphasis_flanking(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = line[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        // Leave inline code spans untouched.
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - start;
+            let mut scan = i;
+            let mut close_end = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'`' {
+                    let close_start = scan;
+                    while scan < bytes.len() && bytes[scan] == b'`' {
+                        scan += 1;
+                    }
+                    if scan - close_start == ticks {
+                        close_end = Some(scan);
+                        break;
+                    }
+                } else {
+                    scan += 1;
+                }
+            }
+            let end = close_end.unwrap_or(i);
+            out.push_str(&line[start..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+            let stars = i - run_start;
+            if matches!(stars, 2 | 3) {
+                let mut scan = i;
+                let mut matched = None;
+                while scan < bytes.len() {
+                    if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                        scan += 2;
+                        continue;
+                    }
+                    if bytes[scan] == b'`' {
+                        let tick_start = scan;
+                        while scan < bytes.len() && bytes[scan] == b'`' {
+                            scan += 1;
+                        }
+                        let ticks = scan - tick_start;
+                        while scan < bytes.len() {
+                            if bytes[scan] == b'`' {
+                                let close_start = scan;
+                                while scan < bytes.len() && bytes[scan] == b'`' {
+                                    scan += 1;
+                                }
+                                if scan - close_start == ticks {
+                                    break;
+                                }
+                            } else {
+                                scan += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if bytes[scan] == b'*' {
+                        let close_start = scan;
+                        while scan < bytes.len() && bytes[scan] == b'*' {
+                            scan += 1;
+                        }
+                        if scan - close_start == stars {
+                            let inner = &line[i..close_start];
+                            if !inner.is_empty()
+                                && inner.chars().next().is_some_and(|c| !c.is_whitespace())
+                                && inner
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| !c.is_whitespace())
+                            {
+                                matched = Some((inner, scan));
+                                break;
+                            }
+                        }
+                    } else {
+                        scan += 1;
+                    }
+                }
+                if let Some((inner, close_end)) = matched {
+                    let prev = out.chars().next_back();
+                    let inner_first = inner.chars().next().unwrap();
+                    let inner_last = inner.chars().next_back().unwrap();
+                    let next = line[close_end..].chars().next();
+                    if prev.is_some_and(|c| !c.is_whitespace() && !is_unicode_punct(c))
+                        && is_unicode_punct(inner_first)
+                    {
+                        out.push(' ');
+                    }
+                    out.push_str(&line[run_start..close_end]);
+                    if is_unicode_punct(inner_last)
+                        && next.is_some_and(|c| !c.is_whitespace() && !is_unicode_punct(c))
+                    {
+                        out.push(' ');
+                    }
+                    i = close_end;
+                    continue;
+                }
+            }
+            out.push_str(&line[run_start..i]);
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') || TABLE_SEP_LINE.is_match(line)
+}
+
+fn should_append_hard_break(cur: &str, next: &str) -> bool {
+    if cur.trim().is_empty() || next.trim().is_empty() {
+        return false;
+    }
+    if cur.ends_with("  ") || cur.ends_with('\\') {
+        return false;
+    }
+    if HEADING_LINE.is_match(cur)
+        || HR_LINE.is_match(cur)
+        || is_table_line(cur)
+        || FENCE_LINE.is_match(next)
+        || HEADING_LINE.is_match(next)
+        || HR_LINE.is_match(next)
+        || BULLET_LINE.is_match(next)
+        || ORDERED_LINE.is_match(next)
+        || is_table_line(next)
+    {
+        return false;
+    }
+    if QUOTE_LINE.is_match(next) {
+        return QUOTE_LINE.is_match(cur);
+    }
+    true
+}
+
+/// Normalize LLM/translator Markdown output for `TextView::markdown`:
+/// - keeps single newlines inside paragraphs & blockquotes as visual line breaks,
+/// - preserves fenced code blocks, lists, headings, and tables unchanged,
+/// - fixes CJK punctuation flanking around `**...**` emphasis.
+pub(super) fn prepare_for_render(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let mut processed: Vec<(String, bool)> = Vec::with_capacity(raw_lines.len());
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for &raw in &raw_lines {
+        if let Some((ch, min_len)) = in_fence {
+            processed.push((raw.to_string(), true));
+            if is_fence_closer(raw, ch, min_len) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(opener) = fence_opener(raw) {
+            in_fence = Some(opener);
+            processed.push((raw.to_string(), true));
+            continue;
+        }
+        processed.push((fix_cjk_emphasis_flanking(raw), false));
+    }
+
+    let mut out = String::with_capacity(normalized.len() + raw_lines.len() * 2);
+    for (idx, (line, fenced)) in processed.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if !fenced
+            && let Some((next_line, next_fenced)) = processed.get(idx + 1)
+            && !next_fenced
+            && should_append_hard_break(line, next_line)
+        {
+            out.push_str("  ");
+        }
+    }
+    out
+}
+
+pub(super) fn plain_text(raw: &str) -> String {
+    if looks_like_markdown(raw) {
+        crate::translate::source::strip_markdown(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+pub(super) fn preview_text(raw: &str) -> String {
+    let cleaned;
+    let source = if looks_like_markdown(raw) {
+        cleaned = crate::translate::source::strip_markdown(raw);
+        cleaned.as_str()
+    } else {
+        raw
+    };
+    source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn result_text_view_style(cx: &App) -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(rems(0.45))
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.22,
+            2 => base * 1.14,
+            3 => base * 1.07,
+            _ => base,
+        })
+        .inline_code(HighlightStyle {
+            background_color: Some(cx.theme().secondary),
+            ..Default::default()
+        })
+        .code_block(
+            StyleRefinement::default()
+                .font_family("Consolas")
+                .text_size(rems(13. / 14.)),
+        )
+        .table(table);
+    style.heading_base_font_size = cx.theme().font_size * (15. / 14.);
+    style.is_dark = cx.theme().is_dark();
+    style
+}
+
+fn inline_code_style(cx: &App) -> StyleRefinement {
+    StyleRefinement::default()
+        .font_family("Consolas")
+        .px(px(4.))
+        .rounded(px(4.))
+        .bg(cx.theme().secondary)
+}
+
+/// Render a translation result: formatted Markdown when Markdown syntax is present,
+/// or plain `SelectableText` otherwise.
+pub(super) fn render_result(id_prefix: &str, raw: &str, cx: &App) -> AnyElement {
+    if !looks_like_markdown(raw) {
+        return SelectableText::new(SharedString::from(id_prefix.to_owned()), raw.to_owned())
+            .into_any_element();
+    }
+    let rendered = prepare_for_render(raw);
+    TextView::markdown(SharedString::from(format!("{id_prefix}-md")), rendered)
+        .w_full()
+        .min_w_0()
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+        .markdown_extensions(safe_markdown_extensions())
+        .style(result_text_view_style(cx))
+        .inline_code_style(inline_code_style(cx))
+        .on_link_click(|url, _, _, cx| {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_markdown_without_false_positives_on_plain_translations() {
+        assert!(!looks_like_markdown("你好"));
+        assert!(!looks_like_markdown("你好；喂。"));
+        assert!(!looks_like_markdown("2 * 3 * 4 = 24"));
+        assert!(!looks_like_markdown("get_user_name and max_bubble_height"));
+        assert!(!looks_like_markdown("C:\\Users\\demo\\file_name.txt"));
+        assert!(!looks_like_markdown("> 50% 的用户偏好深色模式"));
+        assert!(!looks_like_markdown("1984. That was a great year."));
+        assert!(!looks_like_markdown("-10 degrees Celsius"));
+
+        let bilibili_explain = "类型脚本\n\n\
+            - **类型 (Type)**: 指变量或数据可以存储的值种类（如数字、文本、布尔值）。\n\
+            - **脚本 (Script)**: 指一系列按顺序执行的指令，通常用于自动化任务或控制程序流程。\n\
+            - **组合含义**: 指在脚本中显式声明变量类型或进行类型检查的编程实践。";
+        assert!(looks_like_markdown(bilibili_explain));
+        assert!(looks_like_markdown("类型脚本\n\n- 要点一"));
+        assert!(looks_like_markdown("1. 第一步\n2. 第二步"));
+        assert!(looks_like_markdown("使用 `Option<T>` 处理空值"));
+        assert!(looks_like_markdown("## 总结\n内容"));
+        assert!(looks_like_markdown("```rust\nfn main() {}\n```"));
+        assert!(looks_like_markdown(
+            "| 词 | 义 |\n| --- | --- |\n| a | 一 |"
+        ));
+        assert!(looks_like_markdown("点击[官网](https://example.com)查看"));
+    }
+
+    #[test]
+    fn prepares_line_breaks_and_cjk_emphasis_flanking() {
+        let bilibili_explain = "类型脚本\n\n\
+            - **类型 (Type)**: 指变量或数据可以存储的值种类。\n\
+            - **脚本 (Script)**: 指一系列按顺序执行的指令。";
+        assert_eq!(prepare_for_render(bilibili_explain), bilibili_explain);
+
+        assert_eq!(
+            prepare_for_render("**译文**：你好\n**说明**：问候语"),
+            "**译文**：你好  \n**说明**：问候语"
+        );
+        assert_eq!(
+            prepare_for_render("- **类型（Type）**是指变量类型。\n- 这是**“核心”**概念。"),
+            "- **类型（Type）** 是指变量类型。\n- 这是 **“核心”** 概念。"
+        );
+        assert_eq!(
+            prepare_for_render("```rust\nlet x = **a**;\nlet y = 1;\n```"),
+            "```rust\nlet x = **a**;\nlet y = 1;\n```"
+        );
+        assert_eq!(
+            prepare_for_render("保留 `**类型（Type）**是指` 原样"),
+            "保留 `**类型（Type）**是指` 原样"
+        );
+    }
+
+    #[test]
+    fn plain_text_and_preview_strip_markdown_cleanly() {
+        let md = "类型脚本\n\n- **类型 (Type)**: 值种类";
+        assert_eq!(plain_text(md), "类型脚本\n\n类型 (Type): 值种类");
+        assert_eq!(preview_text("## **标题**与说明\n第二行"), "标题与说明");
+        assert_eq!(plain_text("get_user_name"), "get_user_name");
+    }
+}
