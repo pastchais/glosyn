@@ -9,6 +9,7 @@ use gpui_kit::{AppContext, AsyncApp, Entity, Keystroke};
 use std::{
     cell::Cell,
     rc::Rc,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -18,6 +19,9 @@ use windows::Win32::{
         WM_NCHITTEST,
     },
 };
+
+// Both native tests drive the process-wide main window and desktop focus.
+static DESKTOP: Mutex<()> = Mutex::new(());
 
 fn mouse_message(msg: u32, buttons: usize, x: i32, y: i32) {
     use windows::Win32::{
@@ -465,6 +469,97 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     }
 }
 
+async fn check_settings_minimize(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, IsIconic, PostMessageW, SC_RESTORE, WM_SYSCOMMAND,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    let hwnd = HWND(platform::main_window() as *mut _);
+    let minimized = || unsafe { IsIconic(hwnd).as_bool() };
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    assert_ne!(ex_style & WS_EX_APPWINDOW.0, 0);
+    assert_eq!(ex_style & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0, 0);
+    let width = model.update(cx, |m, _| {
+        let s = m.settings_ui.as_mut().unwrap();
+        s.draft.glossary = "pending edit".into();
+        s.recording = Some("panel".into());
+        m.wake.send();
+        super::dimensions(m).0
+    });
+    click(width - 48., 24.);
+    wait_for(
+        cx,
+        "settings minimized and hotkey recording released",
+        |cx| {
+            minimized()
+                && model
+                    .read(cx)
+                    .settings_ui
+                    .as_ref()
+                    .unwrap()
+                    .recording
+                    .is_none()
+        },
+    )
+    .await;
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_RESTORE as usize),
+            LPARAM(0),
+        )
+    }
+    .unwrap();
+    wait_for(cx, "native settings restore", |_| !minimized()).await;
+    check_window(model, Mode::Settings, "settings-restored", cx).await;
+    click(width - 48., 24.);
+    wait_for(cx, "minimize restored settings", |_| minimized()).await;
+    model.update(cx, |m, _| m.open_settings());
+    wait_for(cx, "settings restored from tray", |_| {
+        !minimized() && platform::foreground_window() == hwnd.0 as isize
+    })
+    .await;
+    model.read_with(cx, |m, _| {
+        let s = m.settings_ui.as_ref().unwrap();
+        assert_eq!(s.tab, SettingsTab::Hotkeys);
+        assert_eq!(s.draft.glossary, "pending edit");
+        assert!(s.has_unsaved_changes() && !s.confirm_discard);
+    });
+}
+
+#[test]
+#[ignore = "opens native windows on an interactive Windows desktop"]
+fn native_settings_minimize_and_restore() {
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            m.mode = Mode::Hidden;
+            m.open_settings();
+            m.settings_ui.as_mut().unwrap().tab = SettingsTab::Hotkeys;
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            check_window(&model, Mode::Settings, "settings-before-minimize", cx).await;
+            check_settings_minimize(&model, cx).await;
+            model.update(cx, |m, _| m.show_bubble(None));
+            check_window(&model, Mode::Bubble, "bubble-after-settings", cx).await;
+            result.set(true);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
 async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -823,6 +918,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
 #[test]
 #[ignore = "opens native windows on an interactive Windows desktop"]
 fn native_panels_and_tray_lifecycle() {
+    let _desktop = DESKTOP.lock().unwrap();
     let passed = Rc::new(Cell::new(false));
     let result = passed.clone();
     application().run(move |cx| {

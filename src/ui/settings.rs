@@ -458,6 +458,10 @@ impl Panel {
                                 ),
                         )
                         .child(
+                            tool("minimize", "minus", "最小化")
+                                .on_click(|_, window, _| window.minimize_window()),
+                        )
+                        .child(
                             tool("close", "x", "关闭设置")
                                 .on_click(action(&model, GlosynApp::close_panel)),
                         ),

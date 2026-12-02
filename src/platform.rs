@@ -255,20 +255,18 @@ pub fn window_is_moving(hwnd: isize) -> bool {
 pub fn place_window(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
     use windows::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_SHOWWINDOW, SetWindowPos,
-        },
+        UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos},
     };
     if hwnd != 0 {
         unsafe {
             let _ = SetWindowPos(
                 HWND(hwnd as *mut _),
-                Some(HWND_TOPMOST),
+                None,
                 x,
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOZORDER,
             );
         }
     }
@@ -392,42 +390,67 @@ pub fn window_process_id(hwnd: isize) -> u32 {
     pid
 }
 
-/// GPUI creates its Windows PopUp as an overlapped tool window. Remove its
-/// non-client frame so the client surface covers the full panel, including tiny badges.
-pub fn configure_popup(hwnd: isize, no_activate: bool) {
+/// The same borderless HWND serves as both a taskbar window and a translation popup.
+pub fn show_panel(hwnd: isize, mode: crate::app::Mode, x: i32, y: i32, width: i32, height: i32) {
+    use crate::app::Mode;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_EX_NOACTIVATE,
-        WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+        IsWindowVisible, SW_RESTORE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     if hwnd == 0 {
         return;
     }
     unsafe {
         let w = HWND(hwnd as *mut core::ffi::c_void);
+        let settings = mode == Mode::Settings;
+        let shell_style = match mode {
+            Mode::Settings => WS_EX_APPWINDOW,
+            Mode::Badge => WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            _ => WS_EX_TOOLWINDOW,
+        };
+        let ex_style = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        let shell_mask = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let next_ex = (ex_style & !(shell_mask.0 as isize)) | shell_style.0 as isize;
+        // Explorer updates the taskbar button when a window with the new style is shown.
+        if (ex_style ^ next_ex) & WS_EX_TOOLWINDOW.0 as isize != 0 && IsWindowVisible(w).as_bool() {
+            let _ = SetWindowPos(
+                w,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+        let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW;
+        if ex_style != next_ex {
+            let _ = SetWindowLongPtrW(w, GWL_EXSTYLE, next_ex);
+            flags |= SWP_FRAMECHANGED;
+        }
         let style = GetWindowLongPtrW(w, GWL_STYLE);
-        let borderless = (style & !((WS_CAPTION | WS_THICKFRAME).0 as isize)) | WS_POPUP.0 as isize;
-        let _ = SetWindowLongPtrW(w, GWL_STYLE, borderless);
-        let cur = GetWindowLongPtrW(w, GWL_EXSTYLE);
-        let mut next = cur & !(WS_EX_TRANSPARENT.0 as isize);
-        if no_activate {
-            next |= WS_EX_NOACTIVATE.0 as isize;
+        let mask = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut borderless = (style & !(mask.0 as isize)) | WS_POPUP.0 as isize;
+        if settings {
+            borderless |= (WS_SYSMENU | WS_MINIMIZEBOX).0 as isize;
+        }
+        if style != borderless {
+            let _ = SetWindowLongPtrW(w, GWL_STYLE, borderless);
+            flags |= SWP_FRAMECHANGED;
+        }
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let z_order = if settings {
+            HWND_NOTOPMOST
         } else {
-            next &= !(WS_EX_NOACTIVATE.0 as isize);
-        }
-        if next != cur {
-            let _ = SetWindowLongPtrW(w, GWL_EXSTYLE, next);
-        }
-        let _ = SetWindowPos(
-            w,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+            HWND_TOPMOST
+        };
+        let _ = SetWindowPos(w, Some(z_order), x, y, width, height, flags);
     }
 }
 

@@ -2976,6 +2976,11 @@ impl GlosynApp {
     pub fn activation_changed(&mut self, focused: bool) {
         if focused {
             self.last_focused_at = Some(Instant::now());
+        } else if self.mode == Mode::Settings
+            && let Some(ui) = &mut self.settings_ui
+            && ui.recording.take().is_some()
+        {
+            self.wake.send();
         }
         let transient = (self.mode == Mode::Bubble && !self.bubble.pinned)
             || (self.mode == Mode::Minimal && !self.minimal.pinned);

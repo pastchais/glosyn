@@ -251,10 +251,10 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
             );
         }
         let hwnd = platform::main_window();
-        let focus = m.mode != Mode::Badge;
+        let mode = m.mode;
         update_native_window(model, m.window_revision, hwnd, cx, move || {
-            platform::place_window(hwnd, x, y, width, height);
-            if focus {
+            platform::show_panel(hwnd, mode, x, y, width, height);
+            if mode != Mode::Badge {
                 platform::focus_window(hwnd);
             }
         });
@@ -274,7 +274,6 @@ pub(crate) fn open_panel(
         focus: false,
         show: false,
         is_resizable: false,
-        is_minimizable: false,
         ..Default::default()
     };
     let state = model.clone();
@@ -287,7 +286,6 @@ pub(crate) fn open_panel(
         }
         let hwnd = platform::main_window();
         let m = state.read(cx);
-        platform::configure_popup(hwnd, m.mode == Mode::Badge);
         platform::apply_dwm_panel_frame(hwnd, m.mode != Mode::Snip, m.dark);
         let close_model = state.clone();
         window.on_window_should_close(cx, move |_, cx| {
