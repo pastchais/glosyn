@@ -40,6 +40,43 @@ const VK_C: u16 = 0x43;
 const CF_BITMAP: u32 = 2;
 const UIA_MAX_ANCESTORS: usize = 6;
 
+// Copy completion is asynchronous. After the text deadline, keep the capture
+// serialized for a bounded grace period to restore late copies without translating.
+const COPY_TIMEOUT: Duration = Duration::from_millis(1200);
+const COPY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[derive(Clone, Default)]
+pub struct CaptureCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CaptureCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    Failed(String),
+    Cancelled,
+    RecoveryRequired(String),
+}
+
+impl From<String> for CaptureError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for CaptureError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
 struct ComGuard {
     should_uninit: bool,
 }
@@ -199,8 +236,9 @@ fn keep_backup(backup: Backup, reason: &str) -> String {
     format!("{reason} 划词前的剪贴板已备份，可在面板中恢复。")
 }
 
-fn finish_copy(backup: Backup, stamp: ClipboardStamp, owner: HWND) -> Result<(), String> {
-    restore_clipboard(&backup, stamp, owner).map_err(|err| keep_backup(backup, &err))
+fn finish_copy(backup: Backup, stamp: ClipboardStamp, owner: HWND) -> Result<(), CaptureError> {
+    restore_clipboard(&backup, stamp, owner)
+        .map_err(|err| CaptureError::RecoveryRequired(keep_backup(backup, &err)))
 }
 
 fn focused_process(target: isize) -> u32 {
@@ -427,9 +465,9 @@ fn keys_held() -> bool {
         .any(|vk| unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 })
 }
 
-fn wait_for_input_release(timeout: Duration) -> bool {
+fn wait_for_input_release(timeout: Duration, cancelled: &CaptureCancellation) -> bool {
     let start = Instant::now();
-    while keys_held() && start.elapsed() < timeout {
+    while keys_held() && start.elapsed() < timeout && !cancelled.is_cancelled() {
         thread::sleep(Duration::from_millis(10));
     }
     !keys_held()
@@ -472,13 +510,13 @@ fn send_ctrl_c() -> u32 {
     sent
 }
 
-/// Capture the current selection: tries Windows UI Automation first without
-/// touching the clipboard, then falls back to simulated Ctrl+C + clipboard
-/// backup/restore for apps that do not expose TextPattern selections.
+/// Capture selection without accepting results from a cancelled or changed target.
+/// Once Ctrl+C is sent, cancellation still runs clipboard cleanup.
 pub fn capture_selected_text(
     target: isize,
     clipboard_owner: isize,
-) -> std::result::Result<String, String> {
+    cancelled: &CaptureCancellation,
+) -> Result<String, CaptureError> {
     let foreground_changed = || {
         let current = crate::platform::foreground_window();
         target != 0
@@ -486,19 +524,25 @@ pub fn capture_selected_text(
             && current != target
             && crate::platform::window_process_id(current) != std::process::id()
     };
-    if foreground_changed() {
-        return Err("划词目标窗口已改变，请重新划词。".into());
+    if cancelled.is_cancelled() || foreground_changed() {
+        return Err(CaptureError::Cancelled);
     }
     if let Some(text) = try_capture_via_uia(target) {
-        return Ok(text);
+        return if cancelled.is_cancelled() || foreground_changed() {
+            Err(CaptureError::Cancelled)
+        } else {
+            Ok(text)
+        };
     }
 
     static CLIPBOARD_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _capture = CLIPBOARD_CAPTURE
         .try_lock()
-        .map_err(|_| "上一次划词尚未完成，请稍后重试。".to_owned())?;
+        .map_err(|_| CaptureError::from("上一次划词尚未完成，请稍后重试。"))?;
     if has_backup() {
-        return Err("上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into());
+        return Err(CaptureError::RecoveryRequired(
+            "上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into(),
+        ));
     }
     let target = if target == 0 {
         crate::platform::foreground_window()
@@ -511,72 +555,103 @@ pub fn capture_selected_text(
         return Err("无法确认划词来源，请手动复制后重试。".into());
     }
 
-    // If Glosyn was just in the foreground, restore focus to the target window
-    // and retry UIA once before touching the clipboard.
+    // A panel action may return focus from Glosyn, but must never steal it back
+    // from a different application that appeared after the gesture.
     let mut refocused = false;
-    if target != 0
-        && crate::platform::window_process_id(target) != std::process::id()
-        && crate::platform::foreground_window() != target
-    {
-        if foreground_changed() || !crate::platform::focus_window(target) {
-            return Err("无法激活目标窗口，请手动复制后重试。".to_owned());
+    if crate::platform::foreground_window() != target {
+        if cancelled.is_cancelled() || foreground_changed() {
+            return Err(CaptureError::Cancelled);
+        }
+        if !crate::platform::focus_window(target) {
+            return Err("无法激活目标窗口，请手动复制后重试。".into());
         }
         thread::sleep(Duration::from_millis(80));
         refocused = true;
         if let Some(text) = try_capture_via_uia(target) {
-            return Ok(text);
+            return if cancelled.is_cancelled() || foreground_changed() {
+                Err(CaptureError::Cancelled)
+            } else {
+                Ok(text)
+            };
         }
     }
 
-    // Let the user's hotkey (including its main key) and mouse button come up
-    // before simulating Ctrl+C, otherwise the copy chord is polluted.
-    if !wait_for_input_release(Duration::from_millis(900)) {
-        return Err("快捷键或鼠标仍被按住，请松开后重试。".to_owned());
+    let released = wait_for_input_release(Duration::from_millis(900), cancelled);
+    if cancelled.is_cancelled() || foreground_changed() {
+        return Err(CaptureError::Cancelled);
     }
-
-    // The hidden helper window can still own the foreground on Windows. Make
-    // sure the copy goes to the app the user selected text in.
-    if !refocused
-        && target != 0
-        && crate::platform::window_process_id(target) != std::process::id()
-        && crate::platform::foreground_window() != target
-    {
-        if foreground_changed() || !crate::platform::focus_window(target) {
-            return Err("无法激活目标窗口，请手动复制后重试。".to_owned());
+    if !released {
+        return Err("快捷键或鼠标仍被按住，请松开后重试。".into());
+    }
+    if !refocused && crate::platform::foreground_window() != target {
+        if !crate::platform::focus_window(target) {
+            return Err("无法激活目标窗口，请手动复制后重试。".into());
         }
         thread::sleep(Duration::from_millis(80));
     }
 
     let backup = read_clipboard()?;
     let before_sequence = backup.sequence;
-    if unsafe { GetClipboardSequenceNumber() } != before_sequence
-        || crate::platform::foreground_window() != target
-    {
-        return Err("窗口或剪贴板已改变，请重新划词。".into());
+    if cancelled.is_cancelled() || crate::platform::foreground_window() != target {
+        return Err(CaptureError::Cancelled);
+    }
+    if unsafe { GetClipboardSequenceNumber() } != before_sequence {
+        return Err("剪贴板已改变，请重新划词。".into());
     }
     let focus_pid = focused_process(target);
-    match send_ctrl_c() {
-        0 | 1 => return Err("无法发送复制快捷键，请手动复制后重试。".into()),
-        2 | 3 => return Err(keep_backup(backup, "复制快捷键未完整发送。")),
-        _ => (),
+    let sent = send_ctrl_c();
+    if sent < 2 {
+        return Err("无法发送复制快捷键，请手动复制后重试。".into());
     }
-
-    let deadline = Instant::now() + Duration::from_millis(1200);
+    // Partial input can include C-down, so it needs the same cleanup as a full copy.
+    let mut failure = (sent < 4).then(|| CaptureError::from("复制快捷键未完整发送。"));
+    let deadline = Instant::now() + COPY_TIMEOUT;
+    let settle_deadline = deadline + COPY_SETTLE_TIMEOUT;
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut observed = None;
-    while Instant::now() < deadline {
+    loop {
         thread::sleep(Duration::from_millis(20));
-        let stamp = ClipboardStamp::current();
+        if cancelled.is_cancelled() || crate::platform::foreground_window() != target {
+            failure = Some(CaptureError::Cancelled);
+        } else if failure.is_none() && Instant::now() >= deadline {
+            failure = Some("未读取到选中文字，请确认当前窗口允许复制。".into());
+        }
+        // Observe only completed clipboard transactions. A producer can update
+        // its sequence several times while publishing formats under one lock.
+        let stamp = match unsafe { OpenClipboard(None) } {
+            Ok(()) => {
+                let _open = OpenClipboardGuard;
+                ClipboardStamp::current()
+            }
+            Err(_) if Instant::now() < settle_deadline + Duration::from_secs(1) => continue,
+            Err(err) => {
+                return Err(CaptureError::RecoveryRequired(keep_backup(
+                    backup,
+                    &format!("剪贴板仍被占用，无法确认复制是否完成：{err}"),
+                )));
+            }
+        };
         if stamp.sequence == before_sequence {
-            continue;
+            if Instant::now() < settle_deadline {
+                continue;
+            }
+            return Err(failure.unwrap_or_else(|| "未等到目标窗口完成复制。".into()));
         }
         if !(stamp.belongs_to_capture(before_sequence, target_pid)
             || stamp.belongs_to_capture(before_sequence, focus_pid))
             || observed.is_some_and(|first| first != stamp)
         {
-            return Err(keep_backup(backup, "无法确认复制来源，已保留最新内容。"));
+            return Err(CaptureError::RecoveryRequired(keep_backup(
+                backup,
+                "无法确认复制来源，已保留最新内容。",
+            )));
         }
         observed = Some(stamp);
+        if let Some(err) = failure {
+            drop(clipboard);
+            finish_copy(backup, stamp, own_window)?;
+            return Err(err);
+        }
         if clipboard.is_none() {
             clipboard = arboard::Clipboard::new().ok();
         }
@@ -587,18 +662,49 @@ pub fn capture_selected_text(
             if !trimmed.is_empty() && ClipboardStamp::current() == stamp {
                 drop(clipboard);
                 finish_copy(backup, stamp, own_window)?;
-                return Ok(trimmed);
+                return if cancelled.is_cancelled() || crate::platform::foreground_window() != target
+                {
+                    Err(CaptureError::Cancelled)
+                } else {
+                    Ok(trimmed)
+                };
             }
         }
     }
+}
 
-    drop(clipboard);
-    if let Some(stamp) = observed {
-        finish_copy(backup, stamp, own_window)?;
-    } else {
-        return Err(keep_backup(backup, "未等到目标窗口完成复制。"));
+#[cfg(test)]
+pub(crate) fn prepare_recovery_for_test() -> CaptureError {
+    CaptureError::RecoveryRequired(keep_backup(
+        read_clipboard().expect("back up the clipboard for the recovery UI test"),
+        "无法确认复制来源，已保留最新内容。",
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn preserve_clipboard_for_test(target_pid: u32) -> impl Drop {
+    struct Guard {
+        backup: Backup,
+        owner: HWND,
+        target_pid: u32,
     }
-    Err("未读取到选中文字，请确认当前窗口允许复制。".to_owned())
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let stamp = ClipboardStamp::current();
+            if stamp.sequence != self.backup.sequence
+                && (stamp.owner_pid == self.target_pid || stamp.owner_pid == std::process::id())
+                && let Err(err) = restore_clipboard(&self.backup, stamp, self.owner)
+            {
+                eprintln!("test clipboard cleanup failed: {err}");
+            }
+            crate::platform::destroy_window(self.owner.0 as isize);
+        }
+    }
+    Guard {
+        backup: read_clipboard().expect("back up the desktop clipboard before testing"),
+        owner: HWND(crate::platform::create_tray_popup_host() as *mut _),
+        target_pid,
+    }
 }
 
 #[cfg(test)]

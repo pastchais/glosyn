@@ -213,11 +213,12 @@ impl Panel {
                 .gap_2()
                 .text_size(rems(15. / 14.));
             if let Some(err) = &m.minimal.error {
-                content = content
-                    .child(div().text_color(cx.theme().danger).child(err.clone()))
-                    .child(
+                content = content.child(div().text_color(cx.theme().danger).child(err.clone()));
+                if m.can_retry_minimal() {
+                    content = content.child(
                         command("retry", "重试").on_click(action(&model, GlosynApp::retry_minimal)),
                     );
+                }
             } else if m.minimal.loading || m.minimal.recognizing {
                 content = content.child(if m.minimal.recognizing {
                     "正在识别截图文字…"
@@ -510,26 +511,8 @@ impl Panel {
             }
             bottom = bottom.child(self.update_status(cx));
         }
-        if crate::selection::has_backup() {
-            let restoring = model.read(cx).clipboard_restoring;
-            bottom = bottom.child(
-                row()
-                    .flex_wrap()
-                    .child(
-                        command("restore-clipboard", "恢复划词前的剪贴板")
-                            .disabled(restoring)
-                            .on_click(action(&model, GlosynApp::recover_clipboard)),
-                    )
-                    .child(
-                        command("keep-clipboard", "保留当前内容")
-                            .disabled(restoring)
-                            .on_click(action(&model, |m| {
-                                crate::selection::discard_backup();
-                                m.minimal.error = None;
-                                m.notice = None;
-                            })),
-                    ),
-            );
+        if let Some(controls) = self.clipboard_recovery_controls(cx) {
+            bottom = bottom.child(controls);
         }
         // Measure intrinsic content independently of the viewport. Only the result region scrolls.
         let sizes = std::rc::Rc::new(std::cell::Cell::new([0.; 3]));
@@ -580,6 +563,28 @@ impl Panel {
                     });
                 }
             })
+    }
+
+    pub(super) fn clipboard_recovery_controls(&self, cx: &App) -> Option<Div> {
+        if !crate::selection::has_backup() {
+            return None;
+        }
+        let model = &self.model;
+        let restoring = model.read(cx).clipboard_restoring;
+        Some(
+            row()
+                .flex_wrap()
+                .child(
+                    command("restore-clipboard", "恢复划词前的剪贴板")
+                        .disabled(restoring)
+                        .on_click(action(model, GlosynApp::recover_clipboard)),
+                )
+                .child(
+                    command("keep-clipboard", "保留当前内容")
+                        .disabled(restoring)
+                        .on_click(action(model, GlosynApp::discard_clipboard_backup)),
+                ),
+        )
     }
 
     fn bubble_header(&self, cx: &Context<Self>) -> Div {

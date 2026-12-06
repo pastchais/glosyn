@@ -28,7 +28,9 @@ const MAX_DOUBLE_GAP: Duration = Duration::from_millis(340);
 
 #[derive(Debug, Clone)]
 pub enum TriggerEvent {
-    DoubleCtrl,
+    DoubleCtrl {
+        source_hwnd: isize,
+    },
     HoverSelection {
         text: String,
         cursor_phys: (i32, i32),
@@ -53,14 +55,30 @@ pub struct DoubleCtrlDetector {
     down_at: Option<Instant>,
     interrupted: bool,
     first_tap_up: Option<Instant>,
+    source_hwnd: isize,
 }
 
 impl DoubleCtrlDetector {
     pub fn reset(&mut self) {
+        self.source_hwnd = 0;
         self.ctrl_down = false;
         self.down_at = None;
         self.interrupted = false;
         self.first_tap_up = None;
+    }
+
+    pub fn on_key_in_window(
+        &mut self,
+        vk: u32,
+        is_down: bool,
+        at: Instant,
+        source_hwnd: isize,
+    ) -> bool {
+        if source_hwnd != self.source_hwnd {
+            self.reset();
+            self.source_hwnd = source_hwnd;
+        }
+        self.on_key(vk, is_down, at)
     }
 
     pub fn on_pointer_click(&mut self) {
@@ -139,27 +157,36 @@ pub fn is_app_excluded(exe_name: &str, raw_list: &str) -> bool {
 
 pub fn foreground_allowed(cfg: &TriggerConfig) -> (bool, isize) {
     let fg = platform::foreground_window();
-    if fg == 0
-        || platform::window_process_id(fg) == std::process::id()
-        || platform::is_shell_window(fg)
+    (window_allowed(cfg, fg), fg)
+}
+
+pub fn window_allowed(cfg: &TriggerConfig, hwnd: isize) -> bool {
+    if hwnd == 0
+        || platform::window_process_id(hwnd) == std::process::id()
+        || platform::is_shell_window(hwnd)
     {
-        return (false, 0);
+        return false;
     }
     if cfg.fullscreen_dnd && platform::is_fullscreen_busy() {
-        return (false, fg);
+        return false;
     }
     if !cfg.excluded_apps.trim().is_empty()
-        && let Some(exe) = platform::process_executable_name(fg)
+        && let Some(exe) = platform::process_executable_name(hwnd)
         && is_app_excluded(&exe, &cfg.excluded_apps)
     {
-        return (false, fg);
+        return false;
     }
-    (true, fg)
+    true
 }
 
 #[derive(Clone, Copy)]
 enum GestureEvent {
-    Key { vk: u32, is_down: bool },
+    Key {
+        vk: u32,
+        is_down: bool,
+        at: Instant,
+        source_hwnd: isize,
+    },
     PointerDown,
 }
 
@@ -183,6 +210,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let _ = tx.send(GestureEvent::Key {
                     vk: info.vkCode,
                     is_down,
+                    at: Instant::now(),
+                    source_hwnd: platform::foreground_window(),
                 });
             }
         }
@@ -288,7 +317,13 @@ pub fn spawn(
                     detector.reset();
                     continue;
                 }
-                let GestureEvent::Key { vk, is_down } = raw else {
+                let GestureEvent::Key {
+                    vk,
+                    is_down,
+                    at,
+                    source_hwnd,
+                } = raw
+                else {
                     detector.on_pointer_click();
                     continue;
                 };
@@ -307,19 +342,19 @@ pub fn spawn(
                         continue;
                     }
                 }
-                if detector.on_key(vk, is_down, Instant::now()) {
+                if detector.on_key_in_window(vk, is_down, at, source_hwnd) {
                     let cfg = shared_k
                         .0
                         .lock()
                         .ok()
                         .map(|g| g.clone())
                         .unwrap_or_default();
-                    if cfg.double_ctrl {
-                        let (allowed, _) = foreground_allowed(&cfg);
-                        if allowed {
-                            let _ = tx_k.send(TriggerEvent::DoubleCtrl);
-                            wake_k();
-                        }
+                    if cfg.double_ctrl
+                        && platform::foreground_window() == source_hwnd
+                        && window_allowed(&cfg, source_hwnd)
+                    {
+                        let _ = tx_k.send(TriggerEvent::DoubleCtrl { source_hwnd });
+                        wake_k();
                     }
                 }
             }
@@ -457,6 +492,27 @@ mod tests {
         // Third tap immediately after must start a fresh pair, not fire again.
         assert!(!d.on_key(VK_LCONTROL, true, t0 + Duration::from_millis(300)));
         assert!(!d.on_key(VK_LCONTROL, false, t0 + Duration::from_millis(350)));
+    }
+
+    #[test]
+    fn double_ctrl_requires_one_source_window_for_the_entire_gesture() {
+        let mut d = DoubleCtrlDetector::default();
+        let t = Instant::now();
+        let events = [
+            (true, 0, 10),
+            (false, 50, 10),
+            (true, 120, 10),
+            (false, 170, 20),
+        ];
+        for (down, ms, hwnd) in events {
+            assert!(!d.on_key_in_window(VK_LCONTROL, down, t + Duration::from_millis(ms), hwnd));
+        }
+        // A complete gesture in the new window works, using event timestamps
+        // rather than the time at which a delayed worker consumes the events.
+        for (down, ms) in [(true, 600), (false, 650), (true, 720)] {
+            assert!(!d.on_key_in_window(VK_LCONTROL, down, t + Duration::from_millis(ms), 20));
+        }
+        assert!(d.on_key_in_window(VK_LCONTROL, false, t + Duration::from_millis(770), 20));
     }
 
     #[test]

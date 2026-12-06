@@ -481,6 +481,10 @@ impl Panel {
                         )
                         .vertical_scrollbar(&scroll),
                 )
+                .children(
+                    self.clipboard_recovery_controls(cx)
+                        .map(|controls| controls.px_4().py_2()),
+                )
                 .child(footer),
         )
     }
@@ -1383,9 +1387,16 @@ impl Panel {
                     hk.app.submit_with_ctrl_enter,
                     |d, v| d.hotkeys.app.submit_with_ctrl_enter = v,
                 ),
-                toggle(&m, "双击 Ctrl 划词翻译", hk.double_ctrl, |d, v| {
-                    d.hotkeys.double_ctrl = v
-                }),
+                v_flex()
+                    .child(toggle(&m, "双击 Ctrl 划词翻译", hk.double_ctrl, |d, v| {
+                        d.hotkeys.double_ctrl = v
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
+                    ),
                 toggle(&m, "划词悬浮微图标", hk.selection_badge, |d, v| {
                     d.hotkeys.selection_badge = v
                 }),
@@ -1393,7 +1404,13 @@ impl Panel {
                     .py_2()
                     .gap_1()
                     .child("划词免打扰应用名单")
-                    .child(excluded),
+                    .child(excluded)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("仅在名单中的应用位于前台时停用自动划词，不能解决其他应用的全局手势冲突。"),
+                    ),
             ],
             cx,
         ))

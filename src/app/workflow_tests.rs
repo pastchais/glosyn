@@ -144,6 +144,48 @@ fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
 }
 
 #[test]
+fn cancelled_selection_never_opens_a_result_or_recovery_prompt() {
+    let mut app = offline_app();
+    let cancel = selection::CaptureCancellation::default();
+    app.selection_cancel = Some(cancel.clone());
+    let seq = app.capture_seq;
+    app.request_hide();
+    // Cancellation is checked before querying UIA or touching the clipboard.
+    assert_eq!(
+        selection::capture_selected_text(0, 0, &cancel),
+        Err(selection::CaptureError::Cancelled)
+    );
+    app.handle_app_event(AppEvent::Selection {
+        seq,
+        result: Ok("obsolete selection".into()),
+    });
+    app.handle_app_event(AppEvent::Selection {
+        seq: app.capture_seq,
+        result: Err(selection::CaptureError::Cancelled),
+    });
+    assert_eq!(app.mode, Mode::Hidden);
+    assert!(app.bubble.source.is_empty());
+    assert!(app.minimal.error.is_none());
+}
+
+#[test]
+fn clipboard_recovery_does_not_disable_other_retry_operations() {
+    let mut app = offline_app();
+    app.minimal.retry = MinimalRetry::Recovery;
+    assert!(!app.can_retry_minimal());
+    let seq = app.capture_seq;
+    app.retry_minimal();
+    assert_eq!(app.capture_seq, seq);
+    for retry in [MinimalRetry::Translate, MinimalRetry::Snip] {
+        app.minimal.retry = retry;
+        app.minimal.error = Some("unrelated failure".into());
+        assert!(app.can_retry_minimal());
+        app.handle_app_event(AppEvent::ClipboardRestored(Ok(())));
+        assert_eq!(app.minimal.error.as_deref(), Some("unrelated failure"));
+    }
+}
+
+#[test]
 #[ignore = "opens a controlled copy-only window on an interactive Windows desktop"]
 fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     use std::os::windows::process::CommandExt;
@@ -157,9 +199,35 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
             let _ = self.0.wait();
         }
     }
+    fn pump_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    fn receive(app: &GlosynApp, timeout: Duration) -> AppEvent {
+        let due = Instant::now() + timeout;
+        loop {
+            pump_messages();
+            match app.event_rx.try_recv() {
+                Ok(event) => return event,
+                Err(std_mpsc::TryRecvError::Empty) => (),
+                Err(err) => panic!("selection worker disconnected: {err}"),
+            }
+            assert!(Instant::now() < due, "selection event timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let ready = dir.path().join("hwnd");
     let previous = platform::foreground_window();
+    let _clipboard_guard;
     let fixture = CopyWindow(Command::new("powershell.exe")
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW hides the helper's console.
         .args(["-NoProfile", "-STA", "-Command", r#"
@@ -167,12 +235,30 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
             $form = New-Object System.Windows.Forms.Form
             $form.Text = 'Glosyn clipboard regression'
             $form.KeyPreview = $true
-            $form.Add_Shown({ [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND, $form.Handle.ToInt64().ToString()) })
+            $other = New-Object System.Windows.Forms.Form
+            $other.Text = 'Glosyn focus regression'
+            $form.Add_Shown({
+                $other.Show()
+                $form.Activate()
+                [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND + '.other', $other.Handle.ToInt64().ToString())
+                [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND, $form.Handle.ToInt64().ToString())
+            })
             $form.Add_KeyDown({ param($sender, $key)
                 if ($key.Control -and $key.KeyCode -eq 'C') {
-                    if ([IO.File]::Exists($env:GLOSYN_TEST_HWND + '.external')) {
-                        [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND + '.copy', 'copy')
-                    } else { [Windows.Forms.Clipboard]::SetText('juice') }
+                    [IO.File]::WriteAllText($env:GLOSYN_TEST_HWND + '.copy', 'copy')
+                    if ([IO.File]::Exists($env:GLOSYN_TEST_HWND + '.blur')) { $other.Activate() }
+                    if (![IO.File]::Exists($env:GLOSYN_TEST_HWND + '.external')) {
+                        if ([IO.File]::Exists($env:GLOSYN_TEST_HWND + '.delay')) {
+                            $script:copyTimer = New-Object System.Windows.Forms.Timer
+                            $script:copyTimer.Interval = 1500
+                            $script:copyTimer.Add_Tick({
+                                $script:copyTimer.Stop()
+                                [Windows.Forms.Clipboard]::SetText('juice')
+                                $script:copyTimer.Dispose()
+                            })
+                            $script:copyTimer.Start()
+                        } else { [Windows.Forms.Clipboard]::SetText('juice') }
+                    }
                     $key.Handled = $true
                 }
             })
@@ -189,6 +275,28 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
         std::thread::sleep(Duration::from_millis(30));
     };
 
+    _clipboard_guard = selection::preserve_clipboard_for_test(fixture.0.id());
+    let other_hwnd = std::fs::read_to_string(ready.with_extension("other"))
+        .unwrap()
+        .parse::<isize>()
+        .unwrap();
+    let wait_for_copy = |app: &GlosynApp, scenario: &str| {
+        let due = Instant::now() + Duration::from_secs(5);
+        while !ready.with_extension("copy").exists() {
+            pump_messages();
+            if let Ok(AppEvent::Selection { result, .. }) = app.event_rx.try_recv() {
+                panic!(
+                    "{scenario}: capture completed before Ctrl+C: {:?}",
+                    result.err()
+                );
+            }
+            assert!(
+                Instant::now() < due,
+                "{scenario}: fixture did not receive Ctrl+C"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let mut app = offline_app();
     app.mode = Mode::Hidden;
     app.settings.minimal_translation = true;
@@ -202,7 +310,7 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     let clipboard_text = || arboard::Clipboard::new().unwrap().get_text().ok();
     let before = clipboard_text();
     app.capture_selection();
-    let event = app.event_rx.recv_timeout(Duration::from_secs(7)).unwrap();
+    let event = receive(&app, Duration::from_secs(7));
     app.handle_app_event(event);
     assert_eq!(app.bubble.source, "juice");
     finish_dictionary(&mut app);
@@ -223,6 +331,7 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
         "previous clipboard text was not restored"
     );
     std::fs::write(ready.with_extension("external"), "").unwrap();
+    std::fs::remove_file(ready.with_extension("copy")).unwrap();
     assert!(platform::focus_window(hwnd));
     assert_eq!(platform::foreground_window(), hwnd);
     app.capture_selection();
@@ -236,21 +345,187 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     }
     let copied = |text: &str| arboard::Clipboard::new().unwrap().set_text(text).unwrap();
     copied("independent copy");
-    let AppEvent::Selection { result, .. } =
-        app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap()
-    else {
+    let AppEvent::Selection { seq, result } = receive(&app, Duration::from_secs(3)) else {
         panic!("expected selection")
     };
-    assert!(result.is_err() && selection::has_backup());
+    assert!(matches!(
+        result,
+        Err(selection::CaptureError::RecoveryRequired(_))
+    ));
+    assert!(selection::has_backup());
     assert_eq!(clipboard_text().as_deref(), Some("independent copy"));
+    app.request_hide();
+    app.handle_app_event(AppEvent::Selection { seq, result });
+    assert_eq!(
+        app.mode,
+        Mode::Minimal,
+        "stale capture must still expose recovery"
+    );
+    assert_eq!(app.minimal.retry, MinimalRetry::Recovery);
+    assert!(!app.can_retry_minimal());
+    let seq = app.capture_seq;
+    app.retry_minimal();
+    assert_eq!(
+        app.capture_seq, seq,
+        "recovery must not start another capture"
+    );
+    app.activation_changed(true);
+    app.activation_changed(false);
+    assert_eq!(
+        app.mode,
+        Mode::Minimal,
+        "recovery must survive loss of focus"
+    );
     let previous_stamp = selection::ClipboardStamp::current();
     copied("newer independent copy");
     assert!(selection::recover_backup(app.tray_popup_hwnd, previous_stamp).is_err());
     assert_eq!(clipboard_text().as_deref(), Some("newer independent copy"));
-    selection::recover_backup(app.tray_popup_hwnd, selection::ClipboardStamp::current()).unwrap();
+    app.recover_clipboard();
+    let restored = receive(&app, Duration::from_secs(3));
+    app.handle_app_event(restored);
+    assert!(!app.clipboard_restoring);
     assert!(!selection::has_backup());
-    assert_eq!(clipboard_text(), before);
-    if previous != 0 && platform::foreground_window() == hwnd {
+    assert!(app.minimal.error.is_none());
+    assert!(
+        clipboard_text() == before,
+        "original clipboard was not preserved"
+    );
+
+    // The fixture acknowledges Ctrl+C without changing the clipboard, just as
+    // a window with no selection would. A timeout must not require recovery.
+    assert!(platform::focus_window(hwnd));
+    app.capture_selection();
+    let AppEvent::Selection { result, .. } = receive(&app, Duration::from_secs(5)) else {
+        panic!("expected selection timeout")
+    };
+    assert!(result.is_err());
+    let left_backup = selection::has_backup();
+    if left_backup {
+        selection::discard_backup();
+    }
+    assert!(
+        clipboard_text() == before,
+        "original clipboard was not preserved"
+    );
+    assert!(
+        !left_backup,
+        "an unchanged clipboard must not block the next capture"
+    );
+    // Repeating a no-selection capture must fail normally, never at has_backup().
+    assert!(platform::focus_window(hwnd));
+    app.capture_selection();
+    let AppEvent::Selection { result, .. } = receive(&app, Duration::from_secs(5)) else {
+        panic!("expected repeated timeout")
+    };
+    assert!(matches!(result, Err(selection::CaptureError::Failed(_))));
+    assert!(!selection::has_backup());
+
+    // A gesture queued from a window that has since lost focus is ignored.
+    assert!(platform::focus_window(other_hwnd));
+    let seq = app.capture_seq;
+    app.capture_selection_from(hwnd);
+    assert_eq!(app.capture_seq, seq);
+    assert!(platform::focus_window(hwnd));
+    app.settings.hotkeys.excluded_apps = "powershell.exe".into();
+    app.capture_selection_from(hwnd);
+    assert_eq!(
+        app.capture_seq, seq,
+        "queued gestures must recheck exclusions"
+    );
+    app.settings.hotkeys.excluded_apps.clear();
+
+    // Copies arriving after the text timeout still restore the original formats.
+    std::fs::remove_file(ready.with_extension("external")).unwrap();
+    std::fs::write(ready.with_extension("delay"), "").unwrap();
+    for scenario in ["late", "cancel", "blur"] {
+        std::fs::remove_file(ready.with_extension("copy")).unwrap();
+        if scenario == "blur" {
+            std::fs::write(ready.with_extension("blur"), "").unwrap();
+        }
+        assert!(platform::focus_window(hwnd));
+        app.capture_selection_from(hwnd);
+        wait_for_copy(&app, scenario);
+        if scenario == "cancel" {
+            app.request_hide();
+        }
+        let AppEvent::Selection { seq, result } = receive(&app, Duration::from_secs(5)) else {
+            panic!("expected late-copy cleanup")
+        };
+        if scenario == "late" {
+            assert!(
+                matches!(result, Err(selection::CaptureError::Failed(_))),
+                "late copy returned an unexpected result: {:?}",
+                result.err()
+            );
+        } else {
+            assert_eq!(result, Err(selection::CaptureError::Cancelled));
+        }
+        assert!(
+            !selection::has_backup(),
+            "{scenario} left a needless recovery"
+        );
+        assert!(
+            clipboard_text() == before,
+            "{scenario} lost the original clipboard"
+        );
+        app.handle_app_event(AppEvent::Selection { seq, result });
+        if scenario != "late" {
+            assert_eq!(
+                app.mode,
+                Mode::Hidden,
+                "cancelled captures must not reopen the panel"
+            );
+        }
+    }
+    std::fs::remove_file(ready.with_extension("delay")).unwrap();
+    std::fs::remove_file(ready.with_extension("blur")).unwrap();
+
+    // Cancellation after Ctrl+C without any clipboard change leaves no recovery.
+    std::fs::write(ready.with_extension("external"), "").unwrap();
+    std::fs::remove_file(ready.with_extension("copy")).unwrap();
+    assert!(platform::focus_window(hwnd));
+    app.capture_selection_from(hwnd);
+    wait_for_copy(&app, "cancel without copy");
+    app.request_hide();
+    let event = receive(&app, Duration::from_secs(5));
+    app.handle_app_event(event);
+    assert_eq!(app.mode, Mode::Hidden);
+    assert!(!selection::has_backup());
+    assert!(
+        clipboard_text() == before,
+        "original clipboard was not preserved"
+    );
+
+    // Keeping a third-party copy clears recovery and permits the next capture.
+    std::fs::remove_file(ready.with_extension("copy")).unwrap();
+    assert!(platform::focus_window(hwnd));
+    app.capture_selection_from(hwnd);
+    wait_for_copy(&app, "keep external copy");
+    app.request_hide();
+    copied("keep this independent copy");
+    let event = receive(&app, Duration::from_secs(3));
+    app.handle_app_event(event);
+    assert!(selection::has_backup());
+    app.discard_clipboard_backup();
+    assert!(!selection::has_backup());
+    assert!(app.minimal.error.is_none());
+    assert_eq!(
+        clipboard_text().as_deref(),
+        Some("keep this independent copy")
+    );
+    std::fs::remove_file(ready.with_extension("external")).unwrap();
+    assert!(platform::focus_window(hwnd));
+    app.capture_selection_from(hwnd);
+    let event = receive(&app, Duration::from_secs(3));
+    app.handle_app_event(event);
+    assert_eq!(app.bubble.source, "juice");
+    assert!(!selection::has_backup());
+    assert_eq!(
+        clipboard_text().as_deref(),
+        Some("keep this independent copy")
+    );
+    finish_dictionary(&mut app);
+    if previous != 0 && [hwnd, other_hwnd].contains(&platform::foreground_window()) {
         platform::focus_window(previous);
     }
 }

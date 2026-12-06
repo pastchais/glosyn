@@ -916,6 +916,100 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
 }
 
 #[test]
+#[ignore = "opens the clipboard recovery panel and hotkey settings on an interactive desktop"]
+fn native_clipboard_recovery_and_hotkey_settings() {
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            m.settings.history_enabled = false;
+            m.settings.update.auto_check = false;
+            m.settings.minimal_translation = true;
+            m.mode = Mode::Hidden;
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            for (dark, label) in [(true, "dark"), (false, "light")] {
+                model.update(cx, |m, _| {
+                    m.settings.dark_mode = Some(dark);
+                    m.dark = dark;
+                    m.settings_ui = None;
+                    m.show_clipboard_recovery_for_test();
+                });
+                check_window(
+                    &model,
+                    Mode::Minimal,
+                    &format!("clipboard-recovery-{label}"),
+                    cx,
+                )
+                .await;
+                assert!(!model.read_with(cx, |m, _| m.can_retry_minimal()));
+                model.update(cx, |m, _| {
+                    m.activation_changed(true);
+                    m.activation_changed(false);
+                });
+                assert_eq!(model.read_with(cx, |m, _| m.mode), Mode::Minimal);
+                let (l, t, _, b) = platform::window_rect(platform::main_window()).unwrap();
+                let scale = crate::screen::monitor_at_point(l, t).unwrap().scale;
+                click(165., (b - t) as f32 / scale - 10.);
+                wait_for(cx, "keep current clipboard", |_| {
+                    !crate::selection::has_backup()
+                })
+                .await;
+                check_window(
+                    &model,
+                    Mode::Minimal,
+                    &format!("clipboard-kept-{label}"),
+                    cx,
+                )
+                .await;
+                assert!(!crate::selection::has_backup());
+                assert!(model.read_with(cx, |m, _| m.minimal.error.is_none()));
+                model.update(cx, |m, _| {
+                    m.open_settings();
+                    m.settings_ui.as_mut().unwrap().tab = SettingsTab::Hotkeys;
+                    m.wake.send();
+                });
+                check_window(&model, Mode::Settings, &format!("hotkeys-{label}"), cx).await;
+                wheel(480., 400., -20);
+                check_window(
+                    &model,
+                    Mode::Settings,
+                    &format!("hotkey-conflict-help-{label}"),
+                    cx,
+                )
+                .await;
+                model.update(cx, |m, _| {
+                    m.show_clipboard_recovery_for_test();
+                    m.open_settings();
+                });
+                check_window(
+                    &model,
+                    Mode::Settings,
+                    &format!("settings-clipboard-recovery-{label}"),
+                    cx,
+                )
+                .await;
+                model.update(cx, |m, _| m.discard_clipboard_backup());
+            }
+            model.update(cx, |m, _| {
+                m.quitting = true;
+                m.wake.send();
+            });
+            result.set(true);
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
+#[test]
 #[ignore = "opens native windows on an interactive Windows desktop"]
 fn native_panels_and_tray_lifecycle() {
     let _desktop = DESKTOP.lock().unwrap();

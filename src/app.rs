@@ -165,6 +165,7 @@ enum MinimalRetry {
     #[default]
     Translate,
     Selection,
+    Recovery,
     Snip,
 }
 
@@ -319,7 +320,7 @@ pub enum AppEvent {
     },
     Selection {
         seq: u64,
-        result: Result<String, String>,
+        result: Result<String, selection::CaptureError>,
     },
     Ocr {
         seq: u64,
@@ -413,6 +414,7 @@ pub struct GlosynApp {
     hotkey_rx: CrossbeamReceiver<GlobalHotKeyEvent>,
     next_run_id: u64,
     capture_seq: u64,
+    selection_cancel: Option<selection::CaptureCancellation>,
     active_run: Option<TranslationRun>,
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
@@ -584,6 +586,7 @@ impl GlosynApp {
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
+            selection_cancel: None,
             active_run: None,
             quitting: false,
             translation_handles: HashMap::new(),
@@ -672,6 +675,7 @@ impl GlosynApp {
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
+            selection_cancel: None,
             active_run: None,
             quitting: false,
             translation_handles: HashMap::new(),
@@ -1009,6 +1013,9 @@ impl GlosynApp {
     }
 
     fn next_capture_seq(&mut self) -> u64 {
+        if let Some(cancel) = self.selection_cancel.take() {
+            cancel.cancel();
+        }
         self.snip.pending_capture = None;
         self.capture_seq = self.capture_seq.wrapping_add(1);
         self.capture_seq
@@ -1828,8 +1835,8 @@ impl GlosynApp {
                 self.clipboard_restoring = false;
                 match result {
                     Ok(()) => {
-                        self.minimal.error = None;
-                        self.notify("已恢复划词前的剪贴板".into(), false);
+                        self.clear_clipboard_recovery_error();
+                        self.notify("已恢复划词前的剪贴板，可重新划词".into(), false);
                     }
                     Err(err) => {
                         if self.mode == Mode::Minimal {
@@ -1840,28 +1847,24 @@ impl GlosynApp {
                 }
             }
             AppEvent::Selection { seq, result } => {
-                if seq != self.capture_seq {
-                    return;
-                }
                 match result {
-                    Ok(text) => self.open_with_text(text, self.settings.minimal_translation),
-                    Err(err) => {
-                        if self.settings.minimal_translation {
-                            self.clear_bubble();
-                            self.minimal = MinimalState {
-                                error: Some(err),
-                                retry: MinimalRetry::Selection,
-                                ..Default::default()
-                            };
-                            self.minimal_height = 96.0;
-                            let min_w = self.minimal_width();
-                            self.window_position = position_bubble(min_w, self.minimal_height);
-                            self.set_mode(Mode::Minimal);
-                        } else {
-                            self.show_bubble(Some(String::new()));
-                            self.notify(err, true);
+                    // Recovery is a clipboard obligation, even when the translation
+                    // request has been replaced. Never discard it with a stale result.
+                    Err(selection::CaptureError::RecoveryRequired(err)) => {
+                        if selection::has_backup() {
+                            if seq == self.capture_seq || self.mode == Mode::Hidden {
+                                self.show_selection_error(err, MinimalRetry::Recovery);
+                            } else {
+                                self.notify(err, true);
+                            }
                         }
                     }
+                    _ if seq != self.capture_seq => (),
+                    Ok(text) => self.open_with_text(text, self.settings.minimal_translation),
+                    Err(selection::CaptureError::Failed(err)) => {
+                        self.show_selection_error(err, MinimalRetry::Selection);
+                    }
+                    Err(selection::CaptureError::Cancelled) => (),
                 }
             }
             AppEvent::Lexical {
@@ -2213,29 +2216,72 @@ impl GlosynApp {
     }
 
     fn capture_selection(&mut self) {
-        self.suspend_settings();
-        let seq = self.next_capture_seq();
-        // Resolve the target before hiding: hiding our foreground window leaves
-        // Windows with no foreground window to query.
+        // Resolve before hiding; our panel can leave Windows with no foreground.
         let mut target = platform::foreground_window();
         if target == 0 || platform::window_process_id(target) == std::process::id() {
             target = self.previous_foreground;
         }
+        self.start_selection_capture(target);
+    }
+
+    fn capture_selection_from(&mut self, source_hwnd: isize) {
+        let cfg = build_trigger_config(&self.settings);
+        if !cfg.double_ctrl
+            || platform::foreground_window() != source_hwnd
+            || !trigger::window_allowed(&cfg, source_hwnd)
+        {
+            return;
+        }
+        self.start_selection_capture(source_hwnd);
+    }
+
+    fn start_selection_capture(&mut self, target: isize) {
+        self.suspend_settings();
+        let seq = self.next_capture_seq();
         if target != 0 && platform::window_process_id(target) != std::process::id() {
             self.previous_foreground = target;
         }
         if self.mode != Mode::Hidden {
             self.set_mode(Mode::Hidden);
         }
+        let cancelled = selection::CaptureCancellation::default();
+        self.selection_cancel = Some(cancelled.clone());
         let clipboard_owner = self.tray_popup_hwnd;
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Selection {
                 seq,
-                result: selection::capture_selected_text(target, clipboard_owner),
+                result: selection::capture_selected_text(target, clipboard_owner, &cancelled),
             });
             wake_ctx.send();
+        });
+    }
+
+    fn show_selection_error(&mut self, err: String, retry: MinimalRetry) {
+        self.notice = None;
+        if self.settings.minimal_translation {
+            self.clear_bubble();
+            self.minimal = MinimalState {
+                error: Some(err),
+                retry,
+                ..Default::default()
+            };
+            self.minimal_height = 96.0;
+            let min_w = self.minimal_width();
+            self.window_position = position_bubble(min_w, self.minimal_height);
+            self.set_mode(Mode::Minimal);
+        } else {
+            self.show_bubble(Some(String::new()));
+            self.notify(err, true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn show_clipboard_recovery_for_test(&mut self) {
+        self.handle_app_event(AppEvent::Selection {
+            seq: self.capture_seq,
+            result: Err(selection::prepare_recovery_for_test()),
         });
     }
 
@@ -2287,11 +2333,36 @@ impl GlosynApp {
         );
     }
 
+    pub fn can_retry_minimal(&self) -> bool {
+        match self.minimal.retry {
+            MinimalRetry::Recovery => false,
+            MinimalRetry::Selection => !selection::has_backup(),
+            MinimalRetry::Snip | MinimalRetry::Translate => true,
+        }
+    }
+
     pub fn retry_minimal(&mut self) {
+        if !self.can_retry_minimal() {
+            return;
+        }
         match self.minimal.retry {
             MinimalRetry::Selection => self.capture_selection(),
             MinimalRetry::Snip => self.begin_snip(),
             MinimalRetry::Translate => self.submit(),
+            MinimalRetry::Recovery => (),
+        }
+    }
+
+    pub fn discard_clipboard_backup(&mut self) {
+        selection::discard_backup();
+        self.clear_clipboard_recovery_error();
+        self.notify("已保留当前剪贴板，可重新划词".into(), false);
+    }
+
+    fn clear_clipboard_recovery_error(&mut self) {
+        if self.minimal.retry == MinimalRetry::Recovery {
+            self.minimal.error = None;
+            self.minimal.retry = MinimalRetry::Selection;
         }
     }
 
@@ -2872,7 +2943,9 @@ impl GlosynApp {
                 continue;
             }
             match trig_ev {
-                TriggerEvent::DoubleCtrl => self.capture_selection(),
+                TriggerEvent::DoubleCtrl { source_hwnd } => {
+                    self.capture_selection_from(source_hwnd)
+                }
                 TriggerEvent::HoverSelection {
                     text,
                     cursor_phys,
@@ -2984,7 +3057,12 @@ impl GlosynApp {
         }
         let transient = (self.mode == Mode::Bubble && !self.bubble.pinned)
             || (self.mode == Mode::Minimal && !self.minimal.pinned);
-        if !focused && self.last_focused && transient && self.settings.bubble.auto_hide {
+        if !focused
+            && self.last_focused
+            && transient
+            && self.settings.bubble.auto_hide
+            && !selection::has_backup()
+        {
             self.suppress_focus_restore_once = true;
             self.request_hide();
         }
