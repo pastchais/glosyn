@@ -42,6 +42,17 @@ pub struct StagedUpdate {
     pub needs_elevation: bool,
 }
 
+#[cfg(test)]
+impl StagedUpdate {
+    pub(crate) fn invalid_for_test() -> Self {
+        Self {
+            archive: Arc::new(tempfile::NamedTempFile::new().unwrap().into_temp_path()),
+            exe_hash: "0".repeat(64),
+            needs_elevation: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub tag: String,
@@ -76,7 +87,13 @@ pub enum UpdateState {
         info: ReleaseInfo,
         staged: StagedUpdate,
     },
+    SavingHistory {
+        info: ReleaseInfo,
+        staged: StagedUpdate,
+        start_hidden: bool,
+    },
     Installing,
+    Restarting,
     Failed {
         message: String,
         info: Option<ReleaseInfo>,
@@ -97,7 +114,18 @@ impl UpdateState {
     pub fn is_busy(&self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Downloading { .. } | Self::Installing
+            Self::Checking
+                | Self::Downloading { .. }
+                | Self::SavingHistory { .. }
+                | Self::Installing
+                | Self::Restarting
+        )
+    }
+
+    pub fn blocks_work(&self) -> bool {
+        matches!(
+            self,
+            Self::SavingHistory { .. } | Self::Installing | Self::Restarting
         )
     }
 }
@@ -515,8 +543,7 @@ async fn official_sums(client: &reqwest::Client, tag: &str, name: &str) -> Resul
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("无法获取 {tag} 的 GitHub 官方校验清单：{e}"))?;
-    response
-        .text()
+    crate::http_body::read_text(response, crate::http_body::TEXT_LIMIT)
         .await
         .map_err(|e| format!("无法读取 {tag} 的官方校验清单：{e}"))
 }
@@ -579,7 +606,7 @@ async fn discover_latest_tag_fallback(
 
     if let Ok(resp) = client.get(JSDELIVR_VERSIONS_API).send().await
         && resp.status().is_success()
-        && let Ok(json) = resp.json::<Value>().await
+        && let Ok(json) = crate::http_body::read_json::<Value>(resp).await
         && let Some(tag) = parse_jsdelivr_latest_tag(&json, include_prerelease)
     {
         consider(tag);
@@ -633,7 +660,11 @@ async fn fetch_web_tag(client: &reqwest::Client, url: &str) -> Option<String> {
     {
         return Some(tag.to_owned());
     }
-    parse_latest_web_tag(&response.text().await.ok()?)
+    parse_latest_web_tag(
+        &crate::http_body::read_text(response, crate::http_body::TEXT_LIMIT)
+            .await
+            .ok()?,
+    )
 }
 
 fn fallback_has_update(current: &str, tag: &str, official: bool) -> Result<bool, String> {
@@ -662,8 +693,7 @@ async fn query_release_api(
         return Ok(None);
     }
     if status.is_success() {
-        let json: Value = resp
-            .json()
+        let json: Value = crate::http_body::read_json(resp)
             .await
             .map_err(|e| format!("解析版本信息失败：{e}"))?;
         let candidate = if include_prerelease {

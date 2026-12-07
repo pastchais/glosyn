@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod desktop;
 mod history;
+mod http_body;
 mod keys;
 mod langdetect;
 mod languages;

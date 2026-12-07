@@ -628,6 +628,365 @@ fn history_writes_once_for_completed_and_interrupted_runs() {
 }
 
 #[test]
+fn slow_history_save_keeps_exit_nonblocking_and_preserves_the_current_result() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut app = GlosynApp::for_test();
+    app.settings.history_enabled = true;
+    let (started, waiting) = std_mpsc::channel();
+    let (release, blocked) = std_mpsc::channel();
+    let first = AtomicBool::new(true);
+    let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
+        if first.swap(false, Ordering::Relaxed) {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    })
+    .unwrap();
+    writer
+        .record(HistoryEntry {
+            source: "previous".into(),
+            translation: "old".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.history_writer = Some(writer);
+    app.active_run = Some(TranslationRun {
+        id: 1,
+        source: "current".into(),
+        source_lang: "en".into(),
+        target_lang: "zh-HANS".into(),
+        history_removed: false,
+    });
+    let mut card = CardState::new(Service::Google);
+    card.run_id = 1;
+    card.text = "complete".into();
+    card.finished = true;
+    app.bubble.cards = vec![card];
+    app.history_dirty = true;
+    app.quitting = true;
+    let immediate_exit = app.finish_history_on_exit();
+    let waited_in_background = app.history_busy && !app.quitting;
+    app.start_translation("must not replace".into(), "en".into(), "zh-HANS".into());
+    let kept_card = app.bubble.cards[0].text == "complete";
+    release.send(()).unwrap();
+    let result = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.handle_app_event(result);
+    assert!(!immediate_exit && waited_in_background && kept_card);
+    assert!(app.quitting && app.finish_history_on_exit());
+    let saved = HistoryStore::try_load_from(&path).unwrap();
+    assert!(saved.lookup("current", "zh-HANS").is_some());
+    assert!(saved.lookup("previous", "zh-HANS").is_some());
+}
+
+#[test]
+fn full_history_backlog_prevents_discarding_a_finished_run() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    HistoryStore::default().save_to(&path).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let mut app = GlosynApp::for_test();
+    app.settings.history_enabled = true;
+    let writer = HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap();
+    for i in 0..512 {
+        writer
+            .record(HistoryEntry {
+                source: format!("pending{i}"),
+                translation: "value".into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    app.history_writer = Some(writer);
+    app.active_run = Some(TranslationRun {
+        id: 1,
+        source: "unsaved".into(),
+        source_lang: "en".into(),
+        target_lang: "zh-HANS".into(),
+        history_removed: false,
+    });
+    let mut card = CardState::new(Service::Google);
+    card.run_id = 1;
+    card.finished = true;
+    card.text = "keep this".into();
+    app.bubble.cards = vec![card];
+    app.history_dirty = true;
+    app.start_translation("next".into(), "en".into(), "zh-HANS".into());
+    let retained = app
+        .active_run
+        .as_ref()
+        .is_some_and(|run| run.source == "unsaved")
+        && app.history_dirty
+        && app.bubble.cards[0].text == "keep this";
+    app.mode = Mode::Hidden;
+    app.quitting = true;
+    assert!(!app.finish_history_on_exit());
+    let exit_failure_visible = app.mode == Mode::Bubble && !app.quitting;
+    drop(locked);
+    app.history_writer
+        .as_ref()
+        .unwrap()
+        .flush(&mut app.history)
+        .unwrap();
+    app.flush_history().unwrap();
+    assert!(retained);
+    assert!(
+        exit_failure_visible,
+        "exit must show the unsaved result when the backlog is full"
+    );
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .lookup("unsaved", "zh-HANS")
+            .is_some()
+    );
+}
+
+#[test]
+fn history_edit_failure_keeps_the_snapshot_and_can_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut store = HistoryStore::default();
+    store.record(HistoryEntry {
+        source: "hello".into(),
+        translation: "你好".into(),
+        ..Default::default()
+    });
+    store.save_to(&path).unwrap();
+    let mut app = GlosynApp::for_test();
+    app.history = Arc::new(store);
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let save_to = path.clone();
+    app.begin_history_task(move |history| {
+        let starred =
+            Arc::make_mut(history).edit(&save_to, |h| h.toggle_star("hello", "zh-HANS", None))?;
+        Ok(HistoryTaskOutcome::Starred(starred))
+    });
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.handle_app_event(event);
+    assert!(!app.history.is_starred("hello", "zh-HANS"));
+    assert!(app.notice.as_ref().unwrap().error);
+    drop(locked);
+    let save_to = path.clone();
+    app.begin_history_task(move |history| {
+        let starred =
+            Arc::make_mut(history).edit(&save_to, |h| h.toggle_star("hello", "zh-HANS", None))?;
+        Ok(HistoryTaskOutcome::Starred(starred))
+    });
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.handle_app_event(event);
+    assert!(app.history.is_starred("hello", "zh-HANS"));
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .is_starred("hello", "zh-HANS")
+    );
+    assert!(!app.notice.as_ref().unwrap().error);
+}
+
+#[test]
+fn failed_exit_save_reopens_a_visible_error_and_retries_without_losing_history() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    HistoryStore::default().save_to(&path).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let mut app = GlosynApp::for_test();
+    app.mode = Mode::Hidden;
+    let writer = HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap();
+    writer
+        .record(HistoryEntry {
+            source: "pending".into(),
+            translation: "value".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    app.history_writer = Some(writer);
+    app.quitting = true;
+    assert!(!app.finish_history_on_exit());
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.handle_app_event(event);
+    assert!(!app.quitting && !app.history_busy);
+    assert_eq!(app.mode, Mode::Bubble);
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    drop(locked);
+    assert!(!app.finish_history_on_exit());
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    app.handle_app_event(event);
+    assert!(app.quitting && app.finish_history_on_exit());
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .lookup("pending", "zh-HANS")
+            .is_some()
+    );
+}
+
+fn ready_update_for_test() -> crate::updater::UpdateState {
+    use crate::updater::{ReleaseInfo, StagedUpdate, UpdateState};
+    UpdateState::ReadyToRestart {
+        info: ReleaseInfo {
+            tag: "v99.0.0".into(),
+            version: "99.0.0".into(),
+            prerelease: false,
+            published_at: String::new(),
+            html_url: String::new(),
+            notes: String::new(),
+            asset_url: None,
+            asset_name: String::new(),
+            sums_name: None,
+            inline_asset_sha256: None,
+            inline_exe_sha256: None,
+        },
+        staged: StagedUpdate::invalid_for_test(),
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+    #[test]
+    fn update_gate_rejects_new_work_and_installs_once_after_the_save_barrier(
+        actions in proptest::collection::vec(0u8..6, 1..60),
+        source in "[a-z]{1,30}",
+    ) {
+        use proptest::prelude::*;
+        use crate::updater::UpdateState;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut app = GlosynApp::for_test();
+        let (written, on_write) = std_mpsc::channel();
+        let (release, wait) = std_mpsc::channel();
+        // Hold the real writer after its first write, before the flush acknowledgement.
+        let blocked = std::sync::atomic::AtomicBool::new(true);
+        let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
+            if blocked.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                written.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }).unwrap();
+        writer.record(HistoryEntry { source: "previous".into(), translation: "saved".into(), ..Default::default() }).unwrap();
+        on_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.history_writer = Some(writer);
+        app.settings.history_enabled = true;
+        app.active_run = Some(TranslationRun {
+            id: 1, history_removed: false, source: source.clone(),
+            source_lang: "en".into(), target_lang: "zh-HANS".into(),
+        });
+        let mut card = CardState::new(Service::Google);
+        card.run_id = 1;
+        card.text = "saved".into();
+        card.finished = true;
+        app.bubble.cards.push(card);
+        app.history_dirty = true;
+        app.update_state = ready_update_for_test();
+        app.apply_ready_update(false);
+        let mut blocked_all = matches!(app.update_state, UpdateState::SavingHistory { .. });
+        for action in actions {
+            match action {
+                0 => app.apply_ready_update(false),
+                1 => app.start_translation("new".into(), "en".into(), "zh-HANS".into()),
+                2 => app.retry_card(Service::Google),
+                3 => { blocked_all &= app.edit_history_at(&path, |store| store.clear_unstarred()).is_err(); }
+                4 => { blocked_all &= !app.finish_history_on_exit(); }
+                _ => app.drain_events(),
+            }
+            blocked_all &= matches!(app.update_state, UpdateState::SavingHistory { .. });
+            blocked_all &= app.active_run.is_none() && !app.history_dirty;
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while matches!(app.update_state, UpdateState::SavingHistory { .. }) && Instant::now() < deadline {
+            app.poll_update_history();
+            std::thread::yield_now();
+        }
+        let installing = matches!(app.update_state, UpdateState::Installing);
+        for _ in 0..3 { app.apply_ready_update(false); }
+        let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let one_install = matches!(&event, AppEvent::UpdateInstalled { result: Err(_), .. });
+        app.handle_app_event(event);
+        let no_duplicate = app.event_rx.try_recv().is_err();
+        prop_assert!(blocked_all);
+        prop_assert!(installing && one_install && no_duplicate);
+        prop_assert!(HistoryStore::try_load_from(&path).unwrap().lookup(&source, "zh-HANS").is_some());
+    }
+}
+
+#[test]
+fn update_waits_for_history_and_failed_save_is_retryable() {
+    use crate::updater::UpdateState;
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    HistoryStore::default().save_to(&path).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let mut app = GlosynApp::for_test();
+    let writer = HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap();
+    writer
+        .record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(writer.flush(&mut app.history).is_err());
+    app.history_writer = Some(writer);
+    app.update_state = ready_update_for_test();
+    app.apply_ready_update(false);
+    let installed = matches!(app.update_state, UpdateState::Installing);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.update_state.is_busy() {
+        app.drain_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let retryable = matches!(app.update_state, UpdateState::ReadyToRestart { .. });
+    let warned = app.notice.as_ref().is_some_and(|n| n.error);
+    let unchanged = std::fs::read(&path).unwrap() == original;
+    drop(locked);
+    app.apply_ready_update(false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && app.update_state.is_busy() {
+        app.drain_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Drop must never show an error dialog even if this regression fails.
+    if let Some(writer) = app.history_writer.take() {
+        writer.stop().unwrap();
+    }
+    assert!(!installed, "installation began with unsaved history");
+    assert!(retryable && warned && unchanged);
+    // The deliberately invalid staged archive fails only after the retry saved history.
+    assert!(matches!(app.update_state, UpdateState::Failed { .. }));
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .lookup("hello", "zh-HANS")
+            .is_some()
+    );
+}
+
+#[test]
 fn streaming_across_chunks_reconciles_the_cleaned_prefix() {
     let mut app = offline_app();
     let rt = app.runtime.as_ref().unwrap();
@@ -713,18 +1072,25 @@ fn model_discovery_uses_the_draft_endpoint_and_key_and_rejects_stale_replies() {
     custom.api.model.clear();
     ui.creds.insert(service.name(), "draft-key".into());
     let server = runtime.spawn(async move {
-        for (status, payload) in [("200 OK", r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}"#), ("401 Unauthorized", "{}"), ("200 OK", r#"{"data":[]}"#)] {
+        for (status, payload) in [
+            ("200 OK", r#"{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}"#.to_owned()),
+            ("401 Unauthorized", "{}".to_owned()),
+            ("200 OK", r#"{"data":[]}"#.to_owned()),
+            ("200 OK", "x".repeat(crate::http_body::JSON_LIMIT + 1)),
+            ("200 OK", "not JSON".to_owned()),
+            ("404 Not Found", "{}".to_owned()),
+        ] {
             let mut socket = BufReader::new(listener.accept().await.unwrap().0);
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") { assert!(socket.read_line(&mut headers).await.unwrap() > 0); }
             assert!(headers.starts_with("GET /proxy/v1/models?region=local HTTP/1.1"));
             assert!(headers.to_ascii_lowercase().contains("authorization: bearer draft-key\r\n"));
             let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
-            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.get_mut().write_all(reply.as_bytes()).await;
         }
     });
     app.runtime = Some(runtime);
-    for i in 0..3 {
+    for i in 0..6 {
         app.fetch_models(service);
         let ModelList::Loading(id) = app.settings_ui.as_ref().unwrap().model_lists[&service] else {
             panic!("model fetch did not start")
@@ -744,9 +1110,12 @@ fn model_discovery_uses_the_draft_endpoint_and_key_and_rejects_stale_replies() {
         match i {
             0 => assert!(matches!(state, ModelList::Ready(ids) if ids.as_ref() == ["a", "z"])),
             1 => assert!(matches!(state, ModelList::Failed(error) if error.contains("凭据"))),
-            _ => assert!(
+            2 => assert!(
                 matches!(state, ModelList::Failed(error) if error.contains("未返回可用模型"))
             ),
+            3 => assert!(matches!(state, ModelList::Failed(error) if error.contains("上限"))),
+            4 => assert!(matches!(state, ModelList::Failed(error) if error.contains("JSON"))),
+            _ => assert!(matches!(state, ModelList::Failed(error) if error.contains("手动填写"))),
         }
     }
     app.runtime.as_ref().unwrap().block_on(server).unwrap();

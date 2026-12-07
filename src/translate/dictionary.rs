@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder as GzDecoder;
 
 use super::{DictionaryEntry, PosItem, Request, TranslateError, parse_pos_items};
 
@@ -26,14 +27,81 @@ struct Dictionary {
 }
 
 type GlossIndex = HashMap<String, Vec<(usize, Arc<str>)>>;
-type Generation = OnceLock<Arc<Dictionary>>;
+#[derive(Default)]
+struct DictionaryCache {
+    current: RwLock<Option<Arc<Dictionary>>>,
+    loading: Mutex<()>,
+    warning: Mutex<Option<String>>,
+    reload_requested: AtomicU64,
+}
 
-fn slot() -> &'static RwLock<Arc<Generation>> {
-    static ENTRIES: OnceLock<RwLock<Arc<Generation>>> = OnceLock::new();
+impl DictionaryCache {
+    fn load(&self, dir: &Path) -> Result<Arc<Dictionary>, String> {
+        if let Some(current) = &*self.current.read().expect("dictionary snapshot") {
+            return Ok(current.clone());
+        }
+        let _loading = self.loading.lock().expect("dictionary load");
+        if let Some(current) = &*self.current.read().expect("dictionary snapshot") {
+            return Ok(current.clone());
+        }
+        let words = match build_dictionary_from_dir(dir) {
+            Ok(words) => words,
+            Err(error) => {
+                *self.warning.lock().expect("dictionary warning") =
+                    Some(format!("外部词典加载失败，已使用内嵌词典：{error}"));
+                embedded_dictionary()?
+            }
+        };
+        let current = Arc::new(Dictionary {
+            words,
+            reverse: OnceLock::new(),
+        });
+        *self.current.write().expect("dictionary snapshot") = Some(current.clone());
+        Ok(current)
+    }
+
+    fn reload(&self, dir: &Path, request: u64) -> Result<(), String> {
+        let _loading = self.loading.lock().expect("dictionary load");
+        if request != self.reload_requested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Readers retain the last good snapshot while the entire candidate is validated.
+        let result = build_dictionary_from_dir(dir);
+        if request != self.reload_requested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let words = match result {
+            Ok(words) => words,
+            Err(error) => {
+                *self.warning.lock().expect("dictionary warning") =
+                    Some(format!("词典重新加载失败，继续使用原词典：{error}"));
+                return Err(error);
+            }
+        };
+        *self.current.write().expect("dictionary snapshot") = Some(Arc::new(Dictionary {
+            words,
+            reverse: OnceLock::new(),
+        }));
+        *self.warning.lock().expect("dictionary warning") = None;
+        Ok(())
+    }
+
+    fn request_reload(&self) -> u64 {
+        self.reload_requested.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+fn slot() -> &'static DictionaryCache {
+    static ENTRIES: OnceLock<DictionaryCache> = OnceLock::new();
     ENTRIES.get_or_init(Default::default)
 }
 
-fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut DictMap) {
+fn parse_csv_into<R: Read>(
+    reader: R,
+    delimiter: u8,
+    overwrite: bool,
+    map: &mut DictMap,
+) -> Result<(), String> {
     let mut csv_reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
@@ -42,13 +110,15 @@ fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut 
         .from_reader(reader);
     let mut translation_column = None;
     let mut first_record = true;
-    for record in csv_reader.records().flatten() {
+    for record in csv_reader.records() {
+        let record = record.map_err(|error| format!("词典 CSV 读取失败：{error}"))?;
         let word = record.get(0).unwrap_or("").trim();
+        let line = record.position().map_or(0, |position| position.line());
         let Some(second) = record.get(1) else {
-            continue;
+            return Err(format!("词典第 {line} 行缺少释义字段。"));
         };
         if word.is_empty() {
-            continue;
+            return Err(format!("词典第 {line} 行缺少单词。"));
         }
         if std::mem::take(&mut first_record)
             && word.eq_ignore_ascii_case("word")
@@ -67,12 +137,15 @@ fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut 
                 .position(|s| s.trim().eq_ignore_ascii_case("translation"));
             continue;
         }
+        if translation_column.is_some_and(|column| record.len() <= column) {
+            return Err(format!("词典第 {line} 行缺少 translation 字段。"));
+        }
         let (raw_phonetic, raw_meanings) = if record.len() >= 3 {
             (
                 second.trim(),
                 record
                     .get(translation_column.unwrap_or(2))
-                    .unwrap_or("")
+                    .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?
                     .trim(),
             )
         } else {
@@ -92,56 +165,71 @@ fn parse_csv_into<R: Read>(reader: R, delimiter: u8, overwrite: bool, map: &mut 
             map.entry(key).or_insert(entry);
         }
     }
+    Ok(())
 }
 
-fn build_dictionary_from_dir(dir: &Path) -> DictMap {
+fn embedded_dictionary() -> Result<DictMap, String> {
     let mut map = DictMap::new();
+    parse_csv_into(
+        GzDecoder::new(&include_bytes!("../../assets/ecdict.csv.gz")[..]),
+        b',',
+        false,
+        &mut map,
+    )
+    .map_err(|error| format!("内嵌词典加载失败：{error}"))?;
+    Ok(map)
+}
 
-    // 1. Base dictionary: prefer external `ecdict.csv.gz` or `ecdict.csv` in `dir`,
-    //    falling back to the compiled-in ECDICT archive.
-    let gz_path = dir.join("ecdict.csv.gz");
-    let csv_path = dir.join("ecdict.csv");
-    if gz_path.is_file()
-        && let Ok(file) = File::open(&gz_path)
-    {
-        parse_csv_into(GzDecoder::new(BufReader::new(file)), b',', false, &mut map);
-    } else if csv_path.is_file()
-        && let Ok(file) = File::open(&csv_path)
-    {
-        parse_csv_into(BufReader::new(file), b',', false, &mut map);
-    }
-    if map.is_empty() {
-        let bytes: &[u8] = include_bytes!("../../assets/ecdict.csv.gz");
-        parse_csv_into(GzDecoder::new(bytes), b',', false, &mut map);
-    }
+fn load_dictionary_file(
+    path: &Path,
+    delimiter: u8,
+    overwrite: bool,
+    map: &mut DictMap,
+) -> Result<bool, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("{}：{error}", path.display())),
+    };
+    let reader: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "gz") {
+        Box::new(GzDecoder::new(BufReader::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    parse_csv_into(reader, delimiter, overwrite, map)
+        .map_err(|error| format!("{}：{error}", path.display()))?;
+    Ok(true)
+}
 
-    // 2. Overlay custom user vocabulary files (`word,phonetic,meanings` or `word,meanings`).
-    for (file_name, delim) in [
+fn build_dictionary_from_dir(dir: &Path) -> Result<DictMap, String> {
+    let mut map = DictMap::new();
+    let mut external_base = false;
+    for name in ["ecdict.csv.gz", "ecdict.csv"] {
+        if load_dictionary_file(&dir.join(name), b',', false, &mut map)? {
+            external_base = true;
+            if map.is_empty() {
+                return Err(format!("{}：没有有效词条。", dir.join(name).display()));
+            }
+            break;
+        }
+    }
+    if !external_base {
+        map = embedded_dictionary()?;
+    }
+    for (name, delimiter) in [
         ("dictionary.csv", b','),
         ("custom_dict.csv", b','),
         ("custom_dict.tsv", b'\t'),
     ] {
-        let path = dir.join(file_name);
-        if path.is_file()
-            && let Ok(file) = File::open(&path)
-        {
-            parse_csv_into(BufReader::new(file), delim, true, &mut map);
-        }
+        load_dictionary_file(&dir.join(name), delimiter, true, &mut map)?;
     }
-
-    map
+    Ok(map)
 }
 
-fn entries() -> Arc<Dictionary> {
-    let generation = Arc::clone(&slot().read().expect("dictionary generation"));
-    generation
-        .get_or_init(|| {
-            Arc::new(Dictionary {
-                words: build_dictionary_from_dir(&crate::config::dictionary_dir()),
-                reverse: OnceLock::new(),
-            })
-        })
-        .clone()
+fn entries() -> Result<Arc<Dictionary>, TranslateError> {
+    slot()
+        .load(&crate::config::dictionary_dir())
+        .map_err(TranslateError::Message)
 }
 
 /// Strip surrounding punctuation/quotes from selected words (`"record,"` -> `"record"`).
@@ -202,9 +290,13 @@ pub fn allows_english_lookup(req: &Request) -> bool {
     is_english_word_query(&req.text)
 }
 
-pub fn warm_up() {
-    std::thread::spawn(|| {
-        let _ = entries();
+pub fn warm_up(wake: impl FnOnce() + Send + 'static) {
+    let dir = crate::config::dictionary_dir();
+    std::thread::spawn(move || {
+        if let Err(error) = slot().load(&dir) {
+            *slot().warning.lock().expect("dictionary warning") = Some(error);
+        }
+        wake();
     });
 }
 
@@ -225,9 +317,19 @@ pub async fn in_background<T: Send + 'static>(
     .map_err(|e| format!("离线查词失败：{e}"))
 }
 
-/// In-flight readers finish on their original generation.
-pub fn reload() {
-    *slot().write().expect("dictionary generation") = Arc::default();
+/// Validate in the background; failed reloads retain the last good snapshot.
+pub fn reload(wake: impl FnOnce() + Send + 'static) {
+    let dir = crate::config::dictionary_dir();
+    let request = slot().request_reload();
+    std::thread::spawn(move || {
+        // The cache retains a visible warning on failure.
+        let _ = slot().reload(&dir, request);
+        wake();
+    });
+}
+
+pub fn take_warning() -> Option<String> {
+    slot().warning.lock().expect("dictionary warning").take()
 }
 
 fn irregular_lemma(word: &str) -> Option<(&'static str, &'static str)> {
@@ -597,7 +699,7 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         return Err(TranslateError::Skip);
     }
     let key = cleaned.to_ascii_lowercase();
-    let dictionary = entries();
+    let dictionary = entries()?;
     let map = &dictionary.words;
 
     if let Some(exact) = map.get(&key) {
@@ -704,16 +806,19 @@ fn build_gloss_index(words: &DictMap) -> GlossIndex {
     index
 }
 
-pub fn lookup_cjk_pos(cjk_word: &str) -> Option<DictionaryEntry> {
+pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, TranslateError> {
     let term = clean_lookup_word(cjk_word);
     if !is_short_cjk_word_query(term) {
-        return None;
+        return Ok(None);
     }
-    let dictionary = entries();
-    let hits = dictionary
+    let dictionary = entries()?;
+    let Some(hits) = dictionary
         .reverse
         .get_or_init(|| build_gloss_index(&dictionary.words))
-        .get(term)?;
+        .get(term)
+    else {
+        return Ok(None);
+    };
     let mut pos_items = Vec::new();
     let mut lines = Vec::new();
     for group in hits.chunk_by(|a, b| a.0 == b.0) {
@@ -727,12 +832,12 @@ pub fn lookup_cjk_pos(cjk_word: &str) -> Option<DictionaryEntry> {
         lines.push(format!("{pos} {joined}"));
         pos_items.push(PosItem::simple(pos, joined));
     }
-    Some(DictionaryEntry {
+    Ok(Some(DictionaryEntry {
         headword: term.to_owned(),
         meanings: lines.join("\n"),
         pos_items,
         ..Default::default()
-    })
+    }))
 }
 
 pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError> {
@@ -749,7 +854,7 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
         && (matches!(req.source_lang.as_str(), "" | "auto")
             || crate::languages::canonical(&req.source_lang) == crate::languages::ZH_HANS)
     {
-        let entry = lookup_cjk_pos(&req.text).ok_or(TranslateError::Skip)?;
+        let entry = lookup_cjk_pos(&req.text)?.ok_or(TranslateError::Skip)?;
         return Ok(super::ProviderResult {
             text: entry.display_text(),
             detected_lang: "zh-HANS".into(),
@@ -764,9 +869,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupted_gzip_is_not_a_successful_dictionary_load() {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        for n in 0..1000 {
+            writeln!(gzip, "word{n},n. 词条{n}").unwrap();
+        }
+        let bytes = gzip.finish().unwrap();
+        let mut map = DictMap::new();
+        let result = parse_csv_into(
+            GzDecoder::new(&bytes[..bytes.len() - 1]),
+            b',',
+            false,
+            &mut map,
+        );
+        assert!(result.is_err(), "a missing gzip footer must fail the load");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+        #[test]
+        fn failed_reload_never_publishes_a_partial_dictionary(
+            meanings in proptest::collection::vec("[\\p{L}\\p{N}]{1,20}", 1..30),
+            cut_seed in proptest::prelude::any::<usize>(),
+        ) {
+            use proptest::prelude::*;
+            use std::io::Write;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ecdict.csv.gz");
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            for (index, meaning) in meanings.iter().enumerate() {
+                writeln!(gzip, "word{index},n. {meaning}").unwrap();
+            }
+            let bytes = gzip.finish().unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let cache = DictionaryCache::default();
+            let original = cache.load(dir.path()).unwrap();
+            prop_assert_eq!(original.words.len(), meanings.len());
+            let cut = cut_seed % bytes.len();
+            std::fs::write(&path, &bytes[..cut]).unwrap();
+            let error = cache.reload(dir.path(), cache.request_reload()).unwrap_err();
+            prop_assert!(error.contains("ecdict.csv.gz"));
+            prop_assert!(Arc::ptr_eq(&original, &cache.load(dir.path()).unwrap()));
+            let mut bad_crc = bytes.clone();
+            let crc = bad_crc.len() - 8;
+            bad_crc[crc] ^= 1;
+            std::fs::write(&path, bad_crc).unwrap();
+            prop_assert!(cache.reload(dir.path(), cache.request_reload()).is_err());
+            prop_assert!(Arc::ptr_eq(&original, &cache.load(dir.path()).unwrap()));
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(dir.path().join("dictionary.csv"), "word0,first\n").unwrap();
+            std::fs::write(dir.path().join("custom_dict.csv"), "word0,second\n").unwrap();
+            std::fs::write(dir.path().join("custom_dict.tsv"), "word0\tfinal\n").unwrap();
+            cache.reload(dir.path(), cache.request_reload()).unwrap();
+            let updated = cache.load(dir.path()).unwrap();
+            prop_assert_eq!(updated.words.len(), meanings.len());
+            prop_assert_eq!(&updated.words["word0"].meanings, "final");
+            prop_assert_eq!(&original.words["word0"].meanings, &format!("n. {}", meanings[0]));
+        }
+    }
+
+    #[test]
+    fn invalid_overlay_is_reported_and_cold_start_uses_complete_embedded_dictionary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom_dict.csv");
+        for invalid in [
+            b"hello,valid\nbroken\n".as_slice(),
+            b"hello,valid\ninvalid,\xff\n".as_slice(),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let cache = DictionaryCache::default();
+            let current = cache.load(dir.path()).unwrap();
+            assert!(current.words.contains_key("world"));
+            assert!(current.words.len() > 40_000);
+            let warning = cache.warning.lock().unwrap().take().unwrap();
+            assert!(warning.contains("custom_dict.csv"));
+            assert!(warning.contains('2'));
+        }
+    }
+
+    #[test]
+    fn stale_reload_cannot_replace_the_newest_snapshot() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("ecdict.csv"), "word,old\n").unwrap();
+        std::fs::write(new.path().join("ecdict.csv"), "word,new\n").unwrap();
+        let cache = DictionaryCache::default();
+        let first = cache.request_reload();
+        let second = cache.request_reload();
+        cache.reload(new.path(), second).unwrap();
+        cache.reload(old.path(), first).unwrap();
+        assert_eq!(
+            cache.load(new.path()).unwrap().words["word"].meanings,
+            "new"
+        );
+    }
+
+    #[test]
     fn word_forms_follow_the_lemma_even_when_an_unrelated_word_exists() {
         let mut map = DictMap::new();
-        parse_csv_into("bus,n. 公共汽车\nbuss,n. 接吻\nbuses,bus的复数\nstop,v. 停止\nstopped,stop的过去式\nrun,v. 跑\nrunning,run的现在分词\n".as_bytes(), b',', false, &mut map);
+        parse_csv_into("bus,n. 公共汽车\nbuss,n. 接吻\nbuses,bus的复数\nstop,v. 停止\nstopped,stop的过去式\nrun,v. 跑\nrunning,run的现在分词\n".as_bytes(), b',', false, &mut map).unwrap();
         for (lemma, form) in [("bus", "buses"), ("stop", "stopped"), ("run", "running")] {
             assert!(
                 discover_offline_word_forms(lemma, &map)
@@ -780,7 +983,7 @@ mod tests {
     fn original_ecdict_uses_translation_column_and_respects_target_language() {
         let csv = "word,phonetic,definition,translation,pos\nword,,a lexical unit,单词,n.\nworld,,the earth,世界,n.\n";
         let mut map = DictMap::new();
-        parse_csv_into(csv.as_bytes(), b',', false, &mut map);
+        parse_csv_into(csv.as_bytes(), b',', false, &mut map).unwrap();
         assert_eq!(map["word"].meanings, "单词");
         assert_eq!(map["world"].meanings, "世界");
         let mut custom = DictMap::new();
@@ -789,9 +992,10 @@ mod tests {
             b'\t',
             true,
             &mut custom,
-        );
+        )
+        .unwrap();
         assert_eq!(custom["word"].meanings, "词语");
-        parse_csv_into("word,wɜːd,meaning\n".as_bytes(), b',', true, &mut custom);
+        parse_csv_into("word,wɜːd,meaning\n".as_bytes(), b',', true, &mut custom).unwrap();
         assert_eq!(custom["word"].meanings, "meaning");
         let req = Request {
             text: "hello".into(),
@@ -827,7 +1031,7 @@ mod tests {
         )
         .unwrap();
 
-        let map = build_dictionary_from_dir(&tmp_dir);
+        let map = build_dictionary_from_dir(&tmp_dir).unwrap();
         assert!(map["word"].meanings.contains('词'));
         assert_eq!(
             map.get("glosyn_custom_term").map(|e| e.meanings.as_str()),
@@ -866,11 +1070,11 @@ mod tests {
     #[test]
     fn reverse_looks_up_cjk_verb_and_noun_entries() {
         let mut words = DictMap::new();
-        parse_csv_into("record,n. 记录、档案\n".as_bytes(), b',', false, &mut words);
+        parse_csv_into("record,n. 记录、档案\n".as_bytes(), b',', false, &mut words).unwrap();
         let index = build_gloss_index(&words);
         assert_eq!(index["档案"][0].1.as_ref(), "record");
         assert!(!index.contains_key("案"));
-        let entry = lookup_cjk_pos("记录").expect("cjk lookup 记录");
+        let entry = lookup_cjk_pos("记录").unwrap().expect("cjk lookup 记录");
         assert!(entry.pos_items.iter().any(|i| i.pos == "n."));
         assert!(entry.pos_items.iter().any(|i| i.pos == "v."));
     }

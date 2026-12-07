@@ -4,23 +4,65 @@ use std::io;
 
 /// Register or remove the current executable from the user's Run key.
 pub fn set_autostart(enabled: bool) -> io::Result<()> {
-    use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    save_with_autostart(Some(enabled), || Ok(())).map_err(io::Error::other)
+}
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
-    if enabled {
-        let exe = std::env::current_exe()?;
-        let command = format!("\"{}\" --hidden", exe.display());
-        key.set_value("glosyn", &command)?;
-    } else {
-        match key.delete_value("glosyn") {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+fn commit_autostart<T>(
+    previous: &T,
+    desired: &T,
+    mut write: impl FnMut(&T) -> Result<(), String>,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    write(desired)?;
+    if let Err(mut error) = persist() {
+        if let Err(rollback) = write(previous) {
+            error.push_str(&format!("；还原开机启动项失败：{rollback}"));
         }
+        return Err(error);
     }
     Ok(())
+}
+
+/// Change the Run value before publishing settings, restoring the exact old bytes
+/// if persistence fails (including an older executable path or registry value type).
+pub fn save_with_autostart(
+    enabled: Option<bool>,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use winreg::{RegKey, RegValue, enums::HKEY_CURRENT_USER, types::ToRegValue};
+    let Some(enabled) = enabled else {
+        return persist();
+    };
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .map_err(|error| format!("无法打开开机启动项：{error}"))?;
+    let previous = match key.get_raw_value("glosyn") {
+        Ok(value) => Some(value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("无法读取开机启动项：{error}")),
+    };
+    let desired = if enabled {
+        let exe = std::env::current_exe().map_err(|error| format!("无法读取程序路径：{error}"))?;
+        Some(format!("\"{}\" --hidden", exe.display()).to_reg_value())
+    } else {
+        None
+    };
+    commit_autostart(
+        &previous,
+        &desired,
+        |value: &Option<RegValue>| {
+            let result = match value {
+                Some(value) => key.set_raw_value("glosyn", value),
+                None => match key.delete_value("glosyn") {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                },
+            };
+            result.map_err(|error| format!("无法更新开机启动项：{error}"))
+        },
+        persist,
+    )
 }
 
 /// Whether Windows apps should use their dark appearance.
@@ -837,6 +879,44 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn autostart_failure_never_commits_settings_or_claims_success(previous in proptest::prelude::any::<bool>()) {
+            let saved = std::cell::Cell::new(false);
+            let result = commit_autostart(&previous, &!previous,
+                |_| Err("registry denied".into()),
+                || { saved.set(true); Ok(()) },
+            );
+            proptest::prop_assert!(result.is_err());
+            proptest::prop_assert!(!saved.get());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn failed_settings_restore_the_exact_previous_autostart_value(
+            previous in proptest::option::of(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..100)),
+            desired in proptest::option::of(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..100)),
+            rollback_fails in proptest::prelude::any::<bool>(),
+        ) {
+            let registry = std::cell::RefCell::new(previous.clone());
+            let writes = std::cell::Cell::new(0);
+            let result = commit_autostart(&previous, &desired, |value| {
+                writes.set(writes.get() + 1);
+                if rollback_fails && writes.get() == 2 { return Err("rollback denied".into()); }
+                *registry.borrow_mut() = value.clone();
+                Ok(())
+            }, || {
+                assert_eq!(*registry.borrow(), desired);
+                Err("settings write failed".into())
+            });
+            let error = result.unwrap_err();
+            proptest::prop_assert!(error.contains("settings write failed"));
+            if rollback_fails { proptest::prop_assert!(error.contains("rollback denied")); }
+            else { proptest::prop_assert_eq!(&*registry.borrow(), &previous); }
+        }
+    }
 
     #[test]
     fn maps_tray_command_ids() {

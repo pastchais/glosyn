@@ -53,17 +53,131 @@ pub struct HistoryStore {
     load_error: Option<String>,
 }
 
+const MAX_PENDING_ENTRIES: usize = 512;
+const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+fn history_entry_bytes(entry: &HistoryEntry) -> usize {
+    entry.source.len()
+        + entry.translation.len()
+        + entry.phonetic.len()
+        + entry.source_lang.len()
+        + entry.target_lang.len()
+        + entry.service.len()
+}
+
+#[derive(Default)]
+struct PendingHistory {
+    entries: Vec<(u64, HistoryEntry)>,
+    version: u64,
+}
+
+impl PendingHistory {
+    fn bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(_, entry)| {
+                entry.source.len()
+                    + entry.translation.len()
+                    + entry.phonetic.len()
+                    + entry.source_lang.len()
+                    + entry.target_lang.len()
+                    + entry.service.len()
+            })
+            .sum()
+    }
+
+    fn record(&mut self, mut entry: HistoryEntry) -> Result<(), String> {
+        entry.source = entry.source.trim().to_owned();
+        entry.translation = entry.translation.trim().to_owned();
+        if entry.source.is_empty() || entry.translation.is_empty() {
+            return Ok(());
+        }
+        let existing = self.entries.iter().position(|(_, old)| {
+            same_lookup_key(
+                &old.source,
+                &old.target_lang,
+                &entry.source,
+                &entry.target_lang,
+            )
+        });
+        let old_bytes = if let Some(index) = existing {
+            let old = &self.entries[index].1;
+            entry.starred |= old.starred;
+            if entry.phonetic.is_empty() {
+                entry.phonetic.clone_from(&old.phonetic);
+            }
+            history_entry_bytes(old)
+        } else {
+            0
+        };
+        if (existing.is_none() && self.entries.len() >= MAX_PENDING_ENTRIES)
+            || self.bytes() - old_bytes + history_entry_bytes(&entry) > MAX_PENDING_BYTES
+        {
+            return Err(
+                "待保存历史已达到容量上限。请解除历史文件占用后重试；当前结果尚未保存。".into(),
+            );
+        }
+        if let Some(index) = existing {
+            self.entries.remove(index);
+        }
+        self.version += 1;
+        self.entries.push((self.version, entry));
+        Ok(())
+    }
+
+    fn acknowledge(&mut self, version: u64) {
+        self.entries.retain(|(changed, _)| *changed > version);
+    }
+}
+
+#[derive(Default)]
+struct HistoryUpdates {
+    snapshot: Option<Arc<HistoryStore>>,
+    error: Option<String>,
+}
+
+struct HistoryWorkerExit<'a> {
+    signals: Option<mpsc::Receiver<()>>,
+    barrier: &'a std::sync::Mutex<Option<HistoryBarrier>>,
+    updates: &'a std::sync::Mutex<HistoryUpdates>,
+    wake: &'a dyn Fn(),
+}
+
+impl Drop for HistoryWorkerExit<'_> {
+    fn drop(&mut self) {
+        // Disconnect first so no new barrier can be accepted during teardown.
+        drop(self.signals.take());
+        // A barrier may still be held by the shared mailbox when the worker exits.
+        // Explicitly fail it so the UI/background waiter cannot wait forever.
+        if let Some((reply, _)) = self
+            .barrier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = reply.send(Err("历史写入线程已停止。".into()));
+        }
+        if thread::panicking() {
+            self.updates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .error = Some("历史写入线程异常退出。".into());
+            // A failing wake callback must not cause a second panic during unwinding.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.wake)()));
+        }
+    }
+}
+
 /// Publishes a new snapshot only after its atomic disk write succeeds.
 pub struct HistoryWriter {
-    requests: mpsc::Sender<HistoryRequest>,
-    saved: mpsc::Receiver<Result<Arc<HistoryStore>, String>>,
+    requests: mpsc::SyncSender<()>,
+    pending: Arc<std::sync::Mutex<PendingHistory>>,
+    barrier: Arc<std::sync::Mutex<Option<HistoryBarrier>>>,
+    saved: Arc<std::sync::Mutex<HistoryUpdates>>,
     worker: thread::JoinHandle<()>,
 }
 
-enum HistoryRequest {
-    Record(HistoryEntry),
-    Flush(mpsc::Sender<Result<(), String>>),
-}
+type HistoryBarrier = (mpsc::Sender<Result<(), String>>, bool);
 
 impl HistoryWriter {
     pub fn new(
@@ -71,92 +185,141 @@ impl HistoryWriter {
         mut current: Arc<HistoryStore>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let (requests, entries) = mpsc::channel();
-        let (completed, saved) = mpsc::channel();
+        let (requests, signals) = mpsc::sync_channel(1);
+        let pending = Arc::new(std::sync::Mutex::new(PendingHistory::default()));
+        let barrier = Arc::new(std::sync::Mutex::new(None::<HistoryBarrier>));
+        let saved = Arc::new(std::sync::Mutex::new(HistoryUpdates::default()));
+        let (queue, flush, updates) = (pending.clone(), barrier.clone(), saved.clone());
         let worker = thread::Builder::new()
             .name("history-writer".into())
             .spawn(move || {
-                let mut pending = Vec::<HistoryEntry>::new();
+                let exit = HistoryWorkerExit {
+                    signals: Some(signals),
+                    barrier: &flush,
+                    updates: &updates,
+                    wake: &wake,
+                };
+                let signals = exit.signals.as_ref().expect("history signals");
+                let mut retry = false;
                 let mut last_error = None;
                 loop {
-                    let first = if pending.is_empty() {
-                        match entries.recv() {
-                            Ok(cmd) => Some(cmd),
-                            Err(_) => break,
-                        }
-                    } else {
-                        match entries.recv_timeout(std::time::Duration::from_secs(1)) {
-                            Ok(cmd) => Some(cmd),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    if retry {
+                        match signals.recv_timeout(std::time::Duration::from_secs(1)) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => (),
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                    };
-                    let mut barrier = None;
-                    for cmd in first.into_iter().chain(entries.try_iter()) {
-                        match cmd {
-                            HistoryRequest::Record(entry) => pending.push(entry),
-                            HistoryRequest::Flush(reply) => {
-                                barrier = Some(reply);
-                                break;
-                            }
-                        }
+                    } else if signals.recv().is_err() {
+                        break;
                     }
+                    let reply = flush.lock().expect("history barrier").take();
+                    let (version, batch) = {
+                        let pending = queue.lock().expect("pending history");
+                        (
+                            pending.version,
+                            pending
+                                .entries
+                                .iter()
+                                .map(|(_, entry)| entry.clone())
+                                .collect::<Vec<_>>(),
+                        )
+                    };
                     let mut status = Ok(());
-                    if !pending.is_empty() {
+                    if !batch.is_empty() {
                         let result = current.snapshot(&path).and_then(|mut next| {
-                            for entry in &pending {
-                                next.record(entry.clone());
+                            for entry in batch {
+                                next.record(entry);
                             }
                             next.save_to(&path)?;
                             Ok(Arc::new(next))
                         });
-                        match &result {
+                        match result {
                             Ok(next) => {
                                 current = next.clone();
-                                pending.clear();
+                                queue.lock().expect("pending history").acknowledge(version);
+                                let mut saved = updates.lock().expect("history updates");
+                                saved.snapshot = Some(next);
+                                saved.error = None;
                             }
-                            Err(error) => status = Err(error.clone()),
+                            Err(error) => {
+                                updates.lock().expect("history updates").error =
+                                    Some(error.clone());
+                                status = Err(error);
+                            }
                         }
                         if status.is_ok() || status.as_ref().err() != last_error.as_ref() {
-                            if completed.send(result).is_err() {
-                                break;
-                            }
                             wake();
                         }
                         last_error = status.as_ref().err().cloned();
                     }
-                    if let Some(reply) = barrier {
+                    retry = !queue.lock().expect("pending history").entries.is_empty();
+                    if let Some((reply, notify)) = reply {
                         let _ = reply.send(status);
+                        if notify {
+                            wake();
+                        }
                     }
                 }
             })
-            .map_err(|e| format!("无法启动历史写入线程：{e}"))?;
+            .map_err(|error| format!("无法启动历史写入线程：{error}"))?;
         Ok(Self {
             requests,
+            pending,
+            barrier,
             saved,
             worker,
         })
     }
 
+    fn signal(&self) -> Result<(), String> {
+        match self.requests.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(())) => Err("历史写入线程已停止。".into()),
+        }
+    }
+
     pub fn record(&self, entry: HistoryEntry) -> Result<(), String> {
-        self.requests
-            .send(HistoryRequest::Record(entry))
-            .map_err(|_| "历史写入线程已停止。".into())
+        if self.worker.is_finished() {
+            return Err("历史写入线程已停止。".into());
+        }
+        self.pending
+            .lock()
+            .expect("pending history")
+            .record(entry)?;
+        self.signal()
     }
 
     pub fn poll(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
-        Self::apply(self.saved.try_iter(), current)
+        let mut saved = self.saved.lock().expect("history updates");
+        if let Some(snapshot) = saved.snapshot.take() {
+            *current = snapshot;
+        }
+        saved.error.take().map_or(Ok(()), Err)
     }
 
-    pub fn flush(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
+    pub fn begin_flush(&self) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        self.request_flush(true)
+    }
+
+    fn request_flush(&self, notify: bool) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let (reply, ack) = mpsc::channel();
-        self.requests
-            .send(HistoryRequest::Flush(reply))
-            .map_err(|_| "历史写入线程已停止。".to_owned())?;
-        let result = ack
+        let mut barrier = self.barrier.lock().expect("history barrier");
+        if barrier.is_some() {
+            return Err("已有历史保存请求，请稍候重试。".into());
+        }
+        *barrier = Some((reply, notify));
+        if let Err(error) = self.signal() {
+            barrier.take();
+            return Err(error);
+        }
+        Ok(ack)
+    }
+
+    /// Blocking barrier for background operations and tests, never a UI wait.
+    pub fn flush(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
+        let result = self
+            .request_flush(false)?
             .recv()
             .map_err(|_| "历史写入线程异常退出。".to_owned())?;
-        // The barrier's result supersedes any earlier transient errors.
         let _ = self.poll(current);
         result
     }
@@ -165,24 +328,7 @@ impl HistoryWriter {
         drop(self.requests);
         self.worker
             .join()
-            .map_err(|_| "历史写入线程异常退出。".to_owned())
-    }
-
-    fn apply(
-        results: impl IntoIterator<Item = Result<Arc<HistoryStore>, String>>,
-        current: &mut Arc<HistoryStore>,
-    ) -> Result<(), String> {
-        let mut status = Ok(());
-        for result in results {
-            match result {
-                Ok(saved) => {
-                    *current = saved;
-                    status = Ok(());
-                }
-                Err(error) => status = Err(error),
-            }
-        }
-        status
+            .map_err(|_| "历史写入线程异常退出。".into())
     }
 }
 
@@ -437,13 +583,21 @@ impl HistoryStore {
         out
     }
 
+    #[cfg(test)]
     pub fn export_starred_markdown(&self) -> Result<(PathBuf, String), String> {
-        let md = self.snapshot(&history_path())?.render_starred_markdown();
-        let path = vocabulary_export_path();
+        self.export_starred_markdown_to(&history_path(), vocabulary_export_path())
+    }
+
+    pub fn export_starred_markdown_to(
+        &self,
+        history_path: &Path,
+        path: PathBuf,
+    ) -> Result<(PathBuf, String), String> {
+        let md = self.snapshot(history_path)?.render_starred_markdown();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
         }
-        fs::write(&path, md.as_bytes()).map_err(|e| format!("导出 Markdown 失败: {e}"))?;
+        crate::config::atomic_write_str(&path, &md, "vocabulary", "生词本 Markdown")?;
         Ok((path, md))
     }
 
@@ -463,6 +617,218 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+        #[test]
+        fn export_commits_all_bytes_or_preserves_the_previous_file(
+            old in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+            source in "[^\\p{C}]{1,60}",
+            translation in "[^\\p{C}]{1,100}",
+        ) {
+            use std::os::windows::fs::OpenOptionsExt;
+            use proptest::prelude::*;
+            crate::config::isolate_data_dir();
+            let path = vocabulary_export_path();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &old).unwrap();
+            let mut store = HistoryStore::default();
+            store.record(HistoryEntry {
+                source,
+                translation,
+                starred: true,
+                ..Default::default()
+            });
+            // Permit in-place writes but deny replacing the destination. An export must
+            // never truncate the old file before it can commit the complete new one.
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE
+                .open(&path)
+                .unwrap();
+            let result = store.export_starred_markdown();
+            let after_failure = fs::read(&path).unwrap();
+            drop(locked);
+            prop_assert!(result.is_err());
+            prop_assert_eq!(after_failure, old);
+            let (exported, markdown) = store.export_starred_markdown().unwrap();
+            prop_assert_eq!(exported, path.clone());
+            prop_assert_eq!(fs::read_to_string(path).unwrap(), markdown);
+        }
+    }
+
+    #[test]
+    fn readonly_export_preserves_the_previous_file_and_can_retry() {
+        crate::config::isolate_data_dir();
+        let path = vocabulary_export_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"previous export").unwrap();
+        let original_permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let store = HistoryStore::default();
+        let result = store.export_starred_markdown();
+        let after = fs::read(&path).unwrap();
+        fs::set_permissions(&path, original_permissions).unwrap();
+        assert!(result.is_err());
+        assert_eq!(after, b"previous export");
+        let (_, markdown) = store.export_starred_markdown().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), markdown);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+        #[test]
+        fn failed_history_writes_coalesce_by_key_and_preserve_stars(repeats in 2usize..600, starred_at in 0usize..600) {
+            let mut pending = PendingHistory::default();
+            for n in 0..repeats {
+                pending.record(HistoryEntry { source: "hello".into(), translation: format!("result{n}"),
+                    starred: n == starred_at % repeats, ..Default::default() }).unwrap();
+            }
+            proptest::prop_assert_eq!(pending.entries.len(), 1);
+            proptest::prop_assert!(pending.entries[0].1.starred);
+            proptest::prop_assert_eq!(&pending.entries[0].1.translation, &format!("result{}", repeats - 1));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn pending_history_budget_rejects_without_losing_accepted_records(extra in 1usize..80, bytes in 16_000usize..60_000) {
+            let mut pending = PendingHistory::default();
+            let mut accepted = Vec::new();
+            for index in 0..MAX_PENDING_ENTRIES + extra {
+                let before = pending.entries.len();
+                let version = pending.version;
+                let source = format!("word{index}");
+                let result = pending.record(HistoryEntry { source: source.clone(), translation: "x".repeat(bytes), starred: true, ..Default::default() });
+                if result.is_ok() { accepted.push(source); }
+                else {
+                    proptest::prop_assert_eq!(pending.entries.len(), before);
+                    proptest::prop_assert_eq!(pending.version, version);
+                }
+                proptest::prop_assert!(pending.bytes() <= MAX_PENDING_BYTES);
+                proptest::prop_assert!(pending.entries.len() <= MAX_PENDING_ENTRIES);
+            }
+            proptest::prop_assert!(accepted.len() < MAX_PENDING_ENTRIES + extra);
+            proptest::prop_assert_eq!(pending.entries.iter().map(|(_, entry)| entry.source.clone()).collect::<Vec<_>>(), accepted);
+        }
+
+        #[test]
+        fn acknowledging_an_older_write_keeps_concurrent_changes(count in 1usize..80) {
+            let mut pending = PendingHistory::default();
+            pending.record(HistoryEntry { source: "same".into(), translation: "old".into(), starred: true, ..Default::default() }).unwrap();
+            let saved = pending.version;
+            for n in 0..count {
+                pending.record(HistoryEntry { source: "same".into(), translation: format!("new{n}"), ..Default::default() }).unwrap();
+            }
+            pending.acknowledge(saved);
+            proptest::prop_assert_eq!(pending.entries.len(), 1);
+            proptest::prop_assert!(pending.entries[0].1.starred);
+            proptest::prop_assert_eq!(&pending.entries[0].1.translation, &format!("new{}", count - 1));
+            pending.acknowledge(pending.version);
+            proptest::prop_assert!(pending.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_exit_fails_a_queued_flush_instead_of_leaving_it_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (fail_tx, fail_rx) = mpsc::channel();
+        let (exiting_tx, exiting_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_wake = std::sync::atomic::AtomicBool::new(true);
+        let mut current = Arc::new(HistoryStore::default());
+        let writer = HistoryWriter::new(path, current.clone(), move || {
+            if first_wake.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                entered_tx.send(()).unwrap();
+                fail_rx.recv().unwrap();
+                panic!("injected history worker failure");
+            } else {
+                exiting_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }
+        })
+        .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "accepted".into(),
+                translation: "saved".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let reply = writer.begin_flush().unwrap();
+        fail_tx.send(()).unwrap();
+        let result = reply.recv_timeout(std::time::Duration::from_secs(3));
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "flush must receive a worker failure: {result:?}"
+        );
+        exiting_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let retry = writer.begin_flush();
+        release_tx.send(()).unwrap();
+        assert!(writer.poll(&mut current).is_err());
+        assert!(current.lookup("accepted", "zh-HANS").is_some());
+        assert!(writer.stop().is_err());
+        assert!(
+            retry.is_err(),
+            "a stopping worker must reject new flush requests"
+        );
+    }
+
+    #[test]
+    fn locked_history_accepts_only_a_bounded_backlog_and_recovers_every_star() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        HistoryStore::default().save_to(&path).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let mut current = Arc::new(HistoryStore::default());
+        let writer = HistoryWriter::new(path.clone(), current.clone(), || {}).unwrap();
+        for index in 0..MAX_PENDING_ENTRIES {
+            writer
+                .record(HistoryEntry {
+                    source: format!("entry{index}"),
+                    translation: "value".into(),
+                    starred: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(
+            writer
+                .record(HistoryEntry {
+                    source: "overflow".into(),
+                    translation: "value".into(),
+                    starred: true,
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(writer.flush(&mut current).is_err());
+        assert!(current.entries.is_empty());
+        drop(locked);
+        writer.flush(&mut current).unwrap();
+        writer.stop().unwrap();
+        assert_eq!(current.starred_count(), MAX_PENDING_ENTRIES);
+        assert_eq!(
+            HistoryStore::try_load_from(&path).unwrap().starred_count(),
+            MAX_PENDING_ENTRIES
+        );
+    }
 
     #[test]
     fn writer_preserves_committed_records_on_failure_and_drains_before_manual_edits() {

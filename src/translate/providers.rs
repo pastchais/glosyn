@@ -568,10 +568,9 @@ pub async fn list_openai_models(
             _ => status_error("获取模型", status, "").user_message(),
         });
     }
-    let result: Models = response
-        .json()
+    let result: Models = crate::http_body::read_json(response)
         .await
-        .map_err(|_| "模型列表格式无效，需要 data 数组和模型 id。".to_owned())?;
+        .map_err(|error| format!("模型列表读取失败，需要 data 数组和模型 id：{error}"))?;
     let mut models: Vec<_> = result
         .data
         .into_iter()
@@ -697,11 +696,11 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
             "Google: 服务返回错误（HTTP {status}）"
         )));
     }
-    let value: Value = response.json().await.map_err(|e| {
+    let value: Value = crate::http_body::read_json(response).await.map_err(|e| {
         if e.is_timeout() {
             timeout_error()
         } else {
-            TranslateError::Message(format!("Google: 无法解析响应（{}）", e.without_url()))
+            TranslateError::Message(format!("Google: 无法解析响应（{e}）"))
         }
     })?;
     let mut text = String::new();
@@ -821,14 +820,13 @@ async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateErro
             continue;
         }
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::http_body::error_detail(response).await;
             if status.as_u16() == 456 {
                 return Err(TranslateError::Quota);
             }
             return Err(status_error("DeepL", status, &body));
         }
-        let value: Value = response
-            .json()
+        let value: Value = crate::http_body::read_json(response)
             .await
             .map_err(|e| TranslateError::Message(format!("DeepL: 无法解析响应（{e}）")))?;
         let text = value
@@ -915,8 +913,7 @@ async fn baidu(req: &Request, appid: &str, secret: &str) -> Result<ProviderResul
         let status = response.status();
         return Err(status_error("百度", status, ""));
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("百度: 无法解析响应（{e}）")))?;
     if let Some(code) = value.get("error_code").and_then(Value::as_str) {
@@ -1039,11 +1036,10 @@ async fn tencent(
         .map_err(|e| TranslateError::Message(format!("腾讯云: 网络请求失败（{e}）")))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::http_body::error_detail(response).await;
         return Err(status_error("腾讯云", status, &body));
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("腾讯云: 无法解析响应（{e}）")))?;
     parse_tencent_response(&value)
@@ -1134,8 +1130,7 @@ async fn youdao(
         let status = response.status();
         return Err(status_error("有道", status, ""));
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("有道: 无法解析响应（{e}）")))?;
     if let Some(code) = value.get("errorCode").and_then(Value::as_str)
@@ -1372,9 +1367,9 @@ async fn get_youdao_web_keys(
         .map_err(|e| {
             TranslateError::Message(format!("有道网页: 获取密钥失败（{}）", e.without_url()))
         })?;
-    let key_value: Value = key_response.json().await.map_err(|e| {
-        TranslateError::Message(format!("有道网页: 密钥响应无效（{}）", e.without_url()))
-    })?;
+    let key_value: Value = crate::http_body::read_json(key_response)
+        .await
+        .map_err(|e| TranslateError::Message(format!("有道网页: 密钥响应无效（{e}）")))?;
     let data = key_value
         .get("data")
         .ok_or_else(|| TranslateError::Message("有道网页: 未获取到密钥。".into()))?;
@@ -1445,8 +1440,7 @@ async fn youdao_web(
             .send()
             .await
             .map_err(|e| TranslateError::Message(format!("有道网页: 翻译请求失败（{e}）")))?;
-        let body = response
-            .text()
+        let body = crate::http_body::read_text(response, crate::http_body::TEXT_LIMIT)
             .await
             .map_err(|e| TranslateError::Message(format!("有道网页: 读取响应失败（{e}）")))?;
         let plain = if body.trim_start().starts_with('{') {
@@ -1533,8 +1527,7 @@ async fn youdao_jsonapi(
         .send()
         .await
         .map_err(|e| TranslateError::Message(format!("有道词典: 请求失败（{e}）")))?;
-    response
-        .json()
+    crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("有道词典: 响应解析失败（{e}）")))
 }
@@ -1829,7 +1822,7 @@ async fn youdao_lookup_cjk(
     }
 
     if by_pos.is_empty() {
-        return dictionary::lookup_cjk_pos(cjk_word)
+        return dictionary::lookup_cjk_pos(cjk_word)?
             .ok_or_else(|| TranslateError::Message("有道汉英词典未找到该词条".into()));
     }
 
@@ -1892,7 +1885,7 @@ async fn azure(req: &Request, key: &str, region: &str) -> Result<ProviderResult,
         .map_err(|e| TranslateError::Message(format!("Azure: 网络请求失败（{e}）")))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::http_body::error_detail(response).await;
         return Err(match status.as_u16() {
             401 => TranslateError::Auth,
             403 => TranslateError::Quota,
@@ -1900,8 +1893,7 @@ async fn azure(req: &Request, key: &str, region: &str) -> Result<ProviderResult,
             _ => status_error("Azure", status, &body),
         });
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("Azure: 无法解析响应（{e}）")))?;
     let text = value
@@ -1985,11 +1977,10 @@ async fn volcengine(
         .map_err(|e| TranslateError::Message(format!("火山引擎: 网络请求失败（{e}）")))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::http_body::error_detail(response).await;
         return Err(status_error("火山引擎", status, &body));
     }
-    let value: Value = response
-        .json()
+    let value: Value = crate::http_body::read_json(response)
         .await
         .map_err(|e| TranslateError::Message(format!("火山引擎: 无法解析响应（{e}）")))?;
     if let Some(meta) = value.pointer("/ResponseMetadata/Error") {

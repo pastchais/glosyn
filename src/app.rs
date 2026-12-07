@@ -311,7 +311,20 @@ pub struct Notice {
     pub expires: Instant,
 }
 
+pub enum HistoryTaskOutcome {
+    Edited,
+    Starred(bool),
+    Exported(std::path::PathBuf),
+    Exit,
+    Settings,
+}
 pub enum AppEvent {
+    HistoryFinished {
+        history: Arc<HistoryStore>,
+        writer: Option<HistoryWriter>,
+        removed_run: Option<u64>,
+        result: Result<HistoryTaskOutcome, String>,
+    },
     ClipboardRestored(Result<(), String>),
     ModelsLoaded {
         service: Service,
@@ -381,6 +394,11 @@ pub struct GlosynApp {
     pub history: Arc<HistoryStore>,
     history_dirty: bool,
     history_writer: Option<HistoryWriter>,
+    history_busy: bool,
+    history_exit_ready: bool,
+    history_exit_requested: bool,
+    close_settings_after_save: bool,
+    update_history_flush: Option<std_mpsc::Receiver<Result<(), String>>>,
     pub mode: Mode,
     pub badge: BadgeState,
     pub bubble: BubbleState,
@@ -392,6 +410,7 @@ pub struct GlosynApp {
     pub notice: Option<Notice>,
     pub dark: bool,
     pub hotkey_errors: Vec<String>,
+    autostart_error: Option<String>,
     pub runtime: Option<tokio::runtime::Runtime>,
     pub wake: Wake,
     pub window_revision: u64,
@@ -430,7 +449,7 @@ pub struct GlosynApp {
 
 impl Drop for GlosynApp {
     fn drop(&mut self) {
-        self.finish_history_on_exit();
+        // The desktop exit gate completes persistence before the model is dropped.
         platform::destroy_window(self.tray_popup_hwnd);
     }
 }
@@ -529,7 +548,9 @@ impl GlosynApp {
         if tray.is_none() {
             hotkey_errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
         }
-        let _ = platform::set_autostart(settings.open_at_login);
+        let autostart_error = platform::set_autostart(settings.open_at_login)
+            .err()
+            .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"));
 
         let hidden = std::env::args().any(|arg| arg == "--hidden");
         let start_settings = std::env::args().any(|arg| arg == "--settings");
@@ -543,6 +564,11 @@ impl GlosynApp {
             history: Arc::new(history),
             history_dirty: false,
             history_writer: None,
+            history_busy: false,
+            history_exit_ready: false,
+            history_exit_requested: false,
+            close_settings_after_save: false,
+            update_history_flush: None,
             mode: if hidden {
                 Mode::Hidden
             } else if start_settings {
@@ -564,6 +590,7 @@ impl GlosynApp {
             notice: None,
             dark,
             hotkey_errors,
+            autostart_error,
             runtime,
             wake,
             window_revision: 0,
@@ -602,10 +629,15 @@ impl GlosynApp {
         app.bubble.target_lang = app.settings.target_language.clone();
         app.bubble.focus_composer = !hidden && !start_settings;
         if app.settings.service_enabled("dictionary") {
-            translate::dictionary::warm_up();
+            translate::dictionary::warm_up({
+                let wake = app.wake.clone();
+                move || wake.send()
+            });
         }
         if let Some(err) = app.history.load_error() {
             app.notify(err.to_owned(), true);
+        } else if let Some(error) = &app.autostart_error {
+            app.notify(error.clone(), true);
         } else if let Some(warning) = app.hotkey_errors.first() {
             app.notify(warning.clone(), true);
         } else if !hidden && std::env::args().any(|arg| arg == "--updated-from") {
@@ -615,11 +647,9 @@ impl GlosynApp {
             );
         }
         if start_settings {
-            app.settings_ui = Some(SettingsUi::new(
-                &app.settings,
-                &app.credentials,
-                Mode::Hidden,
-            ));
+            let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Hidden);
+            ui.error = app.autostart_error.clone();
+            app.settings_ui = Some(ui);
         }
         app
     }
@@ -638,6 +668,11 @@ impl GlosynApp {
             history: Arc::default(),
             history_dirty: false,
             history_writer: None,
+            history_busy: false,
+            history_exit_ready: false,
+            history_exit_requested: false,
+            close_settings_after_save: false,
+            update_history_flush: None,
             mode: Mode::Bubble,
             badge: BadgeState::default(),
             bubble: BubbleState {
@@ -653,6 +688,7 @@ impl GlosynApp {
             notice: None,
             dark: true,
             hotkey_errors: Vec::new(),
+            autostart_error: None,
             runtime: None,
             wake: Wake::channel().0,
             window_revision: 0,
@@ -803,7 +839,9 @@ impl GlosynApp {
     }
 
     pub fn load_history_entry(&mut self, entry: HistoryEntry) {
-        self.abort_translations();
+        if !self.abort_translations() {
+            return;
+        }
         audio::stop(Some(&self.wake));
         self.next_capture_seq();
         let service = self
@@ -878,14 +916,12 @@ impl GlosynApp {
             starred: true,
             ..Default::default()
         });
-        let Some(starred) = self.edit_history(|h| h.toggle_star(&src, &target, fallback)) else {
-            return;
-        };
-        if starred {
-            self.notify("已收藏至生词本".into(), false);
-        } else {
-            self.notify("已从生词本移除".into(), false);
-        }
+        let path = crate::history::history_path();
+        self.begin_history_task(move |history| {
+            let starred =
+                Arc::make_mut(history).edit(&path, |h| h.toggle_star(&src, &target, fallback))?;
+            Ok(HistoryTaskOutcome::Starred(starred))
+        });
     }
 
     pub fn show_selection_badge(
@@ -942,7 +978,9 @@ impl GlosynApp {
     pub fn clear_bubble(&mut self) {
         self.invalidate_capture();
         audio::stop(Some(&self.wake));
-        self.abort_translations();
+        if !self.abort_translations() {
+            return;
+        }
         self.minimal = MinimalState::default();
         self.bubble.source.clear();
         self.bubble.cards.clear();
@@ -959,7 +997,9 @@ impl GlosynApp {
 
     pub fn on_source_edited(&mut self) {
         self.invalidate_capture();
-        self.abort_translations();
+        if !self.abort_translations() {
+            return;
+        }
         self.bubble.cards.clear();
         self.bubble.lexical = None;
         self.minimal = MinimalState::default();
@@ -1168,7 +1208,9 @@ impl GlosynApp {
         self.bubble.recognizing = false;
         self.bubble.focus_composer = true;
         if let Some(text) = text {
-            self.abort_translations();
+            if !self.abort_translations() {
+                return;
+            }
             self.bubble.lexical = None;
             self.minimal = MinimalState::default();
             self.bubble.source = text;
@@ -1298,21 +1340,28 @@ impl GlosynApp {
         source_lang: String,
         target_lang: String,
     ) {
+        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+            return;
+        }
         self.invalidate_capture();
         audio::stop(Some(&self.wake));
         let minimal = self.mode == Mode::Minimal;
-        self.abort_translations();
+        if !self.abort_translations() {
+            return;
+        }
         self.bubble.source.clone_from(&raw_text);
         self.bubble.source_lang.clone_from(&source_lang);
         self.minimal = MinimalState {
             pinned: self.minimal.pinned,
             ..Default::default()
         };
-        let prepared = translate::prepare_source(&raw_text, &self.settings);
-        if let Err(err) = translate::validate_input(&prepared) {
-            self.reject_translation(err.user_message());
-            return;
-        }
+        let prepared = match translate::prepare_source(&raw_text, &self.settings) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.reject_translation(err.user_message());
+                return;
+            }
+        };
         let detected = langdetect::detect(&prepared);
         let display_detected = if detected == "latin" || detected == "unknown" {
             String::new()
@@ -1411,12 +1460,17 @@ impl GlosynApp {
         let handle = runtime.spawn(async move {
             let result = translate::dictionary::in_background(move || {
                 if translate::dictionary::is_english_word_query(&word) {
-                    translate::dictionary::lookup(&word).ok()
+                    match translate::dictionary::lookup(&word) {
+                        Ok(entry) => Ok(Some(entry)),
+                        Err(TranslateError::Skip) => Ok(None),
+                        Err(error) => Err(error),
+                    }
                 } else {
                     translate::dictionary::lookup_cjk_pos(&word)
                 }
             })
-            .await;
+            .await
+            .and_then(|result| result.map_err(|error| error.user_message()));
             let _ = tx.send(AppEvent::Lexical {
                 run_id,
                 card,
@@ -1432,15 +1486,24 @@ impl GlosynApp {
     }
 
     pub fn retry_card(&mut self, service: Service) {
+        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+            return;
+        }
         if self.settings.services.resolve(&service.name()).is_none() {
             self.notify("原翻译服务已移除，请重新翻译。".into(), true);
             return;
         }
-        let prepared = translate::prepare_source(&self.bubble.source, &self.settings);
-        if let Err(err) = translate::validate_input(&prepared) {
-            self.notify(err.user_message(), true);
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
             return;
         }
+        let prepared = match translate::prepare_source(&self.bubble.source, &self.settings) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.notify(err.user_message(), true);
+                return;
+            }
+        };
         let detected = langdetect::detect(&prepared);
         let resolved_target = languages::resolve_target(
             &detected,
@@ -1544,13 +1607,19 @@ impl GlosynApp {
             }
         });
         if saved && enabled && name == "dictionary" {
-            translate::dictionary::warm_up();
+            translate::dictionary::warm_up({
+                let wake = self.wake.clone();
+                move || wake.send()
+            });
         }
         saved
     }
 
-    fn abort_translations(&mut self) {
-        self.queue_run_history();
+    fn abort_translations(&mut self) -> bool {
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
+            return false;
+        }
         self.active_run = None;
         for (_, handle) in self.translation_handles.drain() {
             handle.abort();
@@ -1558,6 +1627,7 @@ impl GlosynApp {
         if let Some(lex) = self.lexical_handle.take() {
             lex.abort();
         }
+        true
     }
 
     fn reject_translation(&mut self, message: String) {
@@ -1670,6 +1740,9 @@ impl GlosynApp {
     }
 
     fn record_finished_history(&mut self) {
+        if self.history_busy {
+            return;
+        }
         if self.history_dirty
             && self.lexical_handle.is_none()
             && self
@@ -1691,6 +1764,9 @@ impl GlosynApp {
     fn enqueue_history(&mut self) -> Result<(), String> {
         if !self.history_dirty || !self.settings.history_enabled {
             return Ok(());
+        }
+        if self.history_busy {
+            return Err("正在保存历史，请稍候。".into());
         }
         let Some(run) = &self.active_run else {
             self.history_dirty = false;
@@ -1763,7 +1839,75 @@ impl GlosynApp {
         Ok(())
     }
 
+    fn begin_history_task(
+        &mut self,
+        operation: impl FnOnce(&mut Arc<HistoryStore>) -> Result<HistoryTaskOutcome, String>
+        + Send
+        + 'static,
+    ) {
+        if self.history_busy || self.update_state.blocks_work() || self.history_exit_ready {
+            self.notify("正在保存历史，请稍候。".into(), true);
+            return;
+        }
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
+            return;
+        }
+        let tracked = self
+            .active_run
+            .as_ref()
+            .map(|run| (run.id, run.source.clone(), run.target_lang.clone()));
+        let payload = Arc::new(Mutex::new(Some((
+            self.history_writer.take(),
+            self.history.clone(),
+            operation,
+        ))));
+        let job = payload.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        self.history_busy = true;
+        let spawn = std::thread::Builder::new()
+            .name("history-operation".into())
+            .spawn(move || {
+                let (mut writer, mut history, operation) =
+                    job.lock().expect("history operation").take().unwrap();
+                let mut status = writer
+                    .as_ref()
+                    .map_or(Ok(()), |writer| writer.flush(&mut history));
+                if status.is_ok()
+                    && let Some(writer) = writer.take()
+                {
+                    status = writer.stop();
+                }
+                let existed = tracked
+                    .as_ref()
+                    .is_some_and(|(_, source, target)| history.lookup(source, target).is_some());
+                let result = status.and_then(|_| operation(&mut history));
+                let removed_run = tracked.and_then(|(id, source, target)| {
+                    (result.is_ok() && existed && history.lookup(&source, &target).is_none())
+                        .then_some(id)
+                });
+                let _ = tx.send(AppEvent::HistoryFinished {
+                    history,
+                    writer,
+                    removed_run,
+                    result,
+                });
+                wake.send();
+            });
+        if let Err(error) = spawn {
+            let (writer, _, _) = payload.lock().expect("history operation").take().unwrap();
+            self.history_writer = writer;
+            self.history_busy = false;
+            self.notify(format!("无法启动历史保存任务：{error}"), true);
+        }
+    }
+
+    #[cfg(test)]
     fn flush_history(&mut self) -> Result<(), String> {
+        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+            return Err("正在保存历史并安装更新，请稍候。".into());
+        }
         self.enqueue_history()?;
         if let Some(writer) = &self.history_writer {
             writer.flush(&mut self.history)?;
@@ -1775,40 +1919,57 @@ impl GlosynApp {
     }
 
     pub(crate) fn finish_history_on_exit(&mut self) -> bool {
-        if let Err(error) = self.flush_history() {
-            self.quitting = false;
-            platform::show_error(&format!("历史尚未保存，请解除文件占用后重试。\n{error}"));
+        if self.history_exit_ready
+            || matches!(self.update_state, crate::updater::UpdateState::Restarting)
+        {
+            return true;
+        }
+        self.quitting = false;
+        if self.update_state.blocks_work() || self.history_busy {
             return false;
         }
-        true
+        if !self.abort_translations() {
+            if !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings) {
+                self.show_bubble(None);
+            }
+            return false;
+        }
+        self.invalidate_capture();
+        if self.history_writer.is_none() {
+            return true;
+        }
+        self.history_exit_requested = true;
+        self.begin_history_task(|_| Ok(HistoryTaskOutcome::Exit));
+        if !self.history_busy {
+            self.history_exit_requested = false;
+            if !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings) {
+                self.show_bubble(None);
+            }
+        }
+        false
     }
 
     pub(crate) fn export_vocabulary(&mut self) {
-        let result = self
-            .flush_history()
-            .and_then(|_| self.history.export_starred_markdown());
-        match result {
-            Ok((p, _)) => self.notify(format!("已导出至 {}", p.display()), false),
-            Err(error) => self.notify(error, true),
-        }
+        let history_path = crate::history::history_path();
+        let path = crate::history::vocabulary_export_path();
+        self.begin_history_task(move |history| {
+            let (path, _) = history.export_starred_markdown_to(&history_path, path)?;
+            Ok(HistoryTaskOutcome::Exported(path))
+        });
     }
 
-    pub(crate) fn edit_history<T>(
+    pub(crate) fn edit_history<T: Send + 'static>(
         &mut self,
-        change: impl FnOnce(&mut HistoryStore) -> T,
-    ) -> Option<T> {
-        match self.edit_history_at(&crate::history::history_path(), change) {
-            Ok(value) => Some(value),
-            Err(err) => {
-                if let Some(ui) = &mut self.settings_ui {
-                    ui.error = Some(err.clone());
-                }
-                self.notify(err, true);
-                None
-            }
-        }
+        change: impl FnOnce(&mut HistoryStore) -> T + Send + 'static,
+    ) {
+        let path = crate::history::history_path();
+        self.begin_history_task(move |history| {
+            Arc::make_mut(history).edit(&path, change)?;
+            Ok(HistoryTaskOutcome::Edited)
+        });
     }
 
+    #[cfg(test)]
     fn edit_history_at<T>(
         &mut self,
         path: &std::path::Path,
@@ -1831,6 +1992,69 @@ impl GlosynApp {
 
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::HistoryFinished {
+                history,
+                writer,
+                removed_run,
+                result,
+            } => {
+                self.history_busy = false;
+                let was_exiting = std::mem::take(&mut self.history_exit_requested);
+                self.history = history;
+                self.history_writer = writer;
+                if let Some(run) = &mut self.active_run
+                    && removed_run == Some(run.id)
+                {
+                    run.history_removed = true;
+                }
+                match result {
+                    Ok(HistoryTaskOutcome::Exit) => {
+                        self.history_exit_ready = true;
+                        self.quitting = true;
+                    }
+                    Ok(HistoryTaskOutcome::Settings) => {
+                        self.persist_settings();
+                        if std::mem::take(&mut self.close_settings_after_save)
+                            && self
+                                .settings_ui
+                                .as_ref()
+                                .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
+                        {
+                            self.close_settings();
+                        }
+                    }
+                    Ok(HistoryTaskOutcome::Starred(starred)) => self.notify(
+                        if starred {
+                            "已收藏至生词本"
+                        } else {
+                            "已从生词本移除"
+                        }
+                        .into(),
+                        false,
+                    ),
+                    Ok(HistoryTaskOutcome::Exported(path)) => {
+                        self.notify(format!("已导出至 {}", path.display()), false)
+                    }
+                    Ok(HistoryTaskOutcome::Edited) => (),
+                    Err(error) => {
+                        self.close_settings_after_save = false;
+                        self.quitting = false;
+                        if was_exiting
+                            && !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings)
+                        {
+                            self.show_bubble(None);
+                        }
+                        if let Some(ui) = &mut self.settings_ui {
+                            ui.error = Some(error.clone());
+                            ui.saved_at = None;
+                        }
+                        self.notify(error, true);
+                    }
+                }
+                if !self.history_exit_ready {
+                    self.record_finished_history();
+                }
+            }
             AppEvent::ClipboardRestored(result) => {
                 self.clipboard_restoring = false;
                 match result {
@@ -2016,19 +2240,25 @@ impl GlosynApp {
                     }
                 }
             },
-            AppEvent::UpdateInstalled { info, result } => match result {
-                Ok(()) => {
-                    self.quitting = true;
+            AppEvent::UpdateInstalled { info, result } => {
+                if !matches!(self.update_state, crate::updater::UpdateState::Installing) {
+                    return;
                 }
-                Err(err) => {
-                    self.update_state = crate::updater::UpdateState::Failed {
-                        message: err.clone(),
-                        info: Some(info),
-                    };
-                    self.refresh_tray_state();
-                    self.notify(err, true);
+                match result {
+                    Ok(()) => {
+                        self.update_state = crate::updater::UpdateState::Restarting;
+                        self.quitting = true;
+                    }
+                    Err(err) => {
+                        self.update_state = crate::updater::UpdateState::Failed {
+                            message: err.clone(),
+                            info: Some(info),
+                        };
+                        self.refresh_tray_state();
+                        self.notify(err, true);
+                    }
                 }
-            },
+            }
             AppEvent::Ocr { seq, result } => {
                 if seq != self.capture_seq {
                     return;
@@ -2395,6 +2625,9 @@ impl GlosynApp {
             .settings_ui
             .get_or_insert_with(|| SettingsUi::new(&self.settings, &self.credentials, return_mode));
         ui.return_mode = return_mode;
+        if ui.error.is_none() {
+            ui.error = self.autostart_error.clone();
+        }
         self.dark = ui.draft.dark_mode.unwrap_or_else(platform::is_dark_mode);
         self.set_mode(Mode::Settings);
     }
@@ -2493,23 +2726,111 @@ impl GlosynApp {
     }
 
     pub fn apply_ready_update(&mut self, start_hidden: bool) {
+        if self.history_busy || self.history_exit_ready {
+            return;
+        }
         let crate::updater::UpdateState::ReadyToRestart { info, staged } =
             self.update_state.clone()
         else {
             return;
         };
+        // Queue the last completed result before invalidating its run. If queueing
+        // fails, retain the run so a later retry can still save it.
+        if let Err(error) = self.enqueue_history() {
+            self.notify(format!("更新前保存历史失败：{error}"), true);
+            return;
+        }
+        let barrier = match self
+            .history_writer
+            .as_ref()
+            .map(HistoryWriter::begin_flush)
+            .transpose()
+        {
+            Ok(barrier) => barrier,
+            Err(error) => {
+                self.notify(format!("更新前保存历史失败：{error}"), true);
+                return;
+            }
+        };
+        self.invalidate_capture();
+        if !self.abort_translations() {
+            return;
+        }
+        for card in &mut self.bubble.cards {
+            if !card.is_terminal() {
+                card.streaming = false;
+                card.finished = true;
+                card.error = Some("已停止生成".into());
+            }
+            card.reverse_lookup_pending = false;
+        }
+        self.minimal.loading = false;
+        self.bubble.dirty = false;
+        self.update_history_flush = barrier;
+        self.update_state = crate::updater::UpdateState::SavingHistory {
+            info,
+            staged,
+            start_hidden,
+        };
+        self.refresh_tray_state();
+        self.poll_update_history();
+    }
+
+    fn poll_update_history(&mut self) {
+        if !matches!(
+            self.update_state,
+            crate::updater::UpdateState::SavingHistory { .. }
+        ) {
+            return;
+        }
+        let result = match &self.update_history_flush {
+            Some(ack) => match ack.try_recv() {
+                Ok(result) => result,
+                Err(std_mpsc::TryRecvError::Empty) => return,
+                Err(std_mpsc::TryRecvError::Disconnected) => Err("历史写入线程异常退出。".into()),
+            },
+            None => Ok(()),
+        };
+        self.update_history_flush = None;
+        let crate::updater::UpdateState::SavingHistory {
+            info,
+            staged,
+            start_hidden,
+        } = self.update_state.clone()
+        else {
+            return;
+        };
+        if let Some(writer) = &self.history_writer {
+            // The barrier supersedes earlier write errors, but retain its committed snapshot.
+            let _ = writer.poll(&mut self.history);
+        }
+        if let Err(error) = result {
+            self.update_state = crate::updater::UpdateState::ReadyToRestart { info, staged };
+            self.refresh_tray_state();
+            self.notify(
+                format!("更新前保存历史失败，请解除文件占用后重试：{error}"),
+                true,
+            );
+            return;
+        }
         self.update_state = crate::updater::UpdateState::Installing;
         self.refresh_tray_state();
+        let writer = self.history_writer.take();
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let result = crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden);
+            let result = writer.map(HistoryWriter::stop).transpose().and_then(|_| {
+                crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden)
+            });
             let _ = tx.send(AppEvent::UpdateInstalled { info, result });
             wake.send();
         });
     }
 
     pub fn skip_update_version(&mut self, tag: &str) {
+        if self.update_state.is_busy() {
+            return;
+        }
         if !self.save_quick_setting(|settings| settings.update.skipped_version = tag.to_owned()) {
             return;
         }
@@ -2529,6 +2850,7 @@ impl GlosynApp {
     }
 
     pub fn close_settings(&mut self) {
+        self.close_settings_after_save = false;
         let return_mode = self
             .settings_ui
             .as_ref()
@@ -2551,29 +2873,39 @@ impl GlosynApp {
     }
 
     pub fn save_and_close_settings(&mut self) {
+        if self.history_busy || self.update_state.blocks_work() {
+            return;
+        }
         self.cancel_settings_close();
+        self.close_settings_after_save = true;
         self.save_settings();
-        if self
-            .settings_ui
-            .as_ref()
-            .is_some_and(|s| s.error.is_none() && !s.has_unsaved_changes())
+        if !self.history_busy
+            && self
+                .settings_ui
+                .as_ref()
+                .is_some_and(|s| s.error.is_none() && !s.has_unsaved_changes())
         {
             self.close_settings();
         }
     }
 
     pub fn save_settings(&mut self) {
-        if self.settings_ui.as_ref().is_some_and(|u| {
-            u.storage_draft.normalized() != u.original_storage
-                || self.settings.history_enabled != u.draft.history_enabled
-        }) && let Err(error) = self.flush_history()
-        {
-            if let Some(ui) = &mut self.settings_ui {
-                ui.error = Some(error);
-                ui.saved_at = None;
-            }
+        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
+            self.notify("正在保存历史，请稍候。".into(), true);
             return;
         }
+        let needs_flush = self.settings_ui.as_ref().is_some_and(|ui| {
+            ui.storage_draft.normalized() != ui.original_storage
+                || self.settings.history_enabled != ui.draft.history_enabled
+        });
+        if needs_flush && (self.history_writer.is_some() || self.history_dirty) {
+            self.begin_history_task(|_| Ok(HistoryTaskOutcome::Settings));
+        } else {
+            self.persist_settings();
+        }
+    }
+
+    fn persist_settings(&mut self) {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
@@ -2617,6 +2949,9 @@ impl GlosynApp {
                 return;
             }
         }
+        let autostart_change = (self.settings.open_at_login != draft.open_at_login
+            || self.autostart_error.is_some())
+        .then_some(draft.open_at_login);
         let persist = || -> Result<(), String> {
             if storage_changed {
                 migrated_history = config::save_migrated_settings(
@@ -2630,7 +2965,12 @@ impl GlosynApp {
             }
             Ok(())
         };
-        if let Err(err) = crate::keys::save_with_edits(&ui.creds, &ui.cleared, persist) {
+        if let Err(err) = crate::keys::save_with_edits(&ui.creds, &ui.cleared, || {
+            platform::save_with_autostart(autostart_change, persist)
+        }) {
+            if autostart_change.is_some() {
+                self.autostart_error = Some(err.clone());
+            }
             if global_keys_changed && let Some(keys) = &mut self.hotkeys {
                 keys.configure(&self.settings, true);
             }
@@ -2652,7 +2992,7 @@ impl GlosynApp {
         ui.draft = draft.clone();
         let was_auto_check = self.settings.update.auto_check;
         let was_auto_update = self.settings.update.auto_update;
-        let autostart_changed = self.settings.open_at_login != draft.open_at_login;
+        self.autostart_error = None;
         self.settings = draft;
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
             self.bubble.llm_profile_override = None;
@@ -2676,11 +3016,17 @@ impl GlosynApp {
                 self.history = Arc::new(history);
             }
             if config::dictionary_dir() != old_dict_dir {
-                translate::dictionary::reload();
+                translate::dictionary::reload({
+                    let wake = self.wake.clone();
+                    move || wake.send()
+                });
             }
         }
         if self.settings.service_enabled("dictionary") {
-            translate::dictionary::warm_up();
+            translate::dictionary::warm_up({
+                let wake = self.wake.clone();
+                move || wake.send()
+            });
         }
         if self.bubble.source.trim().is_empty() && !self.bubble.target_lang_manual {
             self.bubble.target_lang = self.settings.target_language.clone();
@@ -2693,11 +3039,7 @@ impl GlosynApp {
         if let Some(trig) = &self.trigger_handle {
             trig.update_config(build_trigger_config(&self.settings));
         }
-        if autostart_changed
-            && let Err(error) = platform::set_autostart(self.settings.open_at_login)
-        {
-            self.notify(format!("无法更新开机启动项：{error}"), true);
-        }
+
         if let Some(warning) = self.hotkey_errors.first() {
             self.notify(warning.clone(), true);
         }
@@ -2911,6 +3253,7 @@ impl GlosynApp {
 
 impl GlosynApp {
     pub fn drain_events(&mut self) {
+        self.poll_update_history();
         if let Some(writer) = &self.history_writer
             && let Err(error) = writer.poll(&mut self.history)
         {
@@ -3006,7 +3349,10 @@ impl GlosynApp {
         }
 
         // Debounced translation while typing.
-        if self.mode == Mode::Bubble
+        if !self.update_state.blocks_work()
+            && !self.history_busy
+            && !self.history_exit_ready
+            && self.mode == Mode::Bubble
             && self.bubble.dirty
             && let Some(last) = self.bubble.last_edit
             && last.elapsed() > Duration::from_millis(650)
@@ -3025,13 +3371,26 @@ impl GlosynApp {
         {
             self.notice = None;
         }
+        // Keep background-load warnings until a result/settings panel can display them.
+        if matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings)
+            && self.notice.is_none()
+            && let Some(warning) = audio::take_error().or_else(translate::dictionary::take_warning)
+        {
+            self.notify(warning, true);
+        }
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let debounce = self
             .bubble
             .last_edit
-            .filter(|_| self.mode == Mode::Bubble && self.bubble.dirty)
+            .filter(|_| {
+                !self.update_state.blocks_work()
+                    && !self.history_busy
+                    && !self.history_exit_ready
+                    && self.mode == Mode::Bubble
+                    && self.bubble.dirty
+            })
             .map(|t| t + Duration::from_millis(651));
         let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
         [

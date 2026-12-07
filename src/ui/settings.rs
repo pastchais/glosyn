@@ -1534,7 +1534,9 @@ impl Panel {
                 total.unwrap_or(0) / 1024
             ),
             UpdateState::ReadyToRestart { .. } => "更新已就绪".into(),
+            UpdateState::SavingHistory { .. } => "正在保存历史…".into(),
             UpdateState::Installing => "正在安装…".into(),
+            UpdateState::Restarting => "正在重启…".into(),
             UpdateState::Failed { message, .. } => message.clone(),
         };
         if let Some(info) = state.available_info() {

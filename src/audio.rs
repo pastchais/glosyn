@@ -27,12 +27,88 @@ struct SpeakJob {
     ctx: crate::desktop::Wake,
 }
 
-static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_TARGET: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
-static AUDIO_TX: OnceLock<mpsc::Sender<SpeakJob>> = OnceLock::new();
+#[derive(Default)]
+struct AudioWorkerSlot {
+    sender: Option<mpsc::SyncSender<()>>,
+    pending: std::sync::Arc<Mutex<Option<SpeakJob>>>,
+}
 
-fn active_slot() -> &'static Mutex<Option<(u64, String)>> {
-    ACTIVE_TARGET.get_or_init(|| Mutex::new(None))
+impl AudioWorkerSlot {
+    fn submit(
+        &mut self,
+        job: SpeakJob,
+        start: impl FnOnce(
+            mpsc::Receiver<()>,
+            std::sync::Arc<Mutex<Option<SpeakJob>>>,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        *self.pending.lock().expect("audio pending") = Some(job);
+        if let Some(sender) = &self.sender {
+            match sender.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(())) => self.sender = None,
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Err(error) = start(rx, self.pending.clone()) {
+            self.pending.lock().expect("audio pending").take();
+            return Err(error);
+        }
+        if tx.try_send(()).is_err() {
+            self.pending.lock().expect("audio pending").take();
+            return Err("朗读线程启动后已退出，请重试。".into());
+        }
+        self.sender = Some(tx);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PlaybackState {
+    active: Option<(u64, String)>,
+    error: Option<String>,
+}
+
+impl PlaybackState {
+    fn finish(&mut self, seq: u64, target: &str, result: Result<(), String>) -> bool {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|(current, id)| *current == seq && id == target)
+        {
+            return false;
+        }
+        self.active = None;
+        self.error = result.err();
+        true
+    }
+}
+
+fn finish_playback(
+    seq: u64,
+    target: &str,
+    result: Result<(), String>,
+    wake: &crate::desktop::Wake,
+) {
+    if active_slot()
+        .lock()
+        .expect("audio state")
+        .finish(seq, target, result)
+    {
+        wake.send();
+    }
+}
+
+pub fn take_error() -> Option<String> {
+    active_slot().lock().expect("audio state").error.take()
+}
+
+static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TARGET: OnceLock<Mutex<PlaybackState>> = OnceLock::new();
+static AUDIO_TX: OnceLock<Mutex<AudioWorkerSlot>> = OnceLock::new();
+
+fn active_slot() -> &'static Mutex<PlaybackState> {
+    ACTIVE_TARGET.get_or_init(Default::default)
 }
 
 /// Whether `target_id` (e.g. `"source"`, `"minimal"`, `"card:OpenAI"`, `"phonetic:us"`)
@@ -41,7 +117,7 @@ pub fn is_playing(target_id: &str) -> bool {
     active_slot()
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|(_, id)| id == target_id))
+        .and_then(|g| g.active.as_ref().map(|(_, id)| id == target_id))
         .unwrap_or(false)
 }
 
@@ -49,15 +125,14 @@ pub fn is_playing(target_id: &str) -> bool {
 pub fn stop(ctx: Option<&crate::desktop::Wake>) {
     CURRENT_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut guard) = active_slot().lock() {
-        *guard = None;
+        guard.active = None;
     }
     if let Some(c) = ctx {
         c.send();
     }
 }
 
-/// Toggle playback for `target_id`: if `target_id` is already speaking, stops it;
-/// otherwise cancels any other active speech and plays `text`.
+/// Toggle playback, reporting worker startup failure instead of leaving a playing icon.
 pub fn toggle_speak(
     target_id: &str,
     text: String,
@@ -74,24 +149,36 @@ pub fn toggle_speak(
         return;
     }
     let seq = CURRENT_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    if let Ok(mut guard) = active_slot().lock() {
-        *guard = Some((seq, target_id.to_owned()));
+    {
+        let mut state = active_slot().lock().expect("audio state");
+        state.active = Some((seq, target_id.to_owned()));
+        state.error = None;
+    }
+    let result = AUDIO_TX
+        .get_or_init(Default::default)
+        .lock()
+        .expect("audio worker")
+        .submit(
+            SpeakJob {
+                seq,
+                target_id: target_id.to_owned(),
+                text: trimmed,
+                accent,
+                allow_youdao_audio,
+                ctx: ctx.clone(),
+            },
+            |rx, pending| {
+                std::thread::Builder::new()
+                    .name("audio-player".into())
+                    .spawn(move || audio_worker(rx, pending))
+                    .map(|_| ())
+                    .map_err(|error| format!("无法启动朗读线程：{error}"))
+            },
+        );
+    if let Err(error) = result {
+        finish_playback(seq, target_id, Err(error), &ctx);
     }
     ctx.send();
-
-    let tx = AUDIO_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SpeakJob>();
-        std::thread::spawn(move || audio_worker(rx));
-        tx
-    });
-    let _ = tx.send(SpeakJob {
-        seq,
-        target_id: target_id.to_owned(),
-        text: trimmed,
-        accent,
-        allow_youdao_audio,
-        ctx,
-    });
 }
 
 fn clean_pronounce_word(text: &str) -> &str {
@@ -171,11 +258,13 @@ fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = crate::http_body::read_bytes(resp, 2 * 1024 * 1024)
+            .await
+            .ok()?;
         if bytes.len() < 128 {
             return None;
         }
-        Some(bytes.to_vec())
+        Some(bytes)
     })
 }
 
@@ -222,81 +311,81 @@ fn play_mp3_in_memory(bytes: &[u8], seq: u64) -> bool {
         }
         let _ = player.Pause();
         let _ = player.Close();
-        Ok(saw_playing)
+        Ok(false)
     };
     run().unwrap_or(false)
 }
 
-fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
-    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let mut engine = tts::Tts::default().ok();
-
-    while let Ok(mut job) = rx.recv() {
-        while let Ok(newer) = rx.try_recv() {
-            job = newer;
-        }
+fn speak_job(job: &SpeakJob, engine: &mut Option<tts::Tts>) -> Result<(), String> {
+    if job.allow_youdao_audio
+        && is_english_pronounceable(&job.text)
+        && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
+        && CURRENT_GEN.load(Ordering::SeqCst) == job.seq
+        && play_mp3_in_memory(&mp3, job.seq)
+    {
+        return Ok(());
+    }
+    if CURRENT_GEN.load(Ordering::SeqCst) != job.seq {
+        return Ok(());
+    }
+    if engine.is_none() {
+        *engine = Some(tts::Tts::default().map_err(|error| format!("无法启动系统朗读：{error}"))?);
+    }
+    let tts = engine.as_mut().expect("initialized speech engine");
+    tts.stop()
+        .map_err(|error| format!("无法停止上次朗读：{error}"))?;
+    tts.speak(job.text.clone(), true)
+        .map_err(|error| format!("朗读合成失败：{error}"))?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(45) {
         if CURRENT_GEN.load(Ordering::SeqCst) != job.seq {
-            if let Some(tts) = engine.as_mut() {
-                let _ = tts.stop();
-            }
-            continue;
+            tts.stop()
+                .map_err(|error| format!("取消朗读失败：{error}"))?;
+            return Ok(());
         }
-        if let Some(tts) = engine.as_mut() {
-            let _ = tts.stop();
-        }
-
-        let mut played_online = false;
-        if job.allow_youdao_audio
-            && is_english_pronounceable(&job.text)
-            && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
-        {
-            if CURRENT_GEN.load(Ordering::SeqCst) == job.seq {
-                played_online = play_mp3_in_memory(&mp3, job.seq);
-            } else {
-                played_online = true;
-            }
-        }
-
-        if !played_online && CURRENT_GEN.load(Ordering::SeqCst) == job.seq {
-            if engine.is_none() {
-                engine = tts::Tts::default().ok();
-            }
-            if let Some(tts) = engine.as_mut() {
-                let _ = tts.stop();
-                if tts.speak(job.text.clone(), true).is_ok() {
-                    let started = Instant::now();
-                    let min_hold = Duration::from_millis(240);
-                    let max_hold = Duration::from_secs(45);
-                    while started.elapsed() < max_hold {
-                        if CURRENT_GEN.load(Ordering::SeqCst) != job.seq {
-                            let _ = tts.stop();
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(45));
-                        let speaking = tts.is_speaking().unwrap_or(false);
-                        if !speaking && started.elapsed() >= min_hold {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut cleared = false;
-        if let Ok(mut guard) = active_slot().lock()
-            && guard
-                .as_ref()
-                .is_some_and(|(g, id)| *g == job.seq && *id == job.target_id)
-        {
-            *guard = None;
-            cleared = true;
-        }
-        if cleared {
-            job.ctx.send();
+        std::thread::sleep(Duration::from_millis(45));
+        let speaking = tts
+            .is_speaking()
+            .map_err(|error| format!("读取朗读状态失败：{error}"))?;
+        if !speaking && started.elapsed() >= Duration::from_millis(240) {
+            return Ok(());
         }
     }
+    tts.stop()
+        .map_err(|error| format!("朗读超时且停止失败：{error}"))?;
+    Err("朗读超过 45 秒，已停止，请缩短文本后重试。".into())
+}
 
-    if com_hr.is_ok() {
+fn audio_worker(rx: mpsc::Receiver<()>, pending: std::sync::Arc<Mutex<Option<SpeakJob>>>) {
+    let mut com_initialized = false;
+    let mut engine = None;
+    while rx.recv().is_ok() {
+        let Some(job) = pending.lock().expect("audio pending").take() else {
+            continue;
+        };
+        if CURRENT_GEN.load(Ordering::SeqCst) != job.seq {
+            continue;
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !com_initialized {
+                unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                    .ok()
+                    .map_err(|error| format!("朗读 COM 初始化失败：{error}"))?;
+                com_initialized = true;
+            }
+            speak_job(&job, &mut engine)
+        }))
+        .unwrap_or_else(|_| Err("朗读引擎异常退出，请重试。".into()));
+        if result.is_err() {
+            if let Some(tts) = engine.as_mut() {
+                let _ = tts.stop();
+            }
+            engine = None;
+        }
+        finish_playback(job.seq, &job.target_id, result, &job.ctx);
+    }
+    drop(engine);
+    if com_initialized {
         unsafe { CoUninitialize() };
     }
 }
@@ -304,6 +393,88 @@ fn audio_worker(rx: mpsc::Receiver<SpeakJob>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_job(seq: u64) -> SpeakJob {
+        SpeakJob {
+            seq,
+            target_id: "test".into(),
+            text: "hello".into(),
+            accent: VoiceAccent::Auto,
+            allow_youdao_audio: false,
+            ctx: crate::desktop::Wake::channel().0,
+        }
+    }
+
+    #[test]
+    fn worker_start_failure_is_reported_and_retry_can_start_a_new_worker() {
+        let mut slot = AudioWorkerSlot::default();
+        let error = slot.submit(test_job(1), |_, _| Err("thread creation failed".into()));
+        assert!(
+            error.is_err(),
+            "startup must not report success after discarding the job"
+        );
+        assert!(slot.pending.lock().unwrap().is_none());
+        let mut consumer = None;
+        slot.submit(test_job(2), |rx, _| {
+            consumer = Some(rx);
+            Ok(())
+        })
+        .unwrap();
+        consumer
+            .unwrap()
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(slot.pending.lock().unwrap().as_ref().unwrap().seq, 2);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn queued_audio_keeps_only_the_latest_job_and_restarts_after_disconnect(count in 1u64..100) {
+            let mut slot = AudioWorkerSlot::default();
+            let mut consumer = None;
+            slot.submit(test_job(0), |rx, _| { consumer = Some(rx); Ok(()) }).unwrap();
+            for seq in 1..=count {
+                slot.submit(test_job(seq), |_, _| panic!("a live worker must be reused")).unwrap();
+            }
+            proptest::prop_assert_eq!(slot.pending.lock().unwrap().as_ref().unwrap().seq, count);
+            let receiver = consumer.take().unwrap();
+            receiver.try_recv().unwrap();
+            proptest::prop_assert!(receiver.try_recv().is_err());
+            drop(receiver);
+            slot.submit(test_job(count + 1), |rx, _| { consumer = Some(rx); Ok(()) }).unwrap();
+            consumer.unwrap().try_recv().unwrap();
+            proptest::prop_assert_eq!(slot.pending.lock().unwrap().as_ref().unwrap().seq, count + 1);
+        }
+
+        #[test]
+        fn stale_audio_completion_never_clears_new_playback(actions in proptest::collection::vec(0u8..5, 1..150)) {
+            let mut state = PlaybackState::default();
+            let mut seq = 0;
+            for action in actions {
+                match action {
+                    0 => { seq += 1; state.active = Some((seq, "current".into())); state.error = None; }
+                    1 => { state.active = None; }
+                    2 => {
+                        let before = state.active.clone();
+                        let error = state.error.clone();
+                        proptest::prop_assert!(!state.finish(seq.wrapping_sub(1), "current", Err("late failure".into())));
+                        proptest::prop_assert_eq!(&state.active, &before);
+                        proptest::prop_assert_eq!(&state.error, &error);
+                    }
+                    _ => {
+                        let had_active = state.active.is_some();
+                        let failure = action == 4;
+                        let result = if failure { Err("synthesis failed".into()) } else { Ok(()) };
+                        proptest::prop_assert_eq!(state.finish(seq, "current", result), had_active);
+                        proptest::prop_assert!(state.active.is_none());
+                        if had_active { proptest::prop_assert_eq!(state.error.is_some(), failure); }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn detects_short_english_words_and_phrases_for_dictionary_voice() {

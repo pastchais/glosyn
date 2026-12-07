@@ -91,12 +91,14 @@ fn history_row(
         )
         .child(
             favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
-                m.edit_history(|h| h.toggle_star(&e.source, &e.target_lang, None));
+                let e = e.clone();
+                m.edit_history(move |h| h.toggle_star(&e.source, &e.target_lang, None));
             })),
         )
         .child(
             tool(("remove", index), "trash", "删除记录").on_click(on_entry(|m, e| {
-                m.edit_history(|h| h.remove(&e.source, &e.target_lang));
+                let e = e.clone();
+                m.edit_history(move |h| h.remove(&e.source, &e.target_lang));
             })),
         )
 }
@@ -743,7 +745,9 @@ impl Panel {
                 command("restart", "重启更新")
                     .on_click(action(&self.model, |m| m.apply_ready_update(false))),
             ),
+            UpdateState::SavingHistory { .. } => bar.child("正在保存历史…"),
             UpdateState::Installing => bar.child("正在安装更新…"),
+            UpdateState::Restarting => bar.child("正在重启…"),
             _ => div(),
         }
     }

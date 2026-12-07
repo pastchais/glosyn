@@ -244,7 +244,7 @@ async fn official_release(tag: &str, client: &reqwest::Client) -> Result<Release
     let url = format!("https://api.github.com/repos/pastchais/glosyn/releases/tags/{tag}");
     if let Ok(resp) = client.get(url).send().await
         && let Ok(ok_resp) = resp.error_for_status()
-        && let Ok(json) = ok_resp.json().await
+        && let Ok(json) = crate::http_body::read_json(ok_resp).await
         && let Some(info) = parse_release_json(&json).filter(|info| info.tag == tag)
     {
         return Ok(info);

@@ -58,6 +58,103 @@ impl CaptureCancellation {
     }
 }
 
+#[derive(Default)]
+struct UiaGate {
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl UiaGate {
+    fn query(
+        self: &std::sync::Arc<Self>,
+        cancelled: &CaptureCancellation,
+        timeout: Duration,
+        query: impl FnOnce() -> Option<String> + Send + 'static,
+    ) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        if cancelled.is_cancelled()
+            || self
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        let permit = UiaPermit(self.clone());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("selection-uia".into())
+            .spawn(move || {
+                let result = query();
+                drop(permit);
+                let _ = tx.send(result);
+            })
+            .ok()?;
+        loop {
+            if cancelled.is_cancelled() || Instant::now() >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+                Ok(result) => {
+                    return (!cancelled.is_cancelled() && Instant::now() < deadline)
+                        .then_some(result)
+                        .flatten();
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
+// A timed-out COM call keeps its single permit until it returns. Further queries
+// use clipboard fallback instead of accumulating abandoned provider threads.
+struct UiaPermit(std::sync::Arc<UiaGate>);
+
+impl Drop for UiaPermit {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn bounded_uia_query(target: isize, cancelled: &CaptureCancellation) -> Option<String> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<UiaGate>> = std::sync::OnceLock::new();
+    const TIMEOUT: Duration = Duration::from_millis(250);
+    let token = cancelled.clone();
+    let deadline = Instant::now() + TIMEOUT;
+    GATE.get_or_init(Default::default)
+        .query(cancelled, TIMEOUT, move || {
+            try_capture_via_uia(target, &token, deadline)
+        })
+}
+
+fn verified_uia_ancestors<T: Clone>(
+    root: T,
+    focused: T,
+    mut is_root: impl FnMut(&T) -> bool,
+    mut parent: impl FnMut(&T) -> Option<T>,
+) -> Vec<T> {
+    let mut candidates = Vec::new();
+    let mut element = focused;
+    for _ in 0..64 {
+        if is_root(&element) {
+            candidates.push(root);
+            return candidates;
+        }
+        if candidates.len() < UIA_MAX_ANCESTORS {
+            candidates.push(element.clone());
+        }
+        let Some(next) = parent(&element) else {
+            break;
+        };
+        element = next;
+    }
+    vec![root]
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CaptureError {
     Failed(String),
@@ -125,43 +222,63 @@ fn join_selection_ranges(parts: &[String]) -> Option<String> {
     }
 }
 
-fn read_text_ranges(ranges: &IUIAutomationTextRangeArray) -> Option<String> {
-    let max_chars = (crate::translate::MAX_INPUT_RUNES + 16) as i32;
+fn read_text_ranges(
+    ranges: &IUIAutomationTextRangeArray,
+    expired: &impl Fn() -> bool,
+) -> Option<String> {
+    let mut remaining = crate::translate::MAX_INPUT_RUNES + 16;
     let count = unsafe { ranges.Length().ok()? };
-    if count <= 0 {
+    if !(1..=256).contains(&count) || expired() {
         return None;
     }
-    let mut parts = Vec::with_capacity(count as usize);
+    let mut parts = Vec::new();
     for idx in 0..count {
-        if let Ok(range) = unsafe { ranges.GetElement(idx) }
-            && let Ok(bstr) = unsafe { range.GetText(max_chars) }
-        {
-            parts.push(bstr.to_string());
+        if expired() {
+            return None;
+        }
+        let range = unsafe { ranges.GetElement(idx).ok()? };
+        let text = unsafe { range.GetText(remaining as i32).ok()? }.to_string();
+        remaining = remaining.saturating_sub(text.chars().count() + 1);
+        parts.push(text);
+        if remaining == 0 {
+            break;
         }
     }
     join_selection_ranges(&parts)
 }
 
-fn selection_from_element(elem: &IUIAutomationElement) -> Option<String> {
+fn selection_from_element(
+    elem: &IUIAutomationElement,
+    expired: &impl Fn() -> bool,
+) -> Option<String> {
     if let Ok(pattern) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(ranges) = unsafe { pattern.GetSelection() }
-        && let Some(text) = read_text_ranges(&ranges)
+        && let Some(text) = read_text_ranges(&ranges, expired)
     {
         return Some(text);
+    }
+    if expired() {
+        return None;
     }
     if let Ok(pattern2) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
         && let Ok(ranges) = unsafe { pattern2.GetSelection() }
-        && let Some(text) = read_text_ranges(&ranges)
+        && let Some(text) = read_text_ranges(&ranges, expired)
     {
         return Some(text);
     }
     None
 }
 
-fn try_capture_via_uia(target: isize) -> Option<String> {
+fn try_capture_via_uia(
+    target: isize,
+    cancelled: &CaptureCancellation,
+    deadline: Instant,
+) -> Option<String> {
+    let expired = || cancelled.is_cancelled() || Instant::now() >= deadline;
     if target == 0
+        || expired()
         || target != crate::platform::foreground_window()
         || crate::platform::window_process_id(target) == std::process::id()
     {
@@ -170,39 +287,47 @@ fn try_capture_via_uia(target: isize) -> Option<String> {
     let _com = ComGuard::init_mta()?;
     let uia: IUIAutomation =
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    if expired() {
+        return None;
+    }
     let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok()? };
-    let mut candidates = Vec::new();
-    if let (Ok(mut element), Ok(walker)) = unsafe { (uia.GetFocusedElement(), uia.RawViewWalker()) }
+    let candidates = if let (Ok(element), Ok(walker)) =
+        unsafe { (uia.GetFocusedElement(), uia.RawViewWalker()) }
     {
-        // UIA children may live in another process. Verify ancestry up to the captured HWND.
-        loop {
-            if unsafe { uia.CompareElements(&element, &root) }
-                .ok()?
-                .as_bool()
-            {
-                break;
-            }
-            if candidates.len() < UIA_MAX_ANCESTORS {
-                candidates.push(element.clone());
-            }
-            match unsafe { walker.GetParentElement(&element) } {
-                Ok(parent) => element = parent,
-                Err(_) => {
-                    candidates.clear();
-                    break;
+        verified_uia_ancestors(
+            root.clone(),
+            element,
+            |element| {
+                !expired()
+                    && unsafe { uia.CompareElements(element, &root) }
+                        .is_ok_and(|same| same.as_bool())
+            },
+            |element| {
+                if expired() {
+                    None
+                } else {
+                    unsafe { walker.GetParentElement(element).ok() }
                 }
-            }
+            },
+        )
+    } else {
+        vec![root]
+    };
+    for element in &candidates {
+        if expired() {
+            return None;
+        }
+        if let Some(text) = selection_from_element(element, &expired) {
+            return (!expired() && target == crate::platform::foreground_window()).then_some(text);
         }
     }
-    candidates.push(root);
-    let text = candidates.iter().find_map(selection_from_element)?;
-    (target == crate::platform::foreground_window()).then_some(text)
+    None
 }
 
 /// Pure UIA selection query used by the passive hover-badge trigger: never
 /// touches the clipboard and never sends synthetic keystrokes.
 pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
-    try_capture_via_uia(target)
+    bounded_uia_query(target, &CaptureCancellation::default())
 }
 
 struct SavedFormat {
@@ -527,7 +652,7 @@ pub fn capture_selected_text(
     if cancelled.is_cancelled() || foreground_changed() {
         return Err(CaptureError::Cancelled);
     }
-    if let Some(text) = try_capture_via_uia(target) {
+    if let Some(text) = bounded_uia_query(target, cancelled) {
         return if cancelled.is_cancelled() || foreground_changed() {
             Err(CaptureError::Cancelled)
         } else {
@@ -535,15 +660,6 @@ pub fn capture_selected_text(
         };
     }
 
-    static CLIPBOARD_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _capture = CLIPBOARD_CAPTURE
-        .try_lock()
-        .map_err(|_| CaptureError::from("上一次划词尚未完成，请稍后重试。"))?;
-    if has_backup() {
-        return Err(CaptureError::RecoveryRequired(
-            "上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into(),
-        ));
-    }
     let target = if target == 0 {
         crate::platform::foreground_window()
     } else {
@@ -567,7 +683,7 @@ pub fn capture_selected_text(
         }
         thread::sleep(Duration::from_millis(80));
         refocused = true;
-        if let Some(text) = try_capture_via_uia(target) {
+        if let Some(text) = bounded_uia_query(target, cancelled) {
             return if cancelled.is_cancelled() || foreground_changed() {
                 Err(CaptureError::Cancelled)
             } else {
@@ -576,6 +692,16 @@ pub fn capture_selected_text(
         }
     }
 
+    // All external UIA calls finish (or time out) before entering clipboard ownership.
+    static CLIPBOARD_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _capture = CLIPBOARD_CAPTURE
+        .try_lock()
+        .map_err(|_| CaptureError::from("上一次划词尚未完成，请稍后重试。"))?;
+    if has_backup() {
+        return Err(CaptureError::RecoveryRequired(
+            "上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into(),
+        ));
+    }
     let released = wait_for_input_release(Duration::from_millis(900), cancelled);
     if cancelled.is_cancelled() || foreground_changed() {
         return Err(CaptureError::Cancelled);
@@ -821,6 +947,77 @@ mod tests {
                 ..copied
             }
         );
+    }
+
+    #[test]
+    fn uia_query_discards_a_provider_result_after_its_deadline() {
+        let gate = std::sync::Arc::new(UiaGate::default());
+        let cancelled = CaptureCancellation::default();
+        let result = gate.query(&cancelled, Duration::from_millis(1), || {
+            std::thread::sleep(Duration::from_millis(20));
+            Some("late selection".into())
+        });
+        assert!(
+            result.is_none(),
+            "an expired provider result must not be used"
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+        #[test]
+        fn blocked_uia_keeps_one_worker_and_late_results_never_escape(retries in 1usize..80) {
+            use std::sync::{Arc, atomic::{AtomicUsize, Ordering}, mpsc};
+            use proptest::prelude::*;
+            let gate = Arc::new(UiaGate::default());
+            let cancelled = CaptureCancellation::default();
+            let (started, entered) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let first = gate.query(&cancelled, Duration::from_millis(1), move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                Some("old selection".into())
+            });
+            entered.recv_timeout(Duration::from_secs(1)).unwrap();
+            let mut rejected = first.is_none();
+            for _ in 0..retries {
+                let count = calls.clone();
+                rejected &= gate.query(&cancelled, Duration::from_millis(1), move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Some("unexpected".into())
+                }).is_none();
+            }
+            let before_release = calls.load(Ordering::Relaxed);
+            cancelled.cancel();
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while gate.busy.load(Ordering::Acquire) && Instant::now() < deadline { thread::yield_now(); }
+            let cancelled_result = gate.query(&cancelled, Duration::from_secs(1), || Some("cancelled".into()));
+            let fresh = gate.query(&CaptureCancellation::default(), Duration::from_secs(1), || Some("fresh".into()));
+            prop_assert!(rejected);
+            prop_assert_eq!(before_release, 1);
+            prop_assert!(cancelled_result.is_none());
+            prop_assert_eq!(fresh.as_deref(), Some("fresh"));
+        }
+
+        #[test]
+        fn deep_or_cyclic_uia_trees_have_bounded_traversal(depth in 0usize..500, cyclic in proptest::prelude::any::<bool>()) {
+            let visited = std::cell::Cell::new(0usize);
+            let candidates = verified_uia_ancestors(0, depth,
+                |node| *node == 0,
+                |node| { visited.set(visited.get() + 1); Some(if cyclic { *node } else { node.saturating_sub(1) }) },
+            );
+            proptest::prop_assert!(visited.get() <= 64);
+            proptest::prop_assert!(candidates.len() <= UIA_MAX_ANCESTORS + 1);
+            proptest::prop_assert_eq!(candidates.last(), Some(&0));
+            if (cyclic && depth > 0) || depth >= 64 {
+                proptest::prop_assert_eq!(candidates, vec![0]);
+            }
+        }
     }
 
     #[test]

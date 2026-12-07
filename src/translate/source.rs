@@ -32,7 +32,7 @@ static BOLD_STAR: LazyLock<Regex> =
 static ITALIC_STAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*([^\s*](?:[^*\n]*?[^\s*])?)\*").unwrap());
 static BARE_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\b(?:https?|ftp|mailto):[^\s<>"')]+"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"\b(?:https?|ftp|mailto):[^\x00\s<>"')]+"#).unwrap());
 static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
 static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?P<url>(?:\b[A-Za-z][A-Za-z0-9+.-]*://|[?&#])[^\s<>"']+)|\b[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]\b"#).unwrap()
@@ -247,45 +247,110 @@ fn is_fence_closer(line: &str, ch: char, min_len: usize) -> bool {
     len >= min_len && rest[len..].trim_matches([' ', '\t']).is_empty()
 }
 
-fn extract_inline_code(line: &str, placeholders: &mut Vec<String>) -> String {
+// Literal payloads are attached to offsets, never identified by their text.
+// The one-byte shadow is only for syntax matching; user NUL/PUA characters are ordinary text.
+#[derive(Default)]
+struct InlineText {
+    text: String,
+    literals: Vec<(usize, String)>,
+}
+
+impl InlineText {
+    fn rewrite(&mut self, changes: Vec<(std::ops::Range<usize>, Option<String>)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let old = std::mem::take(self);
+        self.text.reserve(old.text.len());
+        let mut literals = old.literals.into_iter().peekable();
+        let mut cursor = 0;
+        for (range, replacement) in changes
+            .into_iter()
+            .chain(std::iter::once((old.text.len()..old.text.len(), None)))
+        {
+            let offset = self.text.len();
+            while literals.peek().is_some_and(|(pos, _)| *pos < range.start) {
+                let (pos, value) = literals.next().unwrap();
+                self.literals.push((offset + pos - cursor, value));
+            }
+            self.text.push_str(&old.text[cursor..range.start]);
+            while literals.peek().is_some_and(|(pos, _)| *pos < range.end) {
+                literals.next();
+            }
+            if let Some(value) = replacement {
+                self.literals.push((self.text.len(), value));
+                self.text.push('\0');
+            }
+            cursor = range.end;
+        }
+    }
+
+    fn remove(&mut self, ranges: Vec<std::ops::Range<usize>>) {
+        self.rewrite(ranges.into_iter().map(|range| (range, None)).collect());
+    }
+
+    fn finish(self) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        let mut cursor = 0;
+        for (offset, literal) in self.literals {
+            out.push_str(&self.text[cursor..offset]);
+            out.push_str(&literal);
+            cursor = offset + 1;
+        }
+        out.push_str(&self.text[cursor..]);
+        out
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INLINE_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn inline_scan_step() {
+    #[cfg(test)]
+    INLINE_SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+fn extract_inline_code(line: &str) -> InlineText {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
-            out.push_str("\\`");
-            i += 2;
-            continue;
-        }
+        inline_scan_step();
         if bytes[i] != b'`' {
-            let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
             continue;
         }
-        let run_start = i;
+        let start = i;
         while i < bytes.len() && bytes[i] == b'`' {
+            inline_scan_step();
             i += 1;
         }
-        let ticks = i - run_start;
-        let mut scan = i;
-        let mut found = None;
-        while scan < bytes.len() {
-            if bytes[scan] == b'`' {
-                let close_start = scan;
-                while scan < bytes.len() && bytes[scan] == b'`' {
-                    scan += 1;
-                }
-                if scan - close_start == ticks {
-                    found = Some((close_start, scan));
-                    break;
-                }
-            } else {
-                scan += 1;
-            }
-        }
-        if let Some((close_start, close_end)) = found {
-            let mut inner = &line[i..close_start];
+        runs.push(start..i);
+    }
+    let mut following = std::collections::HashMap::new();
+    let mut next = vec![None; runs.len()];
+    let mut escaped_next = vec![None; runs.len()];
+    for (index, run) in runs.iter().enumerate().rev() {
+        inline_scan_step();
+        escaped_next[index] = following.get(&(run.len() - 1)).copied();
+        next[index] = following.insert(run.len(), index);
+    }
+    let mut changes = Vec::new();
+    let mut index = 0;
+    while index < runs.len() {
+        inline_scan_step();
+        let run = &runs[index];
+        let escaped = run.start > 0 && bytes[run.start - 1] == b'\\';
+        let close = if escaped {
+            escaped_next[index]
+        } else {
+            next[index]
+        };
+        if let Some(close) = close {
+            let mut inner = &line[run.end..runs[close].start];
             if inner.len() >= 2
                 && inner.starts_with(' ')
                 && inner.ends_with(' ')
@@ -293,155 +358,166 @@ fn extract_inline_code(line: &str, placeholders: &mut Vec<String>) -> String {
             {
                 inner = &inner[1..inner.len() - 1];
             }
-            let idx = placeholders.len();
-            placeholders.push(inner.to_string());
-            out.push('\u{E000}');
-            out.push_str(&idx.to_string());
-            out.push('\u{E001}');
-            i = close_end;
+            changes.push((
+                run.start + usize::from(escaped)..runs[close].end,
+                Some(inner.to_owned()),
+            ));
+            index = close + 1;
         } else {
-            out.push_str(&line[run_start..i]);
+            index += 1;
         }
     }
+    let mut out = InlineText {
+        text: line.to_owned(),
+        literals: Vec::new(),
+    };
+    out.rewrite(changes);
     out
 }
 
-fn strip_links_and_images(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+fn strip_links_and_images(text: &mut InlineText) {
+    let bytes = text.text.as_bytes();
+    if !bytes.contains(&b'[') {
+        return;
+    }
+    let mut pairs = vec![usize::MAX; bytes.len()];
+    let (mut brackets, mut parens) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let next = s[i + 1..].chars().next().unwrap();
-            out.push('\\');
-            out.push(next);
-            i += 1 + next.len_utf8();
+        inline_scan_step();
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => brackets.push(i),
+            b'(' => parens.push(i),
+            b']' => {
+                if let Some(open) = brackets.pop() {
+                    pairs[open] = i;
+                }
+            }
+            b')' => {
+                if let Some(open) = parens.pop() {
+                    pairs[open] = i;
+                }
+            }
+            _ => (),
+        }
+        i += 1;
+    }
+    let mut skip = vec![0; bytes.len()];
+    let mut removed = Vec::new();
+    i = 0;
+    while i < bytes.len() {
+        inline_scan_step();
+        if skip[i] > i {
+            removed.push(i..skip[i]);
+            i = skip[i];
             continue;
         }
-        let is_image = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
-        if is_image || bytes[i] == b'[' {
-            let label_start = if is_image { i + 2 } else { i + 1 };
-            let mut j = label_start;
-            let mut bracket_depth = 1usize;
-            while j < bytes.len() && bracket_depth > 0 {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    j += 2;
-                    continue;
-                }
-                match bytes[j] {
-                    b'[' => bracket_depth += 1,
-                    b']' => bracket_depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if bracket_depth == 0 && j < bytes.len() && bytes[j] == b'(' {
-                let label_end = j - 1;
-                let mut k = j + 1;
-                let mut paren_depth = 1usize;
-                while k < bytes.len() && paren_depth > 0 {
-                    if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                        k += 2;
-                        continue;
-                    }
-                    match bytes[k] {
-                        b'(' => paren_depth += 1,
-                        b')' => paren_depth -= 1,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                if paren_depth == 0 {
-                    let label = strip_links_and_images(&s[label_start..label_end]);
-                    out.push_str(&label);
-                    i = k;
-                    continue;
-                }
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        let open = if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            i + 1
+        } else {
+            i
+        };
+        if bytes[open] == b'[' {
+            let close = pairs[open];
+            if close != usize::MAX
+                && bytes.get(close + 1) == Some(&b'(')
+                && pairs[close + 1] != usize::MAX
+            {
+                removed.push(i..open + 1);
+                skip[close] = pairs[close + 1] + 1;
+                i = open + 1;
+                continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    text.remove(removed);
 }
 
 fn is_ascii_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn strip_underscore_emphasis(s: &str, count: usize) -> String {
+fn strip_underscore_emphasis(text: &mut InlineText, count: usize) {
+    let s = &text.text;
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let next = s[i + 1..].chars().next().unwrap();
-            out.push('\\');
-            out.push(next);
-            i += 1 + next.len_utf8();
+        inline_scan_step();
+        if bytes[i] == b'\\' {
+            i += 2;
             continue;
         }
-        let prev = s[..i].chars().next_back();
-        if bytes[i] == b'_' && prev.is_none_or(|c| !is_ascii_word_char(c)) {
-            let mut run_end = i;
-            while run_end < bytes.len() && bytes[run_end] == b'_' {
-                run_end += 1;
-            }
-            if run_end - i == count {
-                let content_start = run_end;
-                let mut scan = content_start;
-                let mut matched = None;
-                while scan < bytes.len() {
-                    if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                        scan += 2;
-                        continue;
-                    }
-                    if bytes[scan] == b'_' {
-                        let close_start = scan;
-                        while scan < bytes.len() && bytes[scan] == b'_' {
-                            scan += 1;
-                        }
-                        let after = s[scan..].chars().next();
-                        if scan - close_start == count
-                            && after.is_none_or(|c| !is_ascii_word_char(c))
-                        {
-                            let inner = &s[content_start..close_start];
-                            if !inner.is_empty()
-                                && inner.chars().next().is_some_and(|c| !c.is_whitespace())
-                                && inner
-                                    .chars()
-                                    .next_back()
-                                    .is_some_and(|c| !c.is_whitespace())
-                            {
-                                matched = Some((inner, scan));
-                                break;
-                            }
-                        }
-                    } else {
-                        scan += 1;
-                    }
-                }
-                if let Some((inner, next_i)) = matched {
-                    out.push_str(inner);
-                    i = next_i;
-                    continue;
-                }
-            }
+        if bytes[i] != b'_' {
+            i += 1;
+            continue;
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'_' {
+            inline_scan_step();
+            i += 1;
+        }
+        if i - start == count {
+            runs.push(start..i);
+        }
     }
-    out
+    let mut next = vec![None; runs.len()];
+    let mut closer = None;
+    for (index, run) in runs.iter().enumerate().rev() {
+        inline_scan_step();
+        next[index] = closer;
+        if s[..run.start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace())
+            && s[run.end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_ascii_word_char(c))
+        {
+            closer = Some(index);
+        }
+    }
+    let mut removed = Vec::new();
+    let mut index = 0;
+    while index < runs.len() {
+        inline_scan_step();
+        let run = &runs[index];
+        if s[..run.start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ascii_word_char(c))
+            && s[run.end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+            && let Some(close) = next[index]
+        {
+            removed.push(run.clone());
+            removed.push(runs[close].clone());
+            index = close + 1;
+        } else {
+            index += 1;
+        }
+    }
+    text.remove(removed);
 }
 
-fn unescape_markdown(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+fn unescape_markdown(text: &mut InlineText) {
+    let mut removed = Vec::new();
+    let mut chars = text.text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if c == '\\'
-            && let Some(&next) = chars.peek()
+            && let Some(&(_, next)) = chars.peek()
             && matches!(
                 next,
                 '\\' | '`'
@@ -463,38 +539,42 @@ fn unescape_markdown(s: &str) -> String {
                     | '|'
             )
         {
-            out.push(chars.next().unwrap());
-            continue;
+            removed.push(i..i + 1);
+            chars.next();
         }
-        out.push(c);
     }
-    out
+    text.remove(removed);
 }
 
 fn strip_inline_markdown(line: &str) -> String {
-    let mut placeholders = Vec::new();
-    let mut out = extract_inline_code(line, &mut placeholders);
-    out = strip_links_and_images(&out);
-    out = BARE_URL
-        .replace_all(&out, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("\u{E000}{idx}\u{E001}")
-        })
-        .into_owned();
-    out = STRIKE.replace_all(&out, "$1").into_owned();
-    out = BOLD_ITALIC_STAR.replace_all(&out, "$1").into_owned();
-    out = BOLD_STAR.replace_all(&out, "$1").into_owned();
-    out = ITALIC_STAR.replace_all(&out, "$1").into_owned();
-    out = strip_underscore_emphasis(&out, 3);
-    out = strip_underscore_emphasis(&out, 2);
-    out = strip_underscore_emphasis(&out, 1);
-    out = unescape_markdown(&out);
-    for (idx, value) in placeholders.into_iter().enumerate() {
-        let token = format!("\u{E000}{idx}\u{E001}");
-        out = out.replace(&token, &value);
+    if !line
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'[' | b'*' | b'_' | b'~' | b'\\'))
+    {
+        return line.to_owned();
     }
-    out
+    let mut out = extract_inline_code(line);
+    strip_links_and_images(&mut out);
+    let urls = BARE_URL
+        .find_iter(&out.text)
+        .map(|m| (m.range(), Some(m.as_str().to_owned())))
+        .collect();
+    out.rewrite(urls);
+    for pattern in [&*STRIKE, &*BOLD_ITALIC_STAR, &*BOLD_STAR, &*ITALIC_STAR] {
+        let mut removed = Vec::new();
+        for caps in pattern.captures_iter(&out.text) {
+            let whole = caps.get(0).unwrap();
+            let inner = caps.get(1).unwrap();
+            removed.push(whole.start()..inner.start());
+            removed.push(inner.end()..whole.end());
+        }
+        out.remove(removed);
+    }
+    for count in [3, 2, 1] {
+        strip_underscore_emphasis(&mut out, count);
+    }
+    unescape_markdown(&mut out);
+    out.finish()
 }
 
 /// Remove Markdown syntax markers while preserving prose, code identifiers, and URLs.
@@ -650,6 +730,103 @@ fn strip_comments(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_literals_never_replace_user_unicode() {
+        assert_eq!(
+            strip_markdown("glyph \u{E000}0\u{E001} and `value`"),
+            "glyph \u{E000}0\u{E001} and value"
+        );
+        assert_eq!(
+            strip_markdown("**`a_*[b]`** and [a [nested] label](url_(x))"),
+            "a_*[b] and a [nested] label"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn inline_code_keeps_arbitrary_unicode_and_private_use_markers(
+            content in "[^`\\r\\n]{1,180}",
+            index in 0usize..1000,
+        ) {
+            let literal = format!("x{content}x");
+            let marker = format!("\u{E000}{index}\u{E001}");
+            let input = format!("glyph {marker} **`{literal}`** `second` end");
+            proptest::prop_assert_eq!(strip_markdown(&input), format!("glyph {marker} {literal} second end"));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn malformed_delimiters_have_a_linear_scan_budget(n in 1usize..20_000) {
+            for input in ["[".repeat(n), "_ ".repeat(n), "`x` ".repeat(n), "[x](".repeat(n)] {
+                INLINE_SCAN_STEPS.with(|steps| steps.set(0));
+                let _ = strip_inline_markdown(&input);
+                let steps = INLINE_SCAN_STEPS.with(|steps| steps.get());
+                proptest::prop_assert!(steps <= 32 * input.len() + 32, "{steps} scans for {} bytes", input.len());
+            }
+            proptest::prop_assert_eq!(strip_inline_markdown(&"[".repeat(n)), "[".repeat(n));
+            let nested = format!("{}x{}", "[".repeat(n), "](u)".repeat(n));
+            INLINE_SCAN_STEPS.with(|steps| steps.set(0));
+            proptest::prop_assert_eq!(strip_inline_markdown(&nested), "x");
+            proptest::prop_assert!(INLINE_SCAN_STEPS.with(|steps| steps.get()) <= 32 * nested.len() + 32);
+        }
+
+        #[test]
+        fn unicode_labels_and_nested_links_preserve_literal_text(label in "[\\p{L}\\p{N}\\p{M}\\p{So}\\p{Co}]{1,100}") {
+            let input = format!("[outer [{label}](url_(inner))](url_(outer)) end");
+            proptest::prop_assert_eq!(strip_markdown(&input), format!("outer {label} end"));
+        }
+
+        #[test]
+        fn preprocessing_all_flags_accepts_arbitrary_unicode(text in ".{0,500}") {
+            for flags in 0..16 {
+                let cfg = IdentifierSettings {
+                    strip_markdown: flags & 1 != 0,
+                    strip_code_comments: flags & 2 != 0,
+                    auto_split: flags & 4 != 0,
+                    flatten_newlines: flags & 8 != 0,
+                };
+                let _ = prepare(&text, &cfg);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_delimiters_keep_escapes_urls_and_unmatched_text() {
+        for (input, expected) in [
+            (r"\``code`", "`code"),
+            ("` a_b `", "a_b"),
+            ("``a`b``", "a`b"),
+            ("start `unfinished end", "start `unfinished end"),
+            (r"\[visible\] and \_plain\_", "[visible] and _plain_"),
+            ("_`a_b`_ and __bold__", "a_b and bold"),
+            (
+                "https://example.com/a_b_c and `a_b`",
+                "https://example.com/a_b_c and a_b",
+            ),
+            ("literal \0 and **`code`**", "literal \0 and code"),
+            (
+                "![image](url_(x)) and [unfinished](url",
+                "image and [unfinished](url",
+            ),
+        ] {
+            assert_eq!(strip_inline_markdown(input), expected, "{input:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn mixed_delimiters_never_break_utf8(
+            chars in proptest::collection::vec(proptest::prop_oneof![
+                3 => proptest::sample::select(vec!['[', ']', '(', ')', '`', '\\', '_', '*', '!', '~', '\0', ' ', '\n']),
+                1 => proptest::prelude::any::<char>(),
+            ], 0..400),
+        ) {
+            let input: String = chars.into_iter().collect();
+            let _ = strip_markdown(&input);
+        }
+    }
 
     #[test]
     fn strips_markdown_but_keeps_text() {

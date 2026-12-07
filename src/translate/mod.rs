@@ -779,12 +779,22 @@ pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) ->
     lines.join("\n")
 }
 
-pub fn prepare_source(text: &str, cfg: &Settings) -> String {
+pub fn prepare_source(text: &str, cfg: &Settings) -> Result<String, TranslateError> {
+    // Separate from the cleaned character limit: allow Markdown URLs and markup
+    // overhead, but bound work before normalization or allocation begins.
+    const MAX_RAW_INPUT_BYTES: usize = 256 * 1024;
+    if text.len() > MAX_RAW_INPUT_BYTES {
+        return Err(TranslateError::Message(
+            "原始文本超过 256 KiB，请分段翻译。".into(),
+        ));
+    }
     let protected: Vec<String> = parse_glossary(&cfg.glossary)
         .into_iter()
         .map(|r| r.source)
         .collect();
-    source::prepare_with_protected(text, &cfg.identifier, &protected)
+    let prepared = source::prepare_with_protected(text, &cfg.identifier, &protected);
+    validate_input(&prepared)?;
+    Ok(prepared)
 }
 
 pub fn translation_messages(req: &Request, cfg: &Settings) -> Vec<ChatMessage> {
@@ -1085,6 +1095,28 @@ mod tests {
             assert!(chunk.chars().count() <= MAX_CHUNK_RUNES);
         }
         assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn raw_input_budget_precedes_cleaning_and_allows_markdown_overhead() {
+        let mut cfg = Settings::default();
+        cfg.identifier.strip_markdown = true;
+        cfg.identifier.auto_split = false;
+        let too_large = format!("[tiny](https://example.com/{})", "a".repeat(256 * 1024));
+        assert!(
+            prepare_source(&too_large, &cfg)
+                .unwrap_err()
+                .user_message()
+                .contains("256 KiB")
+        );
+        let reasonable = format!("[hello](https://example.com/{})", "a".repeat(60_000));
+        assert_eq!(prepare_source(&reasonable, &cfg).unwrap(), "hello");
+        let unicode = "😀".repeat(MAX_INPUT_RUNES);
+        assert_eq!(prepare_source(&unicode, &cfg).unwrap(), unicode);
+        assert!(matches!(
+            prepare_source(&"a".repeat(MAX_INPUT_RUNES + 1), &cfg),
+            Err(TranslateError::InputLimit)
+        ));
     }
 
     #[test]
