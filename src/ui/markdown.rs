@@ -549,6 +549,73 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual release benchmark; run alone with --nocapture"]
+    fn measure_release_text_and_dictionary() {
+        use std::{hint::black_box, time::Instant};
+
+        fn measure(label: &str, repeats: usize, mut run: impl FnMut()) {
+            let mut samples = Vec::new();
+            for _ in 0..21 {
+                let start = Instant::now();
+                for _ in 0..repeats {
+                    run();
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1000. / repeats as f64);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "B5_MEASURE {}",
+                serde_json::json!({
+                    "label": label, "p50_ms": samples[10], "p95_ms": samples[19],
+                })
+            );
+        }
+
+        // This exact test runs in a fresh process and never reads the user's dictionaries.
+        crate::config::isolate_data_dir();
+        let start = Instant::now();
+        assert!(
+            !crate::translate::dictionary::lookup("hello")
+                .unwrap()
+                .meanings
+                .is_empty()
+        );
+        println!(
+            "B5_MEASURE {}",
+            serde_json::json!({"label": "dictionary_first", "ms": start.elapsed().as_secs_f64() * 1000.})
+        );
+        let start = Instant::now();
+        assert!(
+            crate::translate::dictionary::lookup_cjk_pos("记录")
+                .unwrap()
+                .is_some()
+        );
+        println!(
+            "B5_MEASURE {}",
+            serde_json::json!({"label": "reverse_first", "ms": start.elapsed().as_secs_f64() * 1000.})
+        );
+        measure("dictionary_warm", 100, || {
+            black_box(crate::translate::dictionary::lookup(black_box("configured")).unwrap());
+        });
+        for size in [4_000, 18_000] {
+            let text: String = "## 标题\n**文本**与 `code`。\n\n~~~rust\nlet value = 1;\n~~~\n"
+                .chars()
+                .cycle()
+                .take(size)
+                .collect();
+            measure(&format!("derive_{size}"), 1, || {
+                black_box(ResultText::new(black_box(&text)));
+            });
+            let mut cache = ResultTextCache::default();
+            cache.sync([(Service::Google, text.as_str())]);
+            measure(&format!("cached_{size}"), 100, || {
+                cache.sync([(Service::Google, black_box(text.as_str()))]);
+                black_box(cache.get(Service::Google).unwrap().clone());
+            });
+        }
+    }
+
+    #[test]
     fn tab_indented_fences_are_not_detected_as_fenced_code() {
         for line in ["\t~~~rust", " \t~~~rust", "  \t~~~rust", "    ~~~rust"] {
             assert!(!looks_like_markdown(line), "invalid fence: {line:?}");

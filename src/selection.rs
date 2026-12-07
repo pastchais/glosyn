@@ -860,8 +860,7 @@ pub(crate) fn verify_clipboard_copy(expected: String) -> impl FnOnce() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn clipboard_backup_restores_text_with_an_empty_registered_format() {
+    fn private_clipboard_process() -> bool {
         use windows::Win32::Foundation::GENERIC_ALL;
         use windows::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, SetProcessWindowStation,
@@ -882,7 +881,7 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
-            return;
+            return false;
         }
 
         unsafe {
@@ -898,6 +897,14 @@ mod tests {
             )
             .unwrap();
             SetThreadDesktop(desktop).unwrap();
+        }
+        true
+    }
+
+    #[test]
+    fn clipboard_backup_restores_text_with_an_empty_registered_format() {
+        if !private_clipboard_process() {
+            return;
         }
         let owner = HWND(crate::platform::create_tray_popup_host() as *mut _);
         assert!(!owner.is_invalid());
@@ -929,6 +936,72 @@ mod tests {
             SetLastError(ERROR_SUCCESS);
             assert_eq!(GetClipboardData(marker).unwrap_err().code(), S_OK);
         }
+        check_generated_clipboard_formats(owner);
+        crate::platform::destroy_window(owner.0 as isize);
+    }
+
+    fn check_generated_clipboard_formats(owner: HWND) {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        let custom = unsafe { RegisterClipboardFormatW(w!("GlosynPropertyTestPayload")) };
+        let mut runner = TestRunner::new(Config {
+            cases: 64,
+            source_file: Some(file!()),
+            ..Config::default()
+        });
+        runner
+            .run(
+                &(
+                    "[^\u{0}]{0,160}",
+                    proptest::collection::vec(any::<u8>(), 1..512),
+                ),
+                |(text, bytes)| {
+                    let mut clipboard = arboard::Clipboard::new().unwrap();
+                    let html = format!(
+                        "<b>中文 🦀</b><pre>{}</pre>",
+                        text.replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;")
+                    );
+                    clipboard
+                        .set_html(html.as_str(), Some(text.as_str()))
+                        .unwrap();
+                    unsafe {
+                        OpenClipboard(Some(owner)).unwrap();
+                        let _open = OpenClipboardGuard;
+                        let data = GlobalAlloc(
+                            GMEM_MOVEABLE | windows::Win32::System::Memory::GMEM_ZEROINIT,
+                            bytes.len(),
+                        )
+                        .unwrap();
+                        let ptr = GlobalLock(data).cast::<u8>();
+                        assert!(!ptr.is_null());
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                        let _ = GlobalUnlock(data);
+                        SetClipboardData(custom, Some(HANDLE(data.0))).unwrap();
+                    }
+                    let backup = read_clipboard().unwrap();
+                    clipboard
+                        .set_text("temporary translation selection")
+                        .unwrap();
+                    finish_copy(backup, ClipboardStamp::current(), owner).unwrap();
+                    prop_assert_eq!(clipboard.get_text().unwrap(), text);
+                    prop_assert_eq!(clipboard.get().html().unwrap(), html);
+                    unsafe {
+                        OpenClipboard(Some(owner)).unwrap();
+                        let _open = OpenClipboardGuard;
+                        let data = HGLOBAL(GetClipboardData(custom).unwrap().0);
+                        prop_assert!(GlobalSize(data) >= bytes.len());
+                        let ptr = GlobalLock(data).cast::<u8>();
+                        assert!(!ptr.is_null());
+                        let restored = std::slice::from_raw_parts(ptr, bytes.len()).to_vec();
+                        let _ = GlobalUnlock(data);
+                        prop_assert_eq!(restored, bytes);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
     }
 
     #[test]

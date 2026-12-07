@@ -890,6 +890,30 @@ mod tests {
         #![proptest_config(proptest::test_runner::Config::with_cases(48))]
 
         #[test]
+        fn failed_background_queries_report_errors_and_release_capacity(
+            jobs in proptest::collection::vec((proptest::prelude::any::<u64>(), proptest::prelude::any::<bool>()), 1..16),
+        ) {
+            use proptest::prelude::*;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                for (value, fail) in jobs.into_iter().chain([(42, false)]) {
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(5), in_background(move || {
+                        assert!(!fail, "injected dictionary worker panic");
+                        value
+                    })).await;
+                    prop_assert!(result.is_ok(), "a previous failed query must not retain a permit");
+                    let result = result.unwrap();
+                    if fail {
+                        prop_assert!(result.unwrap_err().contains("离线查词失败"));
+                    } else {
+                        prop_assert_eq!(result.unwrap(), value);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        #[test]
         fn failed_reload_never_publishes_a_partial_dictionary(
             meanings in proptest::collection::vec("[\\p{L}\\p{N}]{1,20}", 1..30),
             cut_seed in proptest::prelude::any::<usize>(),
