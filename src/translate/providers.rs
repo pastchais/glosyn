@@ -108,29 +108,26 @@ pub async fn translate(
     }
 }
 
-fn client() -> reqwest::Client {
-    static CLIENT: OnceLock<Mutex<(Option<String>, reqwest::Client)>> = OnceLock::new();
+fn client() -> Result<reqwest::Client, TranslateError> {
+    type CachedClient = (Option<String>, Result<reqwest::Client, String>);
+    static CLIENT: OnceLock<Mutex<CachedClient>> = OnceLock::new();
     let proxy = crate::platform::system_proxy_url();
     let build = |proxy: &Option<String>| {
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .user_agent(USER_AGENT);
-        if let Some(url) = proxy
-            && let Ok(p) = reqwest::Proxy::all(url)
-        {
-            builder = builder.proxy(p);
-        }
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        crate::http_client::build(builder, proxy.as_deref())
+            .map_err(|error| format!("初始化翻译网络客户端失败：{error}"))
     };
     let cache = CLIENT.get_or_init(|| Mutex::new((proxy.clone(), build(&proxy))));
     if let Ok(mut guard) = cache.lock() {
-        if guard.0 != proxy {
+        if guard.0 != proxy || guard.1.is_err() {
             guard.0 = proxy.clone();
             guard.1 = build(&proxy);
         }
-        return guard.1.clone();
+        return guard.1.clone().map_err(TranslateError::Message);
     }
-    build(&proxy)
+    build(&proxy).map_err(TranslateError::Message)
 }
 
 fn timeout_error() -> TranslateError {
@@ -285,7 +282,7 @@ fn model_client(url: &reqwest::Url) -> Result<reqwest::Client, TranslateError> {
                 .is_ok_and(|ip| ip.is_loopback())
     });
     if !loopback {
-        return Ok(client());
+        return client();
     }
     static LOCAL: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     LOCAL
@@ -678,7 +675,7 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
         &params,
     )
     .map_err(|e| TranslateError::Message(format!("Google: {e}")))?;
-    let response = client()
+    let response = client()?
         .get(url)
         .timeout(Duration::from_secs(15))
         .send()
@@ -761,7 +758,7 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
     })
 }
 
-fn deepl_request(req: &Request, key: &str) -> reqwest::RequestBuilder {
+fn deepl_request(req: &Request, key: &str) -> Result<reqwest::RequestBuilder, TranslateError> {
     let host = if key.trim_end().ends_with(":fx") {
         "https://api-free.deepl.com"
     } else {
@@ -784,20 +781,20 @@ fn deepl_request(req: &Request, key: &str) -> reqwest::RequestBuilder {
         form.push(("source_lang".to_string(), source));
     }
 
-    client()
+    Ok(client()?
         .post(format!("{host}/v2/translate"))
         .header(
             reqwest::header::AUTHORIZATION,
             ["DeepL-Auth-Key", key].join(" "),
         )
         .form(&form)
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(20)))
 }
 
 async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateError> {
     let mut last_error = None;
     for attempt in 0..3 {
-        let response = deepl_request(req, key).send().await;
+        let response = deepl_request(req, key)?.send().await;
         let response = match response {
             Ok(r) => r,
             Err(e) => {
@@ -902,7 +899,7 @@ async fn baidu(req: &Request, appid: &str, secret: &str) -> Result<ProviderResul
         ("salt", salt.as_str()),
         ("sign", sign.as_str()),
     ];
-    let response = client()
+    let response = client()?
         .post("https://fanyi-api.baidu.com/api/trans/vip/translate")
         .form(&form)
         .timeout(Duration::from_secs(20))
@@ -983,7 +980,11 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
 }
 
-fn tencent_request(req: &Request, secret_id: &str, secret_key: &str) -> reqwest::RequestBuilder {
+fn tencent_request(
+    req: &Request,
+    secret_id: &str,
+    secret_key: &str,
+) -> Result<reqwest::RequestBuilder, TranslateError> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1013,7 +1014,7 @@ fn tencent_request(req: &Request, secret_id: &str, secret_key: &str) -> reqwest:
     let authorization = format!(
         "TC3-HMAC-SHA256 Credential={secret_id}/{scope}, SignedHeaders=content-type;host;x-tc-action, Signature={signature}"
     );
-    client()
+    Ok(client()?
         .post("https://tmt.tencentcloudapi.com")
         .header("Content-Type", "application/json; charset=utf-8")
         .header("X-TC-Action", "TextTranslate")
@@ -1022,7 +1023,7 @@ fn tencent_request(req: &Request, secret_id: &str, secret_key: &str) -> reqwest:
         .header("X-TC-Timestamp", timestamp.to_string())
         .header("Authorization", authorization)
         .timeout(Duration::from_secs(20))
-        .body(body)
+        .body(body))
 }
 
 async fn tencent(
@@ -1030,7 +1031,7 @@ async fn tencent(
     secret_id: &str,
     secret_key: &str,
 ) -> Result<ProviderResult, TranslateError> {
-    let response = tencent_request(req, secret_id, secret_key)
+    let response = tencent_request(req, secret_id, secret_key)?
         .send()
         .await
         .map_err(|e| TranslateError::Message(format!("腾讯云: 网络请求失败（{e}）")))?;
@@ -1119,7 +1120,7 @@ async fn youdao(
         ("signType", "v3"),
         ("curtime", curtime.as_str()),
     ];
-    let response = client()
+    let response = client()?
         .post("https://openapi.youdao.com/api")
         .form(&form)
         .timeout(Duration::from_secs(20))
@@ -1306,18 +1307,12 @@ fn youdao_web_client() -> Result<reqwest::Client, TranslateError> {
     static CLIENT: OnceLock<Mutex<CachedClient>> = OnceLock::new();
     let proxy = crate::platform::system_proxy_url();
     let build = |proxy: &Option<String>| {
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(15))
             .user_agent(USER_AGENT)
             .cookie_store(true);
-        if let Some(url) = proxy
-            && let Ok(p) = reqwest::Proxy::all(url)
-        {
-            builder = builder.proxy(p);
-        }
-        builder
-            .build()
+        crate::http_client::build(builder, proxy.as_deref())
             .map_err(|e| format!("有道网页: 初始化失败（{e}）"))
     };
     let cache = CLIENT.get_or_init(|| {
@@ -1327,7 +1322,7 @@ fn youdao_web_client() -> Result<reqwest::Client, TranslateError> {
         })
     });
     if let Ok(mut guard) = cache.lock() {
-        if guard.proxy != proxy {
+        if guard.proxy != proxy || guard.client.is_err() {
             guard.proxy = proxy.clone();
             guard.client = build(&proxy);
         }
@@ -1870,7 +1865,7 @@ async fn azure(req: &Request, key: &str, region: &str) -> Result<ProviderResult,
         &params,
     )
     .map_err(|e| TranslateError::Message(format!("Azure: {e}")))?;
-    let mut request = client()
+    let mut request = client()?
         .post(url)
         .header("Ocp-Apim-Subscription-Key", key)
         .header("Content-Type", "application/json")
@@ -1964,7 +1959,7 @@ async fn volcengine(
     let authorization = format!(
         "HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature={signature}"
     );
-    let response = client()
+    let response = client()?
         .post("https://translate.volcengineapi.com/?Action=TranslateText&Version=2020-06-01")
         .header("Content-Type", "application/json")
         .header("X-Date", x_date)
@@ -2065,14 +2060,17 @@ mod tests {
             translation_only: true,
         };
         for (key, host) in [("test:fx", "api-free.deepl.com"), ("test", "api.deepl.com")] {
-            let built = deepl_request(&req, key).build().unwrap();
+            let built = deepl_request(&req, key).unwrap().build().unwrap();
             assert_eq!(built.url().host_str(), Some(host));
             let auth = built.headers()[reqwest::header::AUTHORIZATION]
                 .to_str()
                 .unwrap();
             assert_eq!(auth.split_once(' '), Some(("DeepL-Auth-Key", key)));
         }
-        let built = tencent_request(&req, "id", "test").build().unwrap();
+        let built = tencent_request(&req, "id", "test")
+            .unwrap()
+            .build()
+            .unwrap();
         let fields: Value =
             serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap();
         assert_eq!(fields["SourceText"], "hello");

@@ -436,7 +436,7 @@ impl HistoryStore {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        config::atomic_write_str(path, &json, "history", "历史记录")
+        crate::atomic_file::write_text(path, &json, "history", "历史记录")
     }
 
     /// Merge entries from `other` that are not already present, preserving any
@@ -594,10 +594,7 @@ impl HistoryStore {
         path: PathBuf,
     ) -> Result<(PathBuf, String), String> {
         let md = self.snapshot(history_path)?.render_starred_markdown();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
-        }
-        crate::config::atomic_write_str(&path, &md, "vocabulary", "生词本 Markdown")?;
+        crate::atomic_file::write_text(&path, &md, "vocabulary", "生词本 Markdown")?;
         Ok((path, md))
     }
 

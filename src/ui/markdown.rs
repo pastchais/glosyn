@@ -1,5 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
+use crate::markdown_fence::Fence;
+use crate::translate::Service;
 use gpui_kit::{
     AnyElement, App, HighlightStyle, IntoElement, Overflow, SharedString, StyleRefinement, Styled,
     base::SelectableText,
@@ -11,8 +14,60 @@ use gpui_kit::{
 };
 use regex::Regex;
 
-static FENCE_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(`{3,}|~{3,})").unwrap());
+#[derive(Clone, Default)]
+pub(super) struct ResultText {
+    pub(super) raw: SharedString,
+    pub(super) plain: SharedString,
+    rendered: Option<SharedString>,
+}
+
+impl ResultText {
+    fn new(text: &str) -> Self {
+        let raw: SharedString = text.to_owned().into();
+        if looks_like_markdown(text) {
+            Self {
+                raw,
+                plain: crate::translate::source::strip_markdown(text).into(),
+                rendered: Some(prepare_for_render(text).into()),
+            }
+        } else {
+            Self {
+                plain: raw.clone(),
+                raw,
+                rendered: None,
+            }
+        }
+    }
+
+    pub(super) fn is_markdown(&self) -> bool {
+        self.rendered.is_some()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ResultTextCache {
+    entries: HashMap<Service, ResultText>,
+}
+
+impl ResultTextCache {
+    /// Exact content comparison covers streaming edits, retries and same-length replacements.
+    pub(super) fn sync<'a>(&mut self, cards: impl IntoIterator<Item = (Service, &'a str)>) {
+        let mut active = HashSet::new();
+        for (service, text) in cards {
+            active.insert(service);
+            let cached = self.entries.entry(service).or_default();
+            if cached.raw.as_ref() != text {
+                *cached = ResultText::new(text);
+            }
+        }
+        self.entries.retain(|service, _| active.contains(service));
+    }
+
+    pub(super) fn get(&self, service: Service) -> Option<&ResultText> {
+        self.entries.get(&service)
+    }
+}
+
 static HEADING_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[ \t]{0,3}#{1,6}[ \t]+\S").unwrap());
 static BULLET_LINE: LazyLock<Regex> =
@@ -148,7 +203,7 @@ pub(super) fn looks_like_markdown(text: &str) -> bool {
             continue;
         }
         non_empty_lines += 1;
-        if FENCE_LINE.is_match(line) || HEADING_LINE.is_match(line) {
+        if Fence::open(line).is_some() || HEADING_LINE.is_match(line) {
             return true;
         }
         if prev_had_pipe && TABLE_SEP_LINE.is_match(line) {
@@ -186,33 +241,6 @@ pub(super) fn looks_like_markdown(text: &str) -> bool {
         || ordered_lines >= 2
         || quote_lines >= 2
         || prose_quote
-}
-
-fn fence_opener(line: &str) -> Option<(char, usize)> {
-    let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let ch = rest.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let len = rest.chars().take_while(|&c| c == ch).count();
-    if len < 3 || (ch == '`' && rest[len..].contains('`')) {
-        return None;
-    }
-    Some((ch, len))
-}
-
-fn is_fence_closer(line: &str, ch: char, min_len: usize) -> bool {
-    let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return false;
-    }
-    let rest = &line[indent..];
-    let len = rest.chars().take_while(|&c| c == ch).count();
-    len >= min_len && rest[len..].trim_matches([' ', '\t']).is_empty()
 }
 
 fn is_unicode_punct(c: char) -> bool {
@@ -374,7 +402,7 @@ fn should_append_hard_break(cur: &str, next: &str) -> bool {
     if HEADING_LINE.is_match(cur)
         || HR_LINE.is_match(cur)
         || is_table_line(cur)
-        || FENCE_LINE.is_match(next)
+        || Fence::open(next).is_some()
         || HEADING_LINE.is_match(next)
         || HR_LINE.is_match(next)
         || BULLET_LINE.is_match(next)
@@ -397,17 +425,17 @@ pub(super) fn prepare_for_render(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
     let mut processed: Vec<(String, bool)> = Vec::with_capacity(raw_lines.len());
-    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_fence: Option<Fence> = None;
 
     for &raw in &raw_lines {
-        if let Some((ch, min_len)) = in_fence {
+        if let Some(fence) = in_fence {
             processed.push((raw.to_string(), true));
-            if is_fence_closer(raw, ch, min_len) {
+            if fence.closes(raw) {
                 in_fence = None;
             }
             continue;
         }
-        if let Some(opener) = fence_opener(raw) {
+        if let Some(opener) = Fence::open(raw) {
             in_fence = Some(opener);
             processed.push((raw.to_string(), true));
             continue;
@@ -432,12 +460,9 @@ pub(super) fn prepare_for_render(text: &str) -> String {
     out
 }
 
-pub(super) fn plain_text(raw: &str) -> String {
-    if looks_like_markdown(raw) {
-        crate::translate::source::strip_markdown(raw)
-    } else {
-        raw.to_owned()
-    }
+#[cfg(test)]
+fn plain_text(raw: &str) -> String {
+    ResultText::new(raw).plain.to_string()
 }
 
 pub(super) fn preview_text(raw: &str) -> String {
@@ -495,31 +520,152 @@ fn inline_code_style(cx: &App) -> StyleRefinement {
 
 /// Render a translation result: formatted Markdown when Markdown syntax is present,
 /// or plain `SelectableText` otherwise.
-pub(super) fn render_result(id_prefix: &str, raw: &str, cx: &App) -> AnyElement {
-    if !looks_like_markdown(raw) {
-        return SelectableText::new(SharedString::from(id_prefix.to_owned()), raw.to_owned())
+pub(super) fn render_result(id_prefix: &str, text: &ResultText, cx: &App) -> AnyElement {
+    let Some(rendered) = &text.rendered else {
+        return SelectableText::new(SharedString::from(id_prefix.to_owned()), text.raw.clone())
             .into_any_element();
-    }
-    let rendered = prepare_for_render(raw);
-    TextView::markdown(SharedString::from(format!("{id_prefix}-md")), rendered)
-        .w_full()
-        .min_w_0()
-        .selectable(true)
-        .selection_format(SelectionFormat::Plain)
-        .markdown_extensions(safe_markdown_extensions())
-        .style(result_text_view_style(cx))
-        .inline_code_style(inline_code_style(cx))
-        .on_link_click(|url, _, _, cx| {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                cx.open_url(url);
-            }
-        })
-        .into_any_element()
+    };
+    TextView::markdown(
+        SharedString::from(format!("{id_prefix}-md")),
+        rendered.clone(),
+    )
+    .w_full()
+    .min_w_0()
+    .selectable(true)
+    .selection_format(SelectionFormat::Plain)
+    .markdown_extensions(safe_markdown_extensions())
+    .style(result_text_view_style(cx))
+    .inline_code_style(inline_code_style(cx))
+    .on_link_click(|url, _, _, cx| {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            cx.open_url(url);
+        }
+    })
+    .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_indented_fences_are_not_detected_as_fenced_code() {
+        for line in ["\t~~~rust", " \t~~~rust", "  \t~~~rust", "    ~~~rust"] {
+            assert!(!looks_like_markdown(line), "invalid fence: {line:?}");
+            assert_eq!(plain_text(line), line);
+        }
+    }
+
+    #[test]
+    fn unchanged_results_reuse_text_and_same_length_replacements_refresh_every_view() {
+        let mut cache = ResultTextCache::default();
+        // Use heap-backed strings; short SharedStrings may store their bytes inline.
+        let prefix = "word".repeat(20);
+        let first = format!("**{prefix}甲**");
+        let replacement = format!("**{prefix}乙**");
+        cache.sync([(Service::Google, first.as_str())]);
+        let shown = cache.get(Service::Google).unwrap().clone();
+        cache.sync([(Service::Google, first.as_str())]);
+        let unchanged = cache.get(Service::Google).unwrap();
+        assert_eq!(shown.raw.as_ptr(), unchanged.raw.as_ptr());
+        assert_eq!(shown.plain.as_ptr(), unchanged.plain.as_ptr());
+        assert_eq!(
+            shown.rendered.as_ref().unwrap().as_ptr(),
+            unchanged.rendered.as_ref().unwrap().as_ptr()
+        );
+
+        cache.sync([(Service::Google, replacement.as_str())]);
+        let next = cache.get(Service::Google).unwrap();
+        assert_eq!(next.raw.as_ref(), replacement);
+        assert_eq!(next.plain.as_ref(), format!("{prefix}乙"));
+        assert_eq!(next.rendered.as_deref(), Some(replacement.as_str()));
+        // Menus retain the text they displayed even if a stream updates the card.
+        assert_eq!(shown.raw.as_ref(), first);
+        assert_eq!(shown.plain.as_ref(), format!("{prefix}甲"));
+        cache.sync([(Service::Google, "")]);
+        assert!(cache.get(Service::Google).unwrap().plain.is_empty());
+        assert!(!cache.get(Service::Google).unwrap().is_markdown());
+        cache.sync([]);
+        assert!(cache.get(Service::Google).is_none());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+
+        #[test]
+        fn fenced_unicode_stays_literal_in_rendering_and_cleanup(
+            tilde in proptest::prelude::any::<bool>(),
+            indent in 0usize..4,
+            width in 3usize..24,
+            extra in 0usize..8,
+            payload in "[^\r\n]{0,100}",
+            crlf in proptest::prelude::any::<bool>(),
+        ) {
+            let marker = if tilde { "~" } else { "`" };
+            let padding = " ".repeat(indent);
+            let opener = format!("{padding}{}语言", marker.repeat(width));
+            // Short, wrong-marker, over-indented and nonblank-suffix lines cannot close it.
+            let body = format!("literal **{payload}**\n{}\n{}\n    {}\n{}suffix\n__value__",
+                marker.repeat(width - 1), if tilde { "```" } else { "~~~" },
+                marker.repeat(width), marker.repeat(width));
+            let normalized = format!("{opener}\n{body}\n{padding}{} \t", marker.repeat(width + extra));
+            let input = if crlf { normalized.replace('\n', "\r\n") } else { normalized.clone() };
+            proptest::prop_assert!(looks_like_markdown(&input));
+            proptest::prop_assert_eq!(prepare_for_render(&input), normalized);
+            proptest::prop_assert_eq!(crate::translate::source::strip_markdown(&input), body.as_str());
+            proptest::prop_assert_eq!(plain_text(&input), body);
+        }
+
+        #[test]
+        fn tab_indentation_cannot_turn_plain_tildes_into_a_fence(
+            spaces in 0usize..4,
+            tabs in 1usize..5,
+            width in 3usize..30,
+            info in "[a-zA-Z0-9]{0,40}",
+        ) {
+            let text = format!("{}{}{}{info}", " ".repeat(spaces), "\t".repeat(tabs), "~".repeat(width));
+            proptest::prop_assert!(!looks_like_markdown(&text));
+            proptest::prop_assert_eq!(plain_text(&text), text);
+        }
+
+        #[test]
+        fn result_cache_tracks_current_cards_through_replacements_and_removal(
+            changes in proptest::collection::vec((0usize..3, 0u8..4, "[\\p{L}\\p{N}]{1,40}", proptest::prelude::any::<bool>()), 1..60),
+        ) {
+            let services = [Service::Google, Service::OpenAI, Service::Dictionary];
+            let mut cache = ResultTextCache::default();
+            let mut expected = HashMap::new();
+            for (index, format, payload, remove) in changes {
+                let service = services[index];
+                if remove {
+                    expected.remove(&service);
+                } else {
+                    let raw = match format {
+                        0 => payload.clone(),
+                        1 => format!("## {payload}"),
+                        2 => format!("~~~\n{payload}\n~~~"),
+                        _ => format!("**{payload}**"),
+                    };
+                    expected.insert(service, (raw, payload, format != 0));
+                }
+                cache.sync(expected.iter().map(|(&service, (raw, _, _))| (service, raw.as_str())));
+                proptest::prop_assert_eq!(cache.entries.len(), expected.len());
+                for service in services {
+                    if let Some((raw, plain, markdown)) = expected.get(&service) {
+                        let result = cache.get(service).unwrap();
+                        proptest::prop_assert_eq!(result.raw.as_ref(), raw.as_str());
+                        proptest::prop_assert_eq!(result.plain.as_ref(), plain.as_str());
+                        proptest::prop_assert_eq!(result.is_markdown(), *markdown);
+                        if *markdown {
+                            proptest::prop_assert_eq!(result.rendered.as_deref(), Some(raw.as_str()));
+                        }
+                    } else {
+                        proptest::prop_assert!(cache.get(service).is_none());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn detects_markdown_without_false_positives_on_plain_translations() {

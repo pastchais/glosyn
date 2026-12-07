@@ -1,14 +1,17 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod atomic_file;
 mod audio;
 mod config;
 mod desktop;
 mod history;
 mod http_body;
+mod http_client;
 mod keys;
 mod langdetect;
 mod languages;
+mod markdown_fence;
 mod naming;
 mod ocr;
 mod platform;

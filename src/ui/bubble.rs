@@ -110,14 +110,14 @@ fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
 fn result_copy_button(
     model: &Entity<GlosynApp>,
     id: impl Into<ElementId>,
-    value: String,
+    value: markdown::ResultText,
     anchor: Anchor,
 ) -> AnyElement {
-    if !markdown::looks_like_markdown(&value) {
-        return copy_button(model, id, value).into_any_element();
+    if !value.is_markdown() {
+        return copy_button(model, id, value.raw).into_any_element();
     }
-    let plain = markdown::plain_text(&value);
-    let raw = value;
+    let plain = value.plain;
+    let raw = value.raw;
     let model = model.clone();
     tool(id, "copy", "复制（可选纯文本或 Markdown）")
         .w_auto()
@@ -165,6 +165,15 @@ impl Panel {
         let m = model.read(cx);
         let mode = self.mode;
         let compact = mode == Mode::Minimal;
+        self.result_text.sync(
+            m.bubble
+                .cards
+                .iter()
+                .filter(|card| {
+                    !card.is_suppressed() && (!compact || Some(card.service) == m.minimal.service)
+                })
+                .map(|card| (card.service, card.text.as_str())),
+        );
         let mut top = v_flex().flex_shrink_0();
         let mut content = v_flex();
         let mut bottom = v_flex().flex_shrink_0();
@@ -176,6 +185,12 @@ impl Panel {
         let revision = m.window_revision;
         if compact {
             let result = m.minimal_text();
+            let derived = m
+                .minimal
+                .service
+                .and_then(|service| self.result_text.get(service))
+                .cloned()
+                .unwrap_or_default();
             let drag_height = px(16.);
             let cursor = w.mouse_position();
             let highlighted = if crate::platform::window_is_moving(crate::platform::main_window()) {
@@ -231,7 +246,7 @@ impl Panel {
                 && (m.minimal.service != Some(crate::translate::Service::Dictionary)
                     || m.minimal.dictionary.is_none())
             {
-                content = content.child(markdown::render_result("minimal-result", result, cx));
+                content = content.child(markdown::render_result("minimal-result", &derived, cx));
             }
             if let Some(d) = &m.minimal.dictionary {
                 content = content.child(self.dictionary("minimal", d, cx));
@@ -287,7 +302,7 @@ impl Panel {
                 ))
                 .child(speak_button(
                     "minimal".into(),
-                    markdown::plain_text(result),
+                    derived.plain.clone(),
                     VoiceAccent::Auto,
                     m,
                 ))
@@ -295,7 +310,7 @@ impl Panel {
                 .child(result_copy_button(
                     &model,
                     "minimal-copy",
-                    result.to_owned(),
+                    derived,
                     Anchor::BottomRight,
                 ))
                 .child(
@@ -758,6 +773,7 @@ impl Panel {
         let mut content = v_flex().gap_2();
         for card in m.bubble.cards.iter().filter(|c| !c.is_suppressed()) {
             let svc = card.service;
+            let derived = self.result_text.get(svc).expect("current card text");
             let id = svc.name();
             let mut head = row()
                 .child(style::dot(style::service_color(svc)))
@@ -789,14 +805,14 @@ impl Panel {
                 })
                 .child(speak_button(
                     format!("speak-{id}"),
-                    markdown::plain_text(&card.text),
+                    derived.plain.clone(),
                     VoiceAccent::Auto,
                     m,
                 ))
                 .child(result_copy_button(
                     &model,
                     format!("copy-{id}"),
-                    card.text.clone(),
+                    derived.clone(),
                     Anchor::TopRight,
                 ));
             if card.streaming || !card.finished {
@@ -829,7 +845,7 @@ impl Panel {
                     && (svc != crate::translate::Service::Dictionary || card.dictionary.is_none())
                 {
                     body = body.child(div().w_full().min_w_0().text_size(rems(15. / 14.)).child(
-                        markdown::render_result(&format!("result-{id}"), &card.text, cx),
+                        markdown::render_result(&format!("result-{id}"), derived, cx),
                     ));
                 }
                 if let Some(d) = &card.dictionary {

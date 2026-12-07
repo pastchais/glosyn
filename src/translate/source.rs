@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::config::IdentifierSettings;
+use crate::markdown_fence::Fence;
 
 static PARA_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n+").unwrap());
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]{0,3}#{1,6}[ \t]+").unwrap());
@@ -212,39 +213,6 @@ fn split_identifiers(text: &str, protected_terms: &[String]) -> String {
             }
         })
         .to_string()
-}
-
-fn fence_opener(line: &str) -> Option<(char, usize)> {
-    let bytes = line.as_bytes();
-    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let rest = &line[indent..];
-    let ch = rest.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let len = rest.chars().take_while(|&c| c == ch).count();
-    if len < 3 {
-        return None;
-    }
-    let info = &rest[len..];
-    if ch == '`' && info.contains('`') {
-        return None;
-    }
-    Some((ch, len))
-}
-
-fn is_fence_closer(line: &str, ch: char, min_len: usize) -> bool {
-    let bytes = line.as_bytes();
-    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
-    if indent > 3 {
-        return false;
-    }
-    let rest = &line[indent..];
-    let len = rest.chars().take_while(|&c| c == ch).count();
-    len >= min_len && rest[len..].trim_matches([' ', '\t']).is_empty()
 }
 
 // Literal payloads are attached to offsets, never identified by their text.
@@ -581,18 +549,18 @@ fn strip_inline_markdown(line: &str) -> String {
 pub(crate) fn strip_markdown(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
-    let mut in_fence: Option<(char, usize)> = None;
+    let mut in_fence: Option<Fence> = None;
 
     for raw_line in normalized.split('\n') {
-        if let Some((ch, min_len)) = in_fence {
-            if is_fence_closer(raw_line, ch, min_len) {
+        if let Some(fence) = in_fence {
+            if fence.closes(raw_line) {
                 in_fence = None;
             } else {
                 lines.push(raw_line.to_string());
             }
             continue;
         }
-        if let Some(opener) = fence_opener(raw_line) {
+        if let Some(opener) = Fence::open(raw_line) {
             in_fence = Some(opener);
             continue;
         }

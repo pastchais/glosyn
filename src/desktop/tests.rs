@@ -1127,6 +1127,21 @@ fn native_panels_and_tray_lifecycle() {
                 check_mini_hover(&model, label, cx).await;
                 if dark {
                     check_conversion_preview(&model, cx).await;
+                    model.update(cx, |m, _| {
+                        m.bubble.cards[0].text = "## 甲结果\n**类型（Type）**是指变量。\n~~~rust\nlet value = \"**literal**\";\n~~~".into();
+                        m.wake.send();
+                    });
+                    let first = check_window(&model, Mode::Minimal, "minimal-markdown-first", cx).await;
+                    model.update(cx, |m, _| {
+                        m.bubble.cards[0].text = m.bubble.cards[0].text.replace("甲结果", "乙结果");
+                        m.wake.send();
+                    });
+                    let next = check_window(&model, Mode::Minimal, "minimal-markdown-replaced", cx).await;
+                    assert_ne!(first, next, "same-length result replacement must update the rendered text");
+                    model.update(cx, |m, _| m.expand_minimal_to_bubble());
+                    check_window(&model, Mode::Bubble, "bubble-markdown-replaced", cx).await;
+                    model.update(cx, |m, _| m.collapse_bubble_to_minimal());
+                    check_window(&model, Mode::Minimal, "minimal-markdown-returned", cx).await;
                 }
                 model.update(cx, |m, _| m.open_settings());
                 check_window(&model, Mode::Settings, &format!("settings-{label}"), cx).await;

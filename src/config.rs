@@ -1,12 +1,11 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::atomic_file;
 use crate::naming;
 
 pub const DEFAULT_ORDER: &[&str] = &[
@@ -635,7 +634,7 @@ impl FileChanges {
     fn rollback(self, mut error: String) -> String {
         for (path, original) in self.0.into_iter().rev() {
             let result = match original {
-                Some(bytes) => atomic_write_bytes(&path, &bytes, "restore", "原文件"),
+                Some(bytes) => atomic_file::write_bytes(&path, &bytes, "restore", "原文件"),
                 None => fs::remove_file(&path).map_err(|e| e.to_string()),
             };
             if let Err(err) = result {
@@ -752,60 +751,10 @@ fn persist_migration(
         let settings_path = new_dir.join("settings.json");
         changes.replace(&settings_path, || save_to(settings, &settings_path))?;
         let json = serde_json::to_string_pretty(new).map_err(|e| e.to_string())?;
-        atomic_write_str(bootstrap, &json, "bootstrap", "路径引导配置")
+        atomic_file::write_text(bootstrap, &json, "bootstrap", "路径引导配置")
     })();
     result.map_err(|err| changes.rollback(err))?;
     Ok(migrated)
-}
-
-pub fn atomic_write_str(
-    path: &Path,
-    content: &str,
-    prefix: &str,
-    label: &str,
-) -> Result<(), String> {
-    let mut bytes = content.as_bytes().to_vec();
-    if !bytes.ends_with(b"\n") {
-        bytes.push(b'\n');
-    }
-    atomic_write_bytes(path, &bytes, prefix, label)
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8], prefix: &str, label: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建{label}目录失败: {e}"))?;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!("{prefix}-{}-{nanos}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("写入{label}失败: {e}"));
-    }
-
-    // Retry briefly in case cloud sync / antivirus momentarily locks the target file.
-    let mut last_err = None;
-    for delay_ms in [0_u64, 18, 45] {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        match fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    Err(format!(
-        "保存{label}失败: {}",
-        last_err.map(|e| e.to_string()).unwrap_or_default()
-    ))
 }
 
 pub fn load() -> Result<Settings, String> {
@@ -851,7 +800,7 @@ pub fn save_to(settings: &Settings, path: &Path) -> Result<(), String> {
         .validate_models()
         .map_err(|(service, err)| format!("{} · {err}", service.label(&settings.services)))?;
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    atomic_write_str(path, &text, "settings", "配置")
+    atomic_file::write_text(path, &text, "settings", "配置")
 }
 
 impl Settings {

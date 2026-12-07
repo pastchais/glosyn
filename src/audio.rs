@@ -208,13 +208,11 @@ fn audio_http_client() -> Option<reqwest::Client> {
     static CLIENT: OnceLock<Mutex<(Option<String>, Option<reqwest::Client>)>> = OnceLock::new();
     let proxy = crate::platform::system_proxy_url();
     let build = |proxy_url: &Option<String>| -> Option<reqwest::Client> {
-        let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(2600));
-        if let Some(url) = proxy_url
-            && let Ok(p) = reqwest::Proxy::all(url)
-        {
-            builder = builder.proxy(p);
-        }
-        builder.build().ok()
+        crate::http_client::build(
+            reqwest::Client::builder().timeout(Duration::from_millis(2600)),
+            proxy_url.as_deref(),
+        )
+        .ok()
     };
     let cache = CLIENT.get_or_init(|| Mutex::new((proxy.clone(), build(&proxy))));
     if let Ok(mut guard) = cache.lock() {

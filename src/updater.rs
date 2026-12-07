@@ -241,13 +241,7 @@ fn build_client(
                 }
             }));
     }
-    if let Some(proxy_url) = platform::system_proxy_url()
-        && let Ok(proxy) = reqwest::Proxy::all(&proxy_url)
-    {
-        builder = builder.proxy(proxy);
-    }
-    builder
-        .build()
+    crate::http_client::build(builder, platform::system_proxy_url().as_deref())
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 

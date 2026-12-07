@@ -32,6 +32,7 @@ pub struct Panel {
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
     history_list: bubble::HistoryList,
+    result_text: markdown::ResultTextCache,
     screenshot: Option<Arc<RenderImage>>,
     settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
     _subscriptions: Vec<Subscription>,
@@ -162,6 +163,7 @@ impl Panel {
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
             history_list: bubble::HistoryList::default(),
+            result_text: markdown::ResultTextCache::default(),
             screenshot,
             settings_scroll: HashMap::new(),
             _subscriptions: subscriptions,
@@ -473,7 +475,12 @@ fn star(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &App) -> Button {
 fn title(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
-fn copy_button(model: &Entity<GlosynApp>, id: impl Into<ElementId>, text: String) -> Button {
+fn copy_button(
+    model: &Entity<GlosynApp>,
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+) -> Button {
+    let text = text.into();
     tool(id, "copy", "复制")
         .disabled(text.is_empty())
         .on_click(action(model, move |m| m.copy_text(&text, "已复制")))
@@ -504,10 +511,11 @@ fn notice(n: &crate::app::Notice, cx: &App) -> AnyElement {
 }
 fn speak_button(
     id: String,
-    text: String,
+    text: impl Into<SharedString>,
     accent: crate::audio::VoiceAccent,
     m: &GlosynApp,
 ) -> Button {
+    let text = text.into();
     let wake = m.wake.clone();
     let online = m.settings.online_pronunciation;
     tool(
@@ -521,7 +529,7 @@ fn speak_button(
     )
     .disabled(text.is_empty())
     .on_click(move |_, _, _| {
-        crate::audio::toggle_speak(&id, text.clone(), accent, online, wake.clone())
+        crate::audio::toggle_speak(&id, text.to_string(), accent, online, wake.clone())
     })
 }
 
