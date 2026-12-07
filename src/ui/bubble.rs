@@ -638,12 +638,7 @@ impl Panel {
                 opts(true),
                 m.bubble.source_lang.clone(),
                 model,
-                |m, v| {
-                    m.bubble.source_lang = v.into();
-                    if !m.bubble.source.is_empty() {
-                        m.submit();
-                    }
-                },
+                GlosynApp::set_source_language,
             ))
             .child(
                 tool("swap", "arrow-left-right", "交换语言").on_click(action(model, |m| {
@@ -660,13 +655,7 @@ impl Panel {
                 opts(false),
                 m.bubble.target_lang.clone(),
                 model,
-                |m, v| {
-                    m.bubble.target_lang = v.into();
-                    m.bubble.target_lang_manual = true;
-                    if !m.bubble.source.is_empty() {
-                        m.submit();
-                    }
-                },
+                GlosynApp::set_target_language,
             ));
         let toolbar = row()
             .flex_shrink_0()

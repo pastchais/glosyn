@@ -104,6 +104,41 @@ fn a_skipped_offline_sentence_has_a_terminal_message() {
     assert!(!app.minimal.loading && app.minimal.error.is_some());
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+    #[test]
+    fn dictionary_never_translates_fragments_of_a_long_non_dictionary_query(
+        whitespace in proptest::sample::select(vec![" ", "\t", "\n", "\u{3000}"]),
+        gap in 1_800usize..3_600,
+        tail in proptest::sample::select(vec!["world", "unfindablewordxyz"]),
+        minimal in proptest::prelude::any::<bool>(),
+    ) {
+        use proptest::prelude::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut app = offline_app();
+        app.settings.history_enabled = true;
+        app.history_writer = Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+        let source = format!("hello{}{tail}", whitespace.repeat(gap));
+        app.open_with_text(source.clone(), minimal);
+        finish_dictionary(&mut app);
+        app.flush_history().unwrap();
+        prop_assert!(app.bubble.cards[0].is_suppressed(), "a word fragment was presented as the full translation");
+        prop_assert!(app.minimal_text().is_empty());
+        prop_assert!(app.bubble.lexical.is_none() && app.minimal.dictionary.is_none());
+        prop_assert!(HistoryStore::try_load_from(&path).unwrap().lookup(&source, "zh-HANS").is_none());
+
+        app.history_writer = Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+        app.open_with_text("hello".into(), minimal);
+        finish_dictionary(&mut app);
+        app.flush_history().unwrap();
+        prop_assert!(!app.bubble.cards[0].text.is_empty());
+        prop_assert!(app.bubble.cards[0].dictionary.is_some());
+        prop_assert!(HistoryStore::try_load_from(&path).unwrap().lookup("hello", "zh-HANS").is_some());
+    }
+}
+
 #[test]
 fn busy_updater_parks_an_expired_timer() {
     let mut app = offline_app();
@@ -1089,6 +1124,89 @@ async fn receive_request(listener: &TcpListener) -> (TcpStream, String, serde_js
     )
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    #[test]
+    fn model_stream_preserves_unicode_across_sse_and_transport_boundaries(
+        pieces in proptest::collection::vec("[\\p{L}\\p{N}😀]{1,12}", 1..6),
+        newline in proptest::sample::select(vec!["\n", "\r\n", "\r"]),
+        bom in proptest::prelude::any::<bool>(),
+        multiline in proptest::prelude::any::<bool>(),
+        packet in 1usize..64,
+        metadata in proptest::prelude::any::<bool>(),
+        typed in proptest::prelude::any::<bool>(),
+        ending in 0u8..3,
+    ) {
+        use proptest::prelude::*;
+        let mut app = offline_app();
+        let rt = app.runtime.as_ref().unwrap();
+        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        app.settings.services.enabled.clear();
+        app.settings.services.add_custom();
+        let custom = app.settings.services.custom.last_mut().unwrap();
+        custom.api.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        custom.api.model = "local".into();
+
+        let mut body = if bom { "\u{feff}".to_owned() } else { String::new() };
+        for piece in &pieces {
+            let value = serde_json::json!({"choices":[{"delta":{"content":piece}}]});
+            let json = if multiline {
+                serde_json::to_string_pretty(&value).unwrap()
+            } else {
+                value.to_string()
+            };
+            if metadata {
+                body.push_str(&format!(": heartbeat{newline}event: message{newline}"));
+            }
+            for line in json.lines() {
+                body.push_str(&format!("data: {line}{newline}"));
+            }
+            body.push_str(newline);
+        }
+        match ending {
+            0 => body.push_str(&format!("data: [DONE]{newline}{newline}")),
+            1 => body.push_str("data: [DONE]"),
+            _ => body.push_str(&format!("data: {{\"choices\":[{{\"finish_reason\":\"stop\"}}]}}{newline}{newline}")),
+        }
+        let server = rt.spawn(async move {
+            let (mut socket, _, _) = receive_request(&listener).await;
+            let content_type = if typed { "Content-Type: text/event-stream\r\n" } else { "" };
+            let mut response = format!("HTTP/1.1 200 OK\r\n{content_type}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n").into_bytes();
+            for part in body.as_bytes().chunks(packet) {
+                response.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                response.extend_from_slice(part);
+                response.extend_from_slice(b"\r\n");
+            }
+            response.extend_from_slice(b"0\r\n\r\n");
+            socket.write_all(&response).await
+        });
+        app.mode = Mode::Minimal;
+        app.start_translation("test phrase".into(), "en".into(), "fr".into());
+        let rt = app.runtime.take().unwrap();
+        let mut previews = Vec::new();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !app.bubble.cards[0].finished {
+                    let event = app.run_rx.recv().await.unwrap();
+                    let streaming = matches!(event, RunEvent::Streaming { .. });
+                    app.handle_run_event(event);
+                    if streaming { previews.push(app.minimal_text().to_owned()); }
+                }
+                let delivered = server.await.unwrap();
+                if app.bubble.cards[0].error.is_none() { delivered.unwrap(); }
+            }).await.unwrap();
+        });
+        prop_assert!(app.bubble.cards[0].error.is_none(), "{:?}", app.bubble.cards[0].error);
+        prop_assert_eq!(previews.len(), pieces.len());
+        for (index, preview) in previews.iter().enumerate() {
+            prop_assert_eq!(preview, &pieces[..=index].concat());
+        }
+        prop_assert_eq!(app.minimal_text(), pieces.concat());
+        prop_assert!(!app.minimal.loading && !app.minimal.streaming);
+    }
+}
+
 #[test]
 fn model_discovery_uses_the_draft_endpoint_and_key_and_rejects_stale_replies() {
     let mut app = GlosynApp::for_test();
@@ -1392,7 +1510,7 @@ proptest::proptest! {
     fn blocked_translation_actions_preserve_the_displayed_result_and_can_retry(
         text in "[\\p{L}\\p{N}]{1,40}",
         minimal in proptest::prelude::any::<bool>(),
-        actions in proptest::collection::vec(0u8..4, 1..24),
+        actions in proptest::collection::vec(0u8..8, 1..24),
     ) {
         use proptest::prelude::*;
         let mut app = offline_app();
@@ -1401,6 +1519,7 @@ proptest::proptest! {
             source_lang: "en".into(), target_lang: "zh-HANS".into(), ..Default::default()
         });
         if minimal { app.collapse_bubble_to_minimal(); }
+        app.bubble.llm_profile_override = Some("academic".into());
         let mode = app.mode;
         let selected = app.minimal.service;
         let revision = app.window_revision;
@@ -1418,11 +1537,16 @@ proptest::proptest! {
                 0 => app.open_with_text("hello".into(), false),
                 1 => app.open_with_text("hello".into(), true),
                 2 => { app.swap_languages(); }
-                _ => app.on_source_edited("hello".into()),
+                3 => app.on_source_edited("hello".into()),
+                4 => app.set_source_language("fr"),
+                5 => app.set_target_language("fr"),
+                6 => app.set_temp_llm_profile("technical"),
+                _ => app.reset_temp_llm_profile(),
             }
             unchanged &= app.mode == mode && app.window_revision == revision
                 && app.bubble.source == "previous"
                 && app.bubble.source_lang == "en" && app.bubble.target_lang == "zh-HANS"
+                && app.bubble.llm_profile_override.as_deref() == Some("academic")
                 && app.bubble.target_lang_manual && app.bubble.cards.len() == 1
                 && app.bubble.cards[0].text == text && app.bubble.cards[0].finished
                 && !app.bubble.cards[0].streaming && !app.minimal.loading
@@ -1437,6 +1561,22 @@ proptest::proptest! {
         prop_assert_eq!(&app.bubble.source, "hello");
         prop_assert!(!app.bubble.cards[0].text.is_empty());
         prop_assert!(!app.minimal.loading);
+        app.set_source_language("fr");
+        finish_dictionary(&mut app);
+        prop_assert_eq!(&app.bubble.source_lang, "fr");
+        prop_assert!(app.bubble.cards[0].is_suppressed());
+        app.set_source_language("en");
+        finish_dictionary(&mut app);
+        app.set_target_language("fr");
+        finish_dictionary(&mut app);
+        prop_assert_eq!(&app.bubble.target_lang, "fr");
+        prop_assert!(app.bubble.cards[0].is_suppressed());
+        app.set_target_language("zh-HANS");
+        finish_dictionary(&mut app);
+        prop_assert!(!app.bubble.cards[0].text.is_empty());
+        app.set_temp_llm_profile("technical");
+        if !minimal { finish_dictionary(&mut app); }
+        prop_assert_eq!(app.active_llm_profile(), "technical");
     }
 }
 

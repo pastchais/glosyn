@@ -208,39 +208,105 @@ fn append_response_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Trans
     Ok(())
 }
 
-fn consume_sse_chunk(
-    buffer: &mut Vec<u8>,
-    chunk: &[u8],
-    mut consume_line: impl FnMut(&str) -> Result<bool, TranslateError>,
-) -> Result<bool, TranslateError> {
-    for part in chunk.split_inclusive(|&byte| byte == b'\n') {
-        if let Some(line) = part.strip_suffix(b"\n") {
-            append_response_bytes(buffer, line)?;
-            let done = consume_line(String::from_utf8_lossy(buffer).trim_end_matches('\r'))?;
-            buffer.clear();
-            if done {
-                return Ok(true);
-            }
-        } else {
-            append_response_bytes(buffer, part)?;
-        }
-    }
-    Ok(false)
+struct SseDecoder {
+    line: Vec<u8>,
+    data: String,
+    first_line: bool,
+    skip_lf: bool,
 }
 
-fn process_sse_line(
+impl SseDecoder {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            data: String::new(),
+            first_line: true,
+            skip_lf: false,
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        mut consume: impl FnMut(&str) -> Result<bool, TranslateError>,
+    ) -> Result<bool, TranslateError> {
+        for part in chunk.split_inclusive(|&byte| byte == b'\n' || byte == b'\r') {
+            if std::mem::take(&mut self.skip_lf) && part == b"\n" {
+                continue;
+            }
+            if matches!(part.last(), Some(b'\n' | b'\r')) {
+                append_response_bytes(&mut self.line, &part[..part.len() - 1])?;
+                self.skip_lf = part.last() == Some(&b'\r');
+                if self.consume_line(&mut consume)? {
+                    return Ok(true);
+                }
+            } else {
+                append_response_bytes(&mut self.line, part)?;
+            }
+        }
+        Ok(false)
+    }
+
+    fn consume_line(
+        &mut self,
+        consume: &mut impl FnMut(&str) -> Result<bool, TranslateError>,
+    ) -> Result<bool, TranslateError> {
+        let line = std::str::from_utf8(&self.line)
+            .map_err(|_| TranslateError::Message("流式响应包含无效的 UTF-8 文本。".into()))?;
+        let line = if std::mem::take(&mut self.first_line) {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        } else {
+            line
+        };
+        if line.is_empty() {
+            self.line.clear();
+            return self.dispatch(consume);
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field == "data" {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            if self.data.len() + value.len() + 1 > MAX_MODEL_RESPONSE_BYTES {
+                return Err(TranslateError::Message("响应体积过大，已停止生成。".into()));
+            }
+            self.data.push_str(value);
+            self.data.push('\n');
+        }
+        self.line.clear();
+        Ok(false)
+    }
+
+    fn dispatch(
+        &mut self,
+        consume: &mut impl FnMut(&str) -> Result<bool, TranslateError>,
+    ) -> Result<bool, TranslateError> {
+        if self.data.is_empty() {
+            return Ok(false);
+        }
+        self.data.pop();
+        let done = consume(&self.data)?;
+        self.data.clear();
+        Ok(done)
+    }
+
+    fn finish(
+        &mut self,
+        mut consume: impl FnMut(&str) -> Result<bool, TranslateError>,
+    ) -> Result<bool, TranslateError> {
+        // Some compatible services close immediately after the final data line.
+        if !self.line.is_empty() && self.consume_line(&mut consume)? {
+            return Ok(true);
+        }
+        self.dispatch(&mut consume)
+    }
+}
+
+fn process_sse_event(
     provider: &str,
-    line: &str,
+    data: &str,
     text: &mut String,
     finish: &mut Option<String>,
     emit: &StreamCallback<'_>,
 ) -> Result<bool, TranslateError> {
-    if line.trim().is_empty() {
-        return Ok(false);
-    }
-    let Some(data) = line.strip_prefix("data:") else {
-        return Ok(false);
-    };
     let data = data.trim();
     if data == "[DONE]" {
         return Ok(true);
@@ -351,6 +417,7 @@ async fn chat_completion(
 
     let mut stream = response.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
+    let mut decoder = SseDecoder::new();
     let mut text = String::new();
     let mut finish: Option<String> = None;
     let mut done = false;
@@ -379,23 +446,17 @@ async fn chat_completion(
             buffer.clear();
         }
         if sse == Some(true) {
-            done = consume_sse_chunk(&mut buffer, chunk, |line| {
-                process_sse_line(provider, line, &mut text, &mut finish, emit)
+            done = decoder.push(chunk, |data| {
+                process_sse_event(provider, data, &mut text, &mut finish, emit)
             })?;
         } else {
             append_response_bytes(&mut buffer, chunk)?;
         }
     }
 
-    if sse == Some(true) && !done && !buffer.is_empty() {
-        let tail = String::from_utf8_lossy(&buffer);
-        done = process_sse_line(
-            provider,
-            tail.trim_end_matches('\r'),
-            &mut text,
-            &mut finish,
-            emit,
-        )?;
+    if sse == Some(true) && !done {
+        done = decoder
+            .finish(|data| process_sse_event(provider, data, &mut text, &mut finish, emit))?;
     }
     if sse == Some(true) && !done && finish.as_deref().is_none_or(str::is_empty) {
         return Err(TranslateError::Message(format!(
@@ -2014,19 +2075,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sse_budget_applies_to_unfinished_lines_and_resets_at_newlines() {
-        let mut pending = vec![b' '; MAX_MODEL_RESPONSE_BYTES - 1];
+    fn sse_budget_applies_to_lines_and_events_and_resets_after_dispatch() {
+        let mut decoder = SseDecoder::new();
         let mut lengths = Vec::new();
-        let done = consume_sse_chunk(&mut pending, b"a\nb\r\nend\nunused", |line| {
-            lengths.push(line.len());
-            Ok(line == "end")
-        })
-        .unwrap();
-        assert!(done && pending.is_empty());
-        assert_eq!(lengths, [MAX_MODEL_RESPONSE_BYTES, 1, 3]);
-        pending.resize(MAX_MODEL_RESPONSE_BYTES, b' ');
-        assert!(consume_sse_chunk(&mut pending, b"a", |_| Ok(false)).is_err());
-        assert_eq!(pending.len(), MAX_MODEL_RESPONSE_BYTES);
+        let line = format!("data: {}\n", "a".repeat(MAX_MODEL_RESPONSE_BYTES / 2));
+        decoder.push(line.as_bytes(), |_| Ok(false)).unwrap();
+        let done = decoder
+            .push(b"\ndata: b\r\n\r\ndata: end\n\nunused", |data| {
+                lengths.push(data.len());
+                Ok(data == "end")
+            })
+            .unwrap();
+        assert!(done && decoder.line.is_empty() && decoder.data.is_empty());
+        assert_eq!(lengths, [MAX_MODEL_RESPONSE_BYTES / 2, 1, 3]);
+        decoder.push(line.as_bytes(), |_| Ok(false)).unwrap();
+        assert!(decoder.push(line.as_bytes(), |_| Ok(false)).is_err());
+        let mut decoder = SseDecoder::new();
+        assert!(
+            decoder
+                .push(&vec![b' '; MAX_MODEL_RESPONSE_BYTES + 1], |_| Ok(false))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2036,9 +2105,9 @@ mod tests {
         let mut text = String::new();
         let mut finish = None;
         for _ in 0..4096 {
-            process_sse_line(
+            process_sse_event(
                 "test",
-                r#"data: {"choices":[{"delta":{"content":"word"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"word"}}]}"#,
                 &mut text,
                 &mut finish,
                 &|offset, part| {

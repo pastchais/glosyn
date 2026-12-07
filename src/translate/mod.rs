@@ -961,7 +961,13 @@ pub fn run(
     let mut handles = Vec::new();
     for service in settings.services.active() {
         let req = req.clone();
-        let chunks = chunks.clone();
+        // Dictionary eligibility is defined for the whole query; splitting long
+        // whitespace can turn an unsupported sentence into unrelated word hits.
+        let chunks = if service == Service::Dictionary {
+            vec![(String::new(), req.text.clone())]
+        } else {
+            chunks.clone()
+        };
         let settings = settings.clone();
         let creds = creds.clone();
         let tx = tx.clone();

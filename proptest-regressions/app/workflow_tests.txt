@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 4a4065084434ebd4d4c7d3da059684f154f58e611f8fa464752697f0f5665233 # shrinks to glossary = "ཀ", reopen = false, edit = false
+cc bdc430fbf1ff0a6e30a62ca6abfec546289990f883e408558c569ef00631c79e # shrinks to pieces = ["Ὑ"], newline = "\r", bom = false, multiline = false, packet = 1

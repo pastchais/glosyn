@@ -838,8 +838,33 @@ impl GlosynApp {
         if self.bubble.llm_profile_override == profile {
             return;
         }
+        let translate = self.mode == Mode::Bubble && !self.bubble.source.trim().is_empty();
+        if !self.translation_change_allowed() || (translate && !self.abort_translations()) {
+            return;
+        }
         self.bubble.llm_profile_override = profile;
-        if self.mode == Mode::Bubble && !self.bubble.source.trim().is_empty() {
+        if translate {
+            self.submit();
+        }
+    }
+
+    pub fn set_source_language(&mut self, language: &str) {
+        if !self.prepare_translation_change() {
+            return;
+        }
+        self.bubble.source_lang = language.into();
+        if !self.bubble.source.is_empty() {
+            self.submit();
+        }
+    }
+
+    pub fn set_target_language(&mut self, language: &str) {
+        if !self.prepare_translation_change() {
+            return;
+        }
+        self.bubble.target_lang = language.into();
+        self.bubble.target_lang_manual = true;
+        if !self.bubble.source.is_empty() {
             self.submit();
         }
     }
@@ -1647,12 +1672,16 @@ impl GlosynApp {
         saved
     }
 
-    fn prepare_translation_change(&mut self) -> bool {
+    fn translation_change_allowed(&mut self) -> bool {
         if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
             self.notify("正在保存历史或安装更新，请稍候。".into(), true);
             return false;
         }
-        self.abort_translations()
+        true
+    }
+
+    fn prepare_translation_change(&mut self) -> bool {
+        self.translation_change_allowed() && self.abort_translations()
     }
 
     fn abort_translations(&mut self) -> bool {

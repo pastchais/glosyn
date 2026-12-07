@@ -1127,6 +1127,39 @@ fn native_panels_and_tray_lifecycle() {
                             && model.read(cx).bubble.target_lang != "pt"
                     })
                     .await;
+                    let target = model.read_with(cx, |m, _| m.bubble.target_lang.clone());
+                    model.update(cx, |m, _| {
+                        m.notice = None;
+                        m.update_state = crate::updater::UpdateState::Installing;
+                    });
+                    click(242., 27.);
+                    check_window(&model, Mode::Bubble, "languages-blocked-menu", cx).await;
+                    press("down", cx);
+                    press("down", cx);
+                    press("enter", cx);
+                    wait_for(cx, "blocked language picker preserves the result", |cx| {
+                        model.read(cx).notice.as_ref().is_some_and(|n| n.error)
+                    })
+                    .await;
+                    model.read_with(cx, |m, _| {
+                        assert_eq!(m.bubble.target_lang, target);
+                        assert_eq!(m.bubble.cards[0].text, "中");
+                    });
+                    check_window(&model, Mode::Bubble, "languages-blocked", cx).await;
+                    model.update(cx, |m, _| {
+                        m.notice = None;
+                        m.update_state = crate::updater::UpdateState::Idle;
+                    });
+                    click(242., 27.);
+                    check_window(&model, Mode::Bubble, "languages-retry-menu", cx).await;
+                    press("down", cx);
+                    press("down", cx);
+                    press("enter", cx);
+                    wait_for(cx, "language picker can retry after the operation", |cx| {
+                        model.read(cx).bubble.target_lang != target
+                    })
+                    .await;
+                    check_window(&model, Mode::Bubble, "languages-recovered", cx).await;
                 }
                 model.update(cx, |m, _| {
                     let mut card = crate::app::CardState::new(Service::Dictionary);
