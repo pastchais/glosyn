@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "glosyn"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "aes",
  "arboard",

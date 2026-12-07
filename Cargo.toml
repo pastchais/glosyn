@@ -1,6 +1,6 @@
 [package]
 name = "glosyn"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, privacy-first native desktop translator and dictionary for Windows"
