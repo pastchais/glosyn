@@ -34,6 +34,40 @@ fn retry_card_finishes_in_minimal_after_collapse() {
     assert!(app.minimal.dictionary.is_some());
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+    #[test]
+    fn unavailable_runtime_retry_preserves_saved_result_until_it_can_start(
+        text in "[\\p{L}\\p{N}]{1,80}",
+        minimal in proptest::prelude::any::<bool>(),
+        retries in 1usize..8,
+    ) {
+        use proptest::prelude::*;
+        let mut app = GlosynApp::for_test();
+        app.settings.history_enabled = false;
+        app.load_history_entry(HistoryEntry {
+            source: "hello".into(), translation: text.clone(), service: "dictionary".into(),
+            ..Default::default()
+        });
+        if minimal { app.collapse_bubble_to_minimal(); }
+        for _ in 0..retries {
+            app.retry_card(Service::Dictionary);
+            prop_assert_eq!(&app.bubble.cards[0].text, &text);
+            prop_assert!(app.bubble.cards[0].finished && !app.bubble.cards[0].streaming);
+            prop_assert!(app.active_run.is_none() && !app.minimal.loading);
+            prop_assert!(app.viewing_saved_translation());
+            prop_assert!(app.notice.as_ref().is_some_and(|n| n.error && n.text.contains("异步运行时")));
+        }
+        app.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+        app.retry_card(Service::Dictionary);
+        finish_dictionary(&mut app);
+        prop_assert!(!app.bubble.cards[0].text.is_empty());
+        prop_assert!(app.bubble.cards[0].finished && !app.bubble.cards[0].streaming);
+        prop_assert!(!app.viewing_saved_translation());
+    }
+}
+
 #[test]
 fn explicit_card_retry_records_a_previously_deleted_translation() {
     let dir = tempfile::tempdir().unwrap();
@@ -590,7 +624,7 @@ fn history_writes_once_for_completed_and_interrupted_runs() {
         }
         let interrupted = outcome == "interrupted";
         if interrupted {
-            app.on_source_edited();
+            app.on_source_edited("next".into());
         } else {
             app.lexical_handle = Some(app.runtime.as_ref().unwrap().spawn(async {}));
             app.handle_run_event(done(Service::Google, "preferred"));
@@ -1171,7 +1205,7 @@ fn editing_hiding_and_opening_settings_invalidate_previous_ocr() {
         app.bubble.recognizing = true;
         let seq = app.next_capture_seq();
         match action {
-            "edit" => app.on_source_edited(),
+            "edit" => app.on_source_edited("new text".into()),
             "hide" => app.request_hide(),
             _ => app.open_settings(),
         }
@@ -1241,6 +1275,169 @@ fn saved_draft_preserves_panel_changes_and_the_current_translation_target() {
     assert_eq!(saved.glossary, "CPU");
     assert_eq!(app.bubble.target_lang, "en");
     assert_eq!(app.bubble.cards[0].text, translated);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+    #[test]
+    fn deferred_settings_save_never_commits_a_replaced_or_edited_draft(
+        glossary in "[\\p{L}\\p{N}]{1,24}",
+        reopen in proptest::prelude::any::<bool>(),
+        edit in proptest::prelude::any::<bool>(),
+    ) {
+        use proptest::prelude::*;
+        config::isolate_data_dir();
+        let mut app = offline_app();
+        for key in config::KNOWN_HOTKEY_IDS {
+            app.settings.hotkeys.set_enabled(key, false);
+        }
+        app.settings.hotkeys.double_ctrl = false;
+        app.settings.hotkeys.selection_badge = false;
+        app.settings.history_enabled = true;
+        config::save(&app.settings).unwrap();
+        let initial = std::fs::read(config::settings_path()).unwrap();
+        let path = crate::history::history_path();
+        let (written, on_write) = std_mpsc::channel();
+        let (release, wait) = std_mpsc::channel();
+        let blocked = std::sync::atomic::AtomicBool::new(true);
+        let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
+            if blocked.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                written.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }).unwrap();
+        writer.record(HistoryEntry {
+            source: "pending".into(), translation: "saved".into(), ..Default::default()
+        }).unwrap();
+        on_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.history_writer = Some(writer);
+        app.open_settings();
+        let ui = app.settings_ui.as_mut().unwrap();
+        ui.draft.history_enabled = false;
+        ui.draft.glossary = glossary.clone();
+        let requested = ui.draft.clone();
+        app.save_and_close_settings();
+        let saving = app.history_busy;
+        // Discarding and reopening is a new editing session, even with identical values.
+        if reopen || !edit {
+            app.close_settings();
+            app.open_settings();
+            app.settings_ui.as_mut().unwrap().draft = requested;
+        }
+        if edit {
+            app.settings_ui.as_mut().unwrap().draft.glossary.push_str(" unsaved");
+        }
+        let current = app.settings_ui.as_ref().unwrap().draft.clone();
+        release.send(()).unwrap();
+        let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.handle_app_event(event);
+        prop_assert!(saving && !app.history_busy);
+        prop_assert!(std::fs::read(config::settings_path()).unwrap() == initial, "the cancelled save changed settings.json");
+        prop_assert_eq!(app.mode, Mode::Settings);
+        let ui = app.settings_ui.as_ref().unwrap();
+        prop_assert_eq!(&ui.draft, &current);
+        prop_assert!(ui.has_unsaved_changes());
+        prop_assert!(HistoryStore::try_load_from(&path).unwrap().lookup("pending", "zh-HANS").is_some());
+        app.save_settings();
+        prop_assert!(app.settings_ui.as_ref().unwrap().error.is_none());
+        prop_assert_eq!(config::load_from(&config::settings_path()).unwrap().unwrap(), current);
+    }
+
+    #[test]
+    fn deferred_settings_save_commits_the_unchanged_draft_after_history_is_saved(
+        glossary in "[\\p{L}\\p{N}]{1,24}",
+        repeated_saves in 0usize..6,
+    ) {
+        use proptest::prelude::*;
+        config::isolate_data_dir();
+        let mut app = offline_app();
+        for key in config::KNOWN_HOTKEY_IDS {
+            app.settings.hotkeys.set_enabled(key, false);
+        }
+        app.settings.hotkeys.double_ctrl = false;
+        app.settings.hotkeys.selection_badge = false;
+        app.settings.history_enabled = true;
+        config::save(&app.settings).unwrap();
+        let initial = std::fs::read(config::settings_path()).unwrap();
+        let path = crate::history::history_path();
+        let writer = HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap();
+        writer.record(HistoryEntry {
+            source: "pending".into(), translation: "saved".into(), ..Default::default()
+        }).unwrap();
+        app.history_writer = Some(writer);
+        app.open_settings();
+        let ui = app.settings_ui.as_mut().unwrap();
+        ui.draft.history_enabled = false;
+        ui.draft.glossary = glossary;
+        let requested = ui.draft.clone();
+        app.save_and_close_settings();
+        for _ in 0..repeated_saves { app.save_settings(); }
+        prop_assert!(app.history_busy);
+        prop_assert!(std::fs::read(config::settings_path()).unwrap() == initial);
+        let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.handle_app_event(event);
+        prop_assert!(!app.history_busy && app.settings_ui.is_none());
+        prop_assert_eq!(app.mode, Mode::Bubble);
+        prop_assert_eq!(config::load_from(&config::settings_path()).unwrap().unwrap(), requested);
+        prop_assert!(HistoryStore::try_load_from(&path).unwrap().lookup("pending", "zh-HANS").is_some());
+        prop_assert!(app.event_rx.try_recv().is_err());
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+    #[test]
+    fn blocked_translation_actions_preserve_the_displayed_result_and_can_retry(
+        text in "[\\p{L}\\p{N}]{1,40}",
+        minimal in proptest::prelude::any::<bool>(),
+        actions in proptest::collection::vec(0u8..4, 1..24),
+    ) {
+        use proptest::prelude::*;
+        let mut app = offline_app();
+        app.load_history_entry(HistoryEntry {
+            source: "previous".into(), translation: text.clone(), service: "dictionary".into(),
+            source_lang: "en".into(), target_lang: "zh-HANS".into(), ..Default::default()
+        });
+        if minimal { app.collapse_bubble_to_minimal(); }
+        let mode = app.mode;
+        let selected = app.minimal.service;
+        let revision = app.window_revision;
+        let (started, running) = std_mpsc::channel();
+        let (release, wait) = std_mpsc::channel();
+        app.begin_history_task(move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(HistoryTaskOutcome::Edited)
+        });
+        running.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut unchanged = true;
+        for action in actions {
+            match action {
+                0 => app.open_with_text("hello".into(), false),
+                1 => app.open_with_text("hello".into(), true),
+                2 => { app.swap_languages(); }
+                _ => app.on_source_edited("hello".into()),
+            }
+            unchanged &= app.mode == mode && app.window_revision == revision
+                && app.bubble.source == "previous"
+                && app.bubble.source_lang == "en" && app.bubble.target_lang == "zh-HANS"
+                && app.bubble.target_lang_manual && app.bubble.cards.len() == 1
+                && app.bubble.cards[0].text == text && app.bubble.cards[0].finished
+                && !app.bubble.cards[0].streaming && !app.minimal.loading
+                && app.minimal.service == selected && app.active_run.is_none();
+        }
+        release.send(()).unwrap();
+        let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.handle_app_event(event);
+        prop_assert!(unchanged, "a blocked action changed the result before a translation could start");
+        app.open_with_text("hello".into(), minimal);
+        finish_dictionary(&mut app);
+        prop_assert_eq!(&app.bubble.source, "hello");
+        prop_assert!(!app.bubble.cards[0].text.is_empty());
+        prop_assert!(!app.minimal.loading);
+    }
 }
 
 #[test]

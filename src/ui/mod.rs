@@ -129,8 +129,7 @@ impl Panel {
                         let value = input.read(cx).value().to_string();
                         this.model.update(cx, |m, _| {
                             if value != m.bubble.source {
-                                m.bubble.source = value;
-                                m.on_source_edited();
+                                m.on_source_edited(value);
                                 m.wake.send();
                             }
                         });

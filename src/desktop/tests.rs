@@ -182,6 +182,35 @@ async fn check_composition(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .unwrap();
     assert_eq!(model.read_with(cx, |m, _| m.bubble.source.clone()), "你好");
+
+    model.update(cx, |m, _| {
+        m.update_state = crate::updater::UpdateState::Installing
+    });
+    win.update(cx, |_, w, cx| {
+        editor.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..2), "blocked edit", w, cx);
+        });
+    })
+    .unwrap();
+    wait_for(cx, "blocked edit restores the displayed source", |cx| {
+        model.read(cx).notice.as_ref().is_some_and(|n| n.error)
+            && model.read(cx).bubble.source == "你好"
+            && editor.read(cx).value().as_ref() == "你好"
+    })
+    .await;
+    model.update(cx, |m, _| {
+        m.update_state = crate::updater::UpdateState::Idle
+    });
+    win.update(cx, |_, w, cx| {
+        editor.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..2), "hello", w, cx);
+        });
+    })
+    .unwrap();
+    wait_for(cx, "editing resumes after the operation", |cx| {
+        model.read(cx).bubble.source == "hello"
+    })
+    .await;
 }
 
 async fn check_history_scroll(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {

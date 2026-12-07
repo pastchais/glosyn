@@ -197,6 +197,7 @@ pub enum ModelList {
 
 #[derive(Clone)]
 pub struct SettingsUi {
+    session: Arc<()>,
     pub tab: SettingsTab,
     pub return_mode: Mode,
     pub draft: Settings,
@@ -226,6 +227,7 @@ impl SettingsUi {
     fn new(settings: &Settings, credentials: &Credentials, return_mode: Mode) -> Self {
         let cur_storage = config::storage_paths();
         Self {
+            session: Arc::new(()),
             tab: SettingsTab::General,
             return_mode,
             draft: settings.clone(),
@@ -252,6 +254,35 @@ impl SettingsUi {
         let storage_changed = self.storage_draft.normalized() != self.original_storage;
         let creds_changed = self.creds.values().any(|v| !v.trim().is_empty());
         draft_changed || storage_changed || creds_changed || !self.cleared.is_empty()
+    }
+}
+
+pub struct SettingsSave {
+    session: Arc<()>,
+    draft: Settings,
+    storage: config::StoragePaths,
+    creds: HashMap<String, String>,
+    cleared: HashSet<String>,
+}
+
+impl SettingsSave {
+    fn new(ui: &SettingsUi) -> Self {
+        Self {
+            session: ui.session.clone(),
+            draft: ui.draft.clone(),
+            storage: ui.storage_draft.clone(),
+            creds: ui.creds.clone(),
+            cleared: ui.cleared.clone(),
+        }
+    }
+
+    fn is_current(&self, ui: &SettingsUi) -> bool {
+        // A reopened editor is a new session even if its values happen to match.
+        Arc::ptr_eq(&self.session, &ui.session)
+            && self.draft == ui.draft
+            && self.storage == ui.storage_draft
+            && self.creds == ui.creds
+            && self.cleared == ui.cleared
     }
 }
 
@@ -316,7 +347,7 @@ pub enum HistoryTaskOutcome {
     Starred(bool),
     Exported(std::path::PathBuf),
     Exit,
-    Settings,
+    Settings(Box<SettingsSave>),
 }
 pub enum AppEvent {
     HistoryFinished {
@@ -819,7 +850,7 @@ impl GlosynApp {
             && !detected_canon.is_empty()
             && languages::list().iter().any(|l| l == &detected_canon);
         let can_swap = self.bubble.source_lang != "auto" || detected_swappable;
-        if !can_swap {
+        if !can_swap || !self.prepare_translation_change() {
             return false;
         }
         if self.bubble.source_lang == "auto" && detected_swappable {
@@ -995,11 +1026,12 @@ impl GlosynApp {
         self.bubble.focus_composer = true;
     }
 
-    pub fn on_source_edited(&mut self) {
-        self.invalidate_capture();
-        if !self.abort_translations() {
+    pub fn on_source_edited(&mut self, text: String) {
+        if !self.prepare_translation_change() {
             return;
         }
+        self.invalidate_capture();
+        self.bubble.source = text;
         self.bubble.cards.clear();
         self.bubble.lexical = None;
         self.minimal = MinimalState::default();
@@ -1028,7 +1060,6 @@ impl GlosynApp {
             self.notify("剪贴板中没有可用的文本内容。".into(), true);
             return;
         }
-        self.bubble.source = pasted.clone();
         self.bubble.focus_composer = true;
         let source = self.bubble.source_lang.clone();
         let target = if source == "auto" {
@@ -1295,13 +1326,13 @@ impl GlosynApp {
     }
 
     pub fn open_with_text(&mut self, text: String, minimal: bool) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() || !self.prepare_translation_change() {
+            return;
+        }
         self.suspend_settings();
         self.sync_system_theme();
         self.remember_foreground();
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() {
-            return;
-        }
         let in_place = std::mem::take(&mut self.snip.anchor_in_place);
         self.bubble.recognizing = false;
         self.minimal.recognizing = false;
@@ -1340,15 +1371,12 @@ impl GlosynApp {
         source_lang: String,
         target_lang: String,
     ) {
-        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+        if !self.prepare_translation_change() {
             return;
         }
         self.invalidate_capture();
         audio::stop(Some(&self.wake));
         let minimal = self.mode == Mode::Minimal;
-        if !self.abort_translations() {
-            return;
-        }
         self.bubble.source.clone_from(&raw_text);
         self.bubble.source_lang.clone_from(&source_lang);
         self.minimal = MinimalState {
@@ -1493,6 +1521,14 @@ impl GlosynApp {
             self.notify("原翻译服务已移除，请重新翻译。".into(), true);
             return;
         }
+        let Some(runtime) = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+        else {
+            self.notify("异步运行时初始化失败，无法翻译。".into(), true);
+            return;
+        };
         if let Err(error) = self.enqueue_history() {
             self.notify(error, true);
             return;
@@ -1547,10 +1583,6 @@ impl GlosynApp {
         settings.services.order = vec![service.name()];
         settings.services.enabled = vec![service.name()];
         let wake = self.wake_callback();
-        let Some(runtime) = &self.runtime else {
-            self.notify("异步运行时初始化失败，无法翻译。".into(), true);
-            return;
-        };
         let _guard = runtime.enter();
         let handles = translate::run(
             run_id,
@@ -1613,6 +1645,14 @@ impl GlosynApp {
             });
         }
         saved
+    }
+
+    fn prepare_translation_change(&mut self) -> bool {
+        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+            self.notify("正在保存历史或安装更新，请稍候。".into(), true);
+            return false;
+        }
+        self.abort_translations()
     }
 
     fn abort_translations(&mut self) -> bool {
@@ -2012,16 +2052,8 @@ impl GlosynApp {
                         self.history_exit_ready = true;
                         self.quitting = true;
                     }
-                    Ok(HistoryTaskOutcome::Settings) => {
-                        self.persist_settings();
-                        if std::mem::take(&mut self.close_settings_after_save)
-                            && self
-                                .settings_ui
-                                .as_ref()
-                                .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
-                        {
-                            self.close_settings();
-                        }
+                    Ok(HistoryTaskOutcome::Settings(save)) => {
+                        self.finish_settings_save(&save);
                     }
                     Ok(HistoryTaskOutcome::Starred(starred)) => self.notify(
                         if starred {
@@ -2894,14 +2926,36 @@ impl GlosynApp {
             self.notify("正在保存历史，请稍候。".into(), true);
             return;
         }
-        let needs_flush = self.settings_ui.as_ref().is_some_and(|ui| {
-            ui.storage_draft.normalized() != ui.original_storage
-                || self.settings.history_enabled != ui.draft.history_enabled
-        });
+        let Some(ui) = &self.settings_ui else {
+            return;
+        };
+        let needs_flush = ui.storage_draft.normalized() != ui.original_storage
+            || self.settings.history_enabled != ui.draft.history_enabled;
         if needs_flush && (self.history_writer.is_some() || self.history_dirty) {
-            self.begin_history_task(|_| Ok(HistoryTaskOutcome::Settings));
+            let save = Box::new(SettingsSave::new(ui));
+            self.begin_history_task(move |_| Ok(HistoryTaskOutcome::Settings(save)));
         } else {
             self.persist_settings();
+        }
+    }
+
+    fn finish_settings_save(&mut self, save: &SettingsSave) {
+        let close = std::mem::take(&mut self.close_settings_after_save);
+        let Some(ui) = &self.settings_ui else {
+            return;
+        };
+        if !save.is_current(ui) {
+            self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
+            return;
+        }
+        self.persist_settings();
+        if close
+            && self
+                .settings_ui
+                .as_ref()
+                .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
+        {
+            self.close_settings();
         }
     }
 
@@ -3913,8 +3967,7 @@ mod tests {
         let mut card = CardState::new(Service::Google);
         card.run_id = 1;
         app.bubble.cards.push(card);
-        app.bubble.source = "beta".into();
-        app.on_source_edited();
+        app.on_source_edited("beta".into());
         app.handle_run_event(RunEvent::Done {
             run_id: 1,
             service: Service::Google,
@@ -4006,15 +4059,13 @@ mod tests {
     #[test]
     fn clearing_source_resets_dirty_and_stale_cards() {
         let mut app = GlosynApp::for_test();
-        app.bubble.source = "hello".into();
-        app.on_source_edited();
+        app.on_source_edited("hello".into());
         assert!(app.bubble.dirty);
         app.bubble
             .cards
             .push(CardState::new(Service::IndexTranslate));
 
-        app.bubble.source = "   ".into();
-        app.on_source_edited();
+        app.on_source_edited("   ".into());
         assert!(!app.bubble.dirty);
         assert!(app.bubble.last_edit.is_none());
         assert!(app.bubble.cards.is_empty());
