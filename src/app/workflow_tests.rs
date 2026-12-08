@@ -153,6 +153,137 @@ fn busy_updater_parks_an_expired_timer() {
 }
 
 #[test]
+fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved() {
+    use crate::updater::UpdateState;
+
+    let mut app = offline_app();
+    app.handle_app_event(AppEvent::UpdateChecked {
+        manual: false,
+        result: Err("网络不可达".into()),
+    });
+    match &app.update_state {
+        UpdateState::Failed { message, info } => {
+            assert_eq!(message, "网络不可达");
+            assert!(info.is_none());
+        }
+        other => panic!("expected retained Failed state, got {other:?}"),
+    }
+    assert!(app.notice.is_none());
+
+    // Subsequent check result overwrites retained error
+    app.handle_app_event(AppEvent::UpdateChecked {
+        manual: false,
+        result: Ok(None),
+    });
+    assert!(matches!(app.update_state, UpdateState::UpToDate { .. }));
+
+    // ReadyToRestart must not be clobbered by a due automatic check timer
+    app.settings.update.auto_check = true;
+    app.next_auto_update_check = Some(Instant::now() - Duration::from_secs(1));
+    app.update_state = ready_update_for_test();
+    assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
+}
+
+#[test]
+fn canceling_download_restores_available_and_ignores_stale_events() {
+    use crate::updater::{DownloadPhase, DownloadProgress, ReleaseInfo, StagedUpdate, UpdateState};
+
+    let mut app = offline_app();
+    let info = ReleaseInfo {
+        tag: "v99.0.0".into(),
+        version: "99.0.0".into(),
+        prerelease: false,
+        published_at: String::new(),
+        html_url: String::new(),
+        notes: String::new(),
+        asset_url: Some("https://example.invalid/Glosyn.zip".into()),
+        asset_name: "Glosyn.zip".into(),
+        asset_size: Some(8 * 1024 * 1024),
+        sums_name: None,
+        inline_asset_sha256: None,
+        inline_exe_sha256: None,
+        signed_manifest: None,
+    };
+    app.download_seq = 5;
+    app.update_state = UpdateState::Downloading {
+        info: info.clone(),
+        progress: DownloadProgress::initial(info.asset_size),
+    };
+
+    app.cancel_update_download();
+    assert!(matches!(app.update_state, UpdateState::Available(ref i) if i.tag == "v99.0.0"));
+
+    // Late progress/staged events from canceled seq=5 must be ignored
+    app.handle_app_event(AppEvent::UpdateProgress {
+        seq: 5,
+        progress: DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            downloaded: 1024,
+            total: info.asset_size,
+            bytes_per_sec: Some(1024),
+            source: "mirror".into(),
+            attempt: 1,
+            total_sources: 2,
+        },
+    });
+    app.handle_app_event(AppEvent::UpdateStaged {
+        seq: 5,
+        info: info.clone(),
+        manual: true,
+        result: Ok(StagedUpdate::invalid_for_test()),
+    });
+    assert!(matches!(app.update_state, UpdateState::Available(ref i) if i.tag == "v99.0.0"));
+}
+
+#[test]
+fn tray_download_progress_tracks_current_events_and_source_changes() {
+    use crate::updater::{DownloadPhase, DownloadProgress, UpdateState};
+
+    let mut app = offline_app();
+    let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
+        unreachable!()
+    };
+    app.download_seq = 7;
+    app.update_state = UpdateState::Downloading {
+        info,
+        progress: DownloadProgress::initial(Some(100)),
+    };
+    app.refresh_tray_state();
+    assert_eq!(
+        app.tray_menu_state.lock().unwrap().update_label.as_deref(),
+        Some("正在下载 v99.0.0（0%）…")
+    );
+
+    for (seq, downloaded, total, label) in [
+        (7, 75, Some(100), "正在下载 v99.0.0（75%）…"),
+        (6, 90, Some(100), "正在下载 v99.0.0（75%）…"),
+        (7, 80, None, "正在下载 v99.0.0…"),
+        (7, 80, Some(0), "正在下载 v99.0.0…"),
+        (7, 150, Some(100), "正在下载 v99.0.0（100%）…"),
+        (7, 0, Some(200), "正在下载 v99.0.0（0%）…"),
+        (7, 1, Some(200), "正在下载 v99.0.0（0%）…"),
+    ] {
+        app.handle_app_event(AppEvent::UpdateProgress {
+            seq,
+            progress: DownloadProgress {
+                phase: DownloadPhase::Downloading,
+                downloaded,
+                total,
+                bytes_per_sec: Some(100),
+                source: "mirror".into(),
+                attempt: 1,
+                total_sources: 2,
+            },
+        });
+        assert_eq!(
+            app.tray_menu_state.lock().unwrap().update_label.as_deref(),
+            Some(label),
+            "seq={seq}, downloaded={downloaded}, total={total:?}"
+        );
+    }
+}
+
+#[test]
 fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
     let mut app = offline_app();
     app.settings.minimal_translation = true;
@@ -919,9 +1050,11 @@ fn ready_update_for_test() -> crate::updater::UpdateState {
             notes: String::new(),
             asset_url: None,
             asset_name: String::new(),
+            asset_size: None,
             sums_name: None,
             inline_asset_sha256: None,
             inline_exe_sha256: None,
+            signed_manifest: None,
         },
         staged: StagedUpdate::invalid_for_test(),
     }

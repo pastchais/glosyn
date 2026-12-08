@@ -742,13 +742,27 @@ impl Panel {
                             })),
                     )
             }
-            UpdateState::Downloading { downloaded, .. } => {
-                bar.child(format!("正在下载更新 · {} KiB", downloaded / 1024))
+            UpdateState::Downloading { progress, .. } => bar
+                .child(crate::updater::format_download_status(progress, true))
+                .child(div().flex_1())
+                .child(
+                    command("cancel-dl", "取消")
+                        .on_click(action(&self.model, |m| m.cancel_update_download())),
+                ),
+            UpdateState::ReadyToRestart { info, staged } => {
+                let label = if staged.needs_elevation {
+                    format!("新版本 {} 已就绪（需管理员确认）", info.tag)
+                } else {
+                    format!("新版本 {} 已就绪", info.tag)
+                };
+                bar.child(style::dot(cx.theme().success))
+                    .child(label)
+                    .child(div().flex_1())
+                    .child(
+                        command("restart", "重启更新")
+                            .on_click(action(&self.model, |m| m.apply_ready_update(false))),
+                    )
             }
-            UpdateState::ReadyToRestart { .. } => bar.child(
-                command("restart", "重启更新")
-                    .on_click(action(&self.model, |m| m.apply_ready_update(false))),
-            ),
             UpdateState::SavingHistory { .. } => bar.child("正在保存历史…"),
             UpdateState::Installing => bar.child("正在安装更新…"),
             UpdateState::Restarting => bar.child("正在重启…"),

@@ -56,6 +56,28 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
+      - name: Configure optional offline update signing key
+        id: signing
+        shell: pwsh
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.GLOSYN_RELEASE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY_PEM)) {
+            Write-Host "GLOSYN_RELEASE_SIGNING_KEY not configured; building without offline manifest signing."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "glosyn-release-signing.pem"
+          [System.IO.File]::WriteAllText($keyPath, $env:SIGNING_KEY_PEM, [System.Text.UTF8Encoding]::new($false))
+          $pubHex = (./scripts/sign-release.ps1 -PublicKeyHex -KeyFile $keyPath | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or $pubHex.Length -ne 64) {
+            throw "Failed to derive Ed25519 public key from GLOSYN_RELEASE_SIGNING_KEY"
+          }
+          "GLOSYN_UPDATE_PUBLIC_KEY=$pubHex" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "key_path=$keyPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Embedded Ed25519 release public key: $pubHex"
+
       - name: Build release binary
         shell: pwsh
         run: ./scripts/build-release.ps1
@@ -65,22 +87,47 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "Glosyn-$tag-windows-x64.zip"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/release/glosyn.exe" "dist/glosyn.exe" -Force
+          Compress-Archive -Path "dist/glosyn.exe" -DestinationPath "dist/$zipName" -CompressionLevel Optimal -Force
 
+          $zipHash = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash "dist/glosyn.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$exeHash  glosyn.exe" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding Ascii
+          $sumsContent = "# glosyn-release: $tag`n$zipHash  $zipName`n$exeHash  glosyn.exe`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"),
+            $sumsContent,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          if ("${{ steps.signing.outputs.enabled }}" -eq "true") {
+            ./scripts/sign-release.ps1 `
+              -SignFile "dist/SHA256SUMS.txt" `
+              -OutSig "dist/SHA256SUMS.txt.sig" `
+              -KeyFile "${{ steps.signing.outputs.key_path }}"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign SHA256SUMS.txt" }
+          }
 
           "artifact_name=Glosyn-$tag-windows-x64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "zip_hash=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "exe_hash=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Clean up temporary signing key
+        if: always() && steps.signing.outputs.key_path != ''
+        shell: pwsh
+        run: Remove-Item -LiteralPath "${{ steps.signing.outputs.key_path }}" -Force -ErrorAction SilentlyContinue
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.pkg.outputs.artifact_name }}
           path: |
+            dist/${{ steps.pkg.outputs.zip_name }}
             dist/glosyn.exe
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -88,6 +135,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "${{ steps.pkg.outputs.zip_name }}"
+          $zipHash = "${{ steps.pkg.outputs.zip_hash }}"
           $exeHash = "${{ steps.pkg.outputs.exe_hash }}"
 
           $notesLines = @(
@@ -96,15 +145,21 @@ jobs:
             "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust, GPUI and GPUI Kit."
             ""
             "### Usage"
-            "1. Download ``glosyn.exe`` and run it directly (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
+            "1. Download ``$zipName`` (recommended, smaller archive) or ``glosyn.exe`` and run it directly (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
             "2. Open Preferences from the system tray menu or by running ``glosyn.exe --settings``."
             ""
             "### SHA-256 Checksum"
+            "- ``$zipName``: ``$zipHash``"
             "- ``glosyn.exe``: ``$exeHash``"
           )
 
           $notesFile = "dist/RELEASE_NOTES.md"
           ($notesLines -join "`n") | Set-Content -Path $notesFile -Encoding Utf8
+
+          $assets = @("dist/$zipName", "dist/glosyn.exe", "dist/SHA256SUMS.txt")
+          if (Test-Path -LiteralPath "dist/SHA256SUMS.txt.sig") {
+            $assets += "dist/SHA256SUMS.txt.sig"
+          }
 
           $draftFlag = @()
           if ("${{ inputs.draft }}" -eq "true") {
@@ -113,10 +168,10 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist/glosyn.exe" "dist/SHA256SUMS.txt" --clobber
+            gh release upload $tag @assets --clobber
             gh release edit $tag --notes-file $notesFile
           } else {
-            gh release create $tag "dist/glosyn.exe" "dist/SHA256SUMS.txt" `
+            gh release create $tag @assets `
               --title "Glosyn $tag" `
               --notes-file $notesFile `
               @draftFlag

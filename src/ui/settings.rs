@@ -1473,7 +1473,7 @@ impl Panel {
             ),
             toggle(
                 &m,
-                "发现新版本后自动静默下载并更新",
+                "发现新版本后自动后台下载并等待重启更新",
                 u.auto_update,
                 |d, v| {
                     d.update.auto_update = v;
@@ -1482,6 +1482,11 @@ impl Panel {
                     }
                 },
             ),
+            div()
+                .pb_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("自动检查仅探测版本；开启自动更新后会在后台下载并校验，窗口隐藏且无需管理员权限时自动重启生效，否则在此处等待手动重启。"),
             toggle(
                 &m,
                 "接收预览版更新 (Pre-release)",
@@ -1504,7 +1509,10 @@ impl Panel {
                 },
             )));
         }
-        let state = &m.read(cx).update_state;
+        let (state, auto_update_enabled) = {
+            let app = m.read(cx);
+            (app.update_state.clone(), app.settings.update.auto_update)
+        };
         let mut actions = row()
             .child(
                 command("check", "检查更新")
@@ -1515,7 +1523,7 @@ impl Panel {
                 tool("releases", "external-link", "发布记录")
                     .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE_URL)),
             );
-        let status = match state {
+        let status = match &state {
             UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
             UpdateState::Checking => "正在检查…".into(),
             UpdateState::UpToDate { checked_at } => format!(
@@ -1523,17 +1531,24 @@ impl Panel {
                 checked_at.elapsed().as_secs() / 60
             ),
             UpdateState::Available(info) => format!("发现新版本 {}", info.tag),
-            UpdateState::Downloading {
-                source,
-                downloaded,
-                total,
-                ..
-            } => format!(
-                "正在下载 · {source} · {} / {} KiB",
-                downloaded / 1024,
-                total.unwrap_or(0) / 1024
-            ),
-            UpdateState::ReadyToRestart { .. } => "更新已就绪".into(),
+            UpdateState::Downloading { progress, .. } => {
+                updater::format_download_status(progress, false)
+            }
+            UpdateState::ReadyToRestart { info, staged } => {
+                if staged.needs_elevation {
+                    format!(
+                        "新版本 {} 已就绪（安装目录需管理员权限，请点击「重启更新」并确认 UAC）",
+                        info.tag
+                    )
+                } else if auto_update_enabled {
+                    format!(
+                        "新版本 {} 已就绪（关闭窗口后自动重启生效，或立即点击「重启更新」）",
+                        info.tag
+                    )
+                } else {
+                    format!("新版本 {} 已就绪，点击「重启更新」即可生效", info.tag)
+                }
+            }
             UpdateState::SavingHistory { .. } => "正在保存历史…".into(),
             UpdateState::Installing => "正在安装…".into(),
             UpdateState::Restarting => "正在重启…".into(),
@@ -1549,10 +1564,20 @@ impl Panel {
                 && !state.is_busy()
                 && !matches!(state, UpdateState::ReadyToRestart { .. })
             {
-                actions = actions.child(
-                    command("download", "下载更新").on_click(action(&m, move |m| {
+                let label = if matches!(state, UpdateState::Failed { .. }) {
+                    "重试下载"
+                } else {
+                    "下载更新"
+                };
+                actions =
+                    actions.child(command("download", label).on_click(action(&m, move |m| {
                         m.start_update_download(info.clone(), true)
-                    })),
+                    })));
+            }
+            if matches!(state, UpdateState::Downloading { .. }) {
+                actions = actions.child(
+                    command("cancel-download", "取消下载")
+                        .on_click(action(&m, |m| m.cancel_update_download())),
                 );
             }
             actions = actions.child(
@@ -1568,7 +1593,28 @@ impl Panel {
                     .on_click(action(&m, |m| m.apply_ready_update(false))),
             );
         }
-        rows.insert(0, setting(&status, actions));
+        let mut status_row = v_flex().gap_1().child(setting(&status, actions));
+        if let UpdateState::Downloading { progress, .. } = &state
+            && let Some(fraction) = updater::download_fraction(progress)
+        {
+            status_row = status_row.child(
+                div().pb_2().child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .w(relative(fraction.clamp(0.0, 1.0))),
+                        ),
+                ),
+            );
+        }
+        rows.insert(0, status_row);
         page()
             .child(brand)
             .child(group("版本更新", rows, cx))

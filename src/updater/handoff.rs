@@ -26,10 +26,15 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, PWSTR, w};
 
 use super::{
-    MAX_ZIP_BYTES, ReleaseInfo, current_version, extract_executable_bytes, github_client,
-    install_verified, is_newer_version, parse_release_json, release_from_official_sums,
-    release_hashes, verified_hash,
+    MAX_ZIP_BYTES, ReleaseInfo, SignedManifest, current_version, extract_executable_bytes,
+    find_sha256_for_name, find_zip_sha256, github_client, install_verified, is_newer_version,
+    parse_release_json, release_from_official_sums, release_hashes, signature, verified_hash,
 };
+
+const ARCHIVE_SECTION_PREFIX: &str = "Local\\GlosynArchive";
+const MANIFEST_SECTION_PREFIX: &str = "Local\\GlosynManifest";
+const MAX_SHARED_MANIFEST_BYTES: usize =
+    signature::MAX_MANIFEST_BYTES + signature::MAX_SIG_BYTES + 8;
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
@@ -135,14 +140,19 @@ fn valid_tag(tag: &str) -> bool {
         && is_newer_version(current_version(), tag)
 }
 
-// The unelevated process opens the archive. The helper receives only this bounded, read-only section.
-fn share_archive(id: &str, path: &Path) -> Result<(OwnedHandle, usize), String> {
+// The unelevated process opens the file. The helper receives only this bounded, read-only section.
+fn share_file_section(
+    prefix: &str,
+    id: &str,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(OwnedHandle, usize), String> {
     let archive = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = archive.metadata().map_err(|e| e.to_string())?.len();
-    if !(1..=MAX_ZIP_BYTES as u64).contains(&len) {
+    if !(1..=max_bytes as u64).contains(&len) {
         return Err("暂存更新包大小无效".into());
     }
-    let name = wide(OsStr::new(&format!("Local\\GlosynArchive-{id}")));
+    let name = wide(OsStr::new(&format!("{prefix}-{id}")));
     let mapping = unsafe {
         CreateFileMappingW(
             HANDLE(archive.as_raw_handle()),
@@ -160,11 +170,16 @@ fn share_archive(id: &str, path: &Path) -> Result<(OwnedHandle, usize), String> 
     ))
 }
 
-fn read_shared_archive(id: &str, len: usize) -> Result<Vec<u8>, String> {
-    if !(1..=MAX_ZIP_BYTES).contains(&len) {
+fn read_shared_section(
+    prefix: &str,
+    id: &str,
+    len: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if !(1..=max_bytes).contains(&len) {
         return Err("暂存更新包大小无效".into());
     }
-    let name = wide(OsStr::new(&format!("Local\\GlosynArchive-{id}")));
+    let name = wide(OsStr::new(&format!("{prefix}-{id}")));
     let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) }
         .map_err(|e| e.to_string())?;
     let mapping = unsafe { OwnedHandle::from_raw_handle(handle.0) };
@@ -177,10 +192,67 @@ fn read_shared_archive(id: &str, len: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn share_archive(id: &str, path: &Path) -> Result<(OwnedHandle, usize), String> {
+    share_file_section(ARCHIVE_SECTION_PREFIX, id, path, MAX_ZIP_BYTES)
+}
+
+fn read_shared_archive(id: &str, len: usize) -> Result<Vec<u8>, String> {
+    read_shared_section(ARCHIVE_SECTION_PREFIX, id, len, MAX_ZIP_BYTES)
+}
+
+fn encode_manifest(manifest: &SignedManifest) -> Result<Vec<u8>, String> {
+    if !(1..=signature::MAX_MANIFEST_BYTES).contains(&manifest.sums.len())
+        || !(1..=signature::MAX_SIG_BYTES).contains(&manifest.sig.len())
+    {
+        return Err("签名清单大小无效".into());
+    }
+    let mut out = Vec::with_capacity(8 + manifest.sums.len() + manifest.sig.len());
+    out.extend_from_slice(&(manifest.sums.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(manifest.sig.len() as u32).to_le_bytes());
+    out.extend_from_slice(&manifest.sums);
+    out.extend_from_slice(&manifest.sig);
+    Ok(out)
+}
+
+fn decode_manifest(bytes: &[u8]) -> Result<SignedManifest, String> {
+    if bytes.len() < 8 || bytes.len() > MAX_SHARED_MANIFEST_BYTES {
+        return Err("签名清单格式无效".into());
+    }
+    let sums_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let sig_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if !(1..=signature::MAX_MANIFEST_BYTES).contains(&sums_len)
+        || !(1..=signature::MAX_SIG_BYTES).contains(&sig_len)
+        || bytes.len() != 8 + sums_len + sig_len
+    {
+        return Err("签名清单长度不匹配".into());
+    }
+    Ok(SignedManifest {
+        sums: bytes[8..8 + sums_len].to_vec(),
+        sig: bytes[8 + sums_len..].to_vec(),
+    })
+}
+
+fn verify_payload_with_signed_manifest(
+    payload: &[u8],
+    tag: &str,
+    manifest: &SignedManifest,
+    public_key: &[u8; 32],
+) -> Result<String, String> {
+    let sums_text = signature::verify_signed_sums(&manifest.sums, &manifest.sig, tag, public_key)?;
+    let exe_hash = find_sha256_for_name(&sums_text, "glosyn.exe");
+    let asset_hash = if payload.starts_with(b"PK") {
+        find_zip_sha256(&sums_text).map(|(_, hash)| hash)
+    } else {
+        exe_hash.clone()
+    };
+    verified_hash(payload, asset_hash.as_deref(), exe_hash.as_deref())
+}
+
 pub(super) fn install_elevated(
     exe: &Path,
     tag: &str,
     archive: &Path,
+    signed_manifest: Option<&SignedManifest>,
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if !valid_tag(tag) {
@@ -189,11 +261,37 @@ pub(super) fn install_elevated(
     let id = format!("{:032x}", GUID::new().map_err(|e| e.to_string())?.to_u128());
     let signals = Signals::new()?;
     let (_mapping, len) = share_archive(&id, archive)?;
+
+    let mut _manifest_file = None;
+    let mut _manifest_mapping = None;
+    let mut manifest_len = 0usize;
+    if let Some(manifest) = signed_manifest
+        && let Ok(encoded) = encode_manifest(manifest)
+        && let Ok(mut temp) = tempfile::NamedTempFile::new()
+        && std::io::Write::write_all(&mut temp, &encoded).is_ok()
+        && let Ok((mapping, mlen)) = share_file_section(
+            MANIFEST_SECTION_PREFIX,
+            &id,
+            temp.path(),
+            MAX_SHARED_MANIFEST_BYTES,
+        )
+    {
+        manifest_len = mlen;
+        _manifest_file = Some(temp);
+        _manifest_mapping = Some(mapping);
+    }
+
     let [ready, commit, cancel] = signals.handles();
     let pid = std::process::id();
-    let args = OsString::from(format!(
-        "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel}"
-    ));
+    let args = if manifest_len > 0 {
+        OsString::from(format!(
+            "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel} {manifest_len}"
+        ))
+    } else {
+        OsString::from(format!(
+            "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel}"
+        ))
+    };
     let (file, args) = (wide(exe.as_os_str()), wide(&args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -242,20 +340,40 @@ pub(super) fn install_elevated(
 
 async fn official_release(tag: &str, client: &reqwest::Client) -> Result<ReleaseInfo, String> {
     let url = format!("https://api.github.com/repos/pastchais/glosyn/releases/tags/{tag}");
-    if let Ok(resp) = client.get(url).send().await
-        && let Ok(ok_resp) = resp.error_for_status()
-        && let Ok(json) = crate::http_body::read_json(ok_resp).await
-        && let Some(info) = parse_release_json(&json).filter(|info| info.tag == tag)
-    {
-        return Ok(info);
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            && let Ok(ok_resp) = resp.error_for_status()
+            && let Ok(json) = crate::http_body::read_json(ok_resp).await
+            && let Some(info) = parse_release_json(&json).filter(|info| info.tag == tag)
+        {
+            return Ok(info);
+        }
+        match release_from_official_sums(client, tag).await {
+            Ok(info) => return Ok(info),
+            Err(err) => last_err = err,
+        }
     }
-    release_from_official_sums(client, tag).await
+    Err(last_err)
 }
 
 pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     let args: Vec<_> = args.collect();
-    let [id, tag, len, pid, ready, commit, cancel] = args.as_slice() else {
-        return 2;
+    let (id, tag, len, pid, ready, commit, cancel, manifest_len_arg) = match args.as_slice() {
+        [id, tag, len, pid, ready, commit, cancel] => {
+            (id, tag, len, pid, ready, commit, cancel, None)
+        }
+        [id, tag, len, pid, ready, commit, cancel, manifest_len] => {
+            (id, tag, len, pid, ready, commit, cancel, Some(manifest_len))
+        }
+        _ => return 2,
     };
     let (Some(id), Some(tag)) = (id.to_str(), tag.to_str()) else {
         return 2;
@@ -273,6 +391,13 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     }) else {
         return 2;
     };
+    let manifest_len = match manifest_len_arg {
+        Some(raw) => match raw.to_str().and_then(|s| s.parse::<usize>().ok()) {
+            Some(v) if v <= MAX_SHARED_MANIFEST_BYTES => v,
+            _ => return 2,
+        },
+        None => 0,
+    };
     let Ok(current) = std::env::current_exe() else {
         return 2;
     };
@@ -285,18 +410,39 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     let Ok(payload) = read_shared_archive(id, len) else {
         return 3;
     };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 3;
+
+    let offline_digest = if manifest_len > 0
+        && let Some(pk) = signature::builtin_public_key()
+        && let Ok(raw) = read_shared_section(
+            MANIFEST_SECTION_PREFIX,
+            id,
+            manifest_len,
+            MAX_SHARED_MANIFEST_BYTES,
+        )
+        && let Ok(manifest) = decode_manifest(&raw)
+    {
+        verify_payload_with_signed_manifest(&payload, tag, &manifest, &pk).ok()
+    } else {
+        None
     };
-    let digest = runtime.block_on(async {
-        let client = github_client()?;
-        let release = official_release(tag, &client).await?;
-        let (asset, exe) = release_hashes(&client, &release).await?;
-        verified_hash(&payload, asset.as_deref(), exe.as_deref())
-    });
+
+    let digest = match offline_digest {
+        Some(digest) => Ok(digest),
+        None => {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return 3;
+            };
+            runtime.block_on(async {
+                let client = github_client()?;
+                let release = official_release(tag, &client).await?;
+                let (asset, exe) = release_hashes(&client, &release).await?;
+                verified_hash(&payload, asset.as_deref(), exe.as_deref())
+            })
+        }
+    };
     let Ok(digest) = digest else { return 3 };
     let Ok(bytes) = extract_executable_bytes(&payload) else {
         return 3;
@@ -343,5 +489,57 @@ mod tests {
             unsafe { SetEvent(native(answer)).unwrap() };
             assert_eq!(helper.join().unwrap().is_ok(), commit);
         }
+    }
+
+    #[test]
+    fn encodes_shares_and_verifies_signed_manifest_offline() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::io::Write;
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+
+        let mut exe = vec![0x42u8; 128 * 1024];
+        exe[..2].copy_from_slice(b"MZ");
+        let exe_sha = crate::updater::sha256_hex(&exe);
+        let sums = format!("# glosyn-release: v99.0.0\n{exe_sha}  glosyn.exe\n");
+        let sig = format!("{}\n", hex::encode(pair.sign(sums.as_bytes()).as_ref()));
+        let manifest = SignedManifest {
+            sums: sums.into_bytes(),
+            sig: sig.into_bytes(),
+        };
+
+        let encoded = encode_manifest(&manifest).unwrap();
+        let id = format!("{:032x}", GUID::new().unwrap().to_u128());
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        temp.write_all(&encoded).unwrap();
+        let (_mapping, mlen) = share_file_section(
+            MANIFEST_SECTION_PREFIX,
+            &id,
+            temp.path(),
+            MAX_SHARED_MANIFEST_BYTES,
+        )
+        .unwrap();
+        let raw = read_shared_section(
+            MANIFEST_SECTION_PREFIX,
+            &id,
+            mlen,
+            MAX_SHARED_MANIFEST_BYTES,
+        )
+        .unwrap();
+        let decoded = decode_manifest(&raw).unwrap();
+        assert_eq!(decoded, manifest);
+
+        let verified = verify_payload_with_signed_manifest(&exe, "v99.0.0", &decoded, &pk).unwrap();
+        assert_eq!(verified, exe_sha);
+
+        // Wrong tag or tampered payload must fail offline verification
+        assert!(verify_payload_with_signed_manifest(&exe, "v99.0.1", &decoded, &pk).is_err());
+        let mut bad_exe = exe.clone();
+        bad_exe[100] ^= 0xFF;
+        assert!(verify_payload_with_signed_manifest(&bad_exe, "v99.0.0", &decoded, &pk).is_err());
     }
 }

@@ -389,11 +389,11 @@ pub enum AppEvent {
         result: Result<Option<crate::updater::ReleaseInfo>, String>,
     },
     UpdateProgress {
-        downloaded: u64,
-        total: Option<u64>,
-        source: String,
+        seq: u64,
+        progress: crate::updater::DownloadProgress,
     },
     UpdateStaged {
+        seq: u64,
         info: crate::updater::ReleaseInfo,
         manual: bool,
         result: Result<crate::updater::StagedUpdate, String>,
@@ -469,6 +469,8 @@ pub struct GlosynApp {
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
+    download_seq: u64,
+    download_handle: Option<tokio::task::AbortHandle>,
     next_auto_update_check: Option<Instant>,
     pub bubble_height: f32,
     pub minimal_height: f32,
@@ -480,6 +482,9 @@ pub struct GlosynApp {
 
 impl Drop for GlosynApp {
     fn drop(&mut self) {
+        if let Some(handle) = self.download_handle.take() {
+            handle.abort();
+        }
         // The desktop exit gate completes persistence before the model is dropped.
         platform::destroy_window(self.tray_popup_hwnd);
     }
@@ -649,6 +654,8 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
+            download_seq: 0,
+            download_handle: None,
             next_auto_update_check: initial_update_due,
             bubble_height: 156.0,
             minimal_height: 112.0,
@@ -747,6 +754,8 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
+            download_seq: 0,
+            download_handle: None,
             next_auto_update_check: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
@@ -2230,77 +2239,85 @@ impl GlosynApp {
                     }
                 }
                 Err(err) => {
-                    if manual {
-                        self.update_state = crate::updater::UpdateState::Failed {
-                            message: err,
-                            info: None,
-                        };
-                    } else {
-                        self.update_state = crate::updater::UpdateState::Idle;
-                    }
+                    self.update_state = crate::updater::UpdateState::Failed {
+                        message: err,
+                        info: None,
+                    };
                     self.refresh_tray_state();
                 }
             },
-            AppEvent::UpdateProgress {
-                downloaded,
-                total,
-                source,
-            } => {
-                if let crate::updater::UpdateState::Downloading {
-                    downloaded: cur_dl,
-                    total: cur_tot,
-                    source: cur_src,
-                    ..
-                } = &mut self.update_state
+            AppEvent::UpdateProgress { seq, progress } => {
+                if seq != self.download_seq {
+                    return;
+                }
+                if let crate::updater::UpdateState::Downloading { progress: cur, .. } =
+                    &mut self.update_state
                 {
-                    *cur_dl = downloaded;
-                    *cur_tot = total;
-                    if !source.is_empty() {
-                        *cur_src = source;
+                    let percentage_changed = cur.percentage() != progress.percentage();
+                    *cur = progress;
+                    if percentage_changed {
+                        self.refresh_tray_state();
                     }
                 }
             }
             AppEvent::UpdateStaged {
+                seq,
                 info,
                 manual,
                 result,
-            } => match result {
-                Ok(staged) => {
-                    let needs_elevation = staged.needs_elevation;
-                    self.update_state = crate::updater::UpdateState::ReadyToRestart {
-                        info: info.clone(),
-                        staged,
-                    };
-                    self.refresh_tray_state();
-                    // If user clicked "Download & Update" manually, or if `auto_update` is ON
-                    // while Glosyn is quietly parked in the tray (`Mode::Hidden`), apply immediately!
-                    if manual
-                        || (self.settings.update.auto_update
-                            && self.mode == Mode::Hidden
-                            && !needs_elevation)
-                    {
-                        self.apply_ready_update(self.mode == Mode::Hidden);
-                    } else {
-                        self.notify(
-                            format!(
-                                "新版本 {} 已下载校验就绪，可在「关于」页重启生效。",
-                                info.tag
-                            ),
-                            false,
-                        );
+            } => {
+                if seq != self.download_seq {
+                    return;
+                }
+                self.download_handle = None;
+                match result {
+                    Ok(staged) => {
+                        let needs_elevation = staged.needs_elevation;
+                        self.update_state = crate::updater::UpdateState::ReadyToRestart {
+                            info: info.clone(),
+                            staged,
+                        };
+                        self.refresh_tray_state();
+                        // If user clicked "Download & Update" manually, or if `auto_update` is ON
+                        // while Glosyn is quietly parked in the tray (`Mode::Hidden`), apply immediately!
+                        if manual
+                            || (self.settings.update.auto_update
+                                && self.mode == Mode::Hidden
+                                && !needs_elevation)
+                        {
+                            self.apply_ready_update(self.mode == Mode::Hidden);
+                        } else {
+                            let msg = if needs_elevation {
+                                format!(
+                                    "新版本 {} 已下载校验就绪，安装目录需要管理员权限，请在「关于」页点击重启更新。",
+                                    info.tag
+                                )
+                            } else if self.settings.update.auto_update {
+                                format!(
+                                    "新版本 {} 已下载校验就绪，关闭窗口后自动重启生效，或在「关于」页立即重启。",
+                                    info.tag
+                                )
+                            } else {
+                                format!(
+                                    "新版本 {} 已下载校验就绪，可在「关于」页重启生效。",
+                                    info.tag
+                                )
+                            };
+                            self.notify(msg, false);
+                        }
+                    }
+                    Err(err) => {
+                        self.update_state = crate::updater::UpdateState::Failed {
+                            message: err.clone(),
+                            info: Some(info),
+                        };
+                        self.refresh_tray_state();
+                        if manual {
+                            self.notify(err, true);
+                        }
                     }
                 }
-                Err(err) => {
-                    self.update_state = crate::updater::UpdateState::Failed {
-                        message: err.clone(),
-                        info: Some(info),
-                    };
-                    self.refresh_tray_state();
-                    if manual {
-                        self.notify(err, true);
-                    }
-                }
-            },
+            }
             AppEvent::UpdateInstalled { info, result } => {
                 if !matches!(self.update_state, crate::updater::UpdateState::Installing) {
                     return;
@@ -2747,11 +2764,14 @@ impl GlosynApp {
         if self.update_state.is_busy() || self.runtime.is_none() {
             return;
         }
+        if let Some(handle) = self.download_handle.take() {
+            handle.abort();
+        }
+        self.download_seq = self.download_seq.wrapping_add(1);
+        let seq = self.download_seq;
         self.update_state = crate::updater::UpdateState::Downloading {
+            progress: crate::updater::DownloadProgress::initial(info.asset_size),
             info: info.clone(),
-            downloaded: 0,
-            total: None,
-            source: String::new(),
         };
         self.refresh_tray_state();
 
@@ -2765,25 +2785,37 @@ impl GlosynApp {
         let Some(runtime) = &self.runtime else {
             return;
         };
-        runtime.spawn(async move {
+        let handle = runtime.spawn(async move {
             let prog_tx = tx.clone();
             let prog_ctx = wake_ctx.clone();
-            let res = crate::updater::download_and_stage(&info, &mirror, move |dl, tot, src| {
-                let _ = prog_tx.send(AppEvent::UpdateProgress {
-                    downloaded: dl,
-                    total: tot,
-                    source: src.to_owned(),
-                });
+            let res = crate::updater::download_and_stage(&info, &mirror, move |progress| {
+                let _ = prog_tx.send(AppEvent::UpdateProgress { seq, progress });
                 prog_ctx.send();
             })
             .await;
             let _ = tx.send(AppEvent::UpdateStaged {
+                seq,
                 info,
                 manual,
                 result: res,
             });
             wake_ctx.send();
         });
+        self.download_handle = Some(handle.abort_handle());
+    }
+
+    pub fn cancel_update_download(&mut self) {
+        let crate::updater::UpdateState::Downloading { info, .. } = self.update_state.clone()
+        else {
+            return;
+        };
+        if let Some(handle) = self.download_handle.take() {
+            handle.abort();
+        }
+        self.download_seq = self.download_seq.wrapping_add(1);
+        self.update_state = crate::updater::UpdateState::Available(info);
+        self.refresh_tray_state();
+        self.notify("已取消下载更新。".into(), false);
     }
 
     pub fn apply_ready_update(&mut self, start_hidden: bool) {
@@ -3308,8 +3340,9 @@ impl GlosynApp {
                             self.apply_ready_update(false);
                         }
                         crate::updater::UpdateState::Available(info)
-                            if info.asset_url.is_some() =>
-                        {
+                        | crate::updater::UpdateState::Failed {
+                            info: Some(info), ..
+                        } if info.asset_url.is_some() => {
                             self.open_settings_about();
                             self.start_update_download(info, true);
                         }
@@ -3419,7 +3452,14 @@ impl GlosynApp {
 
         if self.settings.update.auto_check && self.runtime.is_some() {
             match self.next_auto_update_check {
-                Some(due) if Instant::now() >= due && !self.update_state.is_busy() => {
+                Some(due)
+                    if Instant::now() >= due
+                        && !self.update_state.is_busy()
+                        && !matches!(
+                            self.update_state,
+                            crate::updater::UpdateState::ReadyToRestart { .. }
+                        ) =>
+                {
                     self.check_updates(false);
                 }
                 None => {
@@ -3477,8 +3517,13 @@ impl GlosynApp {
             .map(|t| t + Duration::from_millis(651));
         let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
         [
-            self.next_auto_update_check
-                .filter(|_| !self.update_state.is_busy()),
+            self.next_auto_update_check.filter(|_| {
+                !self.update_state.is_busy()
+                    && !matches!(
+                        self.update_state,
+                        crate::updater::UpdateState::ReadyToRestart { .. }
+                    )
+            }),
             debounce,
             badge,
             self.notice.as_ref().map(|n| n.expires),
@@ -3793,8 +3838,12 @@ fn build_tray_menu_state(
         crate::updater::UpdateState::Available(info) => {
             Some(format!("发现新版本 {}（点击更新）", info.tag))
         }
-        crate::updater::UpdateState::Downloading { info, .. } => {
-            Some(format!("正在下载 {}…", info.tag))
+        crate::updater::UpdateState::Downloading { info, progress } => {
+            if let Some(pct) = progress.percentage() {
+                Some(format!("正在下载 {}（{pct}%）…", info.tag))
+            } else {
+                Some(format!("正在下载 {}…", info.tag))
+            }
         }
         _ => None,
     };

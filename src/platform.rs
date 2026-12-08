@@ -91,20 +91,30 @@ pub fn is_system_dark_mode() -> bool {
     }
 }
 
-/// Read the active Windows system HTTP proxy from Internet Settings, if enabled
-/// and no explicit proxy environment variable overrides it.
-pub fn system_proxy_url() -> Option<String> {
-    for var in [
+/// Returns `true` when any standard HTTP/HTTPS proxy environment variable is configured.
+pub fn has_env_proxy() -> bool {
+    [
         "HTTPS_PROXY",
         "https_proxy",
         "HTTP_PROXY",
         "http_proxy",
         "ALL_PROXY",
         "all_proxy",
-    ] {
-        if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
-            return None;
-        }
+    ]
+    .iter()
+    .any(|var| std::env::var(var).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Returns `true` when either an environment proxy or the Windows system proxy is active.
+pub fn has_system_or_env_proxy() -> bool {
+    has_env_proxy() || system_proxy_url().is_some()
+}
+
+/// Read the active Windows system HTTP proxy from Internet Settings, if enabled
+/// and no explicit proxy environment variable overrides it.
+pub fn system_proxy_url() -> Option<String> {
+    if has_env_proxy() {
+        return None;
     }
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;

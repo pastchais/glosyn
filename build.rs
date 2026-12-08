@@ -82,6 +82,7 @@ fn main() {
     println!("cargo:rerun-if-changed=.git/refs/heads");
     println!("cargo:rerun-if-changed=.git/packed-refs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=GLOSYN_UPDATE_PUBLIC_KEY");
 
     let git_hash =
         cmd_line("git", &["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "local".into());

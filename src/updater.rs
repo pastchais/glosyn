@@ -1,20 +1,23 @@
 //! GitHub Release update checker, SHA-256 verifier, standalone `.exe` / ZIP
 //! payload loader, and atomic Windows self-replacement with single-instance handoff.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flate2::read::DeflateDecoder;
-use futures_util::StreamExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{config, platform};
 
 mod handoff;
+pub(crate) mod signature;
+
+pub use signature::SignedManifest;
 
 const REPO_LATEST_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases/latest";
 const REPO_RELEASES_API: &str = "https://api.github.com/repos/pastchais/glosyn/releases?per_page=8";
@@ -35,11 +38,16 @@ const BUILTIN_DOWNLOAD_MIRRORS: &[&str] = &[
 ];
 const BUILTIN_WEB_RELEASE_MIRRORS: &[&str] = &["https://ghfast.top/"];
 
+const MIN_PAYLOAD_BYTES: u64 = 128 * 1024;
+static LAST_GOOD_MIRROR: Mutex<Option<String>> = Mutex::new(None);
+
 #[derive(Clone, Debug)]
 pub struct StagedUpdate {
     archive: Arc<tempfile::TempPath>,
     exe_hash: String,
     pub needs_elevation: bool,
+    is_zip: bool,
+    signed_manifest: Option<SignedManifest>,
 }
 
 #[cfg(test)]
@@ -49,6 +57,8 @@ impl StagedUpdate {
             archive: Arc::new(tempfile::NamedTempFile::new().unwrap().into_temp_path()),
             exe_hash: "0".repeat(64),
             needs_elevation: false,
+            is_zip: false,
+            signed_manifest: None,
         }
     }
 }
@@ -63,9 +73,134 @@ pub struct ReleaseInfo {
     pub notes: String,
     pub asset_url: Option<String>,
     pub asset_name: String,
+    pub asset_size: Option<u64>,
     pub sums_name: Option<String>,
     pub inline_asset_sha256: Option<String>,
     pub inline_exe_sha256: Option<String>,
+    pub signed_manifest: Option<SignedManifest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadPhase {
+    FetchingChecksums,
+    Connecting,
+    Downloading,
+    Verifying,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub phase: DownloadPhase,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub bytes_per_sec: Option<u64>,
+    pub source: String,
+    pub attempt: usize,
+    pub total_sources: usize,
+}
+
+impl DownloadProgress {
+    pub fn initial(total: Option<u64>) -> Self {
+        Self {
+            phase: DownloadPhase::FetchingChecksums,
+            downloaded: 0,
+            total,
+            bytes_per_sec: None,
+            source: String::new(),
+            attempt: 0,
+            total_sources: 0,
+        }
+    }
+
+    pub fn percentage(&self) -> Option<u64> {
+        self.total
+            .filter(|&total| total > 0)
+            .map(|total| self.downloaded.min(total).saturating_mul(100) / total)
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn download_fraction(progress: &DownloadProgress) -> Option<f32> {
+    match progress.phase {
+        DownloadPhase::Verifying => Some(1.0),
+        DownloadPhase::Downloading => progress
+            .total
+            .filter(|&tot| tot > 0)
+            .map(|tot| (progress.downloaded.min(tot) as f32) / (tot as f32)),
+        _ => None,
+    }
+}
+
+pub fn format_download_status(progress: &DownloadProgress, compact: bool) -> String {
+    match progress.phase {
+        DownloadPhase::FetchingChecksums => {
+            if compact {
+                "正在获取校验信息…".into()
+            } else {
+                "正在获取官方校验信息…".into()
+            }
+        }
+        DownloadPhase::Connecting => {
+            if compact {
+                "正在连接更新源…".into()
+            } else if !progress.source.is_empty() && progress.total_sources > 0 {
+                format!(
+                    "正在连接更新源 · {}（{}/{}）…",
+                    progress.source,
+                    progress.attempt.max(1),
+                    progress.total_sources
+                )
+            } else {
+                "正在优选可用下载源…".into()
+            }
+        }
+        DownloadPhase::Verifying => {
+            if compact {
+                "正在校验更新…".into()
+            } else {
+                "正在校验 SHA-256 并准备安装…".into()
+            }
+        }
+        DownloadPhase::Downloading => {
+            let dl = format_bytes(progress.downloaded);
+            let speed = progress
+                .bytes_per_sec
+                .filter(|&bps| bps > 0)
+                .map(|bps| format!(" · {}/s", format_bytes(bps)))
+                .unwrap_or_default();
+            let src_prefix = if compact || progress.source.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", progress.source)
+            };
+            match progress.total.zip(progress.percentage()) {
+                Some((tot, pct)) => {
+                    let tot_str = format_bytes(tot);
+                    if compact {
+                        format!("正在下载更新 · {dl} / {tot_str}（{pct}%）")
+                    } else {
+                        format!("正在下载{src_prefix} · {dl} / {tot_str}（{pct}%{speed}）")
+                    }
+                }
+                None => {
+                    if compact {
+                        format!("正在下载更新 · 已下载 {dl}")
+                    } else {
+                        format!("正在下载{src_prefix} · 已下载 {dl}（总大小未知{speed}）")
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,9 +214,7 @@ pub enum UpdateState {
     Available(ReleaseInfo),
     Downloading {
         info: ReleaseInfo,
-        downloaded: u64,
-        total: Option<u64>,
-        source: String,
+        progress: DownloadProgress,
     },
     ReadyToRestart {
         info: ReleaseInfo,
@@ -277,28 +410,54 @@ fn is_builtin_mirror(mirror: &str) -> bool {
         .any(|m| m.trim_end_matches('/').eq_ignore_ascii_case(norm))
 }
 
-fn download_candidates(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DownloadCandidate {
+    key: String,
+    label: String,
+    url: String,
+}
+
+fn remember_good_mirror(key: &str) {
+    if let Ok(mut guard) = LAST_GOOD_MIRROR.lock() {
+        *guard = Some(key.to_owned());
+    }
+}
+
+fn last_good_mirror() -> Option<String> {
+    LAST_GOOD_MIRROR.lock().ok().and_then(|g| g.clone())
+}
+
+fn download_candidates_with_preferred(
     github_url: &str,
     mirror_setting: &str,
-    has_system_proxy: bool,
-) -> Vec<(String, String)> {
+    has_proxy: bool,
+    preferred_key: Option<&str>,
+) -> Vec<DownloadCandidate> {
     let setting = mirror_setting.trim();
-    let direct = ("GitHub 直连".to_owned(), github_url.to_owned());
+    let direct = DownloadCandidate {
+        key: config::UPDATE_MIRROR_DIRECT.to_owned(),
+        label: "GitHub 直连".to_owned(),
+        url: github_url.to_owned(),
+    };
     if setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_DIRECT) {
         return vec![direct];
     }
 
-    let mut out: Vec<(String, String)> = Vec::new();
-    let push_mirror = |out: &mut Vec<(String, String)>, m: &str| {
+    let mut out: Vec<DownloadCandidate> = Vec::new();
+    let push_mirror = |out: &mut Vec<DownloadCandidate>, m: &str| {
         if let Some(url) = apply_mirror(m, github_url)
-            && !out.iter().any(|(_, existing)| existing == &url)
+            && !out.iter().any(|existing| existing.url == url)
         {
-            out.push((mirror_display_label(m), url));
+            out.push(DownloadCandidate {
+                key: m.trim().trim_end_matches('/').to_ascii_lowercase(),
+                label: mirror_display_label(m),
+                url,
+            });
         }
     };
 
     if setting.is_empty() || setting.eq_ignore_ascii_case(config::UPDATE_MIRROR_AUTO) {
-        if has_system_proxy {
+        if has_proxy {
             out.push(direct);
             for &m in BUILTIN_DOWNLOAD_MIRRORS {
                 push_mirror(&mut out, m);
@@ -308,6 +467,13 @@ fn download_candidates(
                 push_mirror(&mut out, m);
             }
             out.push(direct);
+        }
+        if let Some(pref) = preferred_key
+            && let Some(pos) = out.iter().position(|c| c.key.eq_ignore_ascii_case(pref))
+            && pos > 0
+        {
+            let preferred = out.remove(pos);
+            out.insert(0, preferred);
         }
         return out;
     }
@@ -320,6 +486,18 @@ fn download_candidates(
     }
     out.push(direct);
     out
+}
+
+#[cfg(test)]
+fn download_candidates(
+    github_url: &str,
+    mirror_setting: &str,
+    has_system_proxy: bool,
+) -> Vec<(String, String)> {
+    download_candidates_with_preferred(github_url, mirror_setting, has_system_proxy, None)
+        .into_iter()
+        .map(|c| (c.label, c.url))
+        .collect()
 }
 
 fn parse_jsdelivr_latest_tag(json: &Value, include_prerelease: bool) -> Option<String> {
@@ -378,6 +556,45 @@ fn parse_github_asset_digest(asset: &Value) -> Option<String> {
     is_hex64(hex).then(|| hex.to_ascii_lowercase())
 }
 
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Find a safe Windows ZIP archive entry inside `SHA256SUMS.txt`.
+pub(crate) fn find_zip_sha256(text: &str) -> Option<(String, String)> {
+    let mut fallback = None;
+    for line in text.lines() {
+        let tokens: Vec<_> = line
+            .split_whitespace()
+            .filter(|s| *s != "-")
+            .map(|s| s.trim_matches(['`', '*', ':']))
+            .collect();
+        if let [a, b] = tokens.as_slice() {
+            for (name, hash) in [(a, b), (b, a)] {
+                if !is_hex64(hash) || !is_safe_asset_filename(name) {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".zip") {
+                    let entry = ((*name).to_owned(), hash.to_ascii_lowercase());
+                    if lower.contains("windows") || lower.contains("glosyn") {
+                        return Some(entry);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(entry);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
 /// Extract SHA-256 checksums from `SHA256SUMS.txt` or release body markdown.
 pub fn find_sha256_for_name(text: &str, file_name: &str) -> Option<String> {
     for line in text.lines() {
@@ -424,8 +641,9 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         .to_owned();
     let raw_body = v.get("body").and_then(Value::as_str).unwrap_or("");
 
-    let mut exe_asset: Option<(String, String, Option<String>)> = None;
-    let mut zip_asset: Option<(String, String, Option<String>)> = None;
+    type AssetCandidate = (String, String, Option<String>, Option<u64>);
+    let mut exe_asset: Option<AssetCandidate> = None;
+    let mut zip_asset: Option<AssetCandidate> = None;
     let mut sums_name = None;
 
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
@@ -440,6 +658,10 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
             }
             let lower = name.to_ascii_lowercase();
             let digest = parse_github_asset_digest(asset);
+            let size = asset
+                .get("size")
+                .and_then(Value::as_u64)
+                .filter(|&len| len > 0);
             if lower == "sha256sums.txt" {
                 sums_name = Some(name.to_owned());
             } else if lower.ends_with(".exe") {
@@ -449,22 +671,24 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
                     || (lower.contains("glosyn")
                         && exe_asset
                             .as_ref()
-                            .is_some_and(|(_, cur, _)| !cur.eq_ignore_ascii_case("glosyn.exe")));
+                            .is_some_and(|(_, cur, _, _)| !cur.eq_ignore_ascii_case("glosyn.exe")));
                 if preferred {
-                    exe_asset = Some((url.to_owned(), name.to_owned(), digest));
+                    exe_asset = Some((url.to_owned(), name.to_owned(), digest, size));
                 }
             } else if lower.ends_with(".zip") {
-                let preferred = lower.contains("windows") || zip_asset.is_none();
+                let preferred =
+                    lower.contains("windows") || lower.contains("glosyn") || zip_asset.is_none();
                 if preferred {
-                    zip_asset = Some((url.to_owned(), name.to_owned(), digest));
+                    zip_asset = Some((url.to_owned(), name.to_owned(), digest, size));
                 }
             }
         }
     }
 
-    let (asset_url, asset_name, asset_digest) = match exe_asset.or(zip_asset) {
-        Some((url, name, digest)) => (Some(url), name, digest),
-        None => (None, String::new(), None),
+    // Prefer compressed ZIP archive over raw `.exe` to cut transfer size by >55%.
+    let (asset_url, asset_name, asset_digest, asset_size) = match zip_asset.or(exe_asset) {
+        Some((url, name, digest, size)) => (Some(url), name, digest, size),
+        None => (None, String::new(), None, None),
     };
 
     let inline_asset_sha256 = asset_digest.or_else(|| {
@@ -484,9 +708,11 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         notes,
         asset_url,
         asset_name,
+        asset_size,
         sums_name,
         inline_asset_sha256,
         inline_exe_sha256,
+        signed_manifest: None,
     })
 }
 
@@ -524,7 +750,9 @@ fn official_sums_url(tag: &str, name: &str) -> Result<String, String> {
     {
         return Err("发布版本标签无效".into());
     }
-    if !name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+    if !name.eq_ignore_ascii_case("SHA256SUMS.txt")
+        && !name.eq_ignore_ascii_case("SHA256SUMS.txt.sig")
+    {
         return Err("发布校验清单名称无效".into());
     }
     Ok(format!("{REPO_DOWNLOAD_BASE}/{tag}/{name}"))
@@ -542,32 +770,145 @@ async fn official_sums(client: &reqwest::Client, tag: &str, name: &str) -> Resul
         .map_err(|e| format!("无法读取 {tag} 的官方校验清单：{e}"))
 }
 
-async fn release_from_official_sums(
-    client: &reqwest::Client,
+fn release_from_sums_text(
     tag: &str,
+    sums: &str,
+    signed_manifest: Option<SignedManifest>,
 ) -> Result<ReleaseInfo, String> {
     let semver = parse_semver(tag).ok_or_else(|| "发布版本标签无效".to_owned())?;
     let version = match &semver.pre {
         Some(pre) => format!("{}.{}.{}-{pre}", semver.major, semver.minor, semver.patch),
         None => format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
     };
-    let exe_url = format!("{REPO_DOWNLOAD_BASE}/{tag}/glosyn.exe");
-    let sums = official_sums(client, tag, "SHA256SUMS.txt").await?;
-    let sha256 = find_sha256_for_name(&sums, "glosyn.exe")
-        .ok_or_else(|| format!("{tag} 官方清单缺少 glosyn.exe 的 SHA-256"))?;
+    let exe_sha = find_sha256_for_name(sums, "glosyn.exe");
+    let zip_entry = find_zip_sha256(sums);
+    let (asset_name, asset_sha) = if let Some((zip_name, zip_sha)) = zip_entry {
+        (zip_name, zip_sha)
+    } else if let Some(sha) = exe_sha.clone() {
+        ("glosyn.exe".to_owned(), sha)
+    } else {
+        return Err(format!("{tag} 清单缺少 glosyn.exe 或发布压缩包的 SHA-256"));
+    };
+    let notes = if signed_manifest.is_some() {
+        "已通过离线签名清单验证新版本，点击即可在应用内完成 SHA-256 校验并自动更新。"
+    } else {
+        "已通过加速镜像检测到新版本，点击即可在应用内完成 SHA-256 校验并自动更新。"
+    };
     Ok(ReleaseInfo {
         tag: tag.to_owned(),
         version,
         prerelease: semver.pre.is_some(),
         published_at: String::new(),
         html_url: format!("{REPO_TAG_BASE}/{tag}"),
-        notes: "已通过加速镜像检测到新版本，点击即可在应用内完成 SHA-256 校验并自动更新。".into(),
-        asset_url: Some(exe_url),
-        asset_name: "glosyn.exe".into(),
+        notes: notes.into(),
+        asset_url: Some(format!("{REPO_DOWNLOAD_BASE}/{tag}/{asset_name}")),
+        asset_name,
+        asset_size: None,
         sums_name: Some("SHA256SUMS.txt".into()),
-        inline_asset_sha256: Some(sha256.clone()),
-        inline_exe_sha256: Some(sha256),
+        inline_asset_sha256: Some(asset_sha),
+        inline_exe_sha256: exe_sha,
+        signed_manifest,
     })
+}
+
+async fn release_from_official_sums(
+    client: &reqwest::Client,
+    tag: &str,
+) -> Result<ReleaseInfo, String> {
+    let sums = official_sums(client, tag, "SHA256SUMS.txt").await?;
+    release_from_sums_text(tag, &sums, None)
+}
+
+async fn fetch_signed_manifest_from_urls(
+    client: &reqwest::Client,
+    sums_url: &str,
+    sig_url: &str,
+    tag: &str,
+    public_key: &[u8; 32],
+) -> Result<(String, SignedManifest), String> {
+    let sums_resp = client
+        .get(sums_url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("获取校验清单失败：{e}"))?;
+    let sums_bytes = crate::http_body::read_bytes(sums_resp, signature::MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|e| format!("读取校验清单失败：{e}"))?;
+
+    let sig_resp = client
+        .get(sig_url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("获取清单签名失败：{e}"))?;
+    let sig_bytes = crate::http_body::read_bytes(sig_resp, signature::MAX_SIG_BYTES)
+        .await
+        .map_err(|e| format!("读取清单签名失败：{e}"))?;
+
+    let text = signature::verify_signed_sums(&sums_bytes, &sig_bytes, tag, public_key)?;
+    Ok((
+        text,
+        SignedManifest {
+            sums: sums_bytes,
+            sig: sig_bytes,
+        },
+    ))
+}
+
+async fn fetch_signed_manifest_via_mirrors(
+    tag: &str,
+    mirror_setting: &str,
+    public_key: &[u8; 32],
+) -> Result<(String, SignedManifest), String> {
+    let sums_raw = official_sums_url(tag, "SHA256SUMS.txt")?;
+    let sig_raw = official_sums_url(tag, "SHA256SUMS.txt.sig")?;
+    let has_proxy = platform::has_system_or_env_proxy();
+    let preferred = last_good_mirror();
+    let sums_candidates = download_candidates_with_preferred(
+        &sums_raw,
+        mirror_setting,
+        has_proxy,
+        preferred.as_deref(),
+    );
+    let sig_candidates = download_candidates_with_preferred(
+        &sig_raw,
+        mirror_setting,
+        has_proxy,
+        preferred.as_deref(),
+    );
+    let client = build_client(5, 8, 12, false)?;
+    let mut last_err = "没有可用的镜像验证签名清单".to_owned();
+    for (sums_c, sig_c) in sums_candidates.into_iter().zip(sig_candidates) {
+        match fetch_signed_manifest_from_urls(&client, &sums_c.url, &sig_c.url, tag, public_key)
+            .await
+        {
+            Ok(verified) => return Ok(verified),
+            Err(err) => last_err = format!("{}：{err}", sums_c.label),
+        }
+    }
+    Err(last_err)
+}
+
+async fn release_from_verified_sums(
+    official_client: &reqwest::Client,
+    tag: &str,
+    mirror_setting: &str,
+    direct_only: bool,
+) -> Result<ReleaseInfo, String> {
+    match release_from_official_sums(official_client, tag).await {
+        Ok(info) => Ok(info),
+        Err(official_err) => {
+            if !direct_only
+                && let Some(pk) = signature::builtin_public_key()
+                && let Ok((sums_text, manifest)) =
+                    fetch_signed_manifest_via_mirrors(tag, mirror_setting, &pk).await
+            {
+                return release_from_sums_text(tag, &sums_text, Some(manifest));
+            }
+            Err(official_err)
+        }
+    }
 }
 
 async fn discover_latest_tag_fallback(
@@ -739,7 +1080,7 @@ pub async fn check_for_updates(
         if !fallback_has_update(current_version(), &tag, confirmed)? {
             return Ok(None);
         }
-        return release_from_official_sums(&client, &tag)
+        return release_from_verified_sums(&client, &tag, mirror_setting, direct_only)
             .await
             .map(Some)
             .map_err(|e| format!("检测到 {tag}，暂时无法验证该版本，请重试。{e}"));
@@ -750,117 +1091,669 @@ pub async fn check_for_updates(
     ))
 }
 
-async fn download_once(
-    client: &reqwest::Client,
-    url: &str,
-    asset_name: &str,
-    source: &str,
-    on_progress: &(impl Fn(u64, Option<u64>, &str) + Send + Sync),
-) -> Result<Vec<u8>, String> {
-    on_progress(0, None, source);
-    let resp = client
-        .get(url)
+#[derive(Clone, Copy, Debug)]
+struct DownloadPolicy {
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    total_timeout: Duration,
+    stall_grace: Duration,
+    stall_window: Duration,
+    min_bytes_per_sec: u64,
+    min_payload_bytes: u64,
+    max_resume_retries: usize,
+    min_resume_offset: u64,
+    hedge_delay: Duration,
+    probe_batch_size: usize,
+}
+
+impl Default for DownloadPolicy {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(300),
+            stall_grace: Duration::from_secs(6),
+            stall_window: Duration::from_secs(6),
+            min_bytes_per_sec: 32 * 1024,
+            min_payload_bytes: MIN_PAYLOAD_BYTES,
+            max_resume_retries: 2,
+            min_resume_offset: 256 * 1024,
+            hedge_delay: Duration::from_millis(800),
+            probe_batch_size: 3,
+        }
+    }
+}
+
+struct OpenedStream {
+    candidate: DownloadCandidate,
+    attempt: usize,
+    response: reqwest::Response,
+    initial: Vec<u8>,
+    total: Option<u64>,
+    etag: Option<String>,
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = total.trim().parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+fn build_download_client(policy: DownloadPolicy) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(policy.connect_timeout)
+        .read_timeout(policy.read_timeout)
+        .timeout(policy.total_timeout)
+        .user_agent(format!("Glosyn/{}", current_version()));
+    crate::http_client::build(builder, platform::system_proxy_url().as_deref())
+        .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+async fn probe_candidate(
+    client: reqwest::Client,
+    candidate: DownloadCandidate,
+    attempt: usize,
+    asset_name: String,
+    expected_size: Option<u64>,
+    policy: DownloadPolicy,
+) -> Result<OpenedStream, String> {
+    let mut resp = client
+        .get(&candidate.url)
         .send()
         .await
         .map_err(|e| format!("连接失败：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let total = resp.content_length();
-    if total.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
+    let content_length = resp.content_length();
+    if content_length.is_some_and(|len| len as usize > MAX_ZIP_BYTES) {
         return Err("更新文件体积异常".into());
     }
+    if let (Some(actual), Some(expected)) = (content_length, expected_size)
+        && actual != expected
+    {
+        return Err(format!(
+            "文件大小与官方不符（镜像 {}，官方 {}）",
+            format_bytes(actual),
+            format_bytes(expected)
+        ));
+    }
+    if let Some(actual) = content_length
+        && actual < policy.min_payload_bytes
+    {
+        return Err("下载文件过小".into());
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    let mut payload = Vec::with_capacity(total.unwrap_or(4 * 1024 * 1024) as usize);
-    let mut stream = resp.bytes_stream();
-    let mut last_emit = Instant::now() - Duration::from_millis(200);
-    let mut magic_checked = false;
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
-        if payload.len() + bytes.len() > MAX_ZIP_BYTES {
-            return Err("更新文件超过安全大小限制".into());
-        }
-        payload.extend_from_slice(&bytes);
-        if !magic_checked && payload.len() >= 2 {
-            magic_checked = true;
-            if !expected_payload_magic_ok(asset_name, &payload) {
-                return Err("镜像返回了非二进制响应（可能被拦截或限流）".into());
+    let mut initial = Vec::with_capacity(16 * 1024);
+    while initial.len() < 2 {
+        match tokio::time::timeout(policy.read_timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if initial.len() + chunk.len() > MAX_ZIP_BYTES {
+                    return Err("更新文件超过安全大小限制".into());
+                }
+                initial.extend_from_slice(&chunk);
             }
-        }
-        if last_emit.elapsed() >= Duration::from_millis(60) {
-            on_progress(payload.len() as u64, total, source);
-            last_emit = Instant::now();
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(format!("读取首包失败：{e}")),
+            Err(_) => return Err("等待首包超时".into()),
         }
     }
-    if payload.len() < 128 * 1024 {
+    if initial.len() < 2 {
         return Err("下载文件不完整".into());
     }
-    on_progress(payload.len() as u64, total, source);
-    Ok(payload)
+    if !expected_payload_magic_ok(&asset_name, &initial) {
+        return Err("镜像返回了非二进制响应（可能被拦截或限流）".into());
+    }
+    Ok(OpenedStream {
+        candidate,
+        attempt,
+        response: resp,
+        initial,
+        total: content_length.or(expected_size),
+        etag,
+    })
+}
+
+async fn resume_stream(
+    client: &reqwest::Client,
+    url: &str,
+    offset: u64,
+    expected_total: Option<u64>,
+    etag: Option<&str>,
+) -> Result<(reqwest::Response, Option<u64>), String> {
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::RANGE, format!("bytes={offset}-"));
+    if let Some(etag) = etag {
+        req = req.header(reqwest::header::IF_RANGE, etag);
+    }
+    let resp = req.send().await.map_err(|e| format!("续传连接失败：{e}"))?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("镜像不支持断点续传（HTTP {}）", resp.status()));
+    }
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| "断点续传响应缺少有效的 Content-Range".to_owned())?;
+    let (start, _end, range_total) = content_range;
+    if start != offset || range_total as usize > MAX_ZIP_BYTES {
+        return Err("断点续传偏移或总长不匹配".into());
+    }
+    if let Some(prev_total) = expected_total
+        && range_total != prev_total
+    {
+        return Err("续传文件大小发生变化".into());
+    }
+    Ok((resp, Some(range_total)))
+}
+
+struct StreamedPayload {
+    file: tempfile::NamedTempFile,
+    asset_sha256: String,
+    size: u64,
+    is_zip: bool,
+}
+
+async fn stream_opened_to_file(
+    client: &reqwest::Client,
+    mut opened: OpenedStream,
+    cache_dir: &Path,
+    total_sources: usize,
+    policy: DownloadPolicy,
+    on_progress: &(impl Fn(DownloadProgress) + Send + Sync),
+) -> Result<StreamedPayload, String> {
+    let is_zip = opened.initial.starts_with(b"PK");
+    let mut file = tempfile::NamedTempFile::new_in(cache_dir)
+        .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
+    let mut hasher = Sha256::new();
+
+    file.write_all(&opened.initial)
+        .map_err(|e| format!("写入临时文件失败：{e}"))?;
+    hasher.update(&opened.initial);
+
+    let mut downloaded = opened.initial.len() as u64;
+    let mut total = opened.total;
+    let started = Instant::now();
+    let mut window_start = started;
+    let mut window_bytes: u64 = 0;
+    let mut rate_start = started;
+    let mut rate_bytes: u64 = 0;
+    let mut smoothed_bps: Option<u64> = None;
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    let mut resume_retries = 0usize;
+
+    let emit = |phase: DownloadPhase, dl: u64, tot: Option<u64>, bps: Option<u64>| {
+        on_progress(DownloadProgress {
+            phase,
+            downloaded: dl,
+            total: tot,
+            bytes_per_sec: bps,
+            source: opened.candidate.label.clone(),
+            attempt: opened.attempt,
+            total_sources,
+        });
+    };
+    emit(DownloadPhase::Downloading, downloaded, total, None);
+
+    loop {
+        if started.elapsed() >= policy.total_timeout {
+            return Err("下载总耗时超时".into());
+        }
+        let step_timeout = policy.read_timeout.min(
+            policy
+                .stall_window
+                .saturating_sub(window_start.elapsed())
+                .max(Duration::from_millis(250)),
+        );
+        let drop_err: String =
+            match tokio::time::timeout(step_timeout, opened.response.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
+                    if downloaded.saturating_add(bytes.len() as u64) as usize > MAX_ZIP_BYTES {
+                        return Err("更新文件超过安全大小限制".into());
+                    }
+                    file.write_all(&bytes)
+                        .map_err(|e| format!("写入临时文件失败：{e}"))?;
+                    hasher.update(&bytes);
+                    let n = bytes.len() as u64;
+                    downloaded += n;
+                    window_bytes += n;
+                    rate_bytes += n;
+
+                    let rate_elapsed = rate_start.elapsed();
+                    if rate_elapsed >= Duration::from_millis(250) {
+                        let instant_bps = (rate_bytes as f64 / rate_elapsed.as_secs_f64()) as u64;
+                        smoothed_bps = Some(match smoothed_bps {
+                            Some(prev) => (prev * 3 + instant_bps * 2) / 5,
+                            None => instant_bps,
+                        });
+                        rate_start = Instant::now();
+                        rate_bytes = 0;
+                    }
+                    if last_emit.elapsed() >= Duration::from_millis(80) {
+                        emit(DownloadPhase::Downloading, downloaded, total, smoothed_bps);
+                        last_emit = Instant::now();
+                    }
+
+                    if started.elapsed() >= policy.stall_grace
+                        && window_start.elapsed() >= policy.stall_window
+                    {
+                        let bps = (window_bytes as f64
+                            / window_start.elapsed().as_secs_f64().max(0.001))
+                            as u64;
+                        if bps < policy.min_bytes_per_sec {
+                            return Err(format!("下载速度过慢（{}/s）", format_bytes(bps)));
+                        }
+                        window_start = Instant::now();
+                        window_bytes = 0;
+                    }
+                    continue;
+                }
+                Ok(Ok(None)) => {
+                    if let Some(expected_len) = total
+                        && downloaded != expected_len
+                    {
+                        format!(
+                            "传输截断（已收 {} / 共 {}）",
+                            format_bytes(downloaded),
+                            format_bytes(expected_len)
+                        )
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => format!("下载中断：{e}"),
+                Err(_) => {
+                    if started.elapsed() >= policy.stall_grace
+                        && window_start.elapsed() >= policy.stall_window
+                    {
+                        let bps = (window_bytes as f64
+                            / window_start.elapsed().as_secs_f64().max(0.001))
+                            as u64;
+                        if bps < policy.min_bytes_per_sec {
+                            return Err(format!("下载速度过慢（{}/s）", format_bytes(bps)));
+                        }
+                        window_start = Instant::now();
+                        window_bytes = 0;
+                        continue;
+                    }
+                    if step_timeout >= policy.read_timeout {
+                        "读取响应超时".into()
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+        if downloaded >= policy.min_resume_offset && resume_retries < policy.max_resume_retries {
+            resume_retries += 1;
+            match resume_stream(
+                client,
+                &opened.candidate.url,
+                downloaded,
+                total,
+                opened.etag.as_deref(),
+            )
+            .await
+            {
+                Ok((resumed_resp, resumed_total)) => {
+                    opened.response = resumed_resp;
+                    if total.is_none() {
+                        total = resumed_total;
+                    }
+                    window_start = Instant::now();
+                    window_bytes = 0;
+                    rate_start = Instant::now();
+                    rate_bytes = 0;
+                    emit(DownloadPhase::Downloading, downloaded, total, smoothed_bps);
+                    continue;
+                }
+                Err(_) => return Err(drop_err),
+            }
+        }
+        return Err(drop_err);
+    }
+
+    if downloaded < policy.min_payload_bytes {
+        return Err("下载文件不完整".into());
+    }
+    file.flush()
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|e| format!("落盘暂存更新失败：{e}"))?;
+    emit(
+        DownloadPhase::Verifying,
+        downloaded,
+        total.or(Some(downloaded)),
+        smoothed_bps,
+    );
+
+    Ok(StreamedPayload {
+        file,
+        asset_sha256: hex::encode(hasher.finalize()),
+        size: downloaded,
+        is_zip,
+    })
+}
+
+fn verify_streamed_payload(
+    streamed: &mut StreamedPayload,
+    asset_hash: Option<&str>,
+    exe_hash: Option<&str>,
+    min_payload_bytes: u64,
+) -> Result<String, String> {
+    if asset_hash.is_none() && exe_hash.is_none() {
+        return Err("发布方未提供独立的 SHA-256 校验值。".into());
+    }
+    if asset_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&streamed.asset_sha256)) {
+        return Err("更新文件 SHA-256 校验不匹配。".into());
+    }
+    if !streamed.is_zip {
+        if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&streamed.asset_sha256)) {
+            return Err("程序 SHA-256 校验不匹配。".into());
+        }
+        if streamed.size < min_payload_bytes {
+            return Err("发布包中的 Windows 程序无效。".into());
+        }
+        return Ok(streamed.asset_sha256.clone());
+    }
+    streamed
+        .file
+        .rewind()
+        .map_err(|e| format!("定位暂存压缩包失败：{e}"))?;
+    let mut zip_bytes = Vec::with_capacity(streamed.size as usize);
+    streamed
+        .file
+        .as_file_mut()
+        .take(MAX_ZIP_BYTES as u64 + 1)
+        .read_to_end(&mut zip_bytes)
+        .map_err(|e| format!("读取暂存压缩包失败：{e}"))?;
+    let bytes = extract_file_from_zip(&zip_bytes, "glosyn.exe")?;
+    let digest = sha256_hex(&bytes);
+    if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
+        return Err("程序 SHA-256 校验不匹配。".into());
+    }
+    if (bytes.len() as u64) < min_payload_bytes || !bytes.starts_with(b"MZ") {
+        return Err("发布包中的 Windows 程序无效。".into());
+    }
+    Ok(digest)
+}
+
+fn summarize_attempt_errors(errors: &[String]) -> String {
+    let mut compact = Vec::new();
+    for err in errors.iter().take(3) {
+        compact.push(err.as_str());
+    }
+    let summary = compact.join("；");
+    if errors.len() > 3 {
+        format!("{summary} 等共 {} 个源失败", errors.len())
+    } else {
+        summary
+    }
+}
+
+struct DownloadTarget<'a> {
+    asset_name: &'a str,
+    expected_size: Option<u64>,
+    asset_hash: Option<&'a str>,
+    exe_hash: Option<&'a str>,
+}
+
+async fn download_from_candidates(
+    client: &reqwest::Client,
+    candidates: Vec<DownloadCandidate>,
+    target: DownloadTarget<'_>,
+    cache_dir: &Path,
+    policy: DownloadPolicy,
+    on_progress: &(impl Fn(DownloadProgress) + Send + Sync),
+) -> Result<(StreamedPayload, String, String), String> {
+    let total_sources = candidates.len();
+    let mut queue: VecDeque<(usize, DownloadCandidate)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| (i + 1, c))
+        .collect();
+    let mut attempt_errors: Vec<String> = Vec::new();
+
+    while !queue.is_empty() {
+        let batch_len = queue.len().min(policy.probe_batch_size.max(1));
+        let mut batch = Vec::with_capacity(batch_len);
+        for _ in 0..batch_len {
+            if let Some(item) = queue.pop_front() {
+                batch.push(item);
+            }
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut spawned: Vec<(usize, DownloadCandidate)> = Vec::new();
+        let mut failed_indices: Vec<usize> = Vec::new();
+        let mut next_idx = 0usize;
+        let mut winner: Option<OpenedStream> = None;
+        let mut failed_attempts = Vec::new();
+
+        let spawn_probe =
+            |join_set: &mut tokio::task::JoinSet<(usize, String, Result<OpenedStream, String>)>,
+             attempt: usize,
+             cand: DownloadCandidate| {
+                let label = cand.label.clone();
+                let client = client.clone();
+                let asset_name = target.asset_name.to_owned();
+                let expected_size = target.expected_size;
+                join_set.spawn(async move {
+                    let res =
+                        probe_candidate(client, cand, attempt, asset_name, expected_size, policy)
+                            .await;
+                    (attempt, label, res)
+                });
+            };
+
+        loop {
+            if next_idx < batch.len() && join_set.is_empty() {
+                let (attempt, cand) = batch[next_idx].clone();
+                next_idx += 1;
+                on_progress(DownloadProgress {
+                    phase: DownloadPhase::Connecting,
+                    downloaded: 0,
+                    total: target.expected_size,
+                    bytes_per_sec: None,
+                    source: cand.label.clone(),
+                    attempt,
+                    total_sources,
+                });
+                spawned.push((attempt, cand.clone()));
+                spawn_probe(&mut join_set, attempt, cand);
+                continue;
+            }
+
+            if next_idx < batch.len() {
+                let sleep = tokio::time::sleep(policy.hedge_delay);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    res = join_set.join_next() => {
+                        match res {
+                            Some(Ok((_, _, Ok(opened)))) => {
+                                winner = Some(opened);
+                                break;
+                            }
+                            Some(Ok((attempt, label, Err(err)))) => {
+                                failed_indices.push(attempt);
+                                failed_attempts.push(format!("{label}：{err}"));
+                            }
+                            Some(Err(_)) => {
+                                failed_attempts.push("探活任务异常中止".into());
+                            }
+                            None => {}
+                        }
+                    }
+                    _ = &mut sleep => {
+                        let (attempt, cand) = batch[next_idx].clone();
+                        next_idx += 1;
+                        spawned.push((attempt, cand.clone()));
+                        spawn_probe(&mut join_set, attempt, cand);
+                    }
+                }
+            } else {
+                match join_set.join_next().await {
+                    Some(Ok((_, _, Ok(opened)))) => {
+                        winner = Some(opened);
+                        break;
+                    }
+                    Some(Ok((attempt, label, Err(err)))) => {
+                        failed_indices.push(attempt);
+                        failed_attempts.push(format!("{label}：{err}"));
+                    }
+                    Some(Err(_)) => failed_attempts.push("探活任务异常中止".into()),
+                    None => break,
+                }
+            }
+        }
+        join_set.abort_all();
+        attempt_errors.extend(failed_attempts);
+
+        let Some(opened) = winner else {
+            continue;
+        };
+
+        let winner_attempt = opened.attempt;
+        let winner_label = opened.candidate.label.clone();
+        let winner_key = opened.candidate.key.clone();
+
+        // Canceled probes remain eligible: only a real failure rules out a source.
+        // Every failed round removes its winner, so retrying canceled probes is bounded.
+        for item in batch.into_iter().skip(next_idx).rev() {
+            queue.push_front(item);
+        }
+        let mut aborted_requeue = Vec::new();
+        for (attempt, cand) in spawned {
+            if attempt != winner_attempt && !failed_indices.contains(&attempt) {
+                aborted_requeue.push((attempt, cand));
+            }
+        }
+
+        match stream_opened_to_file(
+            client,
+            opened,
+            cache_dir,
+            total_sources,
+            policy,
+            on_progress,
+        )
+        .await
+        {
+            Ok(mut streamed) => {
+                match verify_streamed_payload(
+                    &mut streamed,
+                    target.asset_hash,
+                    target.exe_hash,
+                    policy.min_payload_bytes,
+                ) {
+                    Ok(expected_exe_hash) => {
+                        return Ok((streamed, expected_exe_hash, winner_key));
+                    }
+                    Err(err) => {
+                        attempt_errors.push(format!("{winner_label}：{err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                attempt_errors.push(format!("{winner_label}：{err}"));
+            }
+        }
+
+        for item in aborted_requeue {
+            queue.push_back(item);
+        }
+    }
+
+    Err(format!(
+        "所有下载源均失败（{}）。可在下方切换加速镜像或填写自定义镜像地址后重试。",
+        summarize_attempt_errors(&attempt_errors)
+    ))
 }
 
 /// Keep the verified update payload alive until installation or cancellation.
 pub async fn download_and_stage(
     info: &ReleaseInfo,
     mirror: &str,
-    on_progress: impl Fn(u64, Option<u64>, &str) + Send + Sync,
+    on_progress: impl Fn(DownloadProgress) + Send + Sync,
 ) -> Result<StagedUpdate, String> {
     let asset_url = info
         .asset_url
         .as_deref()
         .ok_or_else(|| "该版本未附带 Windows x64 程序，请前往 GitHub 手动下载。".to_owned())?;
 
-    let has_proxy = platform::system_proxy_url().is_some();
-    let candidates = download_candidates(asset_url, mirror, has_proxy);
+    let has_proxy = platform::has_system_or_env_proxy();
+    let preferred = last_good_mirror();
+    let candidates =
+        download_candidates_with_preferred(asset_url, mirror, has_proxy, preferred.as_deref());
     if candidates.is_empty() {
         return Err("加速镜像地址无效，请在「关于」页检查镜像配置。".into());
     }
 
+    on_progress(DownloadProgress {
+        phase: DownloadPhase::FetchingChecksums,
+        downloaded: 0,
+        total: info.asset_size,
+        bytes_per_sec: None,
+        source: String::new(),
+        attempt: 0,
+        total_sources: candidates.len(),
+    });
+
     let (asset_hash, exe_hash) = release_hashes(&github_client()?, info).await?;
-    let client = build_client(8, 20, 300, false)?;
-    let mut last_err = String::new();
-    let mut verified_pair: Option<(Vec<u8>, String)> = None;
+    let policy = DownloadPolicy::default();
+    let client = build_download_client(policy)?;
 
-    for (source, url) in candidates {
-        match download_once(&client, &url, &info.asset_name, &source, &on_progress).await {
-            Ok(payload) => {
-                match verified_hash(&payload, asset_hash.as_deref(), exe_hash.as_deref()) {
-                    Ok(expected) => {
-                        verified_pair = Some((payload, expected));
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = format!("{source}：{e}");
-                    }
-                }
-            }
-            Err(e) => {
-                last_err = format!("{source}：{e}");
-            }
-        }
-    }
+    let cache = config::data_dir().join("updates");
+    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
 
-    let Some((payload, expected)) = verified_pair else {
-        return Err(format!(
-            "所有下载源均失败（{last_err}）。可在下方切换加速镜像或填写自定义镜像地址后重试。"
-        ));
-    };
+    let (streamed, expected, winning_key) = download_from_candidates(
+        &client,
+        candidates,
+        DownloadTarget {
+            asset_name: &info.asset_name,
+            expected_size: info.asset_size,
+            asset_hash: asset_hash.as_deref(),
+            exe_hash: exe_hash.as_deref(),
+        },
+        &cache,
+        policy,
+        &on_progress,
+    )
+    .await?;
+
+    remember_good_mirror(&winning_key);
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let needs_elevation =
         config::ensure_writable_dir(exe.parent().ok_or("无法定位安装目录")?).is_err();
-    let cache = config::data_dir().join("updates");
-    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-    let mut archive = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
-    archive
-        .write_all(&payload)
-        .and_then(|()| archive.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
+
+    let mut signed_manifest = info.signed_manifest.clone();
+    if needs_elevation
+        && signed_manifest.is_none()
+        && let Some(pk) = signature::builtin_public_key()
+        && let Ok((_, manifest)) = fetch_signed_manifest_via_mirrors(&info.tag, mirror, &pk).await
+    {
+        signed_manifest = Some(manifest);
+    }
+
     Ok(StagedUpdate {
-        archive: Arc::new(archive.into_temp_path()),
+        archive: Arc::new(streamed.file.into_temp_path()),
         exe_hash: expected,
         needs_elevation,
+        is_zip: streamed.is_zip,
+        signed_manifest,
     })
 }
 
@@ -948,15 +1841,36 @@ pub fn apply_staged_and_restart(
             .map_err(|e| format!("启动新版本失败：{e}"))
     };
     if staged.needs_elevation {
-        return handoff::install_elevated(&cur_exe, tag, &staged.archive, launch);
+        return handoff::install_elevated(
+            &cur_exe,
+            tag,
+            &staged.archive,
+            staged.signed_manifest.as_ref(),
+            launch,
+        );
     }
-    let bytes = extract_executable_bytes(&read_archive(&staged.archive)?)?;
-    install_verified(&cur_exe, &bytes, &staged.exe_hash, launch)
+    if staged.is_zip {
+        let bytes = extract_executable_bytes(&read_archive(&staged.archive)?)?;
+        install_verified(&cur_exe, &bytes, &staged.exe_hash, launch)
+    } else {
+        let file =
+            fs::File::open(&*staged.archive).map_err(|e| format!("读取暂存更新包失败：{e}"))?;
+        install_verified_reader(&cur_exe, file, &staged.exe_hash, launch)
+    }
 }
 
 fn install_verified(
     current: &Path,
     bytes: &[u8],
+    expected: &str,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    install_verified_reader(current, std::io::Cursor::new(bytes), expected, launch)
+}
+
+fn install_verified_reader(
+    current: &Path,
+    mut source: impl Read,
     expected: &str,
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -974,9 +1888,17 @@ fn install_verified(
     let mut candidate = tempfile::NamedTempFile::new_in(current.parent().ok_or("缺少安装目录")?)
         .map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
+    let copied = std::io::copy(
+        &mut source.by_ref().take(MAX_ZIP_BYTES as u64 + 1),
+        &mut candidate,
+    )
+    .map_err(|e| format!("暂存新版程序失败：{e}"))?;
+    if copied as usize > MAX_ZIP_BYTES {
+        return Err("暂存包超过大小上限。".into());
+    }
     candidate
-        .write_all(bytes)
-        .and_then(|()| candidate.as_file().sync_all())
+        .as_file()
+        .sync_all()
         .and_then(|()| candidate.rewind())
         .and_then(|()| std::io::copy(&mut candidate, &mut digest))
         .map_err(|e| format!("暂存新版程序失败：{e}"))?;
@@ -1020,12 +1942,25 @@ fn install_verified(
 
 pub use handoff::run_install_helper;
 
-/// Clean up leftover `glosyn.exe.old` from a previous self-update on startup.
+/// Clean up leftover `glosyn.exe.old` and orphaned staged update temp files on startup.
 pub fn cleanup_old_binary() {
     if let Ok(cur) = std::env::current_exe() {
         let old = cur.with_extension("exe.old");
         if old.is_file() {
             let _ = fs::remove_file(&old);
+        }
+    }
+    cleanup_stale_updates_in(&config::data_dir().join("updates"));
+}
+
+fn cleanup_stale_updates_in(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -1510,5 +2445,666 @@ mod tests {
         drop(previous.stdin.take());
         assert!(previous.wait().unwrap().success());
         result.unwrap();
+    }
+
+    fn fast_test_policy(min_payload_bytes: u64) -> DownloadPolicy {
+        DownloadPolicy {
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_millis(600),
+            total_timeout: Duration::from_secs(5),
+            stall_grace: Duration::from_millis(120),
+            stall_window: Duration::from_millis(180),
+            min_bytes_per_sec: 16 * 1024,
+            min_payload_bytes,
+            max_resume_retries: 2,
+            min_resume_offset: 64,
+            hedge_delay: Duration::from_millis(120),
+            probe_batch_size: 3,
+        }
+    }
+
+    fn mock_pe_payload(size: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; size];
+        buf[..2].copy_from_slice(b"MZ");
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in buf.iter_mut().skip(2) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state & 0xFF) as u8;
+        }
+        buf
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut req = Vec::new();
+        while !req.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            if socket.read(&mut b).await.unwrap_or(0) == 0 {
+                break;
+            }
+            req.push(b[0]);
+            if req.len() > 8192 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&req).into_owned()
+    }
+
+    #[test]
+    fn prefers_zip_over_exe_and_captures_asset_size() {
+        let exe_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let zip_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let json = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/pastchais/glosyn/releases/tag/v0.3.0",
+            "published_at": "2026-12-08T12:00:00Z",
+            "body": format!("- `Glosyn-v0.3.0-windows-x64.zip`: `{zip_hash}`\n- `glosyn.exe`: `{exe_hash}`"),
+            "assets": [
+                {
+                    "name": "glosyn.exe",
+                    "size": 21424128,
+                    "browser_download_url": "https://example.invalid/glosyn.exe"
+                },
+                {
+                    "name": "Glosyn-v0.3.0-windows-x64.zip",
+                    "size": 9290482,
+                    "browser_download_url": "https://example.invalid/Glosyn-v0.3.0-windows-x64.zip"
+                }
+            ]
+        });
+        let info = parse_release_json(&json).unwrap();
+        assert_eq!(info.asset_name, "Glosyn-v0.3.0-windows-x64.zip");
+        assert_eq!(info.asset_size, Some(9290482));
+        assert_eq!(info.inline_asset_sha256.as_deref(), Some(zip_hash));
+        assert_eq!(info.inline_exe_sha256.as_deref(), Some(exe_hash));
+
+        // Manifest with both ZIP and EXE prefers ZIP and ignores comment lines
+        let sums = format!(
+            "# glosyn-release: v0.3.0\n{zip_hash}  Glosyn-v0.3.0-windows-x64.zip\n{exe_hash}  glosyn.exe\n"
+        );
+        let from_sums = release_from_sums_text("v0.3.0", &sums, None).unwrap();
+        assert_eq!(from_sums.asset_name, "Glosyn-v0.3.0-windows-x64.zip");
+        assert_eq!(from_sums.inline_asset_sha256.as_deref(), Some(zip_hash));
+        assert_eq!(from_sums.inline_exe_sha256.as_deref(), Some(exe_hash));
+
+        // Legacy manifest with only glosyn.exe falls back seamlessly
+        let legacy_sums = format!("{exe_hash}  glosyn.exe\n");
+        let legacy = release_from_sums_text("v0.2.9", &legacy_sums, None).unwrap();
+        assert_eq!(legacy.asset_name, "glosyn.exe");
+        assert_eq!(legacy.inline_asset_sha256.as_deref(), Some(exe_hash));
+    }
+
+    #[test]
+    fn formats_download_progress_without_zero_total_bug() {
+        let unknown = DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            downloaded: 2 * 1024 * 1024,
+            total: None,
+            bytes_per_sec: Some(512 * 1024),
+            source: "cdn.gh-proxy.org".into(),
+            attempt: 1,
+            total_sources: 7,
+        };
+        let full = format_download_status(&unknown, false);
+        assert!(full.contains("2.0 MiB"));
+        assert!(full.contains("总大小未知"));
+        assert!(!full.contains("/ 0"));
+        assert!(download_fraction(&unknown).is_none());
+
+        let zero_total = DownloadProgress {
+            total: Some(0),
+            ..unknown.clone()
+        };
+        assert!(!format_download_status(&zero_total, false).contains("/ 0"));
+        assert!(download_fraction(&zero_total).is_none());
+
+        let known = DownloadProgress {
+            phase: DownloadPhase::Downloading,
+            downloaded: 4 * 1024 * 1024,
+            total: Some(8 * 1024 * 1024),
+            bytes_per_sec: Some(2 * 1024 * 1024),
+            source: "ghfast.top".into(),
+            attempt: 2,
+            total_sources: 7,
+        };
+        let known_text = format_download_status(&known, false);
+        assert!(known_text.contains("4.0 MiB / 8.0 MiB"));
+        assert!(known_text.contains("50%"));
+        assert!(known_text.contains("2.0 MiB/s"));
+        assert_eq!(download_fraction(&known), Some(0.5));
+        assert!(format_download_status(&known, true).contains("50%"));
+    }
+
+    #[test]
+    fn promotes_last_good_mirror_only_in_auto_mode() {
+        let raw = "https://github.com/pastchais/glosyn/releases/download/v0.3.0/Glosyn.zip";
+        let auto =
+            download_candidates_with_preferred(raw, "auto", false, Some("https://ghfast.top"));
+        assert_eq!(auto[0].label, "ghfast.top");
+
+        let direct =
+            download_candidates_with_preferred(raw, "direct", false, Some("https://ghfast.top"));
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].key, "direct");
+
+        let explicit = download_candidates_with_preferred(
+            raw,
+            "https://hk.gh-proxy.org/",
+            false,
+            Some("https://ghfast.top"),
+        );
+        assert_eq!(explicit[0].label, "hk.gh-proxy.org");
+    }
+
+    #[tokio::test]
+    async fn hedged_probe_rejects_bad_size_and_slow_mirror_and_succeeds_on_fast_source() {
+        use tokio::io::AsyncWriteExt;
+
+        let exe = mock_pe_payload(4096);
+        let zip = build_minimal_zip("glosyn.exe", &exe);
+        let zip_sha = sha256_hex(&zip);
+        let exe_sha = sha256_hex(&exe);
+
+        // Source 1: returns mismatched Content-Length -> rejected immediately at 0 bytes
+        let bad_len_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_len_url = format!("http://{}/bad.zip", bad_len_listener.local_addr().unwrap());
+        let bad_len_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_len_listener.accept().await {
+                read_http_request(&mut sock).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nConnection: close\r\n\r\nPK",
+                    )
+                    .await;
+            }
+        });
+
+        // Source 2: hangs on first byte past hedge_delay so Source 3 wins via hedged race
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_url = format!("http://{}/stall.zip", stall_listener.local_addr().unwrap());
+        let stall_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = stall_listener.accept().await {
+                read_http_request(&mut sock).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        // Source 3: fast healthy ZIP server
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_url = format!("http://{}/good.zip", good_listener.local_addr().unwrap());
+        let zip_clone = zip.clone();
+        let good_srv = tokio::spawn(async move {
+            let (mut sock, _) = good_listener.accept().await.unwrap();
+            read_http_request(&mut sock).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                zip_clone.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&zip_clone).await.unwrap();
+        });
+
+        let candidates = vec![
+            DownloadCandidate {
+                key: "bad-len".into(),
+                label: "bad-len".into(),
+                url: bad_len_url,
+            },
+            DownloadCandidate {
+                key: "stall".into(),
+                label: "stall".into(),
+                url: stall_url,
+            },
+            DownloadCandidate {
+                key: "good".into(),
+                label: "good".into(),
+                url: good_url,
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let policy = fast_test_policy(512);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(policy.connect_timeout)
+            .read_timeout(policy.read_timeout)
+            .timeout(policy.total_timeout)
+            .build()
+            .unwrap();
+
+        let (streamed, verified_exe, winning_key) = download_from_candidates(
+            &client,
+            candidates,
+            DownloadTarget {
+                asset_name: "Glosyn-v0.3.0-windows-x64.zip",
+                expected_size: Some(zip.len() as u64),
+                asset_hash: Some(&zip_sha),
+                exe_hash: Some(&exe_sha),
+            },
+            dir.path(),
+            policy,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+
+        stall_srv.abort();
+        let _ = bad_len_srv.await;
+        good_srv.await.unwrap();
+
+        assert_eq!(winning_key, "good");
+        assert!(streamed.is_zip);
+        assert_eq!(verified_exe, exe_sha);
+    }
+
+    #[tokio::test]
+    async fn hedged_download_retries_canceled_sources_until_success_or_exhaustion() {
+        use tokio::io::AsyncWriteExt;
+
+        async fn reply(socket: &mut tokio::net::TcpStream, payload: &[u8]) {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(payload).await.unwrap();
+        }
+
+        for valid_last_source in [true, false] {
+            let payload = mock_pe_payload(4096);
+            let expected = sha256_hex(&payload);
+            let mut corrupted = payload.clone();
+            corrupted[100] ^= 1;
+            let mut servers = tokio::task::JoinSet::new();
+            let (first_probe, first_seen) = tokio::sync::oneshot::channel();
+            let (second_probe, second_seen) = tokio::sync::oneshot::channel();
+            let mut candidates = Vec::new();
+
+            for (key, wait) in [("bad-a", first_seen), ("bad-c", second_seen)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/glosyn.exe", listener.local_addr().unwrap());
+                candidates.push(DownloadCandidate {
+                    key: key.into(),
+                    label: key.into(),
+                    url,
+                });
+                let data = corrupted.clone();
+                servers.spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut socket).await;
+                    // Wait for the other probe to start before winning with invalid bytes.
+                    wait.await.unwrap();
+                    reply(&mut socket, &data).await;
+                });
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            candidates.insert(
+                1,
+                DownloadCandidate {
+                    key: "last-source".into(),
+                    label: "last-source".into(),
+                    url: format!("http://{}/glosyn.exe", listener.local_addr().unwrap()),
+                },
+            );
+            let final_payload = if valid_last_source {
+                payload.clone()
+            } else {
+                corrupted
+            };
+            servers.spawn(async move {
+                let mut canceled_probes = Vec::new();
+                for signal in [first_probe, second_probe] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut socket).await;
+                    signal.send(()).unwrap();
+                    // Keep both responses pending until the downloader cancels them.
+                    canceled_probes.push(socket);
+                }
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await;
+                reply(&mut socket, &final_payload).await;
+            });
+
+            let mut policy = fast_test_policy(512);
+            policy.probe_batch_size = 2;
+            policy.hedge_delay = Duration::from_millis(10);
+            policy.read_timeout = Duration::from_secs(2);
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .read_timeout(policy.read_timeout)
+                .timeout(policy.total_timeout)
+                .build()
+                .unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                download_from_candidates(
+                    &client,
+                    candidates,
+                    DownloadTarget {
+                        asset_name: "glosyn.exe",
+                        expected_size: Some(payload.len() as u64),
+                        asset_hash: Some(&expected),
+                        exe_hash: Some(&expected),
+                    },
+                    cache.path(),
+                    policy,
+                    &|_| {},
+                ),
+            )
+            .await
+            .expect("download candidates must be exhausted in finite time");
+
+            if valid_last_source {
+                let (streamed, hash, key) = result.unwrap_or_else(|err| {
+                    panic!("the healthy source was canceled twice, not failed: {err}")
+                });
+                assert_eq!(key, "last-source");
+                assert_eq!(hash, expected);
+                assert_eq!(fs::read(streamed.file.path()).unwrap(), payload);
+            } else {
+                let error = result.err().expect("all three invalid sources must fail");
+                for key in ["bad-a", "bad-c", "last-source"] {
+                    assert!(error.contains(key), "missing failure for {key}: {error}");
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(result) = servers.join_next().await {
+                    result.unwrap();
+                }
+            })
+            .await
+            .expect("every source must have finished serving");
+            assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cuts_off_low_speed_trickle_and_switches_to_healthy_source() {
+        use tokio::io::AsyncWriteExt;
+
+        let exe = mock_pe_payload(4096);
+        let exe_sha = sha256_hex(&exe);
+
+        // Trickle server: sends header + 2 bytes immediately, then 16 bytes every 80ms (~200 B/s)
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}/slow.exe", slow_listener.local_addr().unwrap());
+        let slow_len = exe.len();
+        let slow_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                read_http_request(&mut sock).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {slow_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(b"MZ").await;
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if sock.write_all(&[0x41u8; 16]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_url = format!("http://{}/fast.exe", fast_listener.local_addr().unwrap());
+        let exe_clone = exe.clone();
+        let fast_srv = tokio::spawn(async move {
+            let (mut sock, _) = fast_listener.accept().await.unwrap();
+            read_http_request(&mut sock).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                exe_clone.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&exe_clone).await.unwrap();
+        });
+
+        let candidates = vec![
+            DownloadCandidate {
+                key: "slow".into(),
+                label: "slow".into(),
+                url: slow_url,
+            },
+            DownloadCandidate {
+                key: "fast".into(),
+                label: "fast".into(),
+                url: fast_url,
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = fast_test_policy(512);
+        policy.probe_batch_size = 1; // force slow to win probe first so stall watchdog is exercised
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(policy.connect_timeout)
+            .read_timeout(policy.read_timeout)
+            .timeout(policy.total_timeout)
+            .build()
+            .unwrap();
+
+        let (streamed, verified_exe, winning_key) = download_from_candidates(
+            &client,
+            candidates,
+            DownloadTarget {
+                asset_name: "glosyn.exe",
+                expected_size: Some(exe.len() as u64),
+                asset_hash: Some(&exe_sha),
+                exe_hash: Some(&exe_sha),
+            },
+            dir.path(),
+            policy,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+
+        slow_srv.abort();
+        fast_srv.await.unwrap();
+
+        assert_eq!(winning_key, "fast");
+        assert!(!streamed.is_zip);
+        assert_eq!(verified_exe, exe_sha);
+    }
+
+    #[tokio::test]
+    async fn resumes_truncated_download_via_http_range_206() {
+        use tokio::io::AsyncWriteExt;
+
+        let exe = mock_pe_payload(4096);
+        let exe_sha = sha256_hex(&exe);
+        let split = 1024usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/resume.exe", listener.local_addr().unwrap());
+        let exe_clone = exe.clone();
+        let srv = tokio::spawn(async move {
+            // Request 1: drop connection after sending first `split` bytes
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_request(&mut sock1).await;
+            assert!(!req1.to_ascii_lowercase().contains("range:"));
+            let head1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                exe_clone.len()
+            );
+            sock1.write_all(head1.as_bytes()).await.unwrap();
+            sock1.write_all(&exe_clone[..split]).await.unwrap();
+            drop(sock1);
+
+            // Request 2: expect Range + If-Range and serve 206 Partial Content for remainder
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_request(&mut sock2).await;
+            let lower = req2.to_ascii_lowercase();
+            assert!(lower.contains(&format!("range: bytes={split}-")), "{req2}");
+            assert!(lower.contains("if-range: \"v1\""), "{req2}");
+            let rest = &exe_clone[split..];
+            let head2 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                exe_clone.len() - 1,
+                exe_clone.len(),
+                rest.len()
+            );
+            sock2.write_all(head2.as_bytes()).await.unwrap();
+            sock2.write_all(rest).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = fast_test_policy(512);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(policy.connect_timeout)
+            .read_timeout(policy.read_timeout)
+            .timeout(policy.total_timeout)
+            .build()
+            .unwrap();
+
+        let (streamed, verified_exe, winning_key) = download_from_candidates(
+            &client,
+            vec![DownloadCandidate {
+                key: "resume".into(),
+                label: "resume".into(),
+                url,
+            }],
+            DownloadTarget {
+                asset_name: "glosyn.exe",
+                expected_size: Some(exe.len() as u64),
+                asset_hash: Some(&exe_sha),
+                exe_hash: Some(&exe_sha),
+            },
+            dir.path(),
+            policy,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(winning_key, "resume");
+        assert_eq!(verified_exe, exe_sha);
+        assert_eq!(streamed.size, exe.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn streams_chunked_without_content_length_and_cleans_stale_updates() {
+        use tokio::io::AsyncWriteExt;
+
+        let exe = mock_pe_payload(2048);
+        let exe_sha = sha256_hex(&exe);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chunked.exe", listener.local_addr().unwrap());
+        let exe_clone = exe.clone();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_http_request(&mut sock).await;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for chunk in exe_clone.chunks(512) {
+                sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                sock.write_all(chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("orphan.tmp");
+        fs::write(&stale, b"leftover").unwrap();
+        cleanup_stale_updates_in(dir.path());
+        assert!(!stale.exists());
+
+        let policy = fast_test_policy(512);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let seen_zero_total = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_zero_ref = seen_zero_total.clone();
+
+        let (_streamed, verified, _) = download_from_candidates(
+            &client,
+            vec![DownloadCandidate {
+                key: "chunked".into(),
+                label: "chunked".into(),
+                url,
+            }],
+            DownloadTarget {
+                asset_name: "glosyn.exe",
+                expected_size: None,
+                asset_hash: Some(&exe_sha),
+                exe_hash: None,
+            },
+            dir.path(),
+            policy,
+            &move |p| {
+                if p.total == Some(0) {
+                    seen_zero_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        assert_eq!(verified, exe_sha);
+        assert!(!seen_zero_total.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_verifies_signed_manifest_from_local_mirror() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tokio::io::AsyncWriteExt;
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk: [u8; 32] = pair.public_key().as_ref().try_into().unwrap();
+
+        let exe_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let manifest = format!("# glosyn-release: v0.3.0\n{exe_sha}  glosyn.exe\n");
+        let sig_hex = format!("{}\n", hex::encode(pair.sign(manifest.as_bytes()).as_ref()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let manifest_clone = manifest.clone();
+        let sig_clone = sig_hex.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let body = if req.contains("SHA256SUMS.txt.sig") {
+                    sig_clone.as_bytes()
+                } else {
+                    manifest_clone.as_bytes()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (text, signed) = fetch_signed_manifest_from_urls(
+            &client,
+            &format!("{base}/SHA256SUMS.txt"),
+            &format!("{base}/SHA256SUMS.txt.sig"),
+            "v0.3.0",
+            &pk,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(text, manifest);
+        assert_eq!(signed.sums, manifest.as_bytes());
+        assert_eq!(signed.sig, sig_hex.as_bytes());
     }
 }
