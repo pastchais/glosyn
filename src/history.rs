@@ -522,6 +522,16 @@ impl HistoryStore {
             .find(|e| same_lookup_key(&e.source, &e.target_lang, s, target_lang))
         {
             entry.starred = !entry.starred;
+            if entry.starred
+                && let Some(current) = fallback
+            {
+                entry.translation = current.translation;
+                entry.service = current.service;
+                entry.source_lang = current.source_lang;
+                if !current.phonetic.is_empty() {
+                    entry.phonetic = current.phonetic;
+                }
+            }
             let new_state = entry.starred;
             self.enforce_capacity();
             return new_state;

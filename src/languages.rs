@@ -1,5 +1,67 @@
 pub const ZH_HANS: &str = "zh-HANS";
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LanguagePair {
+    pub native: String,
+    pub foreign: String,
+}
+
+impl LanguagePair {
+    pub fn suggested(previous: &str) -> Self {
+        let preferred = windows::Globalization::ApplicationLanguages::Languages()
+            .ok()
+            .and_then(|values| values.GetAt(0).ok())
+            .map(|s| s.to_string());
+        Self::from_locale(preferred.as_deref().unwrap_or(""), previous)
+    }
+
+    fn from_locale(locale: &str, previous: &str) -> Self {
+        let code = locale
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let known = list();
+        let native = known
+            .iter()
+            .find(|s| same_language(s, &code))
+            .map(String::as_str)
+            .unwrap_or(ZH_HANS);
+        let foreign = if !same_language(previous, native)
+            && known.iter().any(|s| same_language(s, previous))
+        {
+            canonical(previous)
+        } else if native == "en" {
+            ZH_HANS
+        } else {
+            "en"
+        };
+        Self {
+            native: native.into(),
+            foreign: foreign.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let supported = list();
+        if !supported.contains(&self.native) || !supported.contains(&self.foreign) {
+            return Err("请选择支持的母语和常用外语。".into());
+        }
+        if same_language(&self.native, &self.foreign) {
+            return Err("母语和常用外语需要选择不同的语言。".into());
+        }
+        Ok(())
+    }
+
+    pub fn target(&self, source: &str) -> &str {
+        if same_language(source, &self.native) {
+            &self.foreign
+        } else {
+            &self.native
+        }
+    }
+}
+
 pub fn list() -> Vec<String> {
     [
         "zh-HANS", "en", "ja", "ko", "fr", "de", "ru", "es", "pt", "it", "ar", "th", "he", "el",
@@ -239,6 +301,23 @@ pub fn resolve_target(detected: &str, requested: &str, configured: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_respects_system_locale_and_previous_target() {
+        let pair = LanguagePair::from_locale("ja-JP", "fr");
+        assert_eq!(pair.target("ja"), "fr");
+        assert_eq!(pair.target("en"), "ja");
+        assert_eq!(LanguagePair::from_locale("en-GB", "auto").foreign, ZH_HANS);
+        assert_eq!(LanguagePair::from_locale("zh-CN", "zh-HANS").foreign, "en");
+        assert!(
+            LanguagePair {
+                native: "en".into(),
+                foreign: "en".into()
+            }
+            .validate()
+            .is_err()
+        );
+    }
 
     #[test]
     fn target_falls_back_to_opposite_of_detected() {

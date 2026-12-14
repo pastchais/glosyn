@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod dictionary;
 pub mod providers;
 pub mod source;
@@ -264,6 +265,29 @@ pub fn parse_pos_items(meanings: &str) -> Vec<PosItem> {
 }
 
 impl DictionaryEntry {
+    fn storage_bytes(&self) -> usize {
+        let mut bytes = self.headword.len()
+            + self.base_lemma.as_ref().map_or(0, String::len)
+            + self.meanings.len()
+            + self.phonetic.len()
+            + self.uk_phonetic.len()
+            + self.us_phonetic.len();
+        for (key, value) in self.word_forms.iter().chain(&self.derivatives) {
+            bytes += size_of::<(String, String)>() + key.len() + value.len();
+        }
+        for pos in &self.pos_items {
+            bytes += size_of::<PosItem>() + pos.pos.len() + pos.meaning.len();
+            for sense in &pos.senses {
+                bytes += size_of::<SenseItem>()
+                    + sense.meaning.len()
+                    + sense.detail_pos.len()
+                    + sense.example_en.len()
+                    + sense.example_zh.len();
+            }
+        }
+        bytes
+    }
+
     pub fn complete_forms_from(&mut self, other: &Self) {
         if !self.headword.eq_ignore_ascii_case(&other.headword) {
             return;

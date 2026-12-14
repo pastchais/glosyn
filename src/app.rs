@@ -22,8 +22,11 @@ use crate::platform;
 use crate::screen;
 use crate::selection;
 
+use crate::translate::cache::{QueryKey, TranslationCache};
 use crate::translate::{self, Request, RunEvent, Service, TranslateError, providers};
 use crate::trigger::{self, TriggerConfig, TriggerEvent, TriggerHandle};
+
+mod replacement;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -49,6 +52,7 @@ pub enum HotkeyAction {
     Panel,
     Ocr,
     Selection,
+    Replace,
     Minimal,
 }
 
@@ -61,6 +65,7 @@ pub const BADGE_SIZE: f32 = 30.0;
 pub const NO_TRANSLATION: &str = "当前启用的服务未返回结果。";
 
 pub struct CardState {
+    query: Option<QueryKey>,
     reverse_lookup_pending: bool,
     pub service: Service,
     pub run_id: u64,
@@ -78,6 +83,7 @@ pub struct CardState {
 impl CardState {
     pub fn new(service: Service) -> Self {
         Self {
+            query: None,
             service,
             run_id: 0,
             text: String::new(),
@@ -91,6 +97,27 @@ impl CardState {
             started_at: None,
             elapsed: None,
         }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.finished && !self.streaming && self.error.is_none() && !self.text.trim().is_empty()
+    }
+
+    fn primary(cards: &[Self], selected: Option<Service>) -> Option<&Self> {
+        let mut translations = cards
+            .iter()
+            .filter(|c| c.service != Service::Dictionary && c.complete());
+        translations
+            .clone()
+            .find(|c| Some(c.service) == selected)
+            .or_else(|| translations.next())
+            .or_else(|| {
+                if cards.iter().all(Self::is_terminal) {
+                    cards.iter().find(|c| c.complete())
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -113,6 +140,7 @@ pub struct BubbleState {
     pub cards: Vec<CardState>,
     pub pinned: bool,
     pub last_edit: Option<Instant>,
+    pub composing: bool,
     pub dirty: bool,
     pub show_services: bool,
     pub show_history: bool,
@@ -165,6 +193,7 @@ enum MinimalRetry {
     #[default]
     Translate,
     Selection,
+    Reselect,
     Recovery,
     Snip,
 }
@@ -366,6 +395,14 @@ pub enum AppEvent {
         seq: u64,
         result: Result<String, selection::CaptureError>,
     },
+    ReplacementCaptured {
+        seq: u64,
+        result: Result<selection::replacement::Captured, selection::CaptureError>,
+    },
+    ReplacementFinished {
+        seq: u64,
+        result: Result<(), &'static str>,
+    },
     Ocr {
         seq: u64,
         result: Result<String, String>,
@@ -465,7 +502,9 @@ pub struct GlosynApp {
     next_run_id: u64,
     capture_seq: u64,
     selection_cancel: Option<selection::CaptureCancellation>,
+    replacement: Option<replacement::Replacement>,
     active_run: Option<TranslationRun>,
+    translation_cache: TranslationCache,
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
@@ -482,6 +521,9 @@ pub struct GlosynApp {
 
 impl Drop for GlosynApp {
     fn drop(&mut self) {
+        if let Some(cancel) = self.selection_cancel.take() {
+            cancel.cancel();
+        }
         if let Some(handle) = self.download_handle.take() {
             handle.abort();
         }
@@ -650,7 +692,9 @@ impl GlosynApp {
             next_run_id: 1,
             capture_seq: 0,
             selection_cancel: None,
+            replacement: None,
             active_run: None,
+            translation_cache: TranslationCache::default(),
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
@@ -664,7 +708,7 @@ impl GlosynApp {
             last_focused_at: None,
             previous_foreground: 0,
         };
-        app.bubble.target_lang = app.settings.target_language.clone();
+        app.bubble.target_lang = app.settings.reading_language().into();
         app.bubble.focus_composer = !hidden && !start_settings;
         if app.settings.service_enabled("dictionary") {
             translate::dictionary::warm_up({
@@ -694,6 +738,7 @@ impl GlosynApp {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
+        config::isolate_data_dir();
         let settings = Settings::default();
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
@@ -750,7 +795,9 @@ impl GlosynApp {
             next_run_id: 1,
             capture_seq: 0,
             selection_cancel: None,
+            replacement: None,
             active_run: None,
+            translation_cache: TranslationCache::default(),
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
@@ -764,7 +811,7 @@ impl GlosynApp {
             last_focused_at: Some(Instant::now()),
             previous_foreground: 0,
         };
-        app.bubble.target_lang = app.settings.target_language.clone();
+        app.bubble.target_lang = app.settings.reading_language().into();
         app
     }
 
@@ -868,6 +915,9 @@ impl GlosynApp {
     }
 
     pub fn set_target_language(&mut self, language: &str) {
+        if self.replacement_writing() {
+            return;
+        }
         if !self.prepare_translation_change() {
             return;
         }
@@ -947,40 +997,11 @@ impl GlosynApp {
             return;
         }
         let target = self.bubble.target_lang.clone();
-        let best_card = self
-            .bubble
-            .cards
-            .iter()
-            .find(|c| !c.is_suppressed() && !c.text.trim().is_empty());
-        let phonetic = self
-            .bubble
-            .cards
-            .iter()
-            .filter_map(|c| c.dictionary.as_ref())
-            .chain(self.bubble.lexical.iter())
-            .chain(self.minimal.dictionary.iter())
-            .find_map(|d| {
-                if !d.us_phonetic.is_empty() {
-                    Some(d.us_phonetic.clone())
-                } else if !d.uk_phonetic.is_empty() {
-                    Some(d.uk_phonetic.clone())
-                } else if !d.phonetic.is_empty() {
-                    Some(d.phonetic.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-        let fallback = best_card.map(|c| HistoryEntry {
-            source: src.clone(),
-            translation: c.text.clone(),
-            phonetic,
-            source_lang: self.bubble.source_lang.clone(),
-            target_lang: target.clone(),
-            service: c.service.name(),
-            starred: true,
-            ..Default::default()
-        });
+        let fallback = self.current_entry(&src, &self.bubble.source_lang, &target);
+        if fallback.is_none() && !self.history.is_starred(&src, &target) {
+            self.notify(self.unavailable_result().into(), false);
+            return;
+        }
         let path = crate::history::history_path();
         self.begin_history_task(move |history| {
             let starred =
@@ -995,7 +1016,7 @@ impl GlosynApp {
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     ) {
-        if !matches!(self.mode, Mode::Hidden | Mode::Badge) {
+        if self.replacement.is_some() || !matches!(self.mode, Mode::Hidden | Mode::Badge) {
             return;
         }
         let Some(info) = screen::monitor_at_point(cursor_phys.0, cursor_phys.1) else {
@@ -1055,7 +1076,7 @@ impl GlosynApp {
         self.bubble.recognizing = false;
         self.bubble.detected.clear();
         self.bubble.target_lang_manual = false;
-        self.bubble.target_lang = self.settings.target_language.clone();
+        self.bubble.target_lang = self.settings.reading_language().into();
         self.bubble_height = 156.0;
         self.bubble.focus_composer = true;
     }
@@ -1076,7 +1097,7 @@ impl GlosynApp {
             self.bubble.dirty = false;
             self.bubble.last_edit = None;
             self.bubble.target_lang_manual = false;
-            self.bubble.target_lang = self.settings.target_language.clone();
+            self.bubble.target_lang = self.settings.reading_language().into();
             self.bubble_height = 156.0;
         } else {
             self.bubble.dirty = true;
@@ -1096,7 +1117,7 @@ impl GlosynApp {
         }
         self.bubble.focus_composer = true;
         let source = self.bubble.source_lang.clone();
-        let target = if source == "auto" {
+        let target = if source == "auto" && !self.bubble.target_lang_manual {
             String::new()
         } else {
             self.bubble.target_lang.clone()
@@ -1118,6 +1139,7 @@ impl GlosynApp {
     }
 
     fn next_capture_seq(&mut self) -> u64 {
+        self.replacement = None;
         if let Some(cancel) = self.selection_cancel.take() {
             cancel.cancel();
         }
@@ -1228,6 +1250,7 @@ impl GlosynApp {
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
+        self.bubble.composing = false;
         if self.mode != mode {
             if self.mode == Mode::Snip {
                 self.snip.screenshot = None;
@@ -1299,6 +1322,9 @@ impl GlosynApp {
     }
 
     pub fn expand_minimal_to_bubble(&mut self) {
+        if self.replacement.is_some() {
+            self.invalidate_capture();
+        }
         self.bubble.pinned = self.minimal.pinned;
         self.bubble.recognizing = self.minimal.recognizing;
         if self.bubble.lexical.is_none() && self.minimal.dictionary.is_some() {
@@ -1336,6 +1362,7 @@ impl GlosynApp {
             .find_map(|c| c.dictionary.clone())
             .or_else(|| self.bubble.lexical.clone());
         let mut min_state = MinimalState {
+            service: self.minimal.service,
             pinned: self.bubble.pinned,
             recognizing: self.bubble.recognizing,
             dictionary: dict_from_cards,
@@ -1361,7 +1388,7 @@ impl GlosynApp {
 
     pub fn open_with_text(&mut self, text: String, minimal: bool) {
         let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() || !self.prepare_translation_change() {
+        if trimmed.is_empty() || !self.begin_translation() {
             return;
         }
         self.suspend_settings();
@@ -1387,7 +1414,7 @@ impl GlosynApp {
             }
         } else {
             self.bubble.source = trimmed.clone();
-            self.bubble.target_lang = self.settings.target_language.clone();
+            self.bubble.target_lang = self.settings.reading_language().into();
             self.bubble.focus_composer = true;
             if !in_place || self.mode != Mode::Bubble {
                 self.bubble_height = 280.0_f32.min(self.max_bubble_height());
@@ -1405,7 +1432,28 @@ impl GlosynApp {
         source_lang: String,
         target_lang: String,
     ) {
-        if !self.prepare_translation_change() {
+        self.translate_text(raw_text, source_lang, target_lang, false);
+    }
+
+    fn begin_translation(&mut self) -> bool {
+        if !self.translation_change_allowed() {
+            return false;
+        }
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
+            return false;
+        }
+        true
+    }
+
+    fn translate_text(
+        &mut self,
+        raw_text: String,
+        source_lang: String,
+        target_lang: String,
+        force: bool,
+    ) {
+        if !self.begin_translation() {
             return;
         }
         self.invalidate_capture();
@@ -1430,16 +1478,21 @@ impl GlosynApp {
         } else {
             languages::canonical(&detected).to_string()
         };
-        let effective_requested = if source_lang == "auto" && !self.bubble.target_lang_manual {
+        let effective_requested = if !self.bubble.target_lang_manual
+            && (source_lang == "auto" || self.settings.language_pair.is_some())
+        {
             ""
         } else {
             target_lang.as_str()
         };
-        let resolved_target = languages::resolve_target(
-            &detected,
-            effective_requested,
-            &self.settings.target_language,
-        );
+        let direction = if source_lang == "auto" {
+            &detected
+        } else {
+            &source_lang
+        };
+        let resolved_target = self
+            .settings
+            .translation_target(direction, effective_requested);
         let req = Request {
             text: prepared,
             source_lang,
@@ -1447,7 +1500,7 @@ impl GlosynApp {
             translation_only: minimal,
         };
 
-        let cards: Vec<_> = self
+        let mut cards: Vec<_> = self
             .settings
             .services
             .active()
@@ -1457,10 +1510,60 @@ impl GlosynApp {
             self.reject_translation("请先在设置中启用至少一个翻译服务。".into());
             return;
         }
-        let Some(runtime) = &self.runtime else {
+        let Some(runtime) = self.runtime.as_ref().map(|r| r.handle().clone()) else {
             self.reject_translation("异步运行时初始化失败，无法翻译。".into());
             return;
         };
+        let mut run_settings = self.settings.clone();
+        if !minimal {
+            run_settings.llm_profile = self.active_llm_profile().to_owned();
+        }
+        let run_id = self.next_run_id;
+        self.next_run_id += 1;
+        let mut cached = Vec::new();
+        let mut previous = std::mem::take(&mut self.translation_handles);
+        if let Some(handle) = self.lexical_handle.take() {
+            handle.abort();
+        }
+        run_settings.services.enabled.clear();
+        for card in &mut cards {
+            let service = card.service;
+            let key = QueryKey::new(&req, service, &run_settings);
+            // Retain the old card's event id only for the exact task being reused.
+            if !force
+                && let Some(old) = self
+                    .bubble
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.service == service && c.query == Some(key) && !c.is_terminal())
+                && let Some(handle) = previous.remove(&service)
+            {
+                std::mem::swap(old, card);
+                self.translation_handles.insert(service, handle);
+                continue;
+            }
+            card.query = Some(key);
+            card.run_id = run_id;
+            card.streaming = true;
+            card.started_at = Some(Instant::now());
+            if force {
+                self.translation_cache.remove(key);
+            } else if self.settings.history_enabled
+                && let Some(result) = self.translation_cache.get(key)
+            {
+                cached.push(RunEvent::Done {
+                    run_id,
+                    service,
+                    result: Box::new(result),
+                });
+                card.query = None;
+                continue;
+            }
+            run_settings.services.enabled.push(service.name());
+        }
+        for (_, handle) in previous {
+            handle.abort();
+        }
         self.bubble.target_lang = resolved_target.clone();
         self.bubble.detected = display_detected;
         self.bubble.cards = cards;
@@ -1469,8 +1572,6 @@ impl GlosynApp {
         self.bubble.last_edit = None;
         self.bubble.recognizing = false;
 
-        let run_id = self.next_run_id;
-        self.next_run_id += 1;
         self.active_run = Some(TranslationRun {
             id: run_id,
             history_removed: false,
@@ -1478,29 +1579,20 @@ impl GlosynApp {
             source_lang: req.source_lang.clone(),
             target_lang: resolved_target.clone(),
         });
-        for card in &mut self.bubble.cards {
-            card.run_id = run_id;
-            card.streaming = true;
-            card.started_at = Some(Instant::now());
-        }
         self.minimal.loading = minimal;
-        let wake = self.wake_callback();
-        let mut run_settings = self.settings.clone();
-        if !minimal {
-            run_settings.llm_profile = self.active_llm_profile().to_owned();
-        }
-        let handles = {
+        self.minimal.select_result(&self.bubble.cards);
+        if !run_settings.services.enabled.is_empty() {
             let _guard = runtime.enter();
-            translate::run(
+            let handles = translate::run(
                 run_id,
                 req,
                 run_settings,
                 self.credentials.clone(),
                 self.run_tx.clone(),
-                wake,
-            )
-        };
-        self.translation_handles.extend(handles);
+                self.wake_callback(),
+            );
+            self.translation_handles.extend(handles);
+        }
 
         // Concurrent non-blocking lexical POS & word-form enrichment for single words
         // (supports both English -> Chinese and short Chinese -> English in Bubble & Minimal).
@@ -1510,6 +1602,9 @@ impl GlosynApp {
                     && resolved_target == "en"))
         {
             self.start_lexical_lookup(run_id, None, raw_text);
+        }
+        for event in cached {
+            self.handle_run_event(event);
         }
     }
 
@@ -1574,19 +1669,15 @@ impl GlosynApp {
                 return;
             }
         };
-        let detected = langdetect::detect(&prepared);
-        let resolved_target = languages::resolve_target(
-            &detected,
-            &self.bubble.target_lang,
-            &self.settings.target_language,
-        );
+        let resolved_target = self.bubble.target_lang.clone();
         let req = Request {
             text: prepared,
             source_lang: self.bubble.source_lang.clone(),
             target_lang: resolved_target.clone(),
-            translation_only: false,
+            translation_only: self.mode == Mode::Minimal,
         };
 
+        let was_primary = self.primary_card().is_some_and(|c| c.service == service);
         let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) else {
             return;
         };
@@ -1599,6 +1690,8 @@ impl GlosynApp {
         if let Some(handle) = self.translation_handles.remove(&service) {
             handle.abort();
         }
+        self.minimal.select_result(&self.bubble.cards);
+        self.history_dirty |= was_primary && self.settings.history_enabled;
         self.bubble.target_lang = resolved_target;
         if self.active_run.is_none() {
             self.active_run = Some(TranslationRun {
@@ -1616,6 +1709,11 @@ impl GlosynApp {
         settings.llm_profile = self.active_llm_profile().to_owned();
         settings.services.order = vec![service.name()];
         settings.services.enabled = vec![service.name()];
+        let key = QueryKey::new(&req, service, &settings);
+        self.translation_cache.remove(key);
+        if let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) {
+            card.query = Some(key);
+        }
         let wake = self.wake_callback();
         let _guard = runtime.enter();
         let handles = translate::run(
@@ -1709,6 +1807,7 @@ impl GlosynApp {
     }
 
     fn reject_translation(&mut self, message: String) {
+        self.abort_translations();
         // A rejected auto-translation must not be retried on every frame. The
         // next edit sets dirty/last_edit again.
         self.bubble.dirty = false;
@@ -1722,6 +1821,11 @@ impl GlosynApp {
     }
 
     fn handle_run_event(&mut self, event: RunEvent) {
+        self.apply_run_event(event);
+        self.finish_run_events();
+    }
+
+    fn apply_run_event(&mut self, event: RunEvent) {
         let (run_id, service) = match &event {
             RunEvent::Started { run_id, service } => (*run_id, *service),
             RunEvent::Streaming {
@@ -1756,6 +1860,11 @@ impl GlosynApp {
                 card.text.push_str(&text);
             }
             RunEvent::Done { result, .. } => {
+                if self.settings.history_enabled
+                    && let Some(key) = card.query
+                {
+                    self.translation_cache.insert(key, &result);
+                }
                 let text = result.text;
                 let detected = languages::canonical(&result.detected_lang).to_string();
                 let res_dict = result.dictionary;
@@ -1793,9 +1902,16 @@ impl GlosynApp {
                 card.streaming = false;
                 card.finished = true;
                 card.elapsed = card.started_at.map(|s| s.elapsed());
-                card.error = (!message.is_empty()).then_some(message);
+                card.error = if message.is_empty() && !card.text.is_empty() {
+                    Some("译文未完整生成，请重试。".into())
+                } else {
+                    (!message.is_empty()).then_some(message)
+                };
             }
         }
+    }
+
+    fn finish_run_events(&mut self) {
         self.minimal.select_result(&self.bubble.cards);
         self.record_finished_history();
     }
@@ -1854,53 +1970,10 @@ impl GlosynApp {
             self.history_dirty = false;
             return Ok(());
         }
-        let Some(best) = self
-            .bubble
-            .cards
-            .iter()
-            .find(|c| {
-                c.finished
-                    && !c.streaming
-                    && c.error.is_none()
-                    && !c.text.trim().is_empty()
-                    && c.service != Service::Dictionary
-            })
-            .or_else(|| {
-                self.bubble.cards.iter().find(|c| {
-                    c.finished && !c.streaming && c.error.is_none() && !c.text.trim().is_empty()
-                })
-            })
+        let Some(entry) = self.current_entry(&run.source, &run.source_lang, &run.target_lang)
         else {
+            self.history_dirty = false;
             return Ok(());
-        };
-        let phonetic = self
-            .bubble
-            .cards
-            .iter()
-            .filter_map(|c| c.dictionary.as_ref())
-            .chain(self.bubble.lexical.iter())
-            .chain(self.minimal.dictionary.iter())
-            .find_map(|d| {
-                if !d.us_phonetic.is_empty() {
-                    Some(d.us_phonetic.clone())
-                } else if !d.uk_phonetic.is_empty() {
-                    Some(d.uk_phonetic.clone())
-                } else if !d.phonetic.is_empty() {
-                    Some(d.phonetic.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-        let entry = HistoryEntry {
-            source: run.source.clone(),
-            translation: best.text.clone(),
-            phonetic,
-            source_lang: run.source_lang.clone(),
-            target_lang: run.target_lang.clone(),
-            service: best.service.name(),
-            starred: false,
-            ..Default::default()
         };
         let writer = if let Some(writer) = &self.history_writer {
             writer
@@ -2036,6 +2109,18 @@ impl GlosynApp {
         });
     }
 
+    fn invalidate_cached_results(&mut self) {
+        self.translation_cache = TranslationCache::default();
+        for card in &mut self.bubble.cards {
+            card.query = None;
+        }
+    }
+
+    pub(crate) fn clear_unstarred_history(&mut self) {
+        self.invalidate_cached_results();
+        self.edit_history(|h| h.clear_unstarred());
+    }
+
     pub(crate) fn edit_history<T: Send + 'static>(
         &mut self,
         change: impl FnOnce(&mut HistoryStore) -> T + Send + 'static,
@@ -2070,6 +2155,25 @@ impl GlosynApp {
 
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::ReplacementCaptured { seq, result } => match result {
+                Ok(captured) if seq == self.capture_seq => self.preview_replacement(captured),
+                Err(selection::CaptureError::Failed(error)) if seq == self.capture_seq => {
+                    self.show_selection_error(
+                        format!("{error} 请重新选中后按翻译替换快捷键。"),
+                        MinimalRetry::Reselect,
+                    );
+                }
+                Err(error) => self.handle_app_event(AppEvent::Selection {
+                    seq,
+                    result: Err(error),
+                }),
+                _ => (),
+            },
+            AppEvent::ReplacementFinished { seq, result } => {
+                if seq == self.capture_seq {
+                    self.finish_replacement(result);
+                }
+            }
             AppEvent::HistoryFinished {
                 history,
                 writer,
@@ -2634,16 +2738,24 @@ impl GlosynApp {
     }
 
     pub fn submit(&mut self) {
-        self.start_translation(
+        if self.replacement_writing() {
+            return;
+        }
+        let preview = self.replacement.take();
+        self.translate_text(
             self.bubble.source.clone(),
             self.bubble.source_lang.clone(),
             self.bubble.target_lang.clone(),
+            !self.bubble.dirty && self.bubble.cards.iter().all(CardState::is_terminal),
         );
+        if let Some(preview) = preview {
+            self.resume_preview(preview);
+        }
     }
 
     pub fn can_retry_minimal(&self) -> bool {
         match self.minimal.retry {
-            MinimalRetry::Recovery => false,
+            MinimalRetry::Recovery | MinimalRetry::Reselect => false,
             MinimalRetry::Selection => !selection::has_backup(),
             MinimalRetry::Snip | MinimalRetry::Translate => true,
         }
@@ -2657,7 +2769,7 @@ impl GlosynApp {
             MinimalRetry::Selection => self.capture_selection(),
             MinimalRetry::Snip => self.begin_snip(),
             MinimalRetry::Translate => self.submit(),
-            MinimalRetry::Recovery => (),
+            MinimalRetry::Recovery | MinimalRetry::Reselect => (),
         }
     }
 
@@ -2671,6 +2783,65 @@ impl GlosynApp {
         if self.minimal.retry == MinimalRetry::Recovery {
             self.minimal.error = None;
             self.minimal.retry = MinimalRetry::Selection;
+        }
+    }
+
+    pub fn primary_card(&self) -> Option<&CardState> {
+        CardState::primary(&self.bubble.cards, self.minimal.service)
+    }
+
+    pub fn primary_text(&self) -> Option<&str> {
+        self.primary_card().map(|c| c.text.as_str())
+    }
+
+    pub fn unavailable_result(&self) -> &'static str {
+        if self.bubble.cards.iter().any(|c| !c.is_terminal()) {
+            "译文生成中"
+        } else {
+            "暂无完整译文"
+        }
+    }
+
+    fn current_entry(
+        &self,
+        source: &str,
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Option<HistoryEntry> {
+        let card = self.primary_card()?;
+        let phonetic = self
+            .bubble
+            .cards
+            .iter()
+            .filter_map(|c| c.dictionary.as_ref())
+            .chain(self.bubble.lexical.iter())
+            .chain(self.minimal.dictionary.iter())
+            .flat_map(|d| [&d.us_phonetic, &d.uk_phonetic, &d.phonetic])
+            .find(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        Some(HistoryEntry {
+            source: source.into(),
+            translation: card.text.clone(),
+            phonetic,
+            source_lang: source_lang.into(),
+            target_lang: target_lang.into(),
+            service: card.service.name(),
+            ..Default::default()
+        })
+    }
+
+    pub fn choose_primary(&mut self, service: Service) {
+        if self
+            .bubble
+            .cards
+            .iter()
+            .any(|c| c.service == service && c.complete() && c.service != Service::Dictionary)
+        {
+            self.minimal.service = Some(service);
+            self.minimal.select_result(&self.bubble.cards);
+            self.history_dirty |= self.settings.history_enabled;
+            self.record_finished_history();
         }
     }
 
@@ -3026,6 +3197,14 @@ impl GlosynApp {
         };
         let mut draft = ui.draft.clone();
         draft.normalize();
+        if let Some(pair) = &draft.language_pair
+            && let Err(error) = pair.validate()
+        {
+            ui.error = Some(error);
+            ui.tab = SettingsTab::General;
+            ui.saved_at = None;
+            return;
+        }
         if let Err((service, err)) = draft.services.validate_models() {
             ui.error = Some(format!("{} · {err}", service.label(&draft.services)));
             ui.tab = SettingsTab::Services;
@@ -3109,6 +3288,7 @@ impl GlosynApp {
         let was_auto_update = self.settings.update.auto_update;
         self.autostart_error = None;
         self.settings = draft;
+        self.invalidate_cached_results();
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
             self.bubble.llm_profile_override = None;
         }
@@ -3144,7 +3324,7 @@ impl GlosynApp {
             });
         }
         if self.bubble.source.trim().is_empty() && !self.bubble.target_lang_manual {
-            self.bubble.target_lang = self.settings.target_language.clone();
+            self.bubble.target_lang = self.settings.reading_language().into();
         }
         self.dark = self
             .settings
@@ -3274,7 +3454,7 @@ impl GlosynApp {
         });
     }
 
-    fn apply_hotkey(&mut self, action: HotkeyAction) {
+    pub(crate) fn apply_hotkey(&mut self, action: HotkeyAction) {
         // Fullscreen DND: mute non-OCR hotkeys while a fullscreen game/presentation
         // is active and Glosyn is hidden, while keeping screenshot OCR reachable.
         if action != HotkeyAction::Ocr
@@ -3293,6 +3473,7 @@ impl GlosynApp {
                 }
             }
             HotkeyAction::Selection => self.capture_selection(),
+            HotkeyAction::Replace => self.capture_replacement(),
             HotkeyAction::Ocr => self.begin_snip(),
             HotkeyAction::Minimal => self.toggle_minimal(),
         }
@@ -3443,12 +3624,17 @@ impl GlosynApp {
             }
         }
 
-        while let Ok(event) = self.run_rx.try_recv() {
-            self.handle_run_event(event);
+        if let Ok(event) = self.run_rx.try_recv() {
+            self.apply_run_event(event);
+            while let Ok(event) = self.run_rx.try_recv() {
+                self.apply_run_event(event);
+            }
+            self.finish_run_events();
         }
         while let Ok(event) = self.event_rx.try_recv() {
             self.handle_app_event(event);
         }
+        self.poll_replacement();
 
         if self.settings.update.auto_check && self.runtime.is_some() {
             match self.next_auto_update_check {
@@ -3472,14 +3658,9 @@ impl GlosynApp {
         }
 
         // Debounced translation while typing.
-        if !self.update_state.blocks_work()
-            && !self.history_busy
-            && !self.history_exit_ready
-            && self.mode == Mode::Bubble
-            && self.bubble.dirty
-            && let Some(last) = self.bubble.last_edit
-            && last.elapsed() > Duration::from_millis(650)
-            && !self.bubble.source.trim().is_empty()
+        if self
+            .translation_deadline()
+            .is_some_and(|due| Instant::now() >= due)
         {
             let text = self.bubble.source.clone();
             let source = self.bubble.source_lang.clone();
@@ -3503,9 +3684,8 @@ impl GlosynApp {
         }
     }
 
-    pub fn next_deadline(&self) -> Option<Instant> {
-        let debounce = self
-            .bubble
+    fn translation_deadline(&self) -> Option<Instant> {
+        self.bubble
             .last_edit
             .filter(|_| {
                 !self.update_state.blocks_work()
@@ -3513,8 +3693,15 @@ impl GlosynApp {
                     && !self.history_exit_ready
                     && self.mode == Mode::Bubble
                     && self.bubble.dirty
+                    && !self.bubble.composing
+                    && self.settings.auto_translate_ms > 0
+                    && !self.bubble.source.trim().is_empty()
             })
-            .map(|t| t + Duration::from_millis(651));
+            .map(|t| t + Duration::from_millis(self.settings.auto_translate_ms))
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let debounce = self.translation_deadline();
         let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
         [
             self.next_auto_update_check.filter(|_| {
@@ -3534,6 +3721,12 @@ impl GlosynApp {
     }
 
     pub fn activation_changed(&mut self, focused: bool) {
+        if !focused && self.last_focused && self.mode == Mode::Minimal && self.replacement.is_some()
+        {
+            self.blur_replacement();
+            self.last_focused = false;
+            return;
+        }
         if focused {
             self.last_focused_at = Some(Instant::now());
         } else if self.mode == Mode::Settings
@@ -3603,6 +3796,7 @@ fn build_hotkeys(settings: &Settings) -> Option<Hotkeys> {
 pub(crate) const GLOBAL_SHORTCUTS: &[(&str, &str, HotkeyAction)] = &[
     (config::HK_PANEL, "打开翻译面板", HotkeyAction::Panel),
     (config::HK_SELECTION, "划词翻译", HotkeyAction::Selection),
+    (config::HK_REPLACE, "翻译并替换选区", HotkeyAction::Replace),
     (config::HK_OCR, "截图翻译", HotkeyAction::Ocr),
     (config::HK_MINIMAL, "切换极简模式", HotkeyAction::Minimal),
 ];
@@ -3946,9 +4140,12 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 impl MinimalState {
     fn select_result(&mut self, cards: &[CardState]) {
-        let best = cards
-            .iter()
-            .find(|c| c.error.is_none() && !c.text.is_empty());
+        let locked = self.service.filter(|_| !self.streaming);
+        let best = CardState::primary(cards, locked).or_else(|| {
+            cards
+                .iter()
+                .find(|c| c.streaming && c.error.is_none() && !c.text.trim().is_empty())
+        });
         self.service = best.map(|c| c.service);
         self.elapsed = best.and_then(|c| c.elapsed);
         self.streaming = best.is_some_and(|c| c.streaming);
@@ -3972,7 +4169,7 @@ impl MinimalState {
 }
 
 #[cfg(test)]
-mod workflow_tests;
+pub(crate) mod workflow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3981,6 +4178,7 @@ mod tests {
 
     fn with_hotkeys(panel: &str, selection: &str, ocr: &str, minimal: &str) -> Settings {
         let mut settings = Settings::default();
+        settings.hotkeys.replace.clear();
         settings.hotkeys.panel = panel.to_owned();
         settings.hotkeys.selection = selection.to_owned();
         settings.hotkeys.ocr = ocr.to_owned();
@@ -4253,7 +4451,7 @@ mod tests {
     }
 
     #[test]
-    fn minimal_result_prefers_earlier_service() {
+    fn minimal_keeps_a_complete_result_over_an_earlier_preview() {
         let mut state = MinimalState::default();
         let mut cards = [
             CardState::new(Service::OpenAI),
@@ -4264,7 +4462,7 @@ mod tests {
         cards[1].text = "complete".into();
         cards[1].finished = true;
         state.select_result(&cards);
-        assert_eq!(state.service, Some(Service::OpenAI));
+        assert_eq!(state.service, Some(Service::Google));
         cards[0].error = Some("interrupted".into());
         cards[0].streaming = false;
         cards[0].finished = true;

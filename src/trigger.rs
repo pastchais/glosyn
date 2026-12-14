@@ -1,12 +1,13 @@
 //! Lightweight selection triggers: Double-Ctrl detector, passive UIA mouse
 //! selection badge watcher, and per-application exclusion matching.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW,
@@ -25,6 +26,45 @@ const LLKHF_INJECTED: u32 = 0x10;
 
 const MAX_TAP_HOLD: Duration = Duration::from_millis(260);
 const MAX_DOUBLE_GAP: Duration = Duration::from_millis(340);
+
+// A final HWND equality check alone misses switches away and back while translating.
+static FOREGROUND_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn foreground_epoch() -> Option<u64> {
+    let epoch = FOREGROUND_EPOCH.load(Ordering::Acquire);
+    (epoch != 0).then_some(epoch)
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: windows::Win32::Foundation::HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    FOREGROUND_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn watch_foreground() -> HWINEVENTHOOK {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT};
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if !hook.is_invalid() {
+        FOREGROUND_EPOCH.fetch_add(1, Ordering::Release);
+    }
+    hook
+}
 
 #[derive(Debug, Clone)]
 pub enum TriggerEvent {
@@ -296,6 +336,7 @@ pub fn spawn(
         else {
             return;
         };
+        let _foreground = watch_foreground();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

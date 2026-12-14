@@ -527,20 +527,67 @@ impl Panel {
             [setting("外观主题", theme), setting("界面字号缩放", scale)],
             cx,
         );
-        let target = choice(
-            command("target", languages::name(&d.target_language)),
-            languages::list()
-                .into_iter()
-                .map(|l| (l.clone(), languages::name(&l).into()))
-                .collect(),
-            d.target_language.clone(),
-            &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.target_language = v.into();
-                }
-            },
-        );
+        let language_control = |id: &'static str, value: &str, set: fn(&mut Settings, &str)| {
+            div()
+                .w(px(156.))
+                .bg(cx.theme().secondary)
+                .rounded(px(7.))
+                .child(choice(
+                    command(id, languages::name(value)),
+                    languages::list()
+                        .into_iter()
+                        .map(|l| (l.clone(), languages::name(&l).into()))
+                        .collect(),
+                    value.into(),
+                    &m,
+                    move |m, value| {
+                        if let Some(s) = &mut m.settings_ui {
+                            set(&mut s.draft, value);
+                        }
+                    },
+                ))
+        };
+        let direction = if let Some(pair) = &d.language_pair {
+            v_flex()
+                .child(setting(
+                    "母语",
+                    language_control("native", &pair.native, |d, v| {
+                        if let Some(pair) = &mut d.language_pair {
+                            pair.native = v.into();
+                        }
+                    }),
+                ))
+                .child(setting(
+                    "常用外语",
+                    language_control("foreign", &pair.foreign, |d, v| {
+                        if let Some(pair) = &mut d.language_pair {
+                            pair.foreign = v.into();
+                        }
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("母语译为常用外语，其他语言译为母语。"),
+                )
+        } else {
+            v_flex()
+                .child(setting(
+                    "默认目标语言",
+                    language_control("target", &d.target_language, |d, v| {
+                        d.target_language = v.into()
+                    }),
+                ))
+                .child(setting(
+                    "智能双向翻译",
+                    command("set-languages", "设置母语与常用外语").on_click(edit(&m, |ui| {
+                        ui.draft.language_pair = Some(languages::LanguagePair::suggested(
+                            &ui.draft.target_language,
+                        ));
+                    })),
+                ))
+        };
         let senses = segments(
             "senses",
             &[
@@ -560,18 +607,36 @@ impl Panel {
             },
             cx,
         );
+        let delay = segments(
+            "auto-translate",
+            &[
+                ("关闭", 0),
+                ("350 ms", 350),
+                ("650 ms", 650),
+                ("1 s", 1000),
+                ("1.5 s", 1500),
+            ],
+            d.auto_translate_ms,
+            &m,
+            |m, v| {
+                if let Some(s) = &mut m.settings_ui {
+                    s.draft.auto_translate_ms = v;
+                }
+            },
+            cx,
+        );
         let translation = group(
             "翻译与浮窗",
             [
-                setting(
-                    "默认目标语言",
-                    div()
-                        .w(px(156.))
-                        .bg(cx.theme().secondary)
-                        .rounded(px(7.))
-                        .child(target),
-                ),
+                direction,
                 setting("词典默认显示义项数", senses),
+                setting("停止输入后翻译", delay),
+                toggle(
+                    &m,
+                    "方向明确且可验证选区时直接替换",
+                    d.direct_replacement,
+                    |d, v| d.direct_replacement = v,
+                ),
                 toggle(&m, "有道在线发音", d.online_pronunciation, |d, v| {
                     d.online_pronunciation = v
                 }),
@@ -712,7 +777,7 @@ impl Panel {
                     command("clear-unstarred", "清空未收藏")
                         .disabled(history.unstarred_count() == 0)
                         .on_click(action(&m, |m| {
-                            m.edit_history(|h| h.clear_unstarred());
+                            m.clear_unstarred_history();
                         })),
                 )
             })

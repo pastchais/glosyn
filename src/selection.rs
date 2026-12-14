@@ -35,6 +35,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS};
 use windows::core::w;
 
+pub(crate) mod replacement;
+
 const VK_CONTROL: u16 = 0x11;
 const VK_C: u16 = 0x43;
 const CF_BITMAP: u32 = 2;
@@ -64,12 +66,12 @@ struct UiaGate {
 }
 
 impl UiaGate {
-    fn query(
+    fn query<T: Send + 'static>(
         self: &std::sync::Arc<Self>,
         cancelled: &CaptureCancellation,
         timeout: Duration,
-        query: impl FnOnce() -> Option<String> + Send + 'static,
-    ) -> Option<String> {
+        query: impl FnOnce() -> Option<T> + Send + 'static,
+    ) -> Option<T> {
         use std::sync::atomic::Ordering;
         if cancelled.is_cancelled()
             || self
@@ -120,15 +122,18 @@ impl Drop for UiaPermit {
     }
 }
 
-fn bounded_uia_query(target: isize, cancelled: &CaptureCancellation) -> Option<String> {
+fn uia_gate() -> &'static std::sync::Arc<UiaGate> {
     static GATE: std::sync::OnceLock<std::sync::Arc<UiaGate>> = std::sync::OnceLock::new();
+    GATE.get_or_init(Default::default)
+}
+
+fn bounded_uia_query(target: isize, cancelled: &CaptureCancellation) -> Option<String> {
     const TIMEOUT: Duration = Duration::from_millis(250);
     let token = cancelled.clone();
     let deadline = Instant::now() + TIMEOUT;
-    GATE.get_or_init(Default::default)
-        .query(cancelled, TIMEOUT, move || {
-            try_capture_via_uia(target, &token, deadline)
-        })
+    uia_gate().query(cancelled, TIMEOUT, move || {
+        try_capture_via_uia(target, &token, deadline)
+    })
 }
 
 fn verified_uia_ancestors<T: Clone>(
@@ -366,7 +371,7 @@ fn finish_copy(backup: Backup, stamp: ClipboardStamp, owner: HWND) -> Result<(),
         .map_err(|err| CaptureError::RecoveryRequired(keep_backup(backup, &err)))
 }
 
-fn focused_process(target: isize) -> u32 {
+fn focused_control(target: isize) -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
     };
@@ -379,10 +384,10 @@ fn focused_process(target: isize) -> u32 {
             && !info.hwndFocus.is_invalid()
             && GetAncestor(info.hwndFocus, GA_ROOT).0 as isize == target
         {
-            return crate::platform::window_process_id(info.hwndFocus.0 as isize);
+            return Some(info.hwndFocus.0 as isize);
         }
     }
-    0
+    None
 }
 
 struct Backup {
@@ -724,7 +729,7 @@ pub fn capture_selected_text(
     if unsafe { GetClipboardSequenceNumber() } != before_sequence {
         return Err("剪贴板已改变，请重新划词。".into());
     }
-    let focus_pid = focused_process(target);
+    let focus_pid = focused_control(target).map_or(0, crate::platform::window_process_id);
     let sent = send_ctrl_c();
     if sent < 2 {
         return Err("无法发送复制快捷键，请手动复制后重试。".into());
@@ -1028,7 +1033,7 @@ mod tests {
         let cancelled = CaptureCancellation::default();
         let result = gate.query(&cancelled, Duration::from_millis(1), || {
             std::thread::sleep(Duration::from_millis(20));
-            Some("late selection".into())
+            Some("late selection".to_owned())
         });
         assert!(
             result.is_none(),
@@ -1053,7 +1058,7 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
                 started.send(()).unwrap();
                 let _ = wait.recv_timeout(Duration::from_secs(3));
-                Some("old selection".into())
+                Some("old selection".to_owned())
             });
             entered.recv_timeout(Duration::from_secs(1)).unwrap();
             let mut rejected = first.is_none();
@@ -1061,7 +1066,7 @@ mod tests {
                 let count = calls.clone();
                 rejected &= gate.query(&cancelled, Duration::from_millis(1), move || {
                     count.fetch_add(1, Ordering::Relaxed);
-                    Some("unexpected".into())
+                    Some("unexpected".to_owned())
                 }).is_none();
             }
             let before_release = calls.load(Ordering::Relaxed);
@@ -1069,8 +1074,8 @@ mod tests {
             release.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(1);
             while gate.busy.load(Ordering::Acquire) && Instant::now() < deadline { thread::yield_now(); }
-            let cancelled_result = gate.query(&cancelled, Duration::from_secs(1), || Some("cancelled".into()));
-            let fresh = gate.query(&CaptureCancellation::default(), Duration::from_secs(1), || Some("fresh".into()));
+            let cancelled_result = gate.query(&cancelled, Duration::from_secs(1), || Some("cancelled".to_owned()));
+            let fresh = gate.query(&CaptureCancellation::default(), Duration::from_secs(1), || Some("fresh".to_owned()));
             prop_assert!(rejected);
             prop_assert_eq!(before_release, 1);
             prop_assert!(cancelled_result.is_none());

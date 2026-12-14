@@ -702,7 +702,10 @@ pub fn focus_window(hwnd: isize) -> bool {
             && AttachThreadInput(current_thread, target_thread, true).as_bool();
         let _ = BringWindowToTop(window);
         let ok = SetForegroundWindow(window).as_bool();
-        let _ = SetFocus(Some(window));
+        // Let external windows restore the child control that owned the selection.
+        if window_process_id(hwnd) == std::process::id() {
+            let _ = SetFocus(Some(window));
+        }
         if attached_target {
             let _ = AttachThreadInput(current_thread, target_thread, false);
         }

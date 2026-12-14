@@ -121,6 +121,19 @@ impl Panel {
                     .placeholder("输入或粘贴要翻译的文字…")
                     .default_value(value)
             });
+            // GPUI updates marked text without emitting InputEvent::Change.
+            subscriptions.push(cx.observe_in(&input, window, |this, input, window, cx| {
+                let marked = composing(&input, window, cx);
+                if this.model.read(cx).bubble.composing != marked {
+                    this.model.update(cx, |m, _| {
+                        m.bubble.composing = marked;
+                        if !marked && m.bubble.dirty {
+                            m.bubble.last_edit = Some(std::time::Instant::now());
+                        }
+                        m.wake.send();
+                    });
+                }
+            }));
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
@@ -266,6 +279,14 @@ impl Panel {
         if window.has_active_dialog(cx) {
             return;
         }
+        if self.mode == Mode::Minimal
+            && self.model.read(cx).replacing()
+            && matches!(key.key.as_str(), "enter" | "escape")
+            && !self.focus.is_focused(window)
+        {
+            // The language menu handles its own selection and dismissal.
+            return;
+        }
         if key.key == "escape" && cx.stop_active_drag(window) {
             window.prevent_default();
             cx.stop_propagation();
@@ -323,7 +344,13 @@ impl Panel {
             {
                 m.submit();
             } else if key.key == "enter" && m.mode == Mode::Minimal {
-                m.expand_minimal_to_bubble();
+                if m.replacing() {
+                    if key.modifiers == Modifiers::default() {
+                        m.confirm_replacement();
+                    }
+                } else {
+                    m.expand_minimal_to_bubble();
+                }
             } else if let Some(combo) = combo {
                 let hk = &m.settings.hotkeys;
                 let same =
@@ -342,21 +369,21 @@ impl Panel {
                 } else {
                     let mut cards = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
                     let text = if same(hk.active_combo(config::HK_APP_COPY_PRIMARY)) {
-                        if m.mode == Mode::Minimal {
-                            Some(m.minimal_text())
-                        } else {
-                            cards.find(|c| !c.text.is_empty()).map(|c| c.text.as_str())
-                        }
-                    } else {
-                        (1..=9)
-                            .find(|n| same(hk.numbered_copy(*n).as_deref()))
-                            .and_then(|n| cards.nth(n - 1))
+                        m.primary_text()
+                    } else if let Some(n) = (1..=9).find(|n| same(hk.numbered_copy(*n).as_deref()))
+                    {
+                        cards
+                            .nth(n - 1)
+                            .filter(|c| c.complete())
                             .map(|c| c.text.as_str())
-                    };
-                    let Some(text) = text.filter(|s| !s.is_empty()).map(str::to_owned) else {
+                    } else {
                         return false;
                     };
-                    m.copy_text(&text, "译文已复制");
+                    if let Some(text) = text.map(str::to_owned) {
+                        m.copy_text(&text, "译文已复制");
+                    } else {
+                        m.notify(m.unavailable_result().into(), false);
+                    }
                 }
             } else {
                 return false;

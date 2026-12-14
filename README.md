@@ -30,7 +30,8 @@
 
 - **Instant Triggers**: Translate selected text with double-tap `Ctrl`, a non-intrusive floating micro-badge, custom hotkeys, or direct input.
 - **Local Screenshot OCR**: Snip any region on screen and recognize text locally via Windows Media OCR — no image leaves your PC.
-- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the highest-priority result at a glance — selection translation and screenshot OCR can each default to Minimal mode independently.
+- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the first complete result — selection translation and screenshot OCR can each default to Minimal mode independently.
+- **Bidirectional Language Preferences and Replacement**: Set a native and a foreign language for automatic direction selection, then preview selected-text translations before writing them back. Guarded direct replacement is optional.
 - **Structured Dictionary & Vocabulary**: Built-in ECDICT offline dictionary (English–Chinese and Chinese reverse lookup) and zero-key Youdao Web dictionary with UK/US IPA phonetics, pronunciation playback, numbered multi-sense POS breakdowns (with expandable bilingual examples and configurable default sense count), clickable inflections & word-family lookup, and Markdown vocabulary export.
 - **Developer-Friendly Utilities**: Automatic URL-safe identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, temporary per-panel translation style switching (supported by Bilibili Index and LLM services), and on-demand custom glossary injection.
 - **Native & Privacy-First**: Single standalone `glosyn.exe` with a GPU-accelerated GPUI interface, headless background idle, dark/light theme, adjustable UI scaling (`90%`–`125%`), taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
@@ -59,13 +60,14 @@ Enable engines under **Settings → Translation Services**, drag handles to prio
 | --- | --- |
 | Open translation panel | `Ctrl+Alt+A` |
 | Translate selected text | `Ctrl+Alt+D` or double-tap `Ctrl` |
+| Translate and replace selected text | `Ctrl+Alt+R` |
 | Screenshot OCR translation | `Ctrl+Alt+S` |
 | Toggle minimal overlay | `Ctrl+Alt+F` |
 | Copy primary result | `Ctrl+Shift+C` |
 | Copy result card 1–9 | `Ctrl+1` – `Ctrl+9` |
 | Pin panel / History & vocabulary | `Ctrl+P` / `Ctrl+H` |
 
-Every binding can be re-recorded or toggled under **Settings → Shortcuts** (toggling off preserves your saved binding). For numbered copy, record `Modifier + 1` once — e.g., setting `Alt+1` automatically maps card 3 to `Alt+3`.
+The replacement shortcut opens a cancelable preview by default. Direct replacement is off until enabled under **Settings → Translation & Overlay**. Browsers support replacement only when a verifiable single-line input is fully selected. Every binding can be re-recorded or toggled under **Settings → Shortcuts** (toggling off preserves your saved binding). For numbered copy, record `Modifier + 1` once — e.g., setting `Alt+1` automatically maps card 3 to `Alt+3`.
 
 ## Data & Privacy
 

@@ -229,6 +229,61 @@ impl Panel {
                 .pb(px(12.))
                 .gap_2()
                 .text_size(rems(15. / 14.));
+            if m.replacing() {
+                let source = if m.bubble.detected.is_empty() {
+                    "待确认"
+                } else {
+                    languages::short_name(&m.bubble.detected)
+                };
+                let route = row()
+                    .px_3()
+                    .pb_2()
+                    .text_sm()
+                    .child(source)
+                    .child("→")
+                    .child(choice(
+                        command(
+                            "replace-language",
+                            languages::short_name(&m.bubble.target_lang),
+                        )
+                        .disabled(m.replacement_writing()),
+                        languages::list()
+                            .into_iter()
+                            .map(|l| (l.clone(), languages::name(&l).into()))
+                            .collect(),
+                        m.bubble.target_lang.clone(),
+                        &model,
+                        GlosynApp::set_target_language,
+                    ))
+                    .child(div().flex_1());
+                top = top.child(route);
+                if let Some(pair) = m.suggested_pair() {
+                    top = top.child(
+                        row()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .child(format!(
+                                "母语 {}  ·  常用外语 {}",
+                                languages::short_name(&pair.native),
+                                languages::short_name(&pair.foreign)
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                command("replace-preferences", "采用此设置")
+                                    .disabled(m.replacement_writing())
+                                    .on_click(action(&model, GlosynApp::accept_suggested_pair)),
+                            ),
+                    );
+                }
+                content = content.child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(m.bubble.source.clone()),
+                );
+            }
             if let Some(err) = &m.minimal.error {
                 content = content.child(div().text_color(cx.theme().danger).child(err.clone()));
                 if m.can_retry_minimal() {
@@ -248,7 +303,10 @@ impl Panel {
             {
                 content = content.child(markdown::render_result("minimal-result", &derived, cx));
             }
-            if let Some(d) = &m.minimal.dictionary {
+            if let Some(d) = &m.minimal.dictionary
+                && (!m.replacing()
+                    || m.minimal.service == Some(crate::translate::Service::Dictionary))
+            {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
             let candidate = if naming::is_identifier_like(result) {
@@ -256,7 +314,10 @@ impl Panel {
             } else {
                 &m.bubble.source
             };
-            if naming::is_convertible_source(candidate) && !m.settings.copy_formats.is_empty() {
+            if !m.replacing()
+                && naming::is_convertible_source(candidate)
+                && !m.settings.copy_formats.is_empty()
+            {
                 content = content.child(
                     div()
                         .border_t_1()
@@ -277,54 +338,95 @@ impl Panel {
                 .bg(cx.theme().sidebar)
                 .border_t_1()
                 .border_color(cx.theme().border);
-            if let Some(n) = &m.notice {
-                dock = dock.child(notice(n, cx));
-            } else if let Some(svc) = m.minimal.service {
-                dock = dock.child(style::dot(style::service_color(svc))).child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(svc.label(&m.settings.services).to_owned()),
+            if m.replacing() {
+                if let Some(issue) = m.replacement_issue() {
+                    bottom = bottom.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(issue),
+                    );
+                }
+                if let Some(n) = &m.notice {
+                    bottom = bottom.child(div().px_3().pb_1().child(notice(n, cx)));
+                }
+                bottom = bottom.child(
+                    dock.when(m.primary_card().is_some(), |r| {
+                        r.child(result_copy_button(
+                            &model,
+                            "replace-copy",
+                            derived,
+                            Anchor::BottomRight,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        command("cancel-replace", "取消  Esc")
+                            .ghost()
+                            .on_click(action(&model, GlosynApp::request_hide)),
+                    )
+                    .child(
+                        command("confirm-replace", "替换  Enter")
+                            .primary()
+                            .disabled(!m.can_replace())
+                            .on_click(action(&model, GlosynApp::confirm_replacement)),
+                    ),
+                );
+            } else {
+                if let Some(n) = &m.notice {
+                    dock = dock.child(notice(n, cx));
+                } else if let Some(svc) = m.minimal.service {
+                    dock = dock.child(style::dot(style::service_color(svc))).child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(svc.label(&m.settings.services).to_owned()),
+                    );
+                }
+                if let Some(elapsed) = m.minimal.elapsed.filter(|_| m.notice.is_none()) {
+                    dock = dock.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{}ms", elapsed.as_millis())),
+                    );
+                }
+                bottom = bottom.child(
+                    dock.child(drag_gap().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.mini_drag_from_bar = false),
+                    ))
+                    .child(speak_button(
+                        "minimal".into(),
+                        derived.plain.clone(),
+                        VoiceAccent::Auto,
+                        m,
+                    ))
+                    .child(star(&model, m, cx))
+                    .when(m.primary_card().is_some(), |r| {
+                        r.child(result_copy_button(
+                            &model,
+                            "minimal-copy",
+                            derived,
+                            Anchor::BottomRight,
+                        ))
+                    })
+                    .child(
+                        tool("expand", "maximize-2", "展开完整面板")
+                            .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
+                    )
+                    .child(
+                        pin(m.minimal.pinned, cx)
+                            .on_click(action(&model, |m| m.minimal.pinned = !m.minimal.pinned)),
+                    )
+                    .child(
+                        tool("close", "x", "关闭")
+                            .on_click(action(&model, GlosynApp::request_hide)),
+                    ),
                 );
             }
-            if let Some(elapsed) = m.minimal.elapsed.filter(|_| m.notice.is_none()) {
-                dock = dock.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{}ms", elapsed.as_millis())),
-                );
-            }
-            bottom = bottom.child(
-                dock.child(drag_gap().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, _| this.mini_drag_from_bar = false),
-                ))
-                .child(speak_button(
-                    "minimal".into(),
-                    derived.plain.clone(),
-                    VoiceAccent::Auto,
-                    m,
-                ))
-                .child(star(&model, m, cx))
-                .child(result_copy_button(
-                    &model,
-                    "minimal-copy",
-                    derived,
-                    Anchor::BottomRight,
-                ))
-                .child(
-                    tool("expand", "maximize-2", "展开完整面板")
-                        .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
-                )
-                .child(
-                    pin(m.minimal.pinned, cx)
-                        .on_click(action(&model, |m| m.minimal.pinned = !m.minimal.pinned)),
-                )
-                .child(
-                    tool("close", "x", "关闭").on_click(action(&model, GlosynApp::request_hide)),
-                ),
-            );
         } else {
             top = top
                 .px(px(14.))
@@ -472,7 +574,11 @@ impl Panel {
                 }
                 top = top.child(profiles);
             }
-            let count = m.bubble.cards.iter().filter(|c| !c.is_suppressed()).count();
+            let visible = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
+            let count = visible.clone().count();
+            let completed = visible.clone().filter(|c| c.complete()).count();
+            let failed = visible.filter(|c| c.error.is_some()).count();
+            let pending = count - completed - failed;
             if m.bubble.recognizing {
                 content = content.child(style::surface(cx).p_3().child("正在识别截图文字…"));
             }
@@ -495,12 +601,11 @@ impl Panel {
                 content = content.child(div().px_3().py_2().child(crate::app::NO_TRANSLATION));
             }
             if count > 0 || m.notice.is_some() {
-                let hk = m.settings.hotkeys.numbered_copy(1).or_else(|| {
-                    m.settings
-                        .hotkeys
-                        .active_combo(crate::config::HK_APP_COPY_PRIMARY)
-                        .map(str::to_owned)
-                });
+                let hk = m
+                    .settings
+                    .hotkeys
+                    .active_combo(crate::config::HK_APP_COPY_PRIMARY)
+                    .map(str::to_owned);
                 let mut status = row()
                     .px(px(14.))
                     .py_1()
@@ -520,10 +625,13 @@ impl Panel {
                                 .font_family("Consolas")
                                 .child(hk),
                         )
-                        .child("复制译文");
+                        .child("复制首选");
                 }
                 bottom = bottom.child(status.when(count > 0, |r| {
-                    r.child(div().flex_1()).child(format!("{count} 个结果"))
+                    r.child(div().flex_1())
+                        .child(format!("完成 {completed}/{count}"))
+                        .when(pending > 0, |r| r.child(format!("处理中 {pending}")))
+                        .when(failed > 0, |r| r.child(format!("失败 {failed}")))
                 }));
             }
             bottom = bottom.child(self.update_status(cx));
@@ -774,6 +882,14 @@ impl Panel {
         let model = self.model.clone();
         let m = model.read(cx);
         let mut content = v_flex().gap_2();
+        let primary = m.primary_card().map(|c| c.service);
+        let multiple = m
+            .bubble
+            .cards
+            .iter()
+            .filter(|c| !c.is_suppressed() && c.service != crate::translate::Service::Dictionary)
+            .count()
+            > 1;
         for card in m.bubble.cards.iter().filter(|c| !c.is_suppressed()) {
             let svc = card.service;
             let derived = self.result_text.get(svc).expect("current card text");
@@ -797,6 +913,20 @@ impl Panel {
                     })),
                 )
                 .child(title(svc.label(&m.settings.services).to_owned()))
+                .when(
+                    multiple && card.complete() && svc != crate::translate::Service::Dictionary,
+                    |r| {
+                        let selected = primary == Some(svc);
+                        r.child(
+                            command(
+                                format!("primary-{id}"),
+                                if selected { "首选" } else { "设为首选" },
+                            )
+                            .selected(selected)
+                            .on_click(action(&model, move |m| m.choose_primary(svc))),
+                        )
+                    },
+                )
                 .child(div().flex_1())
                 .when_some(card.elapsed, |r, t| {
                     r.child(
@@ -812,12 +942,14 @@ impl Panel {
                     VoiceAccent::Auto,
                     m,
                 ))
-                .child(result_copy_button(
-                    &model,
-                    format!("copy-{id}"),
-                    derived.clone(),
-                    Anchor::TopRight,
-                ));
+                .when(card.complete(), |r| {
+                    r.child(result_copy_button(
+                        &model,
+                        format!("copy-{id}"),
+                        derived.clone(),
+                        Anchor::TopRight,
+                    ))
+                });
             if card.streaming || !card.finished {
                 head = head.child(
                     tool(format!("stop-{id}"), "square", "停止")
@@ -838,11 +970,18 @@ impl Panel {
                 .child(head);
             if !card.collapsed {
                 if let Some(err) = &card.error {
-                    body =
-                        body.child(div().text_color(cx.theme().danger).child(err.clone()))
-                            .child(command(format!("configure-{id}"), "服务设置").on_click(
+                    body = body.child(div().text_color(cx.theme().danger).child(err.clone()));
+                    if err.starts_with("未配置") || err.contains("凭据") {
+                        body =
+                            body.child(command(format!("configure-{id}"), "去配置").on_click(
                                 action(&model, move |m| m.open_settings_for_service(svc)),
                             ));
+                    } else if err != "已停止生成" {
+                        body = body.child(
+                            command(format!("retry-error-{id}"), "重试")
+                                .on_click(action(&model, move |m| m.retry_card(svc))),
+                        );
+                    }
                 }
                 if !card.text.is_empty()
                     && (svc != crate::translate::Service::Dictionary || card.dictionary.is_none())
@@ -1125,7 +1264,7 @@ impl Panel {
                         tool("clear-history", "list-x", "清空未收藏历史").on_click(action(
                             &model,
                             |m| {
-                                m.edit_history(|h| h.clear_unstarred());
+                                m.clear_unstarred_history();
                             },
                         )),
                     ),

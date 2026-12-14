@@ -40,6 +40,22 @@ fn is_latin(c: char) -> bool {
         0x2C60..=0x2C7F | 0xA720..=0xA7FF)
 }
 
+fn reliable_language(text: &str) -> Option<&'static str> {
+    use whatlang::Lang;
+    let info = whatlang::detect(text).filter(|info| info.is_reliable())?;
+    Some(match info.lang() {
+        Lang::Eng => "en",
+        Lang::Fra => "fr",
+        Lang::Deu => "de",
+        Lang::Spa => "es",
+        Lang::Por => "pt",
+        Lang::Ita => "it",
+        Lang::Rus => "ru",
+        Lang::Ara => "ar",
+        _ => return None,
+    })
+}
+
 /// Lightweight script-based language detection, good enough to choose a
 /// sensible default translation direction.
 pub fn detect(text: &str) -> String {
@@ -126,19 +142,78 @@ pub fn detect(text: &str) -> String {
                         | "cancel"
                 )
             });
-        if common_english
-            || whatlang::detect(text)
-                .is_some_and(|info| info.lang() == whatlang::Lang::Eng && info.is_reliable())
-        {
+        if common_english {
             return "en".into();
+        }
+        if let Some(language) = reliable_language(text) {
+            return language.into();
         }
     }
     script.into()
 }
 
+/// Automatic writing needs stronger evidence than a suggested reading direction.
+pub fn clear_direction(text: &str, detected: &str) -> bool {
+    let letters = text.chars().filter(|c| c.is_alphabetic());
+    if letters.clone().count() < 8
+        || text.contains(['{', '}', '_', '=', '`', '/', '\\', '<', '>', '@'])
+    {
+        return false;
+    }
+    match detected {
+        "ja" => {
+            letters.clone().all(|c| is_han(c) || is_kana(c))
+                && letters.clone().filter(|c| is_kana(*c)).count() >= 2
+        }
+        "ko" => letters.clone().all(is_hangul),
+        "th" => letters.clone().all(is_thai),
+        "he" => letters.clone().all(is_hebrew),
+        "el" => letters.clone().all(is_greek),
+        "ru" | "ar" | "en" | "de" | "fr" | "es" | "pt" | "it" => {
+            let script = match detected {
+                "ru" => is_cyrillic,
+                "ar" => is_arabic,
+                _ => is_latin,
+            };
+            text.split_whitespace().count() >= 3
+                && letters.clone().all(script)
+                && reliable_language(text) == Some(detected)
+        }
+        // Han-only passages cannot reliably distinguish Japanese from Chinese.
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_replacement_requires_unambiguous_prose() {
+        for text in [
+            "hello",
+            "This is a complete sentence written in English.",
+            "中文汉字存在语言歧义",
+            "This is a long sentence with 中文",
+            "let code = example();",
+            "bonjour",
+            "foobar_baz",
+            "123",
+        ] {
+            assert!(!clear_direction(text, &detect(text)), "{text}");
+        }
+        for text in [
+            "The quick brown fox jumps over the lazy dog and then runs through the forest to find another place to sleep.",
+            "これは日本語で書いた文章です。",
+            "La langue française est parlée dans de nombreuses régions du monde.",
+        ] {
+            assert!(
+                clear_direction(text, &detect(text)),
+                "{text}: {:?}",
+                whatlang::detect(text)
+            );
+        }
+    }
 
     #[test]
     fn automatic_direction_handles_mixed_text_and_latin_languages() {
@@ -160,6 +235,16 @@ mod tests {
 
     #[test]
     fn detects_scripts() {
+        assert_eq!(
+            detect(
+                "Die deutsche Sprache wird in vielen europäischen Ländern gesprochen und verstanden."
+            ),
+            "de"
+        );
+        assert_eq!(
+            detect("La langue française est parlée dans de nombreuses régions du monde."),
+            "fr"
+        );
         assert_eq!(detect("你好世界"), "zh");
         assert_eq!(detect("こんにちは"), "ja");
         assert_eq!(detect("hello"), "en");

@@ -85,6 +85,8 @@ pub struct HotkeySettings {
     pub panel: String,
     pub ocr: String,
     pub selection: String,
+    #[serde(default)]
+    pub replace: String,
     pub minimal_translation: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
@@ -161,6 +163,8 @@ fn default_dict_sense_limit() -> usize {
 pub struct Settings {
     pub services: ServiceSettings,
     pub target_language: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language_pair: Option<crate::languages::LanguagePair>,
     pub identifier: IdentifierSettings,
     pub copy_formats: Vec<String>,
     pub hotkeys: HotkeySettings,
@@ -175,6 +179,9 @@ pub struct Settings {
     pub dark_mode: Option<bool>,
     pub open_at_login: bool,
     pub history_enabled: bool,
+    /// Zero means manual submission only.
+    pub auto_translate_ms: u64,
+    pub direct_replacement: bool,
     pub online_pronunciation: bool,
     pub llm_profile: String,
     pub glossary: String,
@@ -329,6 +336,7 @@ impl Default for IdentifierSettings {
 
 pub const HK_PANEL: &str = "panel";
 pub const HK_SELECTION: &str = "selection";
+pub const HK_REPLACE: &str = "replace";
 pub const HK_OCR: &str = "ocr";
 pub const HK_MINIMAL: &str = "minimal";
 pub const HK_APP_PIN: &str = "app.pin";
@@ -346,6 +354,7 @@ pub const PANEL_SHORTCUTS: &[(&str, &str)] = &[
 pub const KNOWN_HOTKEY_IDS: &[&str] = &[
     HK_PANEL,
     HK_SELECTION,
+    HK_REPLACE,
     HK_OCR,
     HK_MINIMAL,
     HK_APP_PIN,
@@ -373,6 +382,7 @@ impl Default for HotkeySettings {
             panel: "Ctrl+Alt+A".into(),
             ocr: "Ctrl+Alt+S".into(),
             selection: "Ctrl+Alt+D".into(),
+            replace: "Ctrl+Alt+R".into(),
             minimal_translation: "Ctrl+Alt+F".into(),
             disabled: Vec::new(),
             double_ctrl: true,
@@ -400,6 +410,7 @@ impl HotkeySettings {
         match id {
             HK_PANEL => &self.panel,
             HK_SELECTION => &self.selection,
+            HK_REPLACE => &self.replace,
             HK_OCR => &self.ocr,
             HK_MINIMAL => &self.minimal_translation,
             HK_APP_PIN => &self.app.pin,
@@ -414,6 +425,7 @@ impl HotkeySettings {
         Some(match id {
             HK_PANEL => &mut self.panel,
             HK_SELECTION => &mut self.selection,
+            HK_REPLACE => &mut self.replace,
             HK_OCR => &mut self.ocr,
             HK_MINIMAL => &mut self.minimal_translation,
             HK_APP_PIN => &mut self.app.pin,
@@ -454,6 +466,7 @@ impl Default for Settings {
         Self {
             services: ServiceSettings::default(),
             target_language: "zh-HANS".into(),
+            language_pair: None,
             identifier: IdentifierSettings::default(),
             copy_formats: naming::styles().iter().map(|s| s.to_string()).collect(),
             hotkeys: HotkeySettings::default(),
@@ -464,6 +477,8 @@ impl Default for Settings {
             dark_mode: None,
             open_at_login: false,
             history_enabled: true,
+            auto_translate_ms: 650,
+            direct_replacement: false,
             online_pronunciation: false,
             llm_profile: "standard".into(),
             glossary: String::new(),
@@ -765,7 +780,10 @@ pub fn load() -> Result<Settings, String> {
     let settings = match load_from(&path)? {
         Some(settings) => settings,
         None if paths.data_dir.is_empty() => {
-            let settings = Settings::default();
+            let settings = Settings {
+                language_pair: Some(crate::languages::LanguagePair::suggested("")),
+                ..Settings::default()
+            };
             save_to(&settings, &path)?;
             settings
         }
@@ -785,7 +803,23 @@ pub fn load() -> Result<Settings, String> {
 pub fn load_from(path: &Path) -> Result<Option<Settings>, String> {
     let mut settings = read_optional_json::<Settings>(path)?;
     if let Some(settings) = &mut settings {
+        // Existing shortcuts own their chords when upgrading a file without a replacement key.
+        if settings.hotkeys.replace.is_empty() {
+            let combo = HotkeySettings::default().replace;
+            if KNOWN_HOTKEY_IDS.iter().any(|id| {
+                settings
+                    .hotkeys
+                    .active_combo(id)
+                    .is_some_and(|key| crate::app::same_shortcut(key, &combo))
+            }) {
+                settings.hotkeys.set_enabled(HK_REPLACE, false);
+            }
+            settings.hotkeys.replace = combo;
+        }
         settings.normalize();
+        if let Some(pair) = &settings.language_pair {
+            pair.validate()?;
+        }
     }
     Ok(settings)
 }
@@ -795,6 +829,9 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 }
 
 pub fn save_to(settings: &Settings, path: &Path) -> Result<(), String> {
+    if let Some(pair) = &settings.language_pair {
+        pair.validate()?;
+    }
     settings
         .services
         .validate_models()
@@ -804,12 +841,30 @@ pub fn save_to(settings: &Settings, path: &Path) -> Result<(), String> {
 }
 
 impl Settings {
+    pub fn reading_language(&self) -> &str {
+        self.language_pair
+            .as_ref()
+            .map_or(&self.target_language, |p| &p.native)
+    }
+
+    pub fn translation_target(&self, detected: &str, requested: &str) -> String {
+        if let Some(pair) = &self.language_pair
+            && (requested.is_empty() || requested == "auto")
+        {
+            return pair.target(detected).into();
+        }
+        crate::languages::resolve_target(detected, requested, &self.target_language)
+    }
+
     /// Whether OCR opens the compact translation window.
     pub fn screenshot_minimal(&self) -> bool {
         self.ocr_minimal.unwrap_or(self.minimal_translation)
     }
 
     pub fn normalize(&mut self) {
+        if self.auto_translate_ms != 0 {
+            self.auto_translate_ms = self.auto_translate_ms.clamp(100, 5_000);
+        }
         let mut known: Vec<String> = DEFAULT_ORDER.iter().map(|s| s.to_string()).collect();
         let mut ids = std::collections::HashSet::new();
         self.services.custom.retain(|s| ids.insert(s.id));

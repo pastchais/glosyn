@@ -808,14 +808,7 @@ fn history_writes_once_for_completed_and_interrupted_runs() {
         let stored = HistoryStore::try_load_from(&path).unwrap();
         assert_eq!(writes.load(Ordering::Relaxed), 1);
         assert_eq!(stored.entries.len(), 1);
-        assert_eq!(
-            stored.entries[0].translation,
-            if interrupted {
-                "secondary"
-            } else {
-                "preferred"
-            }
-        );
+        assert_eq!(stored.entries[0].translation, "secondary");
         assert_eq!(
             stored.entries[0].phonetic,
             if interrupted { "" } else { "ipa" }
@@ -1235,7 +1228,9 @@ fn streaming_across_chunks_reconciles_the_cleaned_prefix() {
     });
 }
 
-async fn receive_request(listener: &TcpListener) -> (TcpStream, String, serde_json::Value) {
+pub(crate) async fn receive_request(
+    listener: &TcpListener,
+) -> (TcpStream, String, serde_json::Value) {
     let mut socket = BufReader::new(listener.accept().await.unwrap().0);
     let mut headers = String::new();
     while !headers.ends_with("\r\n\r\n") {
@@ -1842,7 +1837,360 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
 }
 
 #[test]
-fn custom_models_route_independent_requests_and_prefer_the_highest_ranked_result() {
+fn replacement_preview_keeps_manual_direction_and_ignores_cancelled_events() {
+    let mut app = offline_app();
+    let capture = || selection::replacement::Captured {
+        text: "hello".into(),
+        target: None,
+    };
+    app.settings.direct_replacement = true;
+    app.preview_replacement(capture());
+    let first = app.capture_seq;
+    let pair = app.suggested_pair().unwrap().clone();
+    app.set_target_language("fr");
+    app.accept_suggested_pair();
+    assert_eq!(app.settings.language_pair.as_ref(), Some(&pair));
+    assert_eq!(
+        config::load_from(&config::settings_path())
+            .unwrap()
+            .unwrap()
+            .language_pair,
+        Some(pair)
+    );
+    assert_eq!(app.bubble.target_lang, "fr");
+    assert!(app.replacing() && app.suggested_pair().is_none());
+    assert_eq!(app.mode, Mode::Minimal);
+    app.set_target_language("zh-HANS");
+    finish_dictionary(&mut app);
+    assert!(app.primary_text().is_some() && !app.can_replace());
+    app.confirm_replacement();
+    assert!(!app.replacement_writing());
+    app.close_panel();
+    app.handle_app_event(AppEvent::ReplacementCaptured {
+        seq: first,
+        result: Ok(capture()),
+    });
+    app.handle_app_event(AppEvent::ReplacementFinished {
+        seq: first,
+        result: Ok(()),
+    });
+    assert!(!app.replacing());
+    assert_eq!(app.mode, Mode::Hidden);
+}
+
+#[test]
+fn replacement_key_upgrade_respects_existing_bindings_and_user_disabling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for (key, active) in [("Alt+Ctrl+R", false), ("Ctrl+Alt+S", true)] {
+        std::fs::write(&path, format!(r#"{{"hotkeys":{{"ocr":"{key}"}}}}"#)).unwrap();
+        let mut settings = config::load_from(&path).unwrap().unwrap();
+        assert!(!settings.direct_replacement);
+        assert_eq!(settings.hotkeys.active_combo(config::HK_OCR), Some(key));
+        assert_eq!(
+            settings.hotkeys.active_combo(config::HK_REPLACE),
+            active.then_some("Ctrl+Alt+R")
+        );
+        validate_hotkeys(&settings).unwrap();
+        settings.hotkeys.set_enabled(config::HK_REPLACE, true);
+        assert_eq!(validate_hotkeys(&settings).is_ok(), active);
+        settings.hotkeys.replace.clear();
+        settings.normalize();
+        assert!(settings.hotkeys.active_combo(config::HK_REPLACE).is_none());
+    }
+}
+
+#[test]
+fn language_preferences_survive_upgrade_and_control_translation_and_retry() {
+    let mut app = offline_app();
+    let path = config::settings_path();
+    std::fs::write(&path, r#"{"targetLanguage":"ja"}"#).unwrap();
+    app.settings = config::load_from(&path).unwrap().unwrap();
+    assert!(app.settings.language_pair.is_none());
+    assert_eq!(app.settings.translation_target("ja", ""), "zh-HANS");
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "ja".into(),
+        foreign: "fr".into(),
+    });
+    config::save_to(&app.settings, &path).unwrap();
+    app.settings = config::load_from(&path).unwrap().unwrap();
+    app.settings.history_enabled = false;
+    app.settings.services.enabled = vec![Service::Dictionary.name()];
+    app.open_with_text("日本語です".into(), true);
+    assert_eq!(app.bubble.target_lang, "fr");
+    app.set_target_language("de");
+    assert_eq!(app.bubble.target_lang, "de");
+    app.retry_card(Service::Dictionary);
+    assert_eq!(app.bubble.target_lang, "de");
+    app.open_with_text("hello".into(), false);
+    assert_eq!(app.bubble.target_lang, "ja");
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "en".into(),
+        foreign: "de".into(),
+    });
+    app.open_with_text("This is an English sentence.".into(), false);
+    assert_eq!(app.bubble.target_lang, "de");
+    app.open_with_text("你好".into(), false);
+    assert_eq!(app.bubble.target_lang, "en");
+}
+
+#[test]
+fn automatic_submission_obeys_delay_ime_and_manual_override() {
+    let mut app = offline_app();
+    app.on_source_edited("hello".into());
+    app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(2));
+    app.bubble.composing = true;
+    app.drain_events();
+    assert!(app.active_run.is_none() && app.translation_deadline().is_none());
+    app.bubble.composing = false;
+    app.settings.auto_translate_ms = 0;
+    app.drain_events();
+    assert!(app.active_run.is_none() && app.translation_deadline().is_none());
+    app.settings.auto_translate_ms = 350;
+    assert_eq!(
+        app.translation_deadline(),
+        app.bubble.last_edit.map(|t| t + Duration::from_millis(350))
+    );
+    app.submit();
+    let id = app.active_run.as_ref().unwrap().id;
+    app.drain_events();
+    assert!(app.translation_deadline().is_none());
+    assert_eq!(app.active_run.as_ref().unwrap().id, id);
+}
+
+#[test]
+fn one_refresh_uses_priority_and_retry_failure_saves_remaining_result() {
+    for stopped in [false, true] {
+        let mut app = offline_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        app.settings.history_enabled = true;
+        app.history_writer =
+            Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+        app.settings.services.enabled.clear();
+        let first = app.settings.services.add_custom();
+        let second = app.settings.services.add_custom();
+        app.bubble.source = "two words".into();
+        app.active_run = Some(TranslationRun {
+            id: 0,
+            history_removed: false,
+            source: app.bubble.source.clone(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+        });
+        app.bubble.cards = vec![CardState::new(first), CardState::new(second)];
+        app.run_tx
+            .send(RunEvent::Started {
+                run_id: 0,
+                service: second,
+            })
+            .unwrap();
+        app.run_tx
+            .send(RunEvent::Streaming {
+                run_id: 0,
+                service: second,
+                offset: 0,
+                text: "预览".into(),
+            })
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.minimal_text(), "预览");
+        for (service, text) in [(second, "乙"), (first, "甲")] {
+            app.run_tx
+                .send(RunEvent::Done {
+                    run_id: 0,
+                    service,
+                    result: Box::new(translate::ProviderResult {
+                        text: text.into(),
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+        }
+        app.drain_events();
+        assert_eq!(app.primary_text(), Some("甲"));
+        app.retry_card(first);
+        if stopped {
+            app.stop_card(first);
+        } else {
+            app.handle_run_event(RunEvent::Failed {
+                run_id: app.bubble.cards[0].run_id,
+                service: first,
+                message: "超时".into(),
+                partial: "半句".into(),
+            });
+        }
+        app.flush_history().unwrap();
+        assert_eq!(app.primary_text(), Some("乙"));
+        assert_eq!(
+            HistoryStore::try_load_from(&path).unwrap().entries[0].translation,
+            "乙"
+        );
+        app.history_writer =
+            Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+        app.bubble.cards[0].service = Service::Dictionary;
+        app.bubble.cards[0].text = "释义".into();
+        app.bubble.cards[0].error = None;
+        app.retry_card(second);
+        assert!(app.primary_card().is_none());
+        if stopped {
+            app.stop_card(second);
+        } else {
+            app.handle_run_event(RunEvent::Failed {
+                run_id: app.bubble.cards[1].run_id,
+                service: second,
+                message: "超时".into(),
+                partial: String::new(),
+            });
+        }
+        app.flush_history().unwrap();
+        assert_eq!(app.primary_text(), Some("释义"));
+        assert_eq!(
+            HistoryStore::try_load_from(&path).unwrap().entries[0].translation,
+            "释义"
+        );
+    }
+}
+
+#[test]
+fn cache_hit_retry_disable_and_config_change_reach_the_correct_service() {
+    let mut app = offline_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.history_writer = Some(
+        HistoryWriter::new(dir.path().join("history.json"), app.history.clone(), || {}).unwrap(),
+    );
+    app.settings.history_enabled = true;
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    let expected = app.primary_text().unwrap().to_owned();
+    app.open_with_text("hello".into(), false);
+    assert_eq!(app.primary_text(), Some(expected.as_str()));
+    assert!(app.translation_handles.is_empty());
+    app.submit();
+    finish_dictionary(&mut app);
+    app.settings.glossary = "hello = 您好".into();
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    app.settings.history_enabled = false;
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    app.flush_history().unwrap();
+}
+
+#[test]
+fn primary_copy_and_preview_skip_partial_and_failed_text() {
+    let mut app = GlosynApp::for_test();
+    let mut a = CardState::new(Service::IndexTranslate);
+    a.streaming = true;
+    a.text = "半句".into();
+    let mut b = CardState::new(Service::Google);
+    b.text = "完整译文".into();
+    b.finished = true;
+    app.bubble.cards = vec![a, b];
+    for mode in [Mode::Bubble, Mode::Minimal] {
+        app.mode = mode;
+        app.minimal.select_result(&app.bubble.cards);
+        assert_eq!(app.primary_text(), Some("完整译文"));
+        app.stop_card(Service::IndexTranslate);
+        assert_eq!(app.primary_text(), Some("完整译文"));
+    }
+    app.stop_card(Service::Google);
+    assert_eq!(app.primary_text(), None);
+}
+
+#[test]
+#[ignore = "manual request count and latency benchmark"]
+fn measure_translation_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = GlosynApp::for_test();
+    app.history_writer = Some(
+        HistoryWriter::new(dir.path().join("history.json"), app.history.clone(), || {}).unwrap(),
+    );
+    app.settings.services.enabled.clear();
+    app.settings.services.add_custom();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let api = &mut app.settings.services.custom[0].api;
+    api.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    api.model = "local".into();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let server = runtime.spawn(async move {
+        loop {
+            let (mut socket, _, body) = receive_request(&listener).await;
+            let burst = body["messages"][1]["content"] == "burst sample";
+            counter.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(if burst { 800 } else { 25 })).await;
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"完整译文\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                // Replaced requests can already have closed their connection.
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    app.runtime = Some(runtime);
+    for scenario in ["unique", "repeat", "burst"] {
+        let mut elapsed = Vec::new();
+        let mut preview = Vec::new();
+        let before = requests.load(Ordering::Relaxed);
+        let samples = if scenario == "burst" { 1 } else { 50 };
+        for i in 0..samples {
+            let start = Instant::now();
+            let raw = match scenario {
+                "unique" => format!("sample text {i}"),
+                "repeat" => "sample text 49".into(),
+                _ => "burst sample".into(),
+            };
+            for n in 0..if scenario == "burst" { 10 } else { 1 } {
+                app.start_translation(raw.clone(), "en".into(), "zh-HANS".into());
+                if n < 9 && scenario == "burst" {
+                    if n == 0 {
+                        while requests.load(Ordering::Relaxed) == before {
+                            assert!(start.elapsed() < Duration::from_secs(2));
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+            }
+            let mut first = None;
+            loop {
+                if !app.bubble.cards[0].text.is_empty() {
+                    first.get_or_insert_with(|| start.elapsed().as_micros());
+                }
+                if app.bubble.cards[0].is_terminal() {
+                    break;
+                }
+                let event = app.runtime.as_ref().unwrap().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), app.run_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                });
+                app.handle_run_event(event);
+            }
+            assert_eq!(app.bubble.cards[0].text, "完整译文");
+            preview.push(first.unwrap());
+            elapsed.push(start.elapsed().as_micros());
+        }
+        elapsed.sort();
+        preview.sort();
+        let count = requests.load(Ordering::Relaxed) - before;
+        let p95 = samples * 95_usize / 100;
+        eprintln!(
+            "{scenario} n={samples} requests={count} preview_p50/p95={}/{}us complete_p50/p95={}/{}us",
+            preview[samples / 2],
+            preview[p95],
+            elapsed[samples / 2],
+            elapsed[p95]
+        );
+    }
+    server.abort();
+}
+
+#[test]
+fn custom_models_route_independent_requests_and_keep_the_first_complete_result() {
     let mut app = GlosynApp::for_test();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -1899,9 +2247,15 @@ fn custom_models_route_independent_requests_and_prefer_the_highest_ranked_result
                     app.handle_run_event(event);
                     if done { break; }
                 }
-                assert_eq!(app.minimal.service, Some(service));
-                assert_eq!(app.minimal_text(), text);
+                assert_eq!(app.minimal.service, Some(low));
+                assert_eq!(app.minimal_text(), "lower");
+                assert_eq!(app.bubble.cards.iter().find(|c| c.service == service).unwrap().text, text);
             }
+            app.choose_primary(high);
+            assert_eq!(app.primary_text(), Some("preferred"));
+            app.expand_minimal_to_bubble();
+            app.collapse_bubble_to_minimal();
+            assert_eq!(app.minimal_text(), "preferred");
         }).await.expect("local models completed");
     });
 }

@@ -1,7 +1,8 @@
 use super::{Wake, application, drive};
 use crate::{
-    app::{GlosynApp, Mode, SettingsTab},
+    app::{GlosynApp, HotkeyAction, Mode, SettingsTab},
     platform,
+    selection::replacement::tests::TestEditor,
     translate::Service,
 };
 use gpui_kit::EntityInputHandler;
@@ -20,7 +21,7 @@ use windows::Win32::{
     },
 };
 
-// Both native tests drive the process-wide main window and desktop focus.
+// Native tests share the process-wide main window and desktop focus.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
 fn mouse_message(msg: u32, buttons: usize, x: i32, y: i32) {
@@ -149,6 +150,10 @@ async fn check_composition(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         })
         .unwrap();
     for key in ["escape", "enter"] {
+        model.update(cx, |m, _| {
+            m.bubble.dirty = true;
+            m.bubble.last_edit = Some(Instant::now());
+        });
         win.update(cx, |_, w, cx| {
             editor.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(Some(0..5), "pinyin", None, w, cx)
@@ -161,6 +166,12 @@ async fn check_composition(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
             "pinyin"
         );
         assert_eq!(model.read_with(cx, |m, _| m.bubble.source.clone()), "hello");
+        model.update(cx, |m, _| {
+            assert!(m.bubble.composing);
+            m.bubble.last_edit = Some(Instant::now() - Duration::from_secs(1));
+            m.drain_events();
+            assert!(m.bubble.cards.is_empty());
+        });
         press(key, cx);
         model.read_with(cx, |m, _| {
             assert_eq!(m.mode, Mode::Bubble);
@@ -559,6 +570,117 @@ async fn check_settings_minimize(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
 }
 
 #[test]
+#[ignore = "opens an isolated Windows Forms editor and the native replacement preview"]
+fn native_replacement_preview_and_direct_mode() {
+    use crate::app::workflow_tests::receive_request;
+    use crate::selection::ClipboardStamp;
+    use tokio::io::AsyncWriteExt;
+    use windows::Win32::UI::Accessibility::UnhookWinEvent;
+    const SAMPLE: &str = "The quick brown fox jumps over the lazy dog and then runs through the forest to find another place to sleep.";
+    let _desktop = DESKTOP.lock().unwrap();
+    let other = TestEditor::new("untouched", false);
+    let editor = TestEditor::new(SAMPLE, false);
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    let hook = crate::trigger::watch_foreground();
+    assert!(!hook.is_invalid());
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let mut hold = Some(hold);
+        runtime.spawn(async move {
+            for reply in ["译文预览", "你好", "Bonjour", "直接替换成功", "仅供复制"] {
+                let (mut stream, _, request) = receive_request(&listener).await;
+                let source = request["messages"][1]["content"].as_str().unwrap();
+                assert!(source == SAMPLE || source == "quick");
+                if reply == "仅供复制" { hold.take().unwrap().await.unwrap(); }
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            m.settings.history_enabled = false;
+            m.settings.update.auto_check = false;
+            m.settings.services.enabled.clear();
+            m.settings.services.add_custom();
+            let api = &mut m.settings.services.custom[0].api;
+            api.base_url = url;
+            api.model = "local".into();
+            m.runtime = Some(runtime);
+            m.mode = Mode::Hidden;
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            let stamp = ClipboardStamp::current();
+            let trigger = |cx: &mut AsyncApp| model.update(cx, |m, _| m.apply_hotkey(HotkeyAction::Replace));
+            wait_for(cx, "fixture focus", |_| editor.focused()).await;
+            editor.select(4, 9);
+            trigger(cx);
+            wait_for(cx, "initial preview", |cx| model.read(cx).can_replace()).await;
+            check_window(&model, Mode::Minimal, "replacement-first-use", cx).await;
+            assert!(model.read_with(cx, |m, _| m.suggested_pair().is_some()));
+            press("escape", cx);
+            wait_for(cx, "cancel returns to editor", |cx| cx.windows().is_empty() && editor.focused()).await;
+            assert_eq!(editor.text(), SAMPLE);
+            model.update(cx, |m, _| {
+                m.settings.language_pair = Some(crate::languages::LanguagePair { native: "zh-HANS".into(), foreign: "en".into() });
+                m.settings.direct_replacement = true;
+            });
+            editor.select(4, 9);
+            trigger(cx);
+            wait_for(cx, "short word requires preview", |cx| model.read(cx).can_replace()).await;
+            check_window(&model, Mode::Minimal, "replacement-preview", cx).await;
+            model.update(cx, |m, _| m.set_target_language("fr"));
+            wait_for(cx, "new direction", |cx| model.read(cx).primary_text() == Some("Bonjour")).await;
+            press("enter", cx);
+            press("enter", cx);
+            wait_for(cx, "confirmed replacement", |cx| !model.read(cx).replacing() && cx.windows().is_empty()).await;
+            assert_eq!(editor.text(), SAMPLE.replacen("quick", "Bonjour", 1));
+            editor.undo();
+            assert_eq!(editor.text(), SAMPLE);
+            editor.select(0, -1);
+            trigger(cx);
+            wait_for(cx, "direct write", |cx| !model.read(cx).replacing() && editor.text() == "直接替换成功").await;
+            assert_eq!(model.read_with(cx, |m, _| m.mode), Mode::Hidden);
+            editor.undo();
+            assert_eq!(editor.text(), SAMPLE);
+            editor.select(0, -1);
+            trigger(cx);
+            wait_for(cx, "direct request", |cx| model.read(cx).replacing() && model.read(cx).mode == Mode::Hidden).await;
+            let epoch = crate::trigger::foreground_epoch();
+            platform::focus_window(other.root);
+            wait_for(cx, "switch away", |_| other.focused() && epoch != crate::trigger::foreground_epoch()).await;
+            platform::focus_window(editor.root);
+            wait_for(cx, "switch back", |_| editor.focused()).await;
+            editor.select(0, -1);
+            release.send(()).unwrap();
+            wait_for(cx, "changed focus prevents automatic write", |cx| {
+                let m = model.read(cx);
+                m.mode == Mode::Minimal && m.primary_text() == Some("仅供复制") && !m.can_replace()
+            }).await;
+            check_window(&model, Mode::Minimal, "replacement-changed", cx).await;
+            assert_eq!(editor.text(), SAMPLE);
+            assert_eq!(other.text(), "untouched");
+            assert_eq!(ClipboardStamp::current(), stamp);
+            press("escape", cx);
+            result.set(true);
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+    unsafe {
+        let _ = UnhookWinEvent(hook);
+    }
+    assert!(passed.get());
+}
+
+#[test]
 #[ignore = "opens native windows on an interactive Windows desktop"]
 fn native_settings_minimize_and_restore() {
     let _desktop = DESKTOP.lock().unwrap();
@@ -695,22 +817,20 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
                     })
         })
         .await;
-        let image = check_window(model, Mode::Settings, name, cx).await;
         let (x, band) = client_point(198., 36.);
-        let footer = image::imageops::crop_imm(
-            &image,
-            x as u32,
-            image.height() - band as u32,
-            image.width() / 2,
-            band as u32,
-        );
-        assert!(
-            footer
-                .to_image()
-                .pixels()
-                .any(|p| (0..3).all(|i| color[i].abs_diff(p[i]) <= 3)),
-            "{name}: test result missing from the visible settings footer"
-        );
+        check_window_when(model, Mode::Settings, name, cx, |image| {
+            image::imageops::crop_imm(
+                image,
+                x as u32,
+                image.height() - band as u32,
+                image.width() / 2,
+                band as u32,
+            )
+            .to_image()
+            .pixels()
+            .any(|p| (0..3).all(|i| color[i].abs_diff(p[i]) <= 3))
+        })
+        .await;
     }
     server.join().unwrap();
     click(605., 224.);
