@@ -31,6 +31,7 @@ pub struct Panel {
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
+    expanded_release_notes: bool,
     history_list: bubble::HistoryList,
     result_text: markdown::ResultTextCache,
     screenshot: Option<Arc<RenderImage>>,
@@ -174,6 +175,7 @@ impl Panel {
             fields: HashMap::new(),
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
+            expanded_release_notes: false,
             history_list: bubble::HistoryList::default(),
             result_text: markdown::ResultTextCache::default(),
             screenshot,
@@ -343,6 +345,12 @@ impl Panel {
                 && (key.modifiers.control || !m.settings.hotkeys.app.submit_with_ctrl_enter)
             {
                 m.submit();
+            } else if key.key == "tab"
+                && m.mode == Mode::Minimal
+                && m.replacing()
+                && key.modifiers == Modifiers::default()
+            {
+                m.toggle_replacement_target();
             } else if key.key == "enter" && m.mode == Mode::Minimal {
                 if m.replacing() {
                     if key.modifiers == Modifiers::default() {

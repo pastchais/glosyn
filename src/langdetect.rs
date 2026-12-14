@@ -56,6 +56,44 @@ fn reliable_language(text: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `text` contains alphabetic characters from two or more distinct
+/// script groups (e.g. Latin + Han in `"i need 爱你"`). Han + Kana are grouped
+/// together so normal Japanese prose is not treated as mixed-language text.
+pub fn is_mixed_language(text: &str) -> bool {
+    let mut cjk = false;
+    let mut ko = false;
+    let mut ru = false;
+    let mut ar = false;
+    let mut th = false;
+    let mut he = false;
+    let mut el = false;
+    let mut latin = false;
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        if is_kana(c) || is_han(c) {
+            cjk = true;
+        } else if is_hangul(c) {
+            ko = true;
+        } else if is_cyrillic(c) {
+            ru = true;
+        } else if is_arabic(c) {
+            ar = true;
+        } else if is_thai(c) {
+            th = true;
+        } else if is_hebrew(c) {
+            he = true;
+        } else if is_greek(c) {
+            el = true;
+        } else if is_latin(c) {
+            latin = true;
+        }
+    }
+    [cjk, ko, ru, ar, th, he, el, latin]
+        .into_iter()
+        .filter(|&present| present)
+        .count()
+        >= 2
+}
+
 /// Lightweight script-based language detection, good enough to choose a
 /// sensible default translation direction.
 pub fn detect(text: &str) -> String {
@@ -249,5 +287,10 @@ mod tests {
         assert_eq!(detect("こんにちは"), "ja");
         assert_eq!(detect("hello"), "en");
         assert_eq!(detect("안녕하세요"), "ko");
+        assert!(is_mixed_language("i need 爱你"));
+        assert!(is_mixed_language("fix 这个 bug"));
+        assert!(!is_mixed_language("日本語です"));
+        assert!(!is_mixed_language("我需要爱你"));
+        assert!(!is_mixed_language("hello world"));
     }
 }

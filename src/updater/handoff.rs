@@ -14,7 +14,7 @@ use windows::Win32::System::Memory::{
     UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
     PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
@@ -27,8 +27,9 @@ use windows::core::{GUID, PCWSTR, PWSTR, w};
 
 use super::{
     MAX_ZIP_BYTES, ReleaseInfo, SignedManifest, current_version, extract_executable_bytes,
-    find_sha256_for_name, find_zip_sha256, github_client, install_verified, is_newer_version,
-    parse_release_json, release_from_official_sums, release_hashes, signature, verified_hash,
+    find_sha256_for_name, find_zip_sha256, github_client, github_client_no_proxy, install_verified,
+    is_newer_version, parse_release_json, release_from_official_sums, release_hashes, signature,
+    verified_hash,
 };
 
 const ARCHIVE_SECTION_PREFIX: &str = "Local\\GlosynArchive";
@@ -308,7 +309,7 @@ pub(super) fn install_elevated(
     }
     let helper = unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) };
     let ready = unsafe {
-        WaitForMultipleObjects(&[native(&helper), native(&signals.ready)], false, INFINITE)
+        WaitForMultipleObjects(&[native(&helper), native(&signals.ready)], false, 120_000)
     };
     let mut launched = Ok(());
     if ready.0 == WAIT_OBJECT_0.0 + 1 {
@@ -320,17 +321,25 @@ pub(super) fn install_elevated(
         };
         unsafe { SetEvent(native(reply)) }.map_err(|e| e.to_string())?;
     } else if ready != WAIT_OBJECT_0 {
-        return Err("等待安装程序失败".into());
+        return Err("等待管理员安装程序超时或失败".into());
     }
-    if unsafe { WaitForSingleObject(native(&helper), INFINITE) } != WAIT_OBJECT_0 {
-        return Err("读取安装程序状态失败".into());
+    if unsafe { WaitForSingleObject(native(&helper), 120_000) } != WAIT_OBJECT_0 {
+        return Err("读取安装程序状态超时或失败".into());
     }
     let mut code = 0;
     unsafe { GetExitCodeProcess(native(&helper), &mut code) }.map_err(|e| e.to_string())?;
+    crate::diagnostics::info(
+        crate::diagnostics::Category::Updater,
+        "elevated_helper_exit",
+        serde_json::json!({ "exit_code": code }),
+    );
     match code {
         0 if ready.0 == WAIT_OBJECT_0.0 + 1 => launched,
         2 => Err("管理员更新程序无法确认更新会话。".into()),
-        3 => Err("管理员更新程序未能验证 GitHub 发布清单或暂存包。".into()),
+        3 => Err(
+            "管理员更新程序未能验证 GitHub 发布清单或暂存包（可能因管理员会话下无法直连 GitHub）。"
+                .into(),
+        ),
         _ => Err(format!(
             "安装未完成，请检查安装目录中的当前程序及 .old 备份。{}",
             launched.err().unwrap_or_default()
@@ -436,10 +445,29 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
                 return 3;
             };
             runtime.block_on(async {
-                let client = github_client()?;
-                let release = official_release(tag, &client).await?;
-                let (asset, exe) = release_hashes(&client, &release).await?;
-                verified_hash(&payload, asset.as_deref(), exe.as_deref())
+                async fn verify_with(
+                    client: &reqwest::Client,
+                    tag: &str,
+                    payload: &[u8],
+                ) -> Result<String, String> {
+                    let release = official_release(tag, client).await?;
+                    let (asset, exe) = release_hashes(client, &release).await?;
+                    verified_hash(payload, asset.as_deref(), exe.as_deref())
+                }
+                match github_client() {
+                    Ok(client) => match verify_with(&client, tag, &payload).await {
+                        Ok(d) => Ok(d),
+                        Err(err) => {
+                            if let Ok(direct) = github_client_no_proxy()
+                                && let Ok(d) = verify_with(&direct, tag, &payload).await
+                            {
+                                return Ok(d);
+                            }
+                            Err(err)
+                        }
+                    },
+                    Err(err) => Err(err),
+                }
             })
         }
     };

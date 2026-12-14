@@ -345,6 +345,15 @@ pub fn open_dir(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+/// Open Windows Explorer and highlight the given file.
+pub fn open_dir_and_select(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let arg = format!("/select,{}", path.display());
+    let _ = std::process::Command::new("explorer").arg(arg).spawn();
+}
+
 /// Show a native Windows modern folder picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`),
 /// parented to `owner_hwnd` so it stays above topmost tool windows.
 pub fn pick_folder(
@@ -560,8 +569,8 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
     }
 }
 
-/// Executable file name (e.g. `"Code.exe"`) owning `hwnd`, used for per-app exclusion.
-pub fn process_executable_name(hwnd: isize) -> Option<String> {
+/// Full image path owning `pid`, if accessible.
+pub fn process_image_path(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -569,13 +578,12 @@ pub fn process_executable_name(hwnd: isize) -> Option<String> {
     };
     use windows::core::PWSTR;
 
-    let pid = window_process_id(hwnd);
     if pid == 0 {
         return None;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 512];
+        let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             handle,
@@ -588,36 +596,250 @@ pub fn process_executable_name(hwnd: isize) -> Option<String> {
         if !ok || len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        std::path::Path::new(&full)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Executable file name (e.g. `"Code.exe"`) owning `pid`.
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    let full = process_image_path(pid)?;
+    std::path::Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+}
+
+/// Executable file name (e.g. `"Code.exe"`) owning `hwnd`, used for per-app exclusion.
+pub fn process_executable_name(hwnd: isize) -> Option<String> {
+    process_name_for_pid(window_process_id(hwnd))
+}
+
+/// Win32 class name for `hwnd`.
+pub fn window_class_name(hwnd: isize) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if hwnd == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(HWND(hwnd as *mut core::ffi::c_void), &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrityRelation {
+    Accessible,
+    ElevatedTarget,
+    Unknown,
+}
+
+impl IntegrityRelation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accessible => "accessible",
+            Self::ElevatedTarget => "elevated_target",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn query_token_elevated(process: windows::Win32::Foundation::HANDLE) -> Result<bool, u32> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
+            return Err(GetLastError().0);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        let err = GetLastError().0;
+        let _ = CloseHandle(token);
+        if ok.is_ok() {
+            Ok(elevation.TokenIsElevated != 0)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Whether the current Glosyn process is running with elevated (Administrator) privileges.
+pub fn is_current_process_elevated() -> Option<bool> {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    query_token_elevated(unsafe { GetCurrentProcess() }).ok()
+}
+
+/// Check whether `hwnd` belongs to an elevated process unreachable across UIPI
+/// from the current process.
+pub fn window_integrity_relation(hwnd: isize) -> IntegrityRelation {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let pid = window_process_id(hwnd);
+    if pid == 0 || pid == std::process::id() {
+        return IntegrityRelation::Accessible;
+    }
+    if is_current_process_elevated() == Some(true) {
+        return IntegrityRelation::Accessible;
+    }
+    unsafe {
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => {
+                return if GetLastError() == ERROR_ACCESS_DENIED {
+                    IntegrityRelation::ElevatedTarget
+                } else {
+                    IntegrityRelation::Unknown
+                };
+            }
+        };
+        let result = query_token_elevated(handle);
+        let _ = CloseHandle(handle);
+        match result {
+            Ok(true) => IntegrityRelation::ElevatedTarget,
+            Ok(false) => IntegrityRelation::Accessible,
+            Err(code) if code == ERROR_ACCESS_DENIED.0 => IntegrityRelation::ElevatedTarget,
+            Err(_) => IntegrityRelation::Unknown,
+        }
+    }
+}
+
+/// Whether the current system mouse cursor is an `IDC_IBEAM` text-selection cursor.
+pub fn is_cursor_ibeam() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CURSOR_SHOWING, CURSORINFO, GetCursorInfo, IDC_IBEAM, LoadCursorW,
+    };
+    unsafe {
+        let Ok(ibeam) = LoadCursorW(None, IDC_IBEAM) else {
+            return false;
+        };
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut info).is_ok()
+            && (info.flags.0 & CURSOR_SHOWING.0) != 0
+            && info.hCursor == ibeam
+    }
+}
+
+/// Human-readable Windows OS build string for diagnostics.
+pub fn windows_version_string() -> String {
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+    else {
+        return "Windows (unknown)".into();
+    };
+    let display: String = key.get_value("DisplayVersion").unwrap_or_default();
+    let build: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+    let ubr: u32 = key.get_value("UBR").unwrap_or(0);
+    let build_num: u32 = build.parse().unwrap_or(0);
+    let os = if build_num >= 22000 {
+        "Windows 11"
+    } else if build_num > 0 {
+        "Windows 10"
+    } else {
+        "Windows"
+    };
+    match (display.is_empty(), build.is_empty()) {
+        (false, false) => format!("{os} {display} (Build {build}.{ubr})"),
+        (true, false) => format!("{os} (Build {build}.{ubr})"),
+        _ => os.into(),
     }
 }
 
 /// Whether `hwnd` belongs to the Windows desktop wallpaper or taskbar shell.
 pub fn is_shell_window(hwnd: isize) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
-    if hwnd == 0 {
-        return true;
-    }
-    let mut buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(HWND(hwnd as *mut core::ffi::c_void), &mut buf) };
-    if len <= 0 {
-        return false;
-    }
-    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    let Some(class) = window_class_name(hwnd) else {
+        return hwnd == 0;
+    };
     matches!(
         class.as_str(),
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     )
 }
 
-/// Detect whether the user is currently in an exclusive fullscreen game,
-/// presentation mode, or borderless fullscreen video/app.
-pub fn is_fullscreen_busy() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenReason {
+    None,
+    D3dFullscreen,
+    PresentationMode,
+    BorderlessFullscreen,
+}
+
+impl FullscreenReason {
+    pub fn is_busy(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::D3dFullscreen => "d3d_fullscreen",
+            Self::PresentationMode => "presentation_mode",
+            Self::BorderlessFullscreen => "borderless_fullscreen",
+        }
+    }
+}
+
+/// Visible window rectangle via DWM extended frame bounds, falling back to `GetWindowRect`.
+pub fn visible_window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd as *mut core::ffi::c_void),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if dwm_ok && rect.right > rect.left && rect.bottom > rect.top {
+        return Some((rect.left, rect.top, rect.right, rect.bottom));
+    }
+    window_rect(hwnd)
+}
+
+fn is_borderless_fullscreen_window(
+    style: u32,
+    zoomed: bool,
+    visible: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_THICKFRAME};
+    // Maximized or resizable custom-chrome windows (VS Code, Chrome, Electron,
+    // Terminal) strip WS_CAPTION or fill the monitor on auto-hide/secondary screens
+    // but are ordinary desktop windows, not exclusive/borderless fullscreen apps.
+    if zoomed || (style & WS_CAPTION.0 != 0) || (style & WS_THICKFRAME.0 != 0) {
+        return false;
+    }
+    let (left, top, right, bottom) = visible;
+    let (ml, mt, mr, mb) = monitor;
+    left <= ml && top <= mt && right >= mr && bottom >= mb
+}
+
+/// Inspect why the current foreground window is (or is not) considered fullscreen busy.
+pub fn fullscreen_reason() -> FullscreenReason {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -625,38 +847,46 @@ pub fn is_fullscreen_busy() -> bool {
     use windows::Win32::UI::Shell::{
         QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, IsZoomed};
 
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState()
-            && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-        {
-            return true;
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return FullscreenReason::D3dFullscreen;
+            }
+            if state == QUNS_PRESENTATION_MODE {
+                return FullscreenReason::PresentationMode;
+            }
         }
         let fg = foreground_window();
         if fg == 0 || window_process_id(fg) == std::process::id() || is_shell_window(fg) {
-            return false;
+            return FullscreenReason::None;
         }
-        let Some((left, top, right, bottom)) = window_rect(fg) else {
-            return false;
+        let Some(visible) = visible_window_rect(fg) else {
+            return FullscreenReason::None;
         };
         let w = HWND(fg as *mut core::ffi::c_void);
         let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 != 0 {
-            return false;
-        }
+        let zoomed = IsZoomed(w).as_bool();
         let hmon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return false;
+            return FullscreenReason::None;
         }
-        left <= mi.rcMonitor.left
-            && top <= mi.rcMonitor.top
-            && right >= mi.rcMonitor.right
-            && bottom >= mi.rcMonitor.bottom
+        let monitor = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        );
+        if is_borderless_fullscreen_window(style, zoomed, visible, monitor) {
+            FullscreenReason::BorderlessFullscreen
+        } else {
+            FullscreenReason::None
+        }
     }
 }
 
@@ -972,5 +1202,36 @@ mod tests {
         );
         assert_eq!(parse_windows_proxy("socks=127.0.0.1:1080"), None);
         assert_eq!(parse_windows_proxy(""), None);
+    }
+
+    #[test]
+    fn borderless_fullscreen_ignores_maximized_or_resizable_desktop_apps() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_POPUP, WS_THICKFRAME};
+        let mon = (0, 0, 1920, 1080);
+        // True borderless fullscreen popup game/video:
+        assert!(is_borderless_fullscreen_window(WS_POPUP.0, false, mon, mon));
+        // Maximized custom-chrome app (e.g. VS Code / Electron / Chrome) on auto-hide/secondary monitor:
+        assert!(!is_borderless_fullscreen_window(WS_POPUP.0, true, mon, mon));
+        // Resizable borderless app (has WS_THICKFRAME):
+        assert!(!is_borderless_fullscreen_window(
+            WS_POPUP.0 | WS_THICKFRAME.0,
+            false,
+            mon,
+            mon
+        ));
+        // Standard captioned window:
+        assert!(!is_borderless_fullscreen_window(
+            WS_CAPTION.0,
+            false,
+            mon,
+            mon
+        ));
+        // Non-fullscreen popup covering only work area:
+        assert!(!is_borderless_fullscreen_window(
+            WS_POPUP.0,
+            false,
+            (0, 0, 1920, 1032),
+            mon
+        ));
     }
 }

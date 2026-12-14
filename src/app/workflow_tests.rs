@@ -162,7 +162,7 @@ fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved
         result: Err("网络不可达".into()),
     });
     match &app.update_state {
-        UpdateState::Failed { message, info } => {
+        UpdateState::Failed { message, info, .. } => {
             assert_eq!(message, "网络不可达");
             assert!(info.is_none());
         }
@@ -181,6 +181,23 @@ fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved
     app.settings.update.auto_check = true;
     app.next_auto_update_check = Some(Instant::now() - Duration::from_secs(1));
     app.update_state = ready_update_for_test();
+    assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
+    let UpdateState::ReadyToRestart { info, staged } = ready_update_for_test() else {
+        unreachable!()
+    };
+    app.update_state = UpdateState::Failed {
+        message: "安装失败".into(),
+        info: Some(info),
+        staged: Some(staged),
+    };
+    app.drain_events();
+    assert!(matches!(
+        app.update_state,
+        UpdateState::Failed {
+            staged: Some(_),
+            ..
+        }
+    ));
     assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
 }
 
@@ -2258,4 +2275,174 @@ fn custom_models_route_independent_requests_and_keep_the_first_complete_result()
             assert_eq!(app.minimal_text(), "preferred");
         }).await.expect("local models completed");
     });
+}
+
+#[test]
+fn mixed_language_replacement_is_not_blocked_and_respects_user_language_pair() {
+    let mut app = offline_app();
+    app.settings.services.enabled = vec![Service::Google.name()];
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "zh-HANS".into(),
+        foreign: "en".into(),
+    });
+    let target = selection::replacement::Target::browser_for_test();
+    assert!(!target.supports_direct());
+    app.preview_replacement(selection::replacement::Captured {
+        text: "i need 爱你".into(),
+        target: Some(target),
+    });
+    assert!(app.bubble.source_mixed);
+    assert!(app.bubble.detected.is_empty());
+    assert_eq!(app.bubble.target_lang, "zh-HANS");
+
+    let run_id = app.active_run.as_ref().unwrap().id;
+    // Simulate provider translating mixed text to Chinese and reporting detected_lang = zh-HANS
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "我需要爱你".into(),
+            detected_lang: "zh-HANS".into(),
+            ..Default::default()
+        }),
+    });
+    // Mixed text must keep detected empty, must NOT be blocked, and must allow Replace
+    assert!(app.bubble.detected.is_empty());
+    assert_eq!(app.replacement_issue(), None);
+    assert!(app.can_replace());
+
+    // Quick-toggle switches between native and foreign in user's language_pair
+    assert_eq!(app.alternate_replacement_target().as_deref(), Some("en"));
+    app.toggle_replacement_target();
+    assert_eq!(app.bubble.target_lang, "en");
+    assert_eq!(
+        app.alternate_replacement_target().as_deref(),
+        Some("zh-HANS")
+    );
+
+    // Non-Chinese native language_pair is respected (no hardcoded Chinese assumption)
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "en".into(),
+        foreign: "ja".into(),
+    });
+    app.bubble.target_lang = "en".into();
+    assert_eq!(app.alternate_replacement_target().as_deref(), Some("ja"));
+    app.toggle_replacement_target();
+    assert_eq!(app.bubble.target_lang, "ja");
+    assert_eq!(app.alternate_replacement_target().as_deref(), Some("en"));
+}
+
+#[test]
+fn cached_native_language_reroute_keeps_replacement() {
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.services.enabled = vec![Service::Google.name()];
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "fr".into(),
+        foreign: "en".into(),
+    });
+    for (target, text) in [("fr", "bonjour"), ("en", "hello")] {
+        let request = Request {
+            text: "bonjour".into(),
+            source_lang: "auto".into(),
+            target_lang: target.into(),
+            translation_only: true,
+        };
+        let key = QueryKey::new(&request, Service::Google, &app.settings);
+        app.translation_cache.insert(
+            key,
+            &translate::ProviderResult {
+                text: text.into(),
+                detected_lang: "fr".into(),
+                ..Default::default()
+            },
+        );
+    }
+    app.preview_replacement(selection::replacement::Captured {
+        text: "bonjour".into(),
+        target: Some(selection::replacement::Target::browser_for_test()),
+    });
+    assert_eq!(app.primary_text(), Some("hello"));
+    assert_eq!(app.bubble.target_lang, "en");
+    assert!(app.replacing());
+    assert!(app.can_replace());
+}
+
+#[test]
+fn monolingual_same_language_result_auto_reroutes_once_without_looping() {
+    let mut app = offline_app();
+    app.settings.services.enabled = vec![Service::Google.name()];
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "fr".into(),
+        foreign: "en".into(),
+    });
+    app.preview_replacement(selection::replacement::Captured {
+        text: "bonjour".into(),
+        target: Some(selection::replacement::Target::browser_for_test()),
+    });
+    // Local script detection only sees "latin", so target initially picks native ("fr")
+    assert_eq!(app.bubble.target_lang, "fr");
+    assert!(!app.bubble.source_mixed);
+    assert!(!app.bubble.auto_rerouted);
+
+    let first_run = app.active_run.as_ref().unwrap().id;
+    app.handle_run_event(RunEvent::Done {
+        run_id: first_run,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "bonjour".into(),
+            detected_lang: "fr".into(),
+            ..Default::default()
+        }),
+    });
+    // Should auto-reroute to foreign ("en"), preserve replacement preview, and set auto_rerouted
+    assert!(app.bubble.auto_rerouted);
+    assert!(app.replacing());
+    assert_eq!(app.bubble.target_lang, "en");
+    let second_run = app.active_run.as_ref().unwrap().id;
+    assert_ne!(second_run, first_run);
+
+    // A second identical response must not reroute again
+    app.handle_run_event(RunEvent::Done {
+        run_id: second_run,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "bonjour".into(),
+            detected_lang: "en".into(),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(app.active_run.as_ref().unwrap().id, second_run);
+}
+
+#[test]
+fn failed_update_install_retains_staged_artifact_for_retry() {
+    use crate::updater::{StagedUpdate, UpdateState};
+
+    let mut app = offline_app();
+    let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
+        unreachable!()
+    };
+    let staged = StagedUpdate::invalid_for_test();
+    app.update_state = UpdateState::Installing;
+    app.handle_app_event(AppEvent::UpdateInstalled {
+        info: info.clone(),
+        staged,
+        result: Err("file locked by antivirus".into()),
+    });
+    match &app.update_state {
+        UpdateState::Failed {
+            message,
+            info: Some(i),
+            staged: Some(_),
+        } => {
+            assert_eq!(message, "file locked by antivirus");
+            assert_eq!(i.tag, info.tag);
+        }
+        other => panic!("expected Failed with retained staged update, got {other:?}"),
+    }
+    assert_eq!(
+        app.tray_menu_state.lock().unwrap().update_label.as_deref(),
+        Some("新版本 v99.0.0 安装失败（点击重试）")
+    );
 }

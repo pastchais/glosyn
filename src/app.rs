@@ -14,6 +14,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::audio;
 use crate::config::{self, Settings};
+use crate::diagnostics;
 use crate::history::{HistoryEntry, HistoryStore, HistoryWriter};
 use crate::keys::Credentials;
 use crate::langdetect;
@@ -137,6 +138,8 @@ pub struct BubbleState {
     pub target_lang: String,
     pub target_lang_manual: bool,
     pub detected: String,
+    pub source_mixed: bool,
+    auto_rerouted: bool,
     pub cards: Vec<CardState>,
     pub pinned: bool,
     pub last_edit: Option<Instant>,
@@ -155,6 +158,7 @@ pub struct BubbleState {
 
 pub struct BadgeState {
     pub text: String,
+    pub deferred_capture: bool,
     pub anchor_phys: (i32, i32),
     pub badge_phys_rect: (i32, i32, i32, i32),
     pub monitor_scale: f32,
@@ -166,6 +170,7 @@ impl Default for BadgeState {
     fn default() -> Self {
         Self {
             text: String::new(),
+            deferred_capture: false,
             anchor_phys: (0, 0),
             badge_phys_rect: (0, 0, 0, 0),
             monitor_scale: 1.0,
@@ -393,7 +398,7 @@ pub enum AppEvent {
     },
     Selection {
         seq: u64,
-        result: Result<String, selection::CaptureError>,
+        result: Result<selection::CaptureResult, selection::CaptureError>,
     },
     ReplacementCaptured {
         seq: u64,
@@ -437,8 +442,10 @@ pub enum AppEvent {
     },
     UpdateInstalled {
         info: crate::updater::ReleaseInfo,
+        staged: crate::updater::StagedUpdate,
         result: Result<(), String>,
     },
+    WindowProbeFinished(Result<String, String>),
     Wakeup {
         open_settings: bool,
     },
@@ -511,6 +518,9 @@ pub struct GlosynApp {
     download_seq: u64,
     download_handle: Option<tokio::task::AbortHandle>,
     next_auto_update_check: Option<Instant>,
+    auto_update_failures: u32,
+    pub probe_running: bool,
+    pub probe_status: Option<String>,
     pub bubble_height: f32,
     pub minimal_height: f32,
     suppress_focus_restore_once: bool,
@@ -535,6 +545,15 @@ impl Drop for GlosynApp {
 impl GlosynApp {
     pub fn new(wake: Wake, settings: Settings) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
+        diagnostics::set_file_logging(settings.diagnostics_logging);
+        diagnostics::info(
+            diagnostics::Category::System,
+            "app_started",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "elevated": platform::is_current_process_elevated(),
+            }),
+        );
         let credentials = Credentials::load(&settings.services);
         let history = HistoryStore::load();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -701,6 +720,9 @@ impl GlosynApp {
             download_seq: 0,
             download_handle: None,
             next_auto_update_check: initial_update_due,
+            auto_update_failures: 0,
+            probe_running: false,
+            probe_status: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
             suppress_focus_restore_once: false,
@@ -804,6 +826,9 @@ impl GlosynApp {
             download_seq: 0,
             download_handle: None,
             next_auto_update_check: None,
+            auto_update_failures: 0,
+            probe_running: false,
+            probe_status: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
             suppress_focus_restore_once: false,
@@ -970,6 +995,8 @@ impl GlosynApp {
         self.bubble.cards = vec![card];
         self.bubble.source = entry.source;
         self.bubble.detected.clear();
+        self.bubble.source_mixed = false;
+        self.bubble.auto_rerouted = false;
         self.bubble.lexical = None;
         self.bubble.dirty = false;
         self.bubble.last_edit = None;
@@ -1016,6 +1043,20 @@ impl GlosynApp {
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     ) {
+        self.place_selection_badge(text, false, cursor_phys, source_hwnd);
+    }
+
+    pub fn show_deferred_selection_badge(&mut self, cursor_phys: (i32, i32), source_hwnd: isize) {
+        self.place_selection_badge(String::new(), true, cursor_phys, source_hwnd);
+    }
+
+    fn place_selection_badge(
+        &mut self,
+        text: String,
+        deferred_capture: bool,
+        cursor_phys: (i32, i32),
+        source_hwnd: isize,
+    ) {
         if self.replacement.is_some() || !matches!(self.mode, Mode::Hidden | Mode::Badge) {
             return;
         }
@@ -1032,6 +1073,7 @@ impl GlosynApp {
         self.previous_foreground = source_hwnd;
         self.badge = BadgeState {
             text,
+            deferred_capture,
             anchor_phys: cursor_phys,
             badge_phys_rect: (bx, by, bx + bpx, by + bpx),
             monitor_scale: scale,
@@ -1051,11 +1093,15 @@ impl GlosynApp {
             trig.set_badge_visible(false);
         }
         let text = std::mem::take(&mut self.badge.text);
-        if self.badge.source_hwnd != 0 {
-            self.previous_foreground = self.badge.source_hwnd;
+        let deferred = std::mem::take(&mut self.badge.deferred_capture);
+        let source_hwnd = self.badge.source_hwnd;
+        if source_hwnd != 0 {
+            self.previous_foreground = source_hwnd;
         }
         if !text.trim().is_empty() {
             self.open_with_text(text, self.settings.minimal_translation);
+        } else if deferred && source_hwnd != 0 {
+            self.start_selection_capture(source_hwnd);
         } else {
             self.request_hide();
         }
@@ -1075,6 +1121,8 @@ impl GlosynApp {
         self.bubble.last_edit = None;
         self.bubble.recognizing = false;
         self.bubble.detected.clear();
+        self.bubble.source_mixed = false;
+        self.bubble.auto_rerouted = false;
         self.bubble.target_lang_manual = false;
         self.bubble.target_lang = self.settings.reading_language().into();
         self.bubble_height = 156.0;
@@ -1094,6 +1142,8 @@ impl GlosynApp {
         if self.bubble.source.trim().is_empty() {
             audio::stop(Some(&self.wake));
             self.bubble.detected.clear();
+            self.bubble.source_mixed = false;
+            self.bubble.auto_rerouted = false;
             self.bubble.dirty = false;
             self.bubble.last_edit = None;
             self.bubble.target_lang_manual = false;
@@ -1453,6 +1503,17 @@ impl GlosynApp {
         target_lang: String,
         force: bool,
     ) {
+        self.translate_text_inner(raw_text, source_lang, target_lang, force, false);
+    }
+
+    fn translate_text_inner(
+        &mut self,
+        raw_text: String,
+        source_lang: String,
+        target_lang: String,
+        force: bool,
+        explicit_target: bool,
+    ) {
         if !self.begin_translation() {
             return;
         }
@@ -1461,6 +1522,7 @@ impl GlosynApp {
         let minimal = self.mode == Mode::Minimal;
         self.bubble.source.clone_from(&raw_text);
         self.bubble.source_lang.clone_from(&source_lang);
+        self.bubble.auto_rerouted = explicit_target;
         self.minimal = MinimalState {
             pinned: self.minimal.pinned,
             ..Default::default()
@@ -1472,13 +1534,16 @@ impl GlosynApp {
                 return;
             }
         };
+        let source_mixed = langdetect::is_mixed_language(&prepared);
         let detected = langdetect::detect(&prepared);
-        let display_detected = if detected == "latin" || detected == "unknown" {
+        let display_detected = if source_mixed || detected == "latin" || detected == "unknown" {
             String::new()
         } else {
             languages::canonical(&detected).to_string()
         };
-        let effective_requested = if !self.bubble.target_lang_manual
+        let effective_requested = if explicit_target {
+            target_lang.as_str()
+        } else if !self.bubble.target_lang_manual
             && (source_lang == "auto" || self.settings.language_pair.is_some())
         {
             ""
@@ -1493,6 +1558,20 @@ impl GlosynApp {
         let resolved_target = self
             .settings
             .translation_target(direction, effective_requested);
+        diagnostics::info(
+            diagnostics::Category::Translate,
+            "translation_started",
+            serde_json::json!({
+                "source": diagnostics::text_summary(&prepared),
+                "source_mixed": source_mixed,
+                "local_detected": detected,
+                "source_lang": source_lang,
+                "target_lang": resolved_target,
+                "manual_target": self.bubble.target_lang_manual,
+                "minimal": minimal,
+                "rerouted": explicit_target,
+            }),
+        );
         let req = Request {
             text: prepared,
             source_lang,
@@ -1566,6 +1645,7 @@ impl GlosynApp {
         }
         self.bubble.target_lang = resolved_target.clone();
         self.bubble.detected = display_detected;
+        self.bubble.source_mixed = source_mixed;
         self.bubble.cards = cards;
         self.bubble.lexical = None;
         self.bubble.dirty = false;
@@ -1875,7 +1955,10 @@ impl GlosynApp {
                 card.error = None;
                 card.finished = true;
                 card.elapsed = card.started_at.map(|s| s.elapsed());
-                if self.bubble.detected.is_empty() && !detected.is_empty() {
+                if !self.bubble.source_mixed
+                    && self.bubble.detected.is_empty()
+                    && !detected.is_empty()
+                {
                     self.bubble.detected = detected;
                 }
                 if let Some(dict) = res_dict {
@@ -1913,7 +1996,57 @@ impl GlosynApp {
 
     fn finish_run_events(&mut self) {
         self.minimal.select_result(&self.bubble.cards);
+        if self.maybe_reroute_same_language() {
+            return;
+        }
         self.record_finished_history();
+    }
+
+    fn maybe_reroute_same_language(&mut self) -> bool {
+        if self.bubble.auto_rerouted
+            || self.bubble.target_lang_manual
+            || self.bubble.source_mixed
+            || self.bubble.source_lang != "auto"
+            || self.bubble.detected.is_empty()
+            || !languages::same_language(&self.bubble.detected, &self.bubble.target_lang)
+        {
+            return false;
+        }
+        let Some(card) = self.primary_card() else {
+            return false;
+        };
+        if matches!(card.service, Service::Dictionary | Service::SavedResult) {
+            return false;
+        }
+        if card.text.trim() != self.bubble.source.trim() && !self.replacing() {
+            return false;
+        }
+        let detected = self.bubble.detected.clone();
+        let next_target = self.settings.translation_target(&detected, "");
+        if languages::same_language(&next_target, &self.bubble.target_lang) {
+            return false;
+        }
+        diagnostics::info(
+            diagnostics::Category::Translate,
+            "auto_reroute_same_language",
+            serde_json::json!({
+                "detected": detected,
+                "from_target": self.bubble.target_lang,
+                "to_target": next_target,
+            }),
+        );
+        let preview = self.replacement.take();
+        if preview.is_some() && self.mode == Mode::Hidden {
+            self.set_mode(Mode::Minimal);
+        }
+        let text = self.bubble.source.clone();
+        let source_lang = self.bubble.source_lang.clone();
+        self.translate_text_inner(text, source_lang, next_target, false, true);
+        self.bubble.detected = detected;
+        if let Some(preview) = preview {
+            self.resume_preview(preview);
+        }
+        true
     }
 
     fn merge_lexical(&mut self, mut entry: translate::DictionaryEntry, prefer_new: bool) {
@@ -2258,7 +2391,12 @@ impl GlosynApp {
                         }
                     }
                     _ if seq != self.capture_seq => (),
-                    Ok(text) => self.open_with_text(text, self.settings.minimal_translation),
+                    Ok(captured) => {
+                        self.open_with_text(captured.text, self.settings.minimal_translation);
+                        if let Some(warning) = captured.warning {
+                            self.notify(warning, true);
+                        }
+                    }
                     Err(selection::CaptureError::Failed(err)) => {
                         self.show_selection_error(err, MinimalRetry::Selection);
                     }
@@ -2299,6 +2437,7 @@ impl GlosynApp {
             }
             AppEvent::UpdateChecked { manual, result } => match result {
                 Ok(Some(info)) => {
+                    self.auto_update_failures = 0;
                     if !manual && self.settings.update.skipped_version == info.tag {
                         self.update_state = crate::updater::UpdateState::UpToDate {
                             checked_at: Instant::now(),
@@ -2331,6 +2470,7 @@ impl GlosynApp {
                     }
                 }
                 Ok(None) => {
+                    self.auto_update_failures = 0;
                     self.update_state = crate::updater::UpdateState::UpToDate {
                         checked_at: Instant::now(),
                     };
@@ -2343,9 +2483,20 @@ impl GlosynApp {
                     }
                 }
                 Err(err) => {
+                    if !manual && self.settings.update.auto_check {
+                        self.auto_update_failures = self.auto_update_failures.saturating_add(1);
+                        let retry_secs = match self.auto_update_failures {
+                            1 => 120,
+                            2 => 600,
+                            _ => 12 * 3600,
+                        };
+                        self.next_auto_update_check =
+                            Some(Instant::now() + Duration::from_secs(retry_secs));
+                    }
                     self.update_state = crate::updater::UpdateState::Failed {
                         message: err,
                         info: None,
+                        staged: None,
                     };
                     self.refresh_tray_state();
                 }
@@ -2414,6 +2565,7 @@ impl GlosynApp {
                         self.update_state = crate::updater::UpdateState::Failed {
                             message: err.clone(),
                             info: Some(info),
+                            staged: None,
                         };
                         self.refresh_tray_state();
                         if manual {
@@ -2422,7 +2574,11 @@ impl GlosynApp {
                     }
                 }
             }
-            AppEvent::UpdateInstalled { info, result } => {
+            AppEvent::UpdateInstalled {
+                info,
+                staged,
+                result,
+            } => {
                 if !matches!(self.update_state, crate::updater::UpdateState::Installing) {
                     return;
                 }
@@ -2432,11 +2588,34 @@ impl GlosynApp {
                         self.quitting = true;
                     }
                     Err(err) => {
+                        diagnostics::error(
+                            diagnostics::Category::Updater,
+                            "install_failed",
+                            serde_json::json!({
+                                "tag": info.tag,
+                                "needs_elevation": staged.needs_elevation,
+                                "error": err,
+                            }),
+                        );
                         self.update_state = crate::updater::UpdateState::Failed {
                             message: err.clone(),
                             info: Some(info),
+                            staged: Some(staged),
                         };
                         self.refresh_tray_state();
+                        self.notify(err, true);
+                    }
+                }
+            }
+            AppEvent::WindowProbeFinished(result) => {
+                self.probe_running = false;
+                match result {
+                    Ok(summary) => {
+                        self.probe_status = Some(summary.clone());
+                        self.notify(summary, false);
+                    }
+                    Err(err) => {
+                        self.probe_status = Some(err.clone());
                         self.notify(err, true);
                     }
                 }
@@ -2664,7 +2843,11 @@ impl GlosynApp {
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Selection {
                 seq,
-                result: selection::capture_selected_text(target, clipboard_owner, &cancelled),
+                result: selection::capture_selected_text_detailed(
+                    target,
+                    clipboard_owner,
+                    &cancelled,
+                ),
             });
             wake_ctx.send();
         });
@@ -2897,6 +3080,7 @@ impl GlosynApp {
                 self.update_state = crate::updater::UpdateState::Failed {
                     message: "异步运行时未就绪，无法检查更新。".into(),
                     info: None,
+                    staged: None,
                 };
             }
             return;
@@ -2987,6 +3171,51 @@ impl GlosynApp {
         self.update_state = crate::updater::UpdateState::Available(info);
         self.refresh_tray_state();
         self.notify("已取消下载更新。".into(), false);
+    }
+
+    pub fn retry_install_update(&mut self) {
+        if let crate::updater::UpdateState::Failed {
+            info: Some(info),
+            staged: Some(staged),
+            ..
+        } = self.update_state.clone()
+        {
+            self.update_state = crate::updater::UpdateState::ReadyToRestart { info, staged };
+            self.apply_ready_update(false);
+        }
+    }
+
+    pub fn export_diagnostics_report(&mut self) {
+        match diagnostics::export_report(&self.settings, &self.hotkey_errors, &self.update_state) {
+            Ok(path) => {
+                platform::open_dir_and_select(&path);
+                self.notify(format!("诊断报告已导出至 {}", path.display()), false);
+            }
+            Err(err) => self.notify(err, true),
+        }
+    }
+
+    pub fn copy_diagnostics_summary(&mut self) {
+        let summary =
+            diagnostics::build_summary(&self.settings, &self.hotkey_errors, &self.update_state);
+        self.copy_text(&summary, "环境摘要已复制");
+    }
+
+    pub fn start_window_probe(&mut self) {
+        if self.probe_running {
+            return;
+        }
+        self.probe_running = true;
+        self.probe_status = Some("请在 3 秒内切换到待排查的应用并选中文字…".into());
+        let settings = self.settings.clone();
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let res = diagnostics::probe_foreground_window(&settings);
+            let _ = tx.send(AppEvent::WindowProbeFinished(res));
+            wake.send();
+        });
     }
 
     pub fn apply_ready_update(&mut self, start_hidden: bool) {
@@ -3086,7 +3315,11 @@ impl GlosynApp {
             let result = writer.map(HistoryWriter::stop).transpose().and_then(|_| {
                 crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden)
             });
-            let _ = tx.send(AppEvent::UpdateInstalled { info, result });
+            let _ = tx.send(AppEvent::UpdateInstalled {
+                info,
+                staged,
+                result,
+            });
             wake.send();
         });
     }
@@ -3288,6 +3521,7 @@ impl GlosynApp {
         let was_auto_update = self.settings.update.auto_update;
         self.autostart_error = None;
         self.settings = draft;
+        diagnostics::set_file_logging(self.settings.diagnostics_logging);
         self.invalidate_cached_results();
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
             self.bubble.llm_profile_override = None;
@@ -3457,12 +3691,21 @@ impl GlosynApp {
     pub(crate) fn apply_hotkey(&mut self, action: HotkeyAction) {
         // Fullscreen DND: mute non-OCR hotkeys while a fullscreen game/presentation
         // is active and Glosyn is hidden, while keeping screenshot OCR reachable.
-        if action != HotkeyAction::Ocr
-            && self.mode == Mode::Hidden
-            && self.settings.fullscreen_dnd
-            && platform::is_fullscreen_busy()
+        if action != HotkeyAction::Ocr && self.mode == Mode::Hidden && self.settings.fullscreen_dnd
         {
-            return;
+            let fs = platform::fullscreen_reason();
+            if fs.is_busy() {
+                diagnostics::info(
+                    diagnostics::Category::Trigger,
+                    "hotkey_blocked_fullscreen",
+                    serde_json::json!({
+                        "action": format!("{action:?}"),
+                        "reason": fs.as_str(),
+                        "exe": platform::process_executable_name(platform::foreground_window()),
+                    }),
+                );
+                return;
+            }
         }
         match action {
             HotkeyAction::Panel => {
@@ -3519,6 +3762,12 @@ impl GlosynApp {
                     match self.update_state.clone() {
                         crate::updater::UpdateState::ReadyToRestart { .. } => {
                             self.apply_ready_update(false);
+                        }
+                        crate::updater::UpdateState::Failed {
+                            staged: Some(_), ..
+                        } => {
+                            self.open_settings_about();
+                            self.retry_install_update();
                         }
                         crate::updater::UpdateState::Available(info)
                         | crate::updater::UpdateState::Failed {
@@ -3590,7 +3839,10 @@ impl GlosynApp {
                     text,
                     cursor_phys,
                     source_hwnd,
-                } => self.show_selection_badge(text, cursor_phys, source_hwnd),
+                } => match text {
+                    Some(text) => self.show_selection_badge(text, cursor_phys, source_hwnd),
+                    None => self.show_deferred_selection_badge(cursor_phys, source_hwnd),
+                },
                 TriggerEvent::DismissBadge => {
                     if self.mode == Mode::Badge {
                         self.request_hide();
@@ -3638,14 +3890,7 @@ impl GlosynApp {
 
         if self.settings.update.auto_check && self.runtime.is_some() {
             match self.next_auto_update_check {
-                Some(due)
-                    if Instant::now() >= due
-                        && !self.update_state.is_busy()
-                        && !matches!(
-                            self.update_state,
-                            crate::updater::UpdateState::ReadyToRestart { .. }
-                        ) =>
-                {
+                Some(due) if Instant::now() >= due && self.update_state.can_auto_check() => {
                     self.check_updates(false);
                 }
                 None => {
@@ -3704,13 +3949,8 @@ impl GlosynApp {
         let debounce = self.translation_deadline();
         let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
         [
-            self.next_auto_update_check.filter(|_| {
-                !self.update_state.is_busy()
-                    && !matches!(
-                        self.update_state,
-                        crate::updater::UpdateState::ReadyToRestart { .. }
-                    )
-            }),
+            self.next_auto_update_check
+                .filter(|_| self.update_state.can_auto_check()),
             debounce,
             badge,
             self.notice.as_ref().map(|n| n.expires),
@@ -4009,6 +4249,7 @@ fn build_trigger_config(settings: &Settings) -> TriggerConfig {
     TriggerConfig {
         double_ctrl: settings.hotkeys.double_ctrl,
         selection_badge: settings.hotkeys.selection_badge,
+        selection_badge_ibeam: settings.hotkeys.selection_badge_ibeam,
         fullscreen_dnd: settings.fullscreen_dnd,
         excluded_apps: settings.hotkeys.excluded_apps.clone(),
     }
@@ -4029,6 +4270,11 @@ fn build_tray_menu_state(
         crate::updater::UpdateState::ReadyToRestart { info, .. } => {
             Some(format!("新版本 {} 已就绪（点击重启）", info.tag))
         }
+        crate::updater::UpdateState::Failed {
+            info: Some(info),
+            staged: Some(_),
+            ..
+        } => Some(format!("新版本 {} 安装失败（点击重试）", info.tag)),
         crate::updater::UpdateState::Available(info) => {
             Some(format!("发现新版本 {}（点击更新）", info.tag))
         }

@@ -5,6 +5,7 @@ mod atomic_file;
 mod audio;
 mod config;
 mod desktop;
+mod diagnostics;
 mod history;
 mod http_body;
 mod http_client;
@@ -33,6 +34,7 @@ fn parse_wait_pid() -> Option<u32> {
 }
 
 fn main() {
+    diagnostics::install_panic_hook();
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--install-update")) {
         std::process::exit(updater::run_install_helper(args));

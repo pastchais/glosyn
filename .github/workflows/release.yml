@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -139,11 +141,36 @@ jobs:
           $zipHash = "${{ steps.pkg.outputs.zip_hash }}"
           $exeHash = "${{ steps.pkg.outputs.exe_hash }}"
 
-          $notesLines = @(
-            "## Glosyn $tag (Windows x64)"
-            ""
-            "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust, GPUI and GPUI Kit."
-            ""
+          $changelogSection = ""
+          if (Test-Path -LiteralPath "CHANGELOG.md") {
+            $rawLog = Get-Content -LiteralPath "CHANGELOG.md" -Raw -Encoding UTF8
+            $escapedTag = [regex]::Escape($tag)
+            $escapedVer = [regex]::Escape($tag.TrimStart('v'))
+            $pattern = "(?ms)^##\s+\[?(?:$escapedTag|$escapedVer)\]?[^\r\n]*\r?\n(.*?)(?=^##\s+|\z)"
+            $m = [regex]::Match($rawLog, $pattern)
+            if ($m.Success) {
+              $changelogSection = $m.Groups[1].Value.Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($changelogSection)) {
+            $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+            $headRef = if (git rev-parse --verify "refs/tags/$tag" 2>$null) { $tag } else { "HEAD" }
+            $range = if ($prevTag) { "$prevTag..$headRef" } else { $headRef }
+            $commits = @(git log $range --no-merges --pretty=format:"- %s" 2>$null | Select-Object -First 20)
+            if ($commits.Count -gt 0) {
+              $changelogSection = "### 更新内容`n" + ($commits -join "`n")
+            }
+          }
+
+          $notesLines = @("## Glosyn $tag (Windows x64)", "")
+          if (-not [string]::IsNullOrWhiteSpace($changelogSection)) {
+            $notesLines += $changelogSection
+            $notesLines += ""
+          } else {
+            $notesLines += "A lightweight, privacy-first native desktop translator and dictionary for Windows, built with Rust, GPUI and GPUI Kit."
+            $notesLines += ""
+          }
+          $notesLines += @(
             "### Usage"
             "1. Download ``$zipName`` (recommended, smaller archive) or ``glosyn.exe`` and run it directly (configuration is created at ``%APPDATA%\glosyn\settings.json`` on first launch)."
             "2. Open Preferences from the system tray menu or by running ``glosyn.exe --settings``."
@@ -169,7 +196,9 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Release asset upload failed' }
             gh release edit $tag --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw 'Release checksum update failed' }
           } else {
             gh release create $tag @assets `
               --title "Glosyn $tag" `

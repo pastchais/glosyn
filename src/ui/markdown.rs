@@ -544,6 +544,28 @@ pub(super) fn render_result(id_prefix: &str, text: &ResultText, cx: &App) -> Any
     .into_any_element()
 }
 
+/// Render a standalone Markdown document (such as GitHub Release notes) using
+/// the same safe extensions and clickable-link behavior as translation cards.
+pub(super) fn render_markdown_document(id: &str, raw: &str, cx: &App) -> AnyElement {
+    let prepared: SharedString = prepare_for_render(raw).into();
+    let mut style = result_text_view_style(cx);
+    style.heading_base_font_size = cx.theme().font_size;
+    TextView::markdown(SharedString::from(id.to_owned()), prepared)
+        .w_full()
+        .min_w_0()
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+        .markdown_extensions(safe_markdown_extensions())
+        .style(style)
+        .inline_code_style(inline_code_style(cx))
+        .on_link_click(|url, _, _, cx| {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

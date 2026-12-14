@@ -167,6 +167,11 @@ pub fn monitor_at_point(px: i32, py: i32) -> Option<MonitorInfo> {
         .or_else(|| monitors.into_iter().next())
 }
 
+/// Snapshot of all currently detected monitors for diagnostics.
+pub fn all_monitors() -> Vec<MonitorInfo> {
+    cached_monitors().unwrap_or_default()
+}
+
 /// Monitor containing the mouse cursor, falling back to the primary monitor.
 pub fn monitor_at_cursor() -> Option<MonitorInfo> {
     let monitors = cached_monitors()?;

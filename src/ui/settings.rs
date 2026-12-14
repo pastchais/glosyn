@@ -1462,9 +1462,25 @@ impl Panel {
                             .text_color(cx.theme().muted_foreground)
                             .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
                     ),
-                toggle(&m, "划词悬浮微图标", hk.selection_badge, |d, v| {
-                    d.hotkeys.selection_badge = v
-                }),
+                v_flex()
+                    .child(toggle(&m, "划词悬浮微图标", hk.selection_badge, |d, v| {
+                        d.hotkeys.selection_badge = v
+                    }))
+                    .when(hk.selection_badge, |col| {
+                        col.child(toggle(
+                            &m,
+                            "非 UIA 应用文本光标兜底（仅点击微图标时取词）",
+                            hk.selection_badge_ibeam,
+                            |d, v| d.hotkeys.selection_badge_ibeam = v,
+                        ))
+                        .child(
+                            div()
+                                .pb_2()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("在不支持无障碍接口的应用中，检测到文本光标（I-Beam）拖选或双击时显示微图标；平时不触碰剪贴板，点击后才取词。"),
+                        )
+                    }),
                 v_flex()
                     .py_2()
                     .gap_1()
@@ -1574,9 +1590,14 @@ impl Panel {
                 },
             )));
         }
-        let (state, auto_update_enabled) = {
+        let (state, auto_update_enabled, probe_running, probe_status) = {
             let app = m.read(cx);
-            (app.update_state.clone(), app.settings.update.auto_update)
+            (
+                app.update_state.clone(),
+                app.settings.update.auto_update,
+                app.probe_running,
+                app.probe_status.clone(),
+            )
         };
         let mut actions = row()
             .child(
@@ -1619,17 +1640,164 @@ impl Panel {
             UpdateState::Restarting => "正在重启…".into(),
             UpdateState::Failed { message, .. } => message.clone(),
         };
+        let mut release_notes_card: Option<Div> = None;
         if let Some(info) = state.available_info() {
-            if !info.notes.is_empty() {
-                rows.push(div().py_2().child(info.notes.clone()));
+            let html_url = info.html_url.clone();
+            let expanded = self.expanded_release_notes;
+            let has_notes = !info.notes.trim().is_empty();
+            let long_notes =
+                has_notes && (info.notes.lines().count() > 8 || info.notes.chars().count() > 260);
+            let meta = row()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(cx.theme().accent)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().accent_foreground)
+                        .child(info.tag.clone()),
+                )
+                .when(info.prerelease, |r| {
+                    r.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(rgb(0xc98719).opacity(0.16))
+                            .text_xs()
+                            .text_color(rgb(0xc98719))
+                            .child("预览版"),
+                    )
+                })
+                .when(!info.published_at.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(info.published_at.clone()),
+                    )
+                })
+                .when_some(info.asset_size, |r, size| {
+                    r.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(updater::format_bytes(size)),
+                    )
+                })
+                .child(div().flex_1())
+                .when(long_notes, |r| {
+                    r.child(
+                        command(
+                            "toggle-release-notes",
+                            if expanded { "收起" } else { "展开全部" },
+                        )
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expanded_release_notes = !this.expanded_release_notes;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    command("open-release-url", "完整页面")
+                        .ghost()
+                        .icon(Icon::empty().path("icons/external-link.svg"))
+                        .on_click(move |_, _, cx| cx.open_url(&html_url)),
+                );
+            let notes_body = if has_notes {
+                div()
+                    .id("release-notes-body")
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .when(!expanded, |d| d.max_h(px(220.)).overflow_y_scroll())
+                    .child(markdown::render_markdown_document(
+                        "release-notes-md",
+                        &info.notes,
+                        cx,
+                    ))
+            } else {
+                div()
+                    .id("release-notes-body")
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("暂无在线更新日志，可点击「完整页面」查看 GitHub Release。")
+            };
+            let mut card = v_flex()
+                .my_2()
+                .p_3()
+                .gap_2()
+                .rounded(px(10.))
+                .bg(cx.theme().muted)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(meta)
+                .child(notes_body);
+            if let Some(hash) = info
+                .inline_asset_sha256
+                .as_ref()
+                .or(info.inline_exe_sha256.as_ref())
+            {
+                let short_hash: String = hash.chars().take(16).collect();
+                let full_hash = hash.clone();
+                let asset_label = if info.asset_name.is_empty() {
+                    "SHA-256".to_owned()
+                } else {
+                    info.asset_name.clone()
+                };
+                card =
+                    card.child(
+                        row()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family("Consolas")
+                                    .child(format!("{asset_label} · sha256:{short_hash}…")),
+                            )
+                            .child(div().flex_1())
+                            .child(command("copy-release-sha", "复制校验值").ghost().on_click(
+                                action(&m, move |m| {
+                                    m.copy_text(&full_hash, "SHA-256 校验值已复制")
+                                }),
+                            )),
+                    );
             }
+            release_notes_card = Some(card);
             let info = info.clone();
             let tag = info.tag.clone();
+            let has_staged_retry = matches!(
+                state,
+                UpdateState::Failed {
+                    staged: Some(_),
+                    ..
+                }
+            );
+            if has_staged_retry {
+                actions = actions.child(
+                    command("retry-install", "重试安装")
+                        .primary()
+                        .on_click(action(&m, GlosynApp::retry_install_update)),
+                );
+            }
             if info.asset_url.is_some()
                 && !state.is_busy()
                 && !matches!(state, UpdateState::ReadyToRestart { .. })
             {
-                let label = if matches!(state, UpdateState::Failed { .. }) {
+                let label = if has_staged_retry {
+                    "重新下载"
+                } else if matches!(state, UpdateState::Failed { .. }) {
                     "重试下载"
                 } else {
                     "下载更新"
@@ -1679,10 +1847,71 @@ impl Panel {
                 ),
             );
         }
+        if let Some(card) = release_notes_card {
+            status_row = status_row.child(card);
+        }
         rows.insert(0, status_row);
+
+        let diag_group = group(
+            "故障排查与诊断",
+            [
+                v_flex()
+                    .child(toggle(
+                        &m,
+                        "持续写入诊断日志文件（diagnostics.log）",
+                        s.draft.diagnostics_logging,
+                        |d, v| d.diagnostics_logging = v,
+                    ))
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("即使关闭也会在内存中保留最近事件供导出；日志默认脱敏，绝不记录 API 密钥、用户原文或剪贴板内容。"),
+                    ),
+                setting(
+                    "导出诊断报告",
+                    row()
+                        .child(
+                            command("copy-diag-summary", "复制摘要")
+                                .on_click(action(&m, GlosynApp::copy_diagnostics_summary)),
+                        )
+                        .child(
+                            command("export-diag", "导出诊断日志")
+                                .on_click(action(&m, GlosynApp::export_diagnostics_report)),
+                        ),
+                ),
+                v_flex()
+                    .child(setting(
+                        "应用兼容性探针（3 秒延迟采样）",
+                        command(
+                            "probe-window",
+                            if probe_running {
+                                "3 秒采样中…"
+                            } else {
+                                "探测当前应用"
+                            },
+                        )
+                        .disabled(probe_running)
+                        .on_click(action(&m, GlosynApp::start_window_probe)),
+                    ))
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(probe_status.unwrap_or_else(|| {
+                                "点击后在 3 秒内切到异常软件并选中文字，自动记录窗口权限、全屏判定、UIA 树与剪贴板格式供导出分析。".into()
+                            })),
+                    ),
+            ],
+            cx,
+        );
+
         page()
             .child(brand)
             .child(group("版本更新", rows, cx))
+            .child(diag_group)
             .child(
                 row()
                     .child(

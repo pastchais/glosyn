@@ -9,17 +9,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, RPC_E_CHANGED_MODE, S_OK,
-    SetLastError,
+    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, POINT, RPC_E_CHANGED_MODE,
+    S_OK, SetLastError,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+#[cfg(test)]
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -27,25 +29,30 @@ use windows::Win32::System::Memory::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextPattern2, IUIAutomationTextRangeArray, UIA_TextPattern2Id, UIA_TextPatternId,
+    UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS};
+#[cfg(test)]
 use windows::core::w;
+
+use crate::diagnostics;
 
 pub(crate) mod replacement;
 
 const VK_CONTROL: u16 = 0x11;
 const VK_C: u16 = 0x43;
 const CF_BITMAP: u32 = 2;
-const UIA_MAX_ANCESTORS: usize = 6;
+const UIA_MAX_ANCESTORS: usize = 48;
 
 // Copy completion is asynchronous. After the text deadline, keep the capture
 // serialized for a bounded grace period to restore late copies without translating.
 const COPY_TIMEOUT: Duration = Duration::from_millis(1200);
 const COPY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1200);
+const ELEVATED_COPY_ABORT_AFTER: Duration = Duration::from_millis(450);
 
 #[derive(Clone, Default)]
 pub struct CaptureCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -127,13 +134,39 @@ fn uia_gate() -> &'static std::sync::Arc<UiaGate> {
     GATE.get_or_init(Default::default)
 }
 
-fn bounded_uia_query(target: isize, cancelled: &CaptureCancellation) -> Option<String> {
-    const TIMEOUT: Duration = Duration::from_millis(250);
+fn bounded_uia_query(
+    target: isize,
+    cursor: Option<(i32, i32)>,
+    cancelled: &CaptureCancellation,
+) -> Option<String> {
+    if let Some(native) = try_capture_via_native_edit(target) {
+        return Some(native);
+    }
+    const TIMEOUT: Duration = Duration::from_millis(350);
     let token = cancelled.clone();
     let deadline = Instant::now() + TIMEOUT;
     uia_gate().query(cancelled, TIMEOUT, move || {
-        try_capture_via_uia(target, &token, deadline)
+        try_capture_via_uia(target, cursor, &token, deadline)
     })
+}
+
+fn try_capture_via_native_edit(target: isize) -> Option<String> {
+    if target == 0
+        || target != crate::platform::foreground_window()
+        || crate::platform::window_process_id(target) == std::process::id()
+    {
+        return None;
+    }
+    let control = focused_control(target)?;
+    let class = crate::platform::window_class_name(control)?.to_ascii_lowercase();
+    let rich = matches!(
+        class.as_str(),
+        "richedit20w" | "richedit50w" | "richeditd2dpt"
+    ) || class.starts_with("windowsforms10.richedit");
+    if !(rich || class == "edit" || class.starts_with("windowsforms10.edit.")) {
+        return None;
+    }
+    replacement::read_native_selection(control, rich)
 }
 
 fn verified_uia_ancestors<T: Clone>(
@@ -158,6 +191,30 @@ fn verified_uia_ancestors<T: Clone>(
         element = next;
     }
     vec![root]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CaptureResult {
+    pub text: String,
+    pub warning: Option<String>,
+}
+
+impl From<String> for CaptureResult {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            warning: None,
+        }
+    }
+}
+
+impl From<&str> for CaptureResult {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            warning: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -278,6 +335,7 @@ fn selection_from_element(
 
 fn try_capture_via_uia(
     target: isize,
+    cursor: Option<(i32, i32)>,
     cancelled: &CaptureCancellation,
     deadline: Instant,
 ) -> Option<String> {
@@ -296,27 +354,34 @@ fn try_capture_via_uia(
         return None;
     }
     let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok()? };
-    let candidates = if let (Ok(element), Ok(walker)) =
-        unsafe { (uia.GetFocusedElement(), uia.RawViewWalker()) }
-    {
-        verified_uia_ancestors(
-            root.clone(),
-            element,
-            |element| {
-                !expired()
-                    && unsafe { uia.CompareElements(element, &root) }
-                        .is_ok_and(|same| same.as_bool())
-            },
-            |element| {
-                if expired() {
-                    None
-                } else {
-                    unsafe { walker.GetParentElement(element).ok() }
-                }
-            },
-        )
+    let walker = unsafe { uia.RawViewWalker().ok() };
+    let collect_ancestors = |seed: IUIAutomationElement| -> Vec<IUIAutomationElement> {
+        if let Some(walker) = walker.as_ref() {
+            verified_uia_ancestors(
+                root.clone(),
+                seed,
+                |element| {
+                    !expired()
+                        && unsafe { uia.CompareElements(element, &root) }
+                            .is_ok_and(|same| same.as_bool())
+                },
+                |element| {
+                    if expired() {
+                        None
+                    } else {
+                        unsafe { walker.GetParentElement(element).ok() }
+                    }
+                },
+            )
+        } else {
+            vec![root.clone()]
+        }
+    };
+
+    let candidates = if let Ok(element) = unsafe { uia.GetFocusedElement() } {
+        collect_ancestors(element)
     } else {
-        vec![root]
+        vec![root.clone()]
     };
     for element in &candidates {
         if expired() {
@@ -326,13 +391,133 @@ fn try_capture_via_uia(
             return (!expired() && target == crate::platform::foreground_window()).then_some(text);
         }
     }
+    if let Some((cx, cy)) = cursor
+        && !expired()
+        && let Ok(at_point) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
+    {
+        let point_candidates = collect_ancestors(at_point);
+        for element in &point_candidates {
+            if expired() {
+                return None;
+            }
+            if let Some(text) = selection_from_element(element, &expired) {
+                return (!expired() && target == crate::platform::foreground_window())
+                    .then_some(text);
+            }
+        }
+    }
     None
 }
 
-/// Pure UIA selection query used by the passive hover-badge trigger: never
+/// Pure UIA/Win32 selection query used in integration tests: never
 /// touches the clipboard and never sends synthetic keystrokes.
+#[cfg(test)]
 pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
-    bounded_uia_query(target, &CaptureCancellation::default())
+    bounded_uia_query(target, None, &CaptureCancellation::default())
+}
+
+/// Passive non-invasive selection query that also checks the UIA element under `cursor`.
+pub fn capture_via_uia_at_point(target: isize, cursor: (i32, i32)) -> Option<String> {
+    bounded_uia_query(target, Some(cursor), &CaptureCancellation::default())
+}
+
+/// Collect privacy-safe UIA & clipboard format metadata for compatibility diagnostics.
+pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
+    let focused_hwnd = focused_control(target);
+    let focused_class = focused_hwnd.and_then(crate::platform::window_class_name);
+    let cursor = crate::screen::cursor_position();
+
+    let uia_info = uia_gate().query(
+        &CaptureCancellation::default(),
+        Duration::from_millis(500),
+        move || {
+            let started = Instant::now();
+            let _com = ComGuard::init_mta()?;
+            let uia: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+            let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok() };
+            let focused = unsafe { uia.GetFocusedElement().ok() };
+            let focused_type = focused
+                .as_ref()
+                .and_then(|e| unsafe { e.CurrentControlType().ok() })
+                .map(|id| id.0);
+            let mut ancestor_depth = 0usize;
+            let mut text_pattern_depth = None;
+            let mut value_pattern_depth = None;
+            let mut has_selection = false;
+            if let (Some(root), Some(focused), Ok(walker)) =
+                (root.as_ref(), focused.as_ref(), unsafe { uia.RawViewWalker() })
+            {
+                let mut cur = focused.clone();
+                for depth in 0..64 {
+                    ancestor_depth = depth;
+                    if text_pattern_depth.is_none()
+                        && (unsafe {
+                            cur.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        }
+                        .is_ok()
+                            || unsafe {
+                                cur.GetCurrentPatternAs::<IUIAutomationTextPattern2>(
+                                    UIA_TextPattern2Id,
+                                )
+                            }
+                            .is_ok())
+                    {
+                        text_pattern_depth = Some(depth);
+                        if selection_from_element(&cur, &|| false).is_some() {
+                            has_selection = true;
+                        }
+                    }
+                    if value_pattern_depth.is_none()
+                        && unsafe {
+                            cur.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        }
+                        .is_ok()
+                    {
+                        value_pattern_depth = Some(depth);
+                    }
+                    if unsafe { uia.CompareElements(&cur, root) }
+                        .is_ok_and(|same| same.as_bool())
+                    {
+                        break;
+                    }
+                    let Ok(next) = (unsafe { walker.GetParentElement(&cur) }) else {
+                        break;
+                    };
+                    cur = next;
+                }
+            }
+            if !has_selection
+                && let Some((cx, cy)) = cursor
+                && let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
+                && selection_from_element(&elem, &|| false).is_some()
+            {
+                has_selection = true;
+            }
+            Some(serde_json::json!({
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "focused_control_type": focused_type,
+                "ancestor_depth": ancestor_depth,
+                "text_pattern_depth": text_pattern_depth,
+                "value_pattern_depth": value_pattern_depth,
+                "uia_has_selection": has_selection,
+            }))
+        },
+    );
+
+    let clipboard_formats = enumerate_clipboard_format_names();
+    let stamp = ClipboardStamp::current();
+    serde_json::json!({
+        "focused_control_hwnd": focused_hwnd.map(|h| format!("0x{h:x}")),
+        "focused_control_class": focused_class,
+        "uia": uia_info,
+        "uia_has_selection": uia_info.as_ref().and_then(|v| v.get("uia_has_selection")).cloned(),
+        "clipboard_sequence": stamp.sequence,
+        "clipboard_owner_pid": stamp.owner_pid,
+        "clipboard_owner_exe": crate::platform::process_name_for_pid(stamp.owner_pid),
+        "clipboard_formats": clipboard_formats,
+        "has_recovery_backup": has_backup(),
+    })
 }
 
 struct SavedFormat {
@@ -390,7 +575,7 @@ fn focused_control(target: isize) -> Option<isize> {
     None
 }
 
-struct Backup {
+pub(crate) struct Backup {
     formats: Vec<SavedFormat>,
     sequence: u32,
 }
@@ -463,9 +648,63 @@ impl Drop for OpenClipboardGuard {
     }
 }
 
-fn read_clipboard() -> std::result::Result<Backup, String> {
+fn clipboard_format_name(format: u32) -> String {
+    match format {
+        1 => return "CF_TEXT".into(),
+        2 => return "CF_BITMAP".into(),
+        3 => return "CF_METAFILEPICT".into(),
+        7 => return "CF_OEMTEXT".into(),
+        8 => return "CF_DIB".into(),
+        9 => return "CF_PALETTE".into(),
+        13 => return "CF_UNICODETEXT".into(),
+        14 => return "CF_ENHMETAFILE".into(),
+        15 => return "CF_HDROP".into(),
+        16 => return "CF_LOCALE".into(),
+        17 => return "CF_DIBV5".into(),
+        _ => {}
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClipboardFormatNameW(format, &mut buf) };
+    if len > 0 {
+        format!(
+            "{}({})",
+            String::from_utf16_lossy(&buf[..len as usize]),
+            format
+        )
+    } else {
+        format!("fmt({format})")
+    }
+}
+
+fn enumerate_clipboard_format_names() -> Vec<String> {
     unsafe {
-        OpenClipboard(None).map_err(|err| format!("无法打开剪贴板：{err}"))?;
+        if OpenClipboard(None).is_err() {
+            return Vec::new();
+        }
+        let _open = OpenClipboardGuard;
+        let mut out = Vec::new();
+        let mut format = 0;
+        for _ in 0..64 {
+            SetLastError(ERROR_SUCCESS);
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            out.push(clipboard_format_name(format));
+        }
+        out
+    }
+}
+
+pub(crate) fn read_clipboard() -> std::result::Result<Backup, String> {
+    unsafe {
+        let open_deadline = Instant::now() + Duration::from_millis(200);
+        while let Err(err) = OpenClipboard(None) {
+            if Instant::now() >= open_deadline {
+                return Err(format!("无法打开剪贴板：{err}"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let _open = OpenClipboardGuard;
         let mut backup = Backup {
             formats: Vec::new(),
@@ -485,16 +724,10 @@ fn read_clipboard() -> std::result::Result<Backup, String> {
             SetLastError(ERROR_SUCCESS);
             let data = match GetClipboardData(format) {
                 Ok(handle) => Some(handle),
-                // WeChat can advertise this Windows metadata format without rendering a payload.
-                Err(err) if err.code() == S_OK => {
-                    if format != RegisterClipboardFormatW(w!("EnterpriseDataProtectionId")) {
-                        return Err(format!(
-                            "剪贴板格式 {format} 未提供可备份的数据，请手动复制后在面板中选择「粘贴并翻译」。"
-                        ));
-                    }
-                    None
-                }
-                Err(err) => return Err(format!("无法读取剪贴板格式 {format}：{err}")),
+                // Metadata/marker formats (e.g. EnterpriseDataProtectionId, clipboard history
+                // hints) may be published with a NULL handle and return S_OK.
+                Err(err) if err.code() == S_OK => None,
+                Err(err) => return Err(format!("无法备份剪贴板格式 {format}：{err}")),
             };
             backup.formats.push(duplicate_format(format, data)?);
         }
@@ -523,9 +756,13 @@ impl ClipboardStamp {
     fn belongs_to_capture(self, before: u32, target_pid: u32) -> bool {
         self.sequence != before && target_pid != 0 && self.owner_pid == target_pid
     }
+
+    fn matches_capture_source(self, before: u32, target_pid: u32, focus_pid: u32) -> bool {
+        self.belongs_to_capture(before, target_pid) || self.belongs_to_capture(before, focus_pid)
+    }
 }
 
-fn restore_clipboard(
+pub(crate) fn restore_clipboard(
     backup: &Backup,
     captured: ClipboardStamp,
     own_window: HWND,
@@ -539,7 +776,19 @@ fn restore_clipboard(
             thread::sleep(Duration::from_millis(20));
         }
         let _open = OpenClipboardGuard;
-        if ClipboardStamp::current() != captured {
+        let current = ClipboardStamp::current();
+        if current != captured {
+            diagnostics::warn(
+                diagnostics::Category::Clipboard,
+                "restore_stamp_changed",
+                serde_json::json!({
+                    "expected_seq": captured.sequence,
+                    "expected_owner_pid": captured.owner_pid,
+                    "current_seq": current.sequence,
+                    "current_owner_pid": current.owner_pid,
+                    "current_owner_exe": crate::platform::process_name_for_pid(current.owner_pid),
+                }),
+            );
             return Err("剪贴板在恢复前发生变化，已保留最新内容。".into());
         }
         let copies = backup
@@ -553,11 +802,12 @@ fn restore_clipboard(
         let mut failure = None;
         for saved in copies {
             SetLastError(ERROR_SUCCESS);
+            let is_empty_marker = saved.handle.is_none();
             match SetClipboardData(saved.format, saved.handle) {
                 Ok(_) => std::mem::forget(saved), // Windows now owns this handle.
                 // Publishing a format with a NULL handle returns NULL even on success.
                 Err(err)
-                    if saved.handle.is_none()
+                    if is_empty_marker
                         && err.code() == S_OK
                         && IsClipboardFormatAvailable(saved.format).is_ok() =>
                 {
@@ -603,7 +853,7 @@ fn wait_for_input_release(timeout: Duration, cancelled: &CaptureCancellation) ->
     !keys_held()
 }
 
-fn send_ctrl_c() -> u32 {
+pub(crate) fn send_ctrl_key(vk: u16) -> u32 {
     let keyboard = |key: u16, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -622,8 +872,8 @@ fn send_ctrl_c() -> u32 {
     };
     let inputs = [
         keyboard(VK_CONTROL, false),
-        keyboard(VK_C, false),
-        keyboard(VK_C, true),
+        keyboard(vk, false),
+        keyboard(vk, true),
         keyboard(VK_CONTROL, true),
     ];
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
@@ -640,6 +890,10 @@ fn send_ctrl_c() -> u32 {
     sent
 }
 
+fn send_ctrl_c() -> u32 {
+    send_ctrl_key(VK_C)
+}
+
 /// Capture selection without accepting results from a cancelled or changed target.
 /// Once Ctrl+C is sent, cancellation still runs clipboard cleanup.
 pub fn capture_selected_text(
@@ -647,6 +901,18 @@ pub fn capture_selected_text(
     clipboard_owner: isize,
     cancelled: &CaptureCancellation,
 ) -> Result<String, CaptureError> {
+    capture_selected_text_detailed(target, clipboard_owner, cancelled).map(|r| r.text)
+}
+
+/// Same as `capture_selected_text`, but preserves a captured selection even if
+/// post-capture clipboard restoration hit a transient conflict, surfacing a
+/// non-blocking recovery warning instead of discarding the translation.
+pub fn capture_selected_text_detailed(
+    target: isize,
+    clipboard_owner: isize,
+    cancelled: &CaptureCancellation,
+) -> Result<CaptureResult, CaptureError> {
+    let started = Instant::now();
     let foreground_changed = || {
         let current = crate::platform::foreground_window();
         target != 0
@@ -657,11 +923,24 @@ pub fn capture_selected_text(
     if cancelled.is_cancelled() || foreground_changed() {
         return Err(CaptureError::Cancelled);
     }
-    if let Some(text) = bounded_uia_query(target, cancelled) {
+    let cursor = crate::screen::cursor_position();
+    if let Some(text) = bounded_uia_query(target, cursor, cancelled) {
         return if cancelled.is_cancelled() || foreground_changed() {
             Err(CaptureError::Cancelled)
         } else {
-            Ok(text)
+            diagnostics::info(
+                diagnostics::Category::Selection,
+                "uia_capture_ok",
+                serde_json::json!({
+                    "exe": crate::platform::process_executable_name(target),
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "text": diagnostics::text_summary(&text),
+                }),
+            );
+            Ok(CaptureResult {
+                text,
+                warning: None,
+            })
         };
     }
 
@@ -671,6 +950,9 @@ pub fn capture_selected_text(
         target
     };
     let target_pid = crate::platform::window_process_id(target);
+    let target_exe = crate::platform::process_executable_name(target);
+    let target_class = crate::platform::window_class_name(target);
+    let target_integrity = crate::platform::window_integrity_relation(target);
     let own_window = HWND(clipboard_owner as *mut _);
     if own_window.0.is_null() || target_pid == 0 || target_pid == std::process::id() {
         return Err("无法确认划词来源，请手动复制后重试。".into());
@@ -684,15 +966,33 @@ pub fn capture_selected_text(
             return Err(CaptureError::Cancelled);
         }
         if !crate::platform::focus_window(target) {
+            diagnostics::warn(
+                diagnostics::Category::Selection,
+                "focus_target_failed",
+                serde_json::json!({
+                    "exe": target_exe,
+                    "class": target_class,
+                    "integrity": target_integrity.as_str(),
+                }),
+            );
+            if target_integrity == crate::platform::IntegrityRelation::ElevatedTarget {
+                return Err(
+                    "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn。"
+                        .into(),
+                );
+            }
             return Err("无法激活目标窗口，请手动复制后重试。".into());
         }
         thread::sleep(Duration::from_millis(80));
         refocused = true;
-        if let Some(text) = bounded_uia_query(target, cancelled) {
+        if let Some(text) = bounded_uia_query(target, cursor, cancelled) {
             return if cancelled.is_cancelled() || foreground_changed() {
                 Err(CaptureError::Cancelled)
             } else {
-                Ok(text)
+                Ok(CaptureResult {
+                    text,
+                    warning: None,
+                })
             };
         }
     }
@@ -703,6 +1003,11 @@ pub fn capture_selected_text(
         .try_lock()
         .map_err(|_| CaptureError::from("上一次划词尚未完成，请稍后重试。"))?;
     if has_backup() {
+        diagnostics::warn(
+            diagnostics::Category::Clipboard,
+            "blocked_by_pending_backup",
+            serde_json::json!({ "exe": target_exe }),
+        );
         return Err(CaptureError::RecoveryRequired(
             "上次划词的剪贴板备份仍可恢复，请先选择保留哪份内容。".into(),
         ));
@@ -712,6 +1017,11 @@ pub fn capture_selected_text(
         return Err(CaptureError::Cancelled);
     }
     if !released {
+        diagnostics::warn(
+            diagnostics::Category::Clipboard,
+            "keys_still_held",
+            serde_json::json!({ "exe": target_exe }),
+        );
         return Err("快捷键或鼠标仍被按住，请松开后重试。".into());
     }
     if !refocused && crate::platform::foreground_window() != target {
@@ -731,15 +1041,30 @@ pub fn capture_selected_text(
     }
     let focus_pid = focused_control(target).map_or(0, crate::platform::window_process_id);
     let sent = send_ctrl_c();
+    diagnostics::info(
+        diagnostics::Category::Clipboard,
+        "ctrl_c_sent",
+        serde_json::json!({
+            "exe": target_exe,
+            "class": target_class,
+            "target_pid": target_pid,
+            "focus_pid": focus_pid,
+            "integrity": target_integrity.as_str(),
+            "before_seq": before_sequence,
+            "sent": sent,
+        }),
+    );
     if sent < 2 {
         return Err("无法发送复制快捷键，请手动复制后重试。".into());
     }
     // Partial input can include C-down, so it needs the same cleanup as a full copy.
     let mut failure = (sent < 4).then(|| CaptureError::from("复制快捷键未完整发送。"));
-    let deadline = Instant::now() + COPY_TIMEOUT;
+    let sent_at = Instant::now();
+    let deadline = sent_at + COPY_TIMEOUT;
     let settle_deadline = deadline + COPY_SETTLE_TIMEOUT;
     let mut clipboard: Option<arboard::Clipboard> = None;
-    let mut observed = None;
+    let mut last_stamp: Option<ClipboardStamp> = None;
+    let mut last_stamp_at: Option<Instant> = None;
     loop {
         thread::sleep(Duration::from_millis(20));
         if cancelled.is_cancelled() || crate::platform::foreground_window() != target {
@@ -748,7 +1073,7 @@ pub fn capture_selected_text(
             failure = Some("未读取到选中文字，请确认当前窗口允许复制。".into());
         }
         // Observe only completed clipboard transactions. A producer can update
-        // its sequence several times while publishing formats under one lock.
+        // its sequence several times while publishing formats across steps.
         let stamp = match unsafe { OpenClipboard(None) } {
             Ok(()) => {
                 let _open = OpenClipboardGuard;
@@ -763,21 +1088,67 @@ pub fn capture_selected_text(
             }
         };
         if stamp.sequence == before_sequence {
+            if target_integrity == crate::platform::IntegrityRelation::ElevatedTarget
+                && sent_at.elapsed() >= ELEVATED_COPY_ABORT_AFTER
+            {
+                diagnostics::warn(
+                    diagnostics::Category::Clipboard,
+                    "uipi_copy_blocked",
+                    serde_json::json!({
+                        "exe": target_exe,
+                        "class": target_class,
+                        "elapsed_ms": sent_at.elapsed().as_millis() as u64,
+                    }),
+                );
+                return Err(
+                    "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn。"
+                        .into(),
+                );
+            }
             if Instant::now() < settle_deadline {
                 continue;
             }
+            diagnostics::warn(
+                diagnostics::Category::Clipboard,
+                "copy_timeout",
+                serde_json::json!({
+                    "exe": target_exe,
+                    "class": target_class,
+                    "integrity": target_integrity.as_str(),
+                    "elapsed_ms": sent_at.elapsed().as_millis() as u64,
+                }),
+            );
             return Err(failure.unwrap_or_else(|| "未等到目标窗口完成复制。".into()));
         }
-        if !(stamp.belongs_to_capture(before_sequence, target_pid)
-            || stamp.belongs_to_capture(before_sequence, focus_pid))
-            || observed.is_some_and(|first| first != stamp)
-        {
+        if !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
+            diagnostics::warn(
+                diagnostics::Category::Clipboard,
+                "clipboard_source_mismatch",
+                serde_json::json!({
+                    "exe": target_exe,
+                    "target_pid": target_pid,
+                    "focus_pid": focus_pid,
+                    "owner_pid": stamp.owner_pid,
+                    "owner_exe": crate::platform::process_name_for_pid(stamp.owner_pid),
+                    "before_seq": before_sequence,
+                    "current_seq": stamp.sequence,
+                }),
+            );
             return Err(CaptureError::RecoveryRequired(keep_backup(
                 backup,
                 "无法确认复制来源，已保留最新内容。",
             )));
         }
-        observed = Some(stamp);
+        if last_stamp.is_some_and(|first| first != stamp) {
+            return Err(CaptureError::RecoveryRequired(keep_backup(
+                backup,
+                "复制完成后剪贴板再次变化，已保留最新内容。",
+            )));
+        }
+        if last_stamp.is_none() {
+            last_stamp = Some(stamp);
+            last_stamp_at = Some(Instant::now());
+        }
         if let Some(err) = failure {
             drop(clipboard);
             finish_copy(backup, stamp, own_window)?;
@@ -790,14 +1161,46 @@ pub fn capture_selected_text(
             && let Ok(text) = cb.get_text()
         {
             let trimmed = text.trim().to_owned();
-            if !trimmed.is_empty() && ClipboardStamp::current() == stamp {
+            // Only restore the first completed transaction if it remains stable.
+            let settled = last_stamp_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(25))
+                || Instant::now() >= deadline;
+            if !trimmed.is_empty() && settled && ClipboardStamp::current() == stamp {
                 drop(clipboard);
-                finish_copy(backup, stamp, own_window)?;
+                let restore_warning = match finish_copy(backup, stamp, own_window) {
+                    Ok(()) => None,
+                    Err(CaptureError::RecoveryRequired(msg)) => {
+                        diagnostics::warn(
+                            diagnostics::Category::Clipboard,
+                            "restore_failed_after_capture",
+                            serde_json::json!({
+                                "exe": target_exe,
+                                "reason": msg,
+                            }),
+                        );
+                        Some(msg)
+                    }
+                    Err(err) => return Err(err),
+                };
                 return if cancelled.is_cancelled() || crate::platform::foreground_window() != target
                 {
                     Err(CaptureError::Cancelled)
                 } else {
-                    Ok(trimmed)
+                    diagnostics::info(
+                        diagnostics::Category::Clipboard,
+                        "clipboard_capture_ok",
+                        serde_json::json!({
+                            "exe": target_exe,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                            "owner_pid": stamp.owner_pid,
+                            "seq_delta": stamp.sequence.wrapping_sub(before_sequence),
+                            "restore_warning": restore_warning.is_some(),
+                            "text": diagnostics::text_summary(&trimmed),
+                        }),
+                    );
+                    Ok(CaptureResult {
+                        text: trimmed,
+                        warning: restore_warning,
+                    })
                 };
             }
         }
@@ -876,6 +1279,9 @@ mod tests {
         // Window stations own their clipboard. Isolate this test from the desktop and other tests.
         const CHILD: &str = "GLOSYN_TEST_PRIVATE_CLIPBOARD";
         if std::env::var_os(CHILD).is_none() {
+            // The logon session's private station is shared by the test children.
+            static STATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = STATION.lock().unwrap_or_else(|e| e.into_inner());
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -904,6 +1310,29 @@ mod tests {
             SetThreadDesktop(desktop).unwrap();
         }
         true
+    }
+
+    #[test]
+    fn clipboard_restore_preserves_newer_html_with_identical_text() {
+        if !private_clipboard_process() {
+            return;
+        }
+        let owner = HWND(crate::platform::create_tray_popup_host() as *mut _);
+        assert!(!owner.is_invalid());
+        let mut clipboard = arboard::Clipboard::new().unwrap();
+        clipboard.set_text("original backup").unwrap();
+        let backup = read_clipboard().unwrap();
+        clipboard.set_text("sample").unwrap();
+        let captured = ClipboardStamp::current();
+        clipboard.set_html("<b>sample</b>", Some("sample")).unwrap();
+        assert!(matches!(
+            finish_copy(backup, captured, owner),
+            Err(CaptureError::RecoveryRequired(_))
+        ));
+        assert_eq!(clipboard.get_text().unwrap(), "sample");
+        assert_eq!(clipboard.get().html().unwrap(), "<b>sample</b>");
+        assert!(has_backup());
+        crate::platform::destroy_window(owner.0 as isize);
     }
 
     #[test]
@@ -1018,6 +1447,15 @@ mod tests {
         assert!(copied.belongs_to_capture(11, 38));
         assert!(!copied.belongs_to_capture(12, 38));
         assert!(!copied.belongs_to_capture(11, 41));
+        assert!(copied.matches_capture_source(11, 38, 0));
+        assert!(copied.matches_capture_source(11, 99, 38));
+        assert!(!copied.matches_capture_source(11, 99, 0));
+        let ownerless = ClipboardStamp {
+            sequence: 12,
+            owner_pid: 0,
+        };
+        assert!(!ownerless.matches_capture_source(11, 38, 0));
+        assert!(!ownerless.matches_capture_source(12, 38, 0));
         assert_ne!(
             copied,
             ClipboardStamp {

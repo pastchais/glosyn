@@ -39,36 +39,52 @@ impl GlosynApp {
     }
 
     pub(super) fn preview_replacement(&mut self, captured: Captured) {
-        let expected_id = self.next_run_id;
+        let suggested_pair = (self.settings.language_pair.is_none() && self.settings_ui.is_none())
+            .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
+        let first_run = self.next_run_id;
         self.open_with_text(captured.text, true);
-        if self
-            .active_run
-            .as_ref()
-            .is_none_or(|run| run.id != expected_id)
-        {
+        // Cache hits can finish and start another run before open_with_text returns.
+        let Some(run) = self.active_run.as_ref().filter(|run| run.id >= first_run) else {
             return;
-        }
-        let direct = self.settings.direct_replacement
-            && self.settings.language_pair.is_some()
-            && captured
-                .target
-                .as_ref()
-                .is_some_and(Target::supports_direct)
-            && langdetect::clear_direction(&self.bubble.source, &self.bubble.detected);
+        };
         let issue = captured
             .target
             .is_none()
             .then_some("选区只读或无法验证，请复制译文。");
-        let suggested_pair = (self.settings.language_pair.is_none() && self.settings_ui.is_none())
-            .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
         self.replacement = Some(Replacement {
-            run_id: expected_id,
+            run_id: run.id,
             target: captured.target,
             suggested_pair,
-            direct,
+            direct: false,
             writing: false,
             issue,
         });
+        // A provider may normalize the source even when it detects the same language.
+        self.maybe_reroute_same_language();
+        let direct = self.settings.direct_replacement
+            && !self.bubble.auto_rerouted
+            && self.settings.language_pair.is_some()
+            && self
+                .replacement
+                .as_ref()
+                .and_then(|replacement| replacement.target.as_ref())
+                .is_some_and(Target::supports_direct)
+            && langdetect::clear_direction(&self.bubble.source, &self.bubble.detected);
+        if let Some(replacement) = &mut self.replacement {
+            replacement.direct = direct;
+        }
+        diagnostics::info(
+            diagnostics::Category::Replacement,
+            "preview_started",
+            serde_json::json!({
+                "source": diagnostics::text_summary(&self.bubble.source),
+                "source_mixed": self.bubble.source_mixed,
+                "detected": self.bubble.detected,
+                "target_lang": self.bubble.target_lang,
+                "has_target": self.replacement.as_ref().is_some_and(|r| r.target.is_some()),
+                "direct": direct,
+            }),
+        );
         // open_with_text has prepared a translation-only query. Keep the original
         // editor in front until either writing or falling back to a preview.
         if direct {
@@ -119,6 +135,29 @@ impl GlosynApp {
         self.replacement.as_ref().is_some_and(|r| r.writing)
     }
 
+    pub fn alternate_replacement_target(&self) -> Option<String> {
+        let alt = if let Some(pair) = &self.settings.language_pair {
+            if languages::same_language(&self.bubble.target_lang, &pair.native) {
+                pair.foreign.clone()
+            } else {
+                pair.native.clone()
+            }
+        } else {
+            languages::default_target(&self.bubble.target_lang).to_owned()
+        };
+        (!alt.is_empty() && !languages::same_language(&alt, &self.bubble.target_lang))
+            .then_some(alt)
+    }
+
+    pub fn toggle_replacement_target(&mut self) {
+        if self.replacement_writing() {
+            return;
+        }
+        if let Some(target) = self.alternate_replacement_target() {
+            self.set_target_language(&target);
+        }
+    }
+
     pub fn replacement_issue(&self) -> Option<&'static str> {
         let r = self.replacement.as_ref()?;
         if r.writing {
@@ -127,7 +166,9 @@ impl GlosynApp {
         if r.issue.is_some() {
             return r.issue;
         }
-        if languages::same_language(&self.bubble.detected, &self.bubble.target_lang) {
+        if !self.bubble.source_mixed
+            && languages::same_language(&self.bubble.detected, &self.bubble.target_lang)
+        {
             return Some("原文已是目标语言，请切换目标语言。");
         }
         let card = self.primary_card()?;
@@ -215,6 +256,11 @@ impl GlosynApp {
             return;
         }
         if let Err(error) = result {
+            diagnostics::warn(
+                diagnostics::Category::Replacement,
+                "write_failed",
+                serde_json::json!({ "reason": error }),
+            );
             r.issue = Some(error);
             r.direct = false;
             r.writing = false;
@@ -222,6 +268,11 @@ impl GlosynApp {
                 self.set_mode(Mode::Minimal);
             }
         } else {
+            diagnostics::info(
+                diagnostics::Category::Replacement,
+                "write_succeeded",
+                serde_json::json!({}),
+            );
             self.suppress_focus_restore_once = self.mode != Mode::Hidden;
             self.request_hide();
         }

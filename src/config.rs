@@ -92,6 +92,7 @@ pub struct HotkeySettings {
     pub disabled: Vec<String>,
     pub double_ctrl: bool,
     pub selection_badge: bool,
+    pub selection_badge_ibeam: bool,
     pub excluded_apps: String,
     pub app: AppHotkeySettings,
 }
@@ -186,6 +187,7 @@ pub struct Settings {
     pub llm_profile: String,
     pub glossary: String,
     pub fullscreen_dnd: bool,
+    pub diagnostics_logging: bool,
     pub ui_scale: f32,
     /// Default number of senses displayed per POS before collapsing (`0` = all).
     #[serde(default = "default_dict_sense_limit")]
@@ -387,6 +389,7 @@ impl Default for HotkeySettings {
             disabled: Vec::new(),
             double_ctrl: true,
             selection_badge: false,
+            selection_badge_ibeam: true,
             excluded_apps: String::new(),
             app: AppHotkeySettings::default(),
         }
@@ -483,6 +486,7 @@ impl Default for Settings {
             llm_profile: "standard".into(),
             glossary: String::new(),
             fullscreen_dnd: true,
+            diagnostics_logging: false,
             ui_scale: 1.0,
             dict_sense_limit: DEFAULT_DICT_SENSE_LIMIT,
         }
@@ -1248,5 +1252,12 @@ mod tests {
         let mut huge: Settings = serde_json::from_str(r#"{"dictSenseLimit":99}"#).unwrap();
         huge.normalize();
         assert_eq!(huge.dict_sense_limit, 10);
+    }
+
+    #[test]
+    fn legacy_settings_default_ibeam_badge_and_diagnostics_logging() {
+        let from_legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(from_legacy.hotkeys.selection_badge_ibeam);
+        assert!(!from_legacy.diagnostics_logging);
     }
 }

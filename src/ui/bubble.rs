@@ -230,11 +230,14 @@ impl Panel {
                 .gap_2()
                 .text_size(rems(15. / 14.));
             if m.replacing() {
-                let source = if m.bubble.detected.is_empty() {
+                let source = if m.bubble.source_mixed {
+                    "混合文本"
+                } else if m.bubble.detected.is_empty() {
                     "待确认"
                 } else {
                     languages::short_name(&m.bubble.detected)
                 };
+                let alt_target = m.alternate_replacement_target();
                 let route = row()
                     .px_3()
                     .pb_2()
@@ -255,7 +258,18 @@ impl Panel {
                         &model,
                         GlosynApp::set_target_language,
                     ))
-                    .child(div().flex_1());
+                    .child(div().flex_1())
+                    .when_some(alt_target, |r, alt| {
+                        r.child(
+                            command(
+                                "replace-toggle-target",
+                                format!("⇄ {}  Tab", languages::short_name(&alt)),
+                            )
+                            .ghost()
+                            .disabled(m.replacement_writing())
+                            .on_click(action(&model, GlosynApp::toggle_replacement_target)),
+                        )
+                    });
                 top = top.child(route);
                 if let Some(pair) = m.suggested_pair() {
                     top = top.child(
@@ -723,7 +737,9 @@ impl Panel {
                 .collect()
         };
         let source = if m.bubble.source_lang == "auto" {
-            if m.bubble.detected.is_empty() {
+            if m.bubble.source_mixed {
+                "自动（混合）".to_owned()
+            } else if m.bubble.detected.is_empty() {
                 "自动检测".to_owned()
             } else {
                 format!("自动（{}）", languages::short_name(&m.bubble.detected))
@@ -839,6 +855,11 @@ impl Panel {
                     .child(format!("发现新版本 {}", info.tag))
                     .child(div().flex_1())
                     .child(
+                        command("release-notes", "更新日志")
+                            .ghost()
+                            .on_click(action(&self.model, GlosynApp::open_settings_about)),
+                    )
+                    .child(
                         command("install", "立即更新").on_click(action(&self.model, move |m| {
                             m.start_update_download(info.clone(), true)
                         })),
@@ -850,6 +871,18 @@ impl Panel {
                             })),
                     )
             }
+            UpdateState::Failed {
+                info: Some(info),
+                staged: Some(_),
+                ..
+            } => bar
+                .child(style::dot(cx.theme().danger))
+                .child(format!("{} 安装未完成", info.tag))
+                .child(div().flex_1())
+                .child(
+                    command("retry-install-bar", "重试安装")
+                        .on_click(action(&self.model, GlosynApp::retry_install_update)),
+                ),
             UpdateState::Downloading { progress, .. } => bar
                 .child(crate::updater::format_download_status(progress, true))
                 .child(div().flex_1())

@@ -132,6 +132,24 @@ fn native_document(control: isize, rich: bool) -> Option<Document> {
     })
 }
 
+/// Fast non-invasive selection read for native Win32 Edit/RichEdit controls.
+/// Always skips password fields.
+pub(super) fn read_native_selection(control: isize, rich: bool) -> Option<String> {
+    let hwnd = HWND(control as *mut _);
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    if style & ES_PASSWORD != 0 || message(control, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
+        return None;
+    }
+    let doc = native_document(control, rich)?;
+    if doc.range.is_empty() {
+        return None;
+    }
+    let selected = doc.units.get(doc.range)?;
+    let text = String::from_utf16(selected).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
     unsafe {
         let array = element.GetRuntimeId().ok()?;
@@ -261,11 +279,10 @@ fn document(
             if element.CurrentIsPassword().ok()?.as_bool() {
                 return Some(Err(PASSWORD));
             }
-            Some(Ok(if browser {
-                browser_document(root, &uia, &element).map(|(doc, _)| doc)
-            } else {
-                None
-            }))
+            if browser && let Some((doc, _)) = browser_document(root, &uia, &element) {
+                return Some(Ok(Some(doc)));
+            }
+            Some(Ok(None))
         })
         .ok_or("无法核对输入框，请重新选中后再试。")?
 }
@@ -298,25 +315,38 @@ pub(crate) fn capture(
             .and_then(|s| String::from_utf16(s).ok())
             .filter(|s| !s.trim().is_empty())
             .ok_or("请先选中需要翻译的文字。")?;
-        let writable = doc.writable
+        let exact_writable = doc.writable
             && (matches!(doc.editor, Editor::Edit { .. }) || doc.range == (0..doc.units.len()))
             && epoch == crate::trigger::foreground_epoch();
-        let target = writable.then(|| Target {
-            epoch,
-            root,
-            pid,
-            control,
-            editor: doc.editor,
-            range: doc.range,
-            digest: digest(&doc.units),
-        });
-        return Ok(Captured { text, target });
+        if exact_writable {
+            let target = Target {
+                epoch,
+                root,
+                pid,
+                control,
+                editor: doc.editor,
+                range: doc.range,
+                digest: digest(&doc.units),
+            };
+            return Ok(Captured {
+                text,
+                target: Some(target),
+            });
+        }
+        return Ok(Captured { text, target: None });
     }
-    // Unsupported editors still get a translation and an explicit copy action.
     if focused_control(root) != Some(control) || root != platform::foreground_window() {
         return Err(CaptureError::Cancelled);
     }
     let text = capture_selected_text(root, owner, cancelled)?;
+    diagnostics::info(
+        diagnostics::Category::Replacement,
+        "capture_fallback_editor",
+        serde_json::json!({
+            "exe": platform::process_executable_name(root),
+            "control_class": platform::window_class_name(control),
+        }),
+    );
     Ok(Captured { text, target: None })
 }
 
@@ -332,6 +362,19 @@ fn preserve_spacing(original: &str, translation: &str, newline: &str) -> String 
 }
 
 impl Target {
+    #[cfg(test)]
+    pub fn browser_for_test() -> Self {
+        Self {
+            epoch: Some(1),
+            root: 1,
+            pid: 1,
+            control: 1,
+            editor: Editor::Browser(Vec::new()),
+            range: 0..0,
+            digest: [0; 32],
+        }
+    }
+
     pub fn supports_direct(&self) -> bool {
         self.epoch.is_some()
             && (matches!(self.editor, Editor::Edit { rich: false, .. })
@@ -375,6 +418,9 @@ impl Target {
             }
         }
         if !self.focused() || cancelled.is_cancelled() {
+            return Err(CHANGED);
+        }
+        if preview == 0 && self.epoch != crate::trigger::foreground_epoch() {
             return Err(CHANGED);
         }
         let mut doc = document(self.root, self.control, cancelled)?.ok_or(CHANGED)?;
@@ -428,18 +474,13 @@ impl Target {
                 return self.write_browser(replacement, cancelled);
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while self.focused() && !cancelled.is_cancelled() {
-            if let Ok(Some(after)) = document(self.root, self.control, cancelled)
-                && after.editor == self.editor
-                && after.units == doc.units
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline || matches!(self.editor, Editor::Edit { .. }) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(30));
+        if self.focused()
+            && !cancelled.is_cancelled()
+            && let Ok(Some(after)) = document(self.root, self.control, cancelled)
+            && after.editor == self.editor
+            && after.units == doc.units
+        {
+            return Ok(());
         }
         Err(UNCERTAIN)
     }
@@ -473,12 +514,13 @@ impl Target {
                 {
                     return Some(Err(CHANGED));
                 }
-                let text = windows::core::BSTR::from(&replacement);
+                let text = windows::core::BSTR::from(replacement.as_str());
                 if value.SetValue(&text).is_err() {
                     return Some(Err(UNCERTAIN));
                 }
                 while Instant::now() < deadline && !token.is_cancelled() {
-                    if value.CurrentValue().ok()? == text {
+                    if value.CurrentValue().ok()? == text && self.focused() && !token.is_cancelled()
+                    {
                         return Some(Ok(()));
                     }
                     thread::sleep(Duration::from_millis(30));

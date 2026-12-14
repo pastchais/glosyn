@@ -12,7 +12,7 @@ use flate2::read::DeflateDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{config, platform};
+use crate::{config, diagnostics, platform};
 
 mod handoff;
 pub(crate) mod signature;
@@ -36,7 +36,12 @@ const BUILTIN_DOWNLOAD_MIRRORS: &[&str] = &[
     "https://ghfast.top/",
     "https://githubproxy.cc/",
 ];
-const BUILTIN_WEB_RELEASE_MIRRORS: &[&str] = &["https://ghfast.top/"];
+const BUILTIN_WEB_RELEASE_MIRRORS: &[&str] = &[
+    "https://ghfast.top/",
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://gh-proxy.com/",
+];
 
 const MIN_PAYLOAD_BYTES: u64 = 128 * 1024;
 static LAST_GOOD_MIRROR: Mutex<Option<String>> = Mutex::new(None);
@@ -230,6 +235,7 @@ pub enum UpdateState {
     Failed {
         message: String,
         info: Option<ReleaseInfo>,
+        staged: Option<StagedUpdate>,
     },
 }
 
@@ -253,6 +259,18 @@ impl UpdateState {
                 | Self::Installing
                 | Self::Restarting
         )
+    }
+
+    pub fn can_auto_check(&self) -> bool {
+        !self.is_busy()
+            && !matches!(
+                self,
+                Self::ReadyToRestart { .. }
+                    | Self::Failed {
+                        staged: Some(_),
+                        ..
+                    }
+            )
     }
 
     pub fn blocks_work(&self) -> bool {
@@ -344,7 +362,11 @@ pub fn current_version() -> &'static str {
 }
 
 fn github_client() -> Result<reqwest::Client, String> {
-    build_client(6, 10, 12, true)
+    build_client(10, 15, 25, true)
+}
+
+fn github_client_no_proxy() -> Result<reqwest::Client, String> {
+    build_client_with_proxy(10, 15, 25, true, false)
 }
 
 fn build_client(
@@ -353,11 +375,24 @@ fn build_client(
     total_secs: u64,
     official_only: bool,
 ) -> Result<reqwest::Client, String> {
+    build_client_with_proxy(connect_secs, read_secs, total_secs, official_only, true)
+}
+
+fn build_client_with_proxy(
+    connect_secs: u64,
+    read_secs: u64,
+    total_secs: u64,
+    official_only: bool,
+    use_proxy: bool,
+) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(connect_secs))
         .read_timeout(Duration::from_secs(read_secs))
         .timeout(Duration::from_secs(total_secs))
         .user_agent(format!("Glosyn/{}", current_version()));
+    if !use_proxy {
+        builder = builder.no_proxy();
+    }
     if official_only {
         builder = builder
             .https_only(true)
@@ -374,7 +409,12 @@ fn build_client(
                 }
             }));
     }
-    crate::http_client::build(builder, platform::system_proxy_url().as_deref())
+    let system_proxy = if use_proxy {
+        platform::system_proxy_url()
+    } else {
+        None
+    };
+    crate::http_client::build(builder, system_proxy.as_deref())
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 
@@ -697,7 +737,7 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
             .flatten()
     });
     let inline_exe_sha256 = find_sha256_for_name(raw_body, "glosyn.exe");
-    let notes = clean_release_notes(raw_body);
+    let notes = clean_release_notes(raw_body, &tag);
 
     Some(ReleaseInfo {
         tag,
@@ -716,25 +756,98 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
     })
 }
 
-fn clean_release_notes(raw: &str) -> String {
-    let mut lines = Vec::new();
-    for line in raw.lines() {
+fn clean_release_notes(raw: &str, tag: &str) -> String {
+    const MAX_NOTES_CHARS: usize = 12_000;
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_heading = String::new();
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    for line in normalized.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("## ") || trimmed.starts_with("### ") {
-            let heading = trimmed.trim_start_matches('#').trim();
-            if !lines.is_empty() {
-                lines.push(String::new());
+            if !cur_heading.is_empty() || !cur_lines.is_empty() {
+                sections.push((
+                    std::mem::take(&mut cur_heading),
+                    std::mem::take(&mut cur_lines),
+                ));
             }
-            lines.push(format!("【{heading}】"));
+            cur_heading = trimmed.to_owned();
         } else {
-            let cleaned = trimmed.replace("``", "`");
-            lines.push(cleaned);
+            cur_lines.push(line.trim_end().replace("``", "`"));
         }
     }
-    let joined = lines.join("\n").trim().to_owned();
-    if joined.chars().count() > 600 {
-        let mut short: String = joined.chars().take(600).collect();
-        short.push_str("\n…");
+    if !cur_heading.is_empty() || !cur_lines.is_empty() {
+        sections.push((cur_heading, cur_lines));
+    }
+
+    let is_checksum_heading = |h: &str| {
+        let lower = h.trim_start_matches('#').trim().to_ascii_lowercase();
+        lower.contains("sha-256")
+            || lower.contains("sha256")
+            || lower.contains("checksum")
+            || lower.contains("校验")
+    };
+    let is_usage_heading = |h: &str| {
+        let lower = h.trim_start_matches('#').trim().to_ascii_lowercase();
+        lower == "usage" || lower == "使用说明" || lower == "安装说明"
+    };
+    let is_redundant_title = |h: &str| {
+        let lower = h.trim_start_matches('#').trim().to_ascii_lowercase();
+        let tag_lower = tag.trim().to_ascii_lowercase();
+        !tag_lower.is_empty() && lower.contains(&tag_lower) && lower.starts_with("glosyn")
+    };
+
+    let has_changelog_content = sections.iter().any(|(h, lines)| {
+        !is_checksum_heading(h)
+            && !is_usage_heading(h)
+            && !(is_redundant_title(h)
+                && lines.iter().all(|l| {
+                    let t = l.trim();
+                    t.is_empty()
+                        || t.starts_with("A lightweight, privacy-first native desktop translator")
+                }))
+            && (!h.is_empty() || lines.iter().any(|l| !l.trim().is_empty()))
+    });
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for (heading, lines) in sections {
+        if is_checksum_heading(&heading) {
+            continue;
+        }
+        if has_changelog_content && is_usage_heading(&heading) {
+            continue;
+        }
+        let body: Vec<String> = lines
+            .into_iter()
+            .filter(|l| {
+                !(has_changelog_content
+                    && is_redundant_title(&heading)
+                    && l.trim()
+                        .starts_with("A lightweight, privacy-first native desktop translator"))
+            })
+            .collect();
+        let body_has_text = body.iter().any(|l| !l.trim().is_empty());
+        if !heading.is_empty() && !is_redundant_title(&heading) {
+            if !out_lines.is_empty() && !out_lines.last().is_some_and(String::is_empty) {
+                out_lines.push(String::new());
+            }
+            out_lines.push(heading);
+        }
+        if body_has_text {
+            for line in body {
+                if line.trim().is_empty() && out_lines.last().is_some_and(String::is_empty) {
+                    continue;
+                }
+                out_lines.push(line);
+            }
+        }
+    }
+
+    let joined = out_lines.join("\n").trim().to_owned();
+    if joined.chars().count() > MAX_NOTES_CHARS {
+        let mut short: String = joined.chars().take(MAX_NOTES_CHARS).collect();
+        short.push_str("\n\n…");
         short
     } else {
         joined
@@ -890,25 +1003,78 @@ async fn fetch_signed_manifest_via_mirrors(
     Err(last_err)
 }
 
+async fn fetch_release_notes_best_effort(tag: &str) -> Option<(String, String)> {
+    let url = format!("https://api.github.com/repos/pastchais/glosyn/releases/tags/{tag}");
+    for use_proxy in [true, false] {
+        if !use_proxy && !platform::has_system_or_env_proxy() {
+            continue;
+        }
+        let Ok(client) = build_client_with_proxy(4, 5, 6, true, use_proxy) else {
+            continue;
+        };
+        let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(resp) = resp.error_for_status() else {
+            continue;
+        };
+        let Ok(json) = crate::http_body::read_json::<Value>(resp).await else {
+            continue;
+        };
+        let raw_body = json.get("body").and_then(Value::as_str).unwrap_or("");
+        let notes = clean_release_notes(raw_body, tag);
+        let published_at = json
+            .get("published_at")
+            .and_then(Value::as_str)
+            .and_then(|s| s.split('T').next())
+            .unwrap_or("")
+            .to_owned();
+        if !notes.is_empty() || !published_at.is_empty() {
+            return Some((notes, published_at));
+        }
+    }
+    None
+}
+
 async fn release_from_verified_sums(
     official_client: &reqwest::Client,
     tag: &str,
     mirror_setting: &str,
     direct_only: bool,
 ) -> Result<ReleaseInfo, String> {
-    match release_from_official_sums(official_client, tag).await {
-        Ok(info) => Ok(info),
+    let mut info = match release_from_official_sums(official_client, tag).await {
+        Ok(info) => info,
         Err(official_err) => {
-            if !direct_only
+            if platform::has_system_or_env_proxy()
+                && let Ok(no_proxy) = github_client_no_proxy()
+                && let Ok(info) = release_from_official_sums(&no_proxy, tag).await
+            {
+                info
+            } else if !direct_only
                 && let Some(pk) = signature::builtin_public_key()
                 && let Ok((sums_text, manifest)) =
                     fetch_signed_manifest_via_mirrors(tag, mirror_setting, &pk).await
             {
-                return release_from_sums_text(tag, &sums_text, Some(manifest));
+                release_from_sums_text(tag, &sums_text, Some(manifest))?
+            } else {
+                return Err(official_err);
             }
-            Err(official_err)
+        }
+    };
+    if let Some((notes, published_at)) = fetch_release_notes_best_effort(tag).await {
+        if !notes.is_empty() {
+            info.notes = notes;
+        }
+        if !published_at.is_empty() {
+            info.published_at = published_at;
         }
     }
+    Ok(info)
 }
 
 async fn discover_latest_tag_fallback(
@@ -1069,9 +1235,45 @@ pub async fn check_for_updates(
     } else {
         REPO_LATEST_API
     };
+    diagnostics::info(
+        diagnostics::Category::Updater,
+        "check_started",
+        serde_json::json!({
+            "include_prerelease": include_prerelease,
+            "direct_only": direct_only,
+            "has_proxy": platform::has_system_or_env_proxy(),
+            "offline_key": signature::builtin_public_key().is_some(),
+        }),
+    );
     let primary_err = match query_release_api(&client, url, include_prerelease).await {
-        Ok(result) => return Ok(result),
-        Err(err) => err,
+        Ok(result) => {
+            diagnostics::info(
+                diagnostics::Category::Updater,
+                "check_api_ok",
+                serde_json::json!({ "found": result.as_ref().map(|r| r.tag.as_str()) }),
+            );
+            return Ok(result);
+        }
+        Err(err) => {
+            // If a stale/broken system proxy caused GitHub API to fail, retry direct once.
+            if platform::has_system_or_env_proxy()
+                && let Ok(direct_client) = github_client_no_proxy()
+                && let Ok(result) = query_release_api(&direct_client, url, include_prerelease).await
+            {
+                diagnostics::info(
+                    diagnostics::Category::Updater,
+                    "check_api_no_proxy_ok",
+                    serde_json::json!({ "found": result.as_ref().map(|r| r.tag.as_str()) }),
+                );
+                return Ok(result);
+            }
+            diagnostics::warn(
+                diagnostics::Category::Updater,
+                "check_api_failed",
+                serde_json::json!({ "error": err }),
+            );
+            err
+        }
     };
 
     if let Some((tag, confirmed)) =
@@ -1080,15 +1282,28 @@ pub async fn check_for_updates(
         if !fallback_has_update(current_version(), &tag, confirmed)? {
             return Ok(None);
         }
-        return release_from_verified_sums(&client, &tag, mirror_setting, direct_only)
+        let result = release_from_verified_sums(&client, &tag, mirror_setting, direct_only)
             .await
             .map(Some)
             .map_err(|e| format!("检测到 {tag}，暂时无法验证该版本，请重试。{e}"));
+        if let Err(ref err) = result {
+            diagnostics::warn(
+                diagnostics::Category::Updater,
+                "check_fallback_verify_failed",
+                serde_json::json!({ "tag": tag, "error": err }),
+            );
+        }
+        return result;
     }
 
-    Err(format!(
-        "检查更新失败（{primary_err}）。可在下方切换加速镜像或配置自定义镜像地址后重试。"
-    ))
+    let err =
+        format!("检查更新失败（{primary_err}）。可在下方切换加速镜像或配置自定义镜像地址后重试。");
+    diagnostics::warn(
+        diagnostics::Category::Updater,
+        "check_failed",
+        serde_json::json!({ "error": err }),
+    );
+    Err(err)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1099,6 +1314,7 @@ struct DownloadPolicy {
     stall_grace: Duration,
     stall_window: Duration,
     min_bytes_per_sec: u64,
+    max_slow_windows: usize,
     min_payload_bytes: u64,
     max_resume_retries: usize,
     min_resume_offset: u64,
@@ -1109,14 +1325,15 @@ struct DownloadPolicy {
 impl Default for DownloadPolicy {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(8),
+            read_timeout: Duration::from_secs(15),
             total_timeout: Duration::from_secs(300),
-            stall_grace: Duration::from_secs(6),
-            stall_window: Duration::from_secs(6),
-            min_bytes_per_sec: 32 * 1024,
+            stall_grace: Duration::from_secs(8),
+            stall_window: Duration::from_secs(8),
+            min_bytes_per_sec: 16 * 1024,
+            max_slow_windows: 2,
             min_payload_bytes: MIN_PAYLOAD_BYTES,
-            max_resume_retries: 2,
+            max_resume_retries: 3,
             min_resume_offset: 256 * 1024,
             hedge_delay: Duration::from_millis(800),
             probe_batch_size: 3,
@@ -1127,6 +1344,7 @@ impl Default for DownloadPolicy {
 struct OpenedStream {
     candidate: DownloadCandidate,
     attempt: usize,
+    client: reqwest::Client,
     response: reqwest::Response,
     initial: Vec<u8>,
     total: Option<u64>,
@@ -1143,29 +1361,53 @@ fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
     (start <= end && end < total).then_some((start, end, total))
 }
 
-fn build_download_client(policy: DownloadPolicy) -> Result<reqwest::Client, String> {
-    let builder = reqwest::Client::builder()
+fn build_download_client(
+    policy: DownloadPolicy,
+    use_proxy: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(policy.connect_timeout)
         .read_timeout(policy.read_timeout)
         .timeout(policy.total_timeout)
         .user_agent(format!("Glosyn/{}", current_version()));
-    crate::http_client::build(builder, platform::system_proxy_url().as_deref())
+    if !use_proxy {
+        builder = builder.no_proxy();
+    }
+    let system_proxy = if use_proxy {
+        platform::system_proxy_url()
+    } else {
+        None
+    };
+    crate::http_client::build(builder, system_proxy.as_deref())
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 
 async fn probe_candidate(
     client: reqwest::Client,
+    fallback_client: Option<reqwest::Client>,
     candidate: DownloadCandidate,
     attempt: usize,
     asset_name: String,
     expected_size: Option<u64>,
     policy: DownloadPolicy,
 ) -> Result<OpenedStream, String> {
-    let mut resp = client
-        .get(&candidate.url)
-        .send()
-        .await
-        .map_err(|e| format!("连接失败：{e}"))?;
+    let (used_client, mut resp) = match client.get(&candidate.url).send().await {
+        Ok(resp) => (client, resp),
+        Err(first_err) => {
+            if let Some(fb) = fallback_client
+                && (first_err.is_connect() || first_err.is_timeout())
+            {
+                let resp = fb
+                    .get(&candidate.url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("连接失败：{e}"))?;
+                (fb, resp)
+            } else {
+                return Err(format!("连接失败：{first_err}"));
+            }
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -1218,6 +1460,7 @@ async fn probe_candidate(
     Ok(OpenedStream {
         candidate,
         attempt,
+        client: used_client,
         response: resp,
         initial,
         total: content_length.or(expected_size),
@@ -1268,7 +1511,6 @@ struct StreamedPayload {
 }
 
 async fn stream_opened_to_file(
-    client: &reqwest::Client,
     mut opened: OpenedStream,
     cache_dir: &Path,
     total_sources: usize,
@@ -1276,7 +1518,10 @@ async fn stream_opened_to_file(
     on_progress: &(impl Fn(DownloadProgress) + Send + Sync),
 ) -> Result<StreamedPayload, String> {
     let is_zip = opened.initial.starts_with(b"PK");
-    let mut file = tempfile::NamedTempFile::new_in(cache_dir)
+    let mut file = tempfile::Builder::new()
+        .prefix("glosyn-download-")
+        .suffix(".tmp")
+        .tempfile_in(cache_dir)
         .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
     let mut hasher = Sha256::new();
 
@@ -1289,6 +1534,7 @@ async fn stream_opened_to_file(
     let started = Instant::now();
     let mut window_start = started;
     let mut window_bytes: u64 = 0;
+    let mut slow_windows: usize = 0;
     let mut rate_start = started;
     let mut rate_bytes: u64 = 0;
     let mut smoothed_bps: Option<u64> = None;
@@ -1353,11 +1599,16 @@ async fn stream_opened_to_file(
                         let bps = (window_bytes as f64
                             / window_start.elapsed().as_secs_f64().max(0.001))
                             as u64;
-                        if bps < policy.min_bytes_per_sec {
-                            return Err(format!("下载速度过慢（{}/s）", format_bytes(bps)));
-                        }
                         window_start = Instant::now();
                         window_bytes = 0;
+                        if bps < policy.min_bytes_per_sec {
+                            slow_windows += 1;
+                            if slow_windows >= policy.max_slow_windows.max(1) {
+                                return Err(format!("下载速度过慢（{}/s）", format_bytes(bps)));
+                            }
+                        } else {
+                            slow_windows = 0;
+                        }
                     }
                     continue;
                 }
@@ -1382,14 +1633,20 @@ async fn stream_opened_to_file(
                         let bps = (window_bytes as f64
                             / window_start.elapsed().as_secs_f64().max(0.001))
                             as u64;
-                        if bps < policy.min_bytes_per_sec {
-                            return Err(format!("下载速度过慢（{}/s）", format_bytes(bps)));
-                        }
                         window_start = Instant::now();
                         window_bytes = 0;
-                        continue;
-                    }
-                    if step_timeout >= policy.read_timeout {
+                        if bps < policy.min_bytes_per_sec {
+                            slow_windows += 1;
+                            if slow_windows >= policy.max_slow_windows.max(1) {
+                                format!("下载速度过慢（{}/s）", format_bytes(bps))
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            slow_windows = 0;
+                            continue;
+                        }
+                    } else if step_timeout >= policy.read_timeout {
                         "读取响应超时".into()
                     } else {
                         continue;
@@ -1400,7 +1657,7 @@ async fn stream_opened_to_file(
         if downloaded >= policy.min_resume_offset && resume_retries < policy.max_resume_retries {
             resume_retries += 1;
             match resume_stream(
-                client,
+                &opened.client,
                 &opened.candidate.url,
                 downloaded,
                 total,
@@ -1415,6 +1672,7 @@ async fn stream_opened_to_file(
                     }
                     window_start = Instant::now();
                     window_bytes = 0;
+                    slow_windows = 0;
                     rate_start = Instant::now();
                     rate_bytes = 0;
                     emit(DownloadPhase::Downloading, downloaded, total, smoothed_bps);
@@ -1510,8 +1768,30 @@ struct DownloadTarget<'a> {
     exe_hash: Option<&'a str>,
 }
 
+#[cfg(test)]
 async fn download_from_candidates(
     client: &reqwest::Client,
+    candidates: Vec<DownloadCandidate>,
+    target: DownloadTarget<'_>,
+    cache_dir: &Path,
+    policy: DownloadPolicy,
+    on_progress: &(impl Fn(DownloadProgress) + Send + Sync),
+) -> Result<(StreamedPayload, String, String), String> {
+    download_from_candidates_with_clients(
+        client,
+        None,
+        candidates,
+        target,
+        cache_dir,
+        policy,
+        on_progress,
+    )
+    .await
+}
+
+async fn download_from_candidates_with_clients(
+    proxy_client: &reqwest::Client,
+    direct_client: Option<&reqwest::Client>,
     candidates: Vec<DownloadCandidate>,
     target: DownloadTarget<'_>,
     cache_dir: &Path,
@@ -1547,13 +1827,30 @@ async fn download_from_candidates(
              attempt: usize,
              cand: DownloadCandidate| {
                 let label = cand.label.clone();
-                let client = client.clone();
+                // Built-in China mirrors work best directly without going through
+                // overseas proxies, while still falling back to the proxy if needed
+                // (e.g. corporate firewalls). GitHub direct tries proxy first and
+                // falls back to direct if the proxy port is dead.
+                let (primary, fallback) = match direct_client {
+                    Some(direct) if is_builtin_mirror(&cand.key) => {
+                        (direct.clone(), Some(proxy_client.clone()))
+                    }
+                    Some(direct) => (proxy_client.clone(), Some(direct.clone())),
+                    None => (proxy_client.clone(), None),
+                };
                 let asset_name = target.asset_name.to_owned();
                 let expected_size = target.expected_size;
                 join_set.spawn(async move {
-                    let res =
-                        probe_candidate(client, cand, attempt, asset_name, expected_size, policy)
-                            .await;
+                    let res = probe_candidate(
+                        primary,
+                        fallback,
+                        cand,
+                        attempt,
+                        asset_name,
+                        expected_size,
+                        policy,
+                    )
+                    .await;
                     (attempt, label, res)
                 });
             };
@@ -1641,16 +1938,7 @@ async fn download_from_candidates(
             }
         }
 
-        match stream_opened_to_file(
-            client,
-            opened,
-            cache_dir,
-            total_sources,
-            policy,
-            on_progress,
-        )
-        .await
-        {
+        match stream_opened_to_file(opened, cache_dir, total_sources, policy, on_progress).await {
             Ok(mut streamed) => {
                 match verify_streamed_payload(
                     &mut streamed,
@@ -1676,10 +1964,16 @@ async fn download_from_candidates(
         }
     }
 
-    Err(format!(
+    let err = format!(
         "所有下载源均失败（{}）。可在下方切换加速镜像或填写自定义镜像地址后重试。",
         summarize_attempt_errors(&attempt_errors)
-    ))
+    );
+    diagnostics::warn(
+        diagnostics::Category::Updater,
+        "download_all_sources_failed",
+        serde_json::json!({ "errors": attempt_errors }),
+    );
+    Err(err)
 }
 
 /// Keep the verified update payload alive until installation or cancellation.
@@ -1694,12 +1988,26 @@ pub async fn download_and_stage(
         .ok_or_else(|| "该版本未附带 Windows x64 程序，请前往 GitHub 手动下载。".to_owned())?;
 
     let has_proxy = platform::has_system_or_env_proxy();
+    let direct_only = mirror
+        .trim()
+        .eq_ignore_ascii_case(config::UPDATE_MIRROR_DIRECT);
     let preferred = last_good_mirror();
     let candidates =
         download_candidates_with_preferred(asset_url, mirror, has_proxy, preferred.as_deref());
     if candidates.is_empty() {
         return Err("加速镜像地址无效，请在「关于」页检查镜像配置。".into());
     }
+    diagnostics::info(
+        diagnostics::Category::Updater,
+        "download_started",
+        serde_json::json!({
+            "tag": info.tag,
+            "asset": info.asset_name,
+            "size": info.asset_size,
+            "has_proxy": has_proxy,
+            "candidates": candidates.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+        }),
+    );
 
     on_progress(DownloadProgress {
         phase: DownloadPhase::FetchingChecksums,
@@ -1711,15 +2019,51 @@ pub async fn download_and_stage(
         total_sources: candidates.len(),
     });
 
-    let (asset_hash, exe_hash) = release_hashes(&github_client()?, info).await?;
+    let mut signed_manifest = info.signed_manifest.clone();
+    let (asset_hash, exe_hash) = match release_hashes(&github_client()?, info).await {
+        Ok(hashes) => hashes,
+        Err(official_err) => {
+            if has_proxy
+                && let Ok(no_proxy) = github_client_no_proxy()
+                && let Ok(hashes) = release_hashes(&no_proxy, info).await
+            {
+                hashes
+            } else if !direct_only
+                && let Some(pk) = signature::builtin_public_key()
+                && let Ok((sums, manifest)) =
+                    fetch_signed_manifest_via_mirrors(&info.tag, mirror, &pk).await
+            {
+                signed_manifest = Some(manifest);
+                let asset = find_sha256_for_name(&sums, &info.asset_name);
+                let exe = find_sha256_for_name(&sums, "glosyn.exe");
+                if asset.is_none() && exe.is_none() {
+                    return Err(official_err);
+                }
+                (asset, exe)
+            } else {
+                diagnostics::warn(
+                    diagnostics::Category::Updater,
+                    "fetch_hashes_failed",
+                    serde_json::json!({ "tag": info.tag, "error": official_err }),
+                );
+                return Err(official_err);
+            }
+        }
+    };
     let policy = DownloadPolicy::default();
-    let client = build_download_client(policy)?;
+    let proxy_client = build_download_client(policy, true)?;
+    let direct_client = if has_proxy {
+        build_download_client(policy, false).ok()
+    } else {
+        None
+    };
 
     let cache = config::data_dir().join("updates");
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
 
-    let (streamed, expected, winning_key) = download_from_candidates(
-        &client,
+    let (streamed, expected, winning_key) = download_from_candidates_with_clients(
+        &proxy_client,
+        direct_client.as_ref(),
         candidates,
         DownloadTarget {
             asset_name: &info.asset_name,
@@ -1739,7 +2083,6 @@ pub async fn download_and_stage(
     let needs_elevation =
         config::ensure_writable_dir(exe.parent().ok_or("无法定位安装目录")?).is_err();
 
-    let mut signed_manifest = info.signed_manifest.clone();
     if needs_elevation
         && signed_manifest.is_none()
         && let Some(pk) = signature::builtin_public_key()
@@ -1747,6 +2090,19 @@ pub async fn download_and_stage(
     {
         signed_manifest = Some(manifest);
     }
+
+    diagnostics::info(
+        diagnostics::Category::Updater,
+        "download_staged",
+        serde_json::json!({
+            "tag": info.tag,
+            "source": winning_key,
+            "bytes": streamed.size,
+            "is_zip": streamed.is_zip,
+            "needs_elevation": needs_elevation,
+            "has_signed_manifest": signed_manifest.is_some(),
+        }),
+    );
 
     Ok(StagedUpdate {
         archive: Arc::new(streamed.file.into_temp_path()),
@@ -1906,31 +2262,10 @@ fn install_verified_reader(
         return Err("安装目录中的程序与发布校验值不符。".into());
     }
     let candidate = candidate.into_temp_path();
-    let backup = current.with_extension("exe.old");
-    if backup.is_file() {
-        let _ = fs::remove_file(&backup);
-    }
-    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
-    use windows::core::HSTRING;
-    let replacement = unsafe {
-        ReplaceFileW(
-            &HSTRING::from(current.as_os_str()),
-            &HSTRING::from(candidate.as_os_str()),
-            &HSTRING::from(backup.as_os_str()),
-            REPLACE_FILE_FLAGS(0),
-            None,
-            None,
-        )
-    };
-    if let Err(e) = replacement {
-        // ReplaceFile can report a partial failure after it has moved the old image to the backup.
-        if !current.try_exists().map_err(|e| e.to_string())? && backup.is_file() {
-            fs::rename(&backup, current).map_err(|restore| {
-                format!("替换失败：{e}；恢复 {} 失败：{restore}", backup.display())
-            })?;
-        }
-        return Err(format!("替换程序失败：{e}"));
-    }
+    let mut backup_name = current.as_os_str().to_os_string();
+    backup_name.push(format!(".glosyn-update-{}.old", uuid::Uuid::new_v4()));
+    let backup = std::path::PathBuf::from(backup_name);
+    replace_executable_with_retries(current, &candidate, &backup)?;
     if let Err(error) = launch() {
         fs::rename(&backup, current)
             .map_err(|e| format!("{error}；回滚失败：{e}，旧版保留在 {}", backup.display()))?;
@@ -1940,17 +2275,128 @@ fn install_verified_reader(
     Ok(())
 }
 
-pub use handoff::run_install_helper;
+fn replace_executable_with_retries(
+    current: &Path,
+    candidate: &Path,
+    backup: &Path,
+) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    use windows::core::HSTRING;
 
-/// Clean up leftover `glosyn.exe.old` and orphaned staged update temp files on startup.
-pub fn cleanup_old_binary() {
-    if let Ok(cur) = std::env::current_exe() {
-        let old = cur.with_extension("exe.old");
-        if old.is_file() {
-            let _ = fs::remove_file(&old);
+    // Newly written executables are briefly locked by Windows Defender / AV scanners.
+    // Retry ReplaceFileW first, then fall back to two-step rename (which works even on
+    // running executables across exFAT / synced folders where ReplaceFileW ACL copy fails).
+    let mut last_err = String::new();
+    for (attempt, delay_ms) in [0u64, 150, 350].into_iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let replacement = unsafe {
+            ReplaceFileW(
+                &HSTRING::from(current.as_os_str()),
+                &HSTRING::from(candidate.as_os_str()),
+                &HSTRING::from(backup.as_os_str()),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        };
+        match replacement {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                diagnostics::warn(
+                    diagnostics::Category::Updater,
+                    "replace_file_retry",
+                    serde_json::json!({ "attempt": attempt + 1, "error": last_err }),
+                );
+                if !current.try_exists().unwrap_or(true) && backup.is_file() {
+                    fs::rename(backup, current).map_err(|restore| {
+                        format!("替换失败：{e}；恢复 {} 失败：{restore}", backup.display())
+                    })?;
+                }
+            }
         }
     }
+
+    for (attempt, delay_ms) in [200u64, 450, 800].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        if backup.is_file() {
+            let _ = fs::remove_file(backup);
+        }
+        if let Err(err) = fs::rename(current, backup) {
+            last_err = format!("重命名旧版失败：{err}");
+            diagnostics::warn(
+                diagnostics::Category::Updater,
+                "rename_fallback_retry",
+                serde_json::json!({ "stage": "backup", "attempt": attempt + 1, "error": last_err }),
+            );
+            continue;
+        }
+        match fs::rename(candidate, current) {
+            Ok(()) => {
+                diagnostics::info(
+                    diagnostics::Category::Updater,
+                    "rename_fallback_succeeded",
+                    serde_json::json!({ "attempt": attempt + 1 }),
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = format!("写入新版失败：{err}");
+                diagnostics::warn(
+                    diagnostics::Category::Updater,
+                    "rename_fallback_retry",
+                    serde_json::json!({ "stage": "promote", "attempt": attempt + 1, "error": last_err }),
+                );
+                if let Err(restore) = fs::rename(backup, current) {
+                    return Err(format!(
+                        "替换失败：{err}；恢复 {} 失败：{restore}",
+                        backup.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "替换程序失败（文件可能正被杀毒软件扫描或占用，请稍后点击「重试安装」）：{last_err}"
+    ))
+}
+
+pub use handoff::run_install_helper;
+
+/// Only remove files in the updater's reserved namespace after successful startup.
+pub fn cleanup_old_binary() {
+    if let Ok(cur) = std::env::current_exe() {
+        cleanup_update_backups(&cur);
+    }
     cleanup_stale_updates_in(&config::data_dir().join("updates"));
+}
+
+fn cleanup_update_backups(current: &Path) {
+    let (Some(dir), Some(name)) = (
+        current.parent(),
+        current.file_name().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{name}.glosyn-update-");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        if let Some(id) = file_name
+            .to_str()
+            .and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(".old"))
+            && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+            && entry.file_type().is_ok_and(|ty| ty.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn cleanup_stale_updates_in(dir: &Path) {
@@ -1958,9 +2404,13 @@ fn cleanup_stale_updates_in(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            let _ = fs::remove_file(path);
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("glosyn-download-") && name.ends_with(".tmp"))
+            && entry.file_type().is_ok_and(|ty| ty.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -2397,9 +2847,27 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "launch failed");
         assert_eq!(fs::read(&current).unwrap(), b"old");
+        let manual = current.with_extension("exe.manual.old");
+        let legacy = current.with_extension("exe.old");
+        fs::write(&manual, b"manual").unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
         install_verified(&current, b"new", &expected, || Ok(())).unwrap();
         assert_eq!(fs::read(&current).unwrap(), b"new");
-        assert_eq!(fs::read(current.with_extension("exe.old")).unwrap(), b"old");
+        let backup = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("glosyn.exe.glosyn-update-")
+            })
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        cleanup_update_backups(&current);
+        assert!(!backup.exists());
+        assert_eq!(fs::read(manual).unwrap(), b"manual");
+        assert_eq!(fs::read(legacy).unwrap(), b"legacy");
     }
 
     #[test]
@@ -2455,6 +2923,7 @@ mod tests {
             stall_grace: Duration::from_millis(120),
             stall_window: Duration::from_millis(180),
             min_bytes_per_sec: 16 * 1024,
+            max_slow_windows: 1,
             min_payload_bytes,
             max_resume_retries: 2,
             min_resume_offset: 64,
@@ -3015,10 +3484,13 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let stale = dir.path().join("orphan.tmp");
+        let stale = dir.path().join("glosyn-download-orphan.tmp");
+        let user_file = dir.path().join("manual.tmp");
+        fs::write(&user_file, b"user").unwrap();
         fs::write(&stale, b"leftover").unwrap();
         cleanup_stale_updates_in(dir.path());
         assert!(!stale.exists());
+        assert!(user_file.exists());
 
         let policy = fast_test_policy(512);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -3106,5 +3578,28 @@ mod tests {
         assert_eq!(text, manifest);
         assert_eq!(signed.sums, manifest.as_bytes());
         assert_eq!(signed.sig, sig_hex.as_bytes());
+    }
+
+    #[test]
+    fn clean_release_notes_preserves_markdown_and_strips_checksum_and_usage() {
+        let long_item = "- 优化自动更新镜像探测与断网降级回退逻辑，避免误报失败。\n".repeat(25);
+        let raw = format!(
+            "## Glosyn v0.3.0\n\n### 更新内容\n{long_item}\n### Usage\nDownload `glosyn.exe` and double click.\n\n### SHA-256 Checksum\n- `glosyn.exe`: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`\n"
+        );
+        let cleaned = clean_release_notes(&raw, "v0.3.0");
+        assert!(
+            cleaned.chars().count() > 600,
+            "should not truncate at 600 chars"
+        );
+        assert!(cleaned.contains("### 更新内容"));
+        assert!(!cleaned.contains("SHA-256 Checksum"));
+        assert!(!cleaned.contains("### Usage"));
+        assert!(!cleaned.starts_with("## Glosyn v0.3.0"));
+
+        // When a release only has Usage + SHA-256 (e.g. legacy release), keep Usage instead of empty
+        let legacy = "## Glosyn v0.2.11\n\n### Usage\nDownload and run `glosyn.exe`.\n\n### SHA-256 Checksum\n- `glosyn.exe`: `aaaa`\n";
+        let legacy_cleaned = clean_release_notes(legacy, "v0.2.11");
+        assert!(legacy_cleaned.contains("Download and run `glosyn.exe`."));
+        assert!(!legacy_cleaned.contains("SHA-256 Checksum"));
     }
 }
