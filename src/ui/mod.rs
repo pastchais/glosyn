@@ -363,12 +363,16 @@ impl Panel {
             }
             return;
         }
-        if self.mode == Mode::Minimal
-            && self.model.read(cx).replacing()
-            && matches!(key.key.as_str(), "enter" | "escape")
-            && !self.focus.is_focused(window)
+        // Let the open menu confirm or dismiss before the panel handles the same keys.
+        if matches!(key.key.as_str(), "enter" | "escape")
+            && (event
+                .context_stack
+                .iter()
+                .any(|context| context.contains("PopupMenu"))
+                || (self.mode == Mode::Minimal
+                    && self.model.read(cx).replacing()
+                    && !self.focus.is_focused(window)))
         {
-            // The language menu handles its own selection and dismissal.
             return;
         }
         if key.key == "escape" && cx.stop_active_drag(window) {

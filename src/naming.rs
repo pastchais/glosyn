@@ -234,7 +234,7 @@ pub fn is_convertible_source(text: &str) -> bool {
     is_identifier_like(text)
 }
 
-/// Only auto-expand conversions for a single token with a visible code boundary.
+/// Show the compact panel's naming menu only for tokens with a visible code boundary.
 pub fn is_code_identifier(text: &str) -> bool {
     let token = text.trim().trim_matches('`');
     if token.len() > 96
@@ -347,7 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn naming_auto_expands_only_for_code_tokens() {
+    fn compact_naming_is_only_available_for_code_tokens() {
         for token in [
             "HTTPServer",
             "retryIntervalMs",
