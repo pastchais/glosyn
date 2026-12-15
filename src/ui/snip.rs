@@ -42,7 +42,11 @@ impl Panel {
             (pointer.x * scale).round() as i32,
             (pointer.y * scale).round() as i32
         );
-        let mut hint = "拖动鼠标框选待翻译文字区域  /  右键或 Esc 取消";
+        let mut hint = if m.snip.text_only {
+            "仅提取文字  ·  拖动框选  ·  右键或 Esc 取消"
+        } else {
+            "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  右键或 Esc 取消"
+        };
         let mut surface = div()
             .relative()
             .size_full()
@@ -70,10 +74,12 @@ impl Panel {
                 (w * scale).round() as u32,
                 (h * scale).round() as u32
             );
-            hint = if w > 6. && h > 6. {
-                "松开鼠标立即识别并翻译  /  右键重选  /  Esc 取消"
+            hint = if w <= 6. || h <= 6. {
+                "继续拖动扩大选区  ·  右键重选  ·  Esc 取消"
+            } else if m.snip.text_only {
+                "松开仅提取文字  ·  右键重选  ·  Esc 取消"
             } else {
-                "继续拖动框选待翻译文字区域  /  右键重选  /  Esc 取消"
+                "松开翻译  ·  按住 Ctrl 仅取字  ·  右键重选  ·  Esc 取消"
             };
             surface = surface
                 .child(shade().top_0().left_0().right_0().h(top))
@@ -134,6 +140,12 @@ impl Panel {
                 .child(hud().px_3().py_1().child(hint)),
         );
         surface
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                if e.modifiers.control && this.model.read(cx).snip.start.is_some() {
+                    this.model.update(cx, |m, _| m.snip.text_only = true);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
@@ -150,6 +162,8 @@ impl Panel {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     this.model.update(cx, |m, _| {
                         let p = point(f32::from(e.position.x), f32::from(e.position.y));
+                        // Releasing Ctrl before the mouse must never send a local capture online.
+                        m.snip.text_only |= e.modifiers.control;
                         m.snip.start = Some(p);
                         m.snip.current = Some(p);
                     });
@@ -158,7 +172,10 @@ impl Panel {
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 this.model.update(cx, |m, _| {
-                    m.snip.current = Some(point(e.position.x.into(), e.position.y.into()))
+                    if m.snip.start.is_some() {
+                        m.snip.text_only |= e.modifiers.control;
+                    }
+                    m.snip.current = Some(point(e.position.x.into(), e.position.y.into()));
                 });
                 cx.notify();
             }))
@@ -191,6 +208,7 @@ impl Panel {
                                 mon.logical_x() + a.x.min(b.x) + 8.,
                                 mon.logical_y() + a.y.max(b.y) + 8.,
                             );
+                            m.snip.text_only |= e.modifiers.control;
                             m.start_ocr_from_snip(crop, anchor, &mon);
                         }
                     });

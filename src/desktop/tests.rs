@@ -219,7 +219,7 @@ async fn check_composition(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .unwrap();
     wait_for(cx, "editing resumes after the operation", |cx| {
-        model.read(cx).bubble.source == "hello"
+        model.read(cx).bubble.source == "hello" && model.read(cx).notice.is_none()
     })
     .await;
 }
@@ -639,10 +639,28 @@ fn native_replacement_preview_and_direct_mode() {
             check_window(&model, Mode::Minimal, "replacement-preview", cx).await;
             model.update(cx, |m, _| m.set_target_language("fr"));
             wait_for(cx, "new direction", |cx| model.read(cx).primary_text() == Some("Bonjour")).await;
+            check_window(&model, Mode::Minimal, "replacement-french", cx).await;
+            let (l, t, _, b) = platform::window_rect(platform::main_window()).unwrap();
+            let scale = crate::screen::monitor_at_point(l, t).unwrap().scale;
+            click(63., (b - t) as f32 / scale - 22.);
+            let win = cx.update(|cx| cx.windows()[0]);
+            let panel = win.update(cx, |_, w, cx| {
+                w.root::<gpui_kit::base::Root>().flatten().unwrap()
+                    .read(cx).view().clone().downcast::<crate::ui::Panel>().unwrap()
+            }).unwrap();
+            wait_for(cx, "replacement editor", |cx| panel.read(cx).replacement_editor_for_test().is_some()).await;
+            let input = panel.read_with(cx, |p, _| p.replacement_editor_for_test().unwrap());
+            let corrected = "**Bonjour** à tous";
+            win.update(cx, |_, w, cx| input.update(cx, |v, cx| v.set_value(corrected, w, cx))).unwrap();
+            check_window(&model, Mode::Minimal, "replacement-edit", cx).await;
+            assert_eq!(editor.text(), SAMPLE);
+            press("ctrl-enter", cx);
+            wait_for(cx, "literal replacement draft", |cx| model.read(cx).primary_text() == Some(corrected)).await;
+            assert_eq!(editor.text(), SAMPLE);
             press("enter", cx);
             press("enter", cx);
             wait_for(cx, "confirmed replacement", |cx| !model.read(cx).replacing() && cx.windows().is_empty()).await;
-            assert_eq!(editor.text(), SAMPLE.replacen("quick", "Bonjour", 1));
+            assert_eq!(editor.text(), SAMPLE.replacen("quick", corrected, 1));
             editor.undo();
             assert_eq!(editor.text(), SAMPLE);
             editor.select(0, -1);
@@ -669,6 +687,14 @@ fn native_replacement_preview_and_direct_mode() {
             assert_eq!(editor.text(), SAMPLE);
             assert_eq!(other.text(), "untouched");
             assert_eq!(ClipboardStamp::current(), stamp);
+            let verify = crate::selection::verify_clipboard_copy("仅供复制".into());
+            press("enter", cx);
+            wait_for(cx, "stale target copies instead", |cx| {
+                model.read(cx).notice.as_ref().is_some_and(|n| !n.error && n.text == "译文已复制")
+            }).await;
+            verify();
+            assert_eq!(editor.text(), SAMPLE);
+            assert_eq!(other.text(), "untouched");
             press("escape", cx);
             result.set(true);
             cx.update(|cx| cx.quit());
@@ -901,12 +927,11 @@ async fn check_window_when(
             "{name} outside monitor: {bounds:?}"
         );
         let image = mon.capture_region(x, y, w, h).unwrap();
-        let expected = model.read_with(cx, |m, _| {
-            if m.dark {
-                [19u8, 20, 23]
-            } else {
-                [240, 239, 236]
-            }
+        let expected = model.read_with(cx, |m, _| match (mode, m.dark) {
+            (Mode::Minimal, true) => [27u8, 29, 34],
+            (Mode::Minimal, false) => [255, 255, 255],
+            (_, true) => [16, 17, 21],
+            (_, false) => [244, 245, 248],
         });
         let mut background = 0;
         let mut text = 0;
@@ -1027,6 +1052,176 @@ async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut Async
         "window exit restores idle bar geometry and color"
     );
     unsafe { SetCursorPos(previous.0, previous.1).unwrap() };
+}
+
+async fn check_example(model: &Entity<GlosynApp>, cx: &mut AsyncApp) -> image::RgbaImage {
+    use crate::translate::{DictionaryEntry, PosItem, SenseItem};
+    model.update(cx, |m, _| {
+        m.minimal.dictionary = Some(DictionaryEntry {
+            headword: "hello".into(),
+            phonetic: "həˈləʊ".into(),
+            pos_items: vec![PosItem {
+                pos: "int.".into(),
+                senses: vec![SenseItem {
+                    meaning: "你好，喂".into(),
+                    example_en: "She smiled and said <b>hello</b>.".into(),
+                    example_zh: "她微笑着打了个招呼。".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        m.wake.send();
+    });
+    let closed = check_window(model, Mode::Minimal, "dictionary-word", cx).await;
+    click(382., 68.);
+    let expanded = check_window(model, Mode::Minimal, "dictionary-example", cx).await;
+    assert!(expanded.height() > closed.height());
+    click(382., 68.);
+    let collapsed = check_window(model, Mode::Minimal, "dictionary-collapsed", cx).await;
+    assert_eq!(collapsed.height(), closed.height());
+    expanded
+}
+
+async fn check_local_snip(model: &Entity<GlosynApp>, sample: image::RgbaImage, cx: &mut AsyncApp) {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, SetKeyboardState, VK_CONTROL,
+    };
+    let monitor = crate::screen::monitor_at_cursor().unwrap();
+    let mut image =
+        image::RgbaImage::from_pixel(monitor.width, monitor.height, image::Rgba([255; 4]));
+    image::imageops::replace(&mut image, &sample, 48, 48);
+    model.update(cx, |m, _| {
+        m.clear_bubble();
+        m.snip.text_only = false;
+        m.snip.screenshot = Some(crate::screen::Screenshot {
+            image,
+            monitor: monitor.clone(),
+        });
+        m.set_mode(Mode::Snip);
+    });
+    wait_for(cx, "local capture overlay", |_| {
+        platform::window_rect(platform::main_window()).is_some_and(|(l, t, r, b)| {
+            r - l == monitor.width as i32 && b - t == monitor.height as i32
+        })
+    })
+    .await;
+    mouse_message(WM_LBUTTONDOWN, 1, 48, 48);
+    wait_for(cx, "begin text selection", |cx| {
+        model.read(cx).snip.start.is_some()
+    })
+    .await;
+    let x = 48 + sample.width() as i32;
+    let y = 48 + sample.height() as i32;
+    // Change only this UI thread's key state and release Ctrl before mouse-up.
+    unsafe {
+        let mut previous = [0; 256];
+        GetKeyboardState(&mut previous).unwrap();
+        let mut held = previous;
+        held[VK_CONTROL.0 as usize] = 0x80;
+        SetKeyboardState(&held).unwrap();
+        SendMessageW(
+            HWND(platform::main_window() as *mut _),
+            WM_MOUSEMOVE,
+            Some(WPARAM(9)),
+            Some(LPARAM(((y << 16) | x) as isize)),
+        );
+        SetKeyboardState(&previous).unwrap();
+    }
+    wait_for(cx, "Ctrl locks local recognition", |cx| {
+        model.read(cx).snip.text_only
+    })
+    .await;
+    mouse_message(WM_LBUTTONUP, 0, x, y);
+    wait_for(cx, "Windows OCR finished", |cx| {
+        let m = model.read(cx);
+        m.mode == Mode::Minimal && !m.minimal.recognizing
+    })
+    .await;
+    check_window(model, Mode::Minimal, "snip-text-only", cx).await;
+    model.read_with(cx, |m, _| {
+        assert!(m.bubble.cards.is_empty() && m.bubble.source.is_empty());
+        assert!(
+            m.minimal
+                .ocr_text
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "{:?}",
+            m.minimal.error
+        );
+    });
+}
+
+async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    let click_dock = |x| {
+        let (left, top, _, bottom) = platform::window_rect(platform::main_window()).unwrap();
+        let scale = crate::screen::monitor_at_point(left, top).unwrap().scale;
+        click(x, (bottom - top) as f32 / scale - 22.);
+    };
+    model.update(cx, |m, _| {
+        m.clear_bubble();
+        m.notice = None;
+        m.bubble.source = "We will ship the update on Friday.".into();
+        for (service, text) in [
+            (Service::Google, "我们将在周五发出更新。"),
+            (Service::DeepL, "**我们会在周五发布更新。**"),
+        ] {
+            let mut card = crate::app::CardState::new(service);
+            card.text = text.into();
+            card.finished = true;
+            m.bubble.cards.push(card);
+        }
+        m.minimal.service = Some(Service::Google);
+        m.wake.send();
+    });
+    check_window(model, Mode::Minimal, "translation-choice", cx).await;
+    click_dock(43.);
+    check_window(model, Mode::Minimal, "translation-compare", cx).await;
+    click(80., 103.);
+    wait_for(cx, "select alternative translation", |cx| {
+        model.read(cx).minimal.service == Some(Service::DeepL)
+    })
+    .await;
+    let verify = crate::selection::verify_clipboard_copy("我们会在周五发布更新。".into());
+    press("ctrl-shift-c", cx);
+    wait_for(cx, "copy selected translation as plain text", |cx| {
+        model
+            .read(cx)
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text == "译文已复制")
+    })
+    .await;
+    verify();
+    let original = "**Gate B12**\n09:35";
+    model.update(cx, |m, _| {
+        m.clear_bubble();
+        m.notice = None;
+        m.minimal.ocr_text = Some(original.into());
+        m.wake.send();
+    });
+    check_window(model, Mode::Minimal, "ocr-local", cx).await;
+    let verify = crate::selection::verify_clipboard_copy(original.into());
+    press("enter", cx);
+    wait_for(cx, "copy literal OCR text", |cx| {
+        model
+            .read(cx)
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text == "已复制原文")
+    })
+    .await;
+    verify();
+    check_window(model, Mode::Minimal, "ocr-copied", cx).await;
+    click_dock(96.);
+    check_window(model, Mode::Bubble, "ocr-edit", cx).await;
+    model.update(cx, |m, _| {
+        assert!(m.bubble.local_ocr && m.bubble.source == original);
+        m.clear_bubble();
+        m.notice = None;
+    });
 }
 
 async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
@@ -1190,6 +1385,7 @@ fn native_panels_and_tray_lifecycle() {
             })
             .await;
             let mut panel_hwnd = None;
+            let mut sample = None;
             for (dark, label) in [(true, "dark"), (false, "light")] {
                 model.update(cx, |m, _| {
                     m.settings.dark_mode = Some(dark);
@@ -1324,6 +1520,9 @@ fn native_panels_and_tray_lifecycle() {
                     check_window(&model, Mode::Bubble, "bubble-markdown-replaced", cx).await;
                     model.update(cx, |m, _| m.collapse_bubble_to_minimal());
                     check_window(&model, Mode::Minimal, "minimal-markdown-returned", cx).await;
+                } else {
+                    sample = Some(check_example(&model, cx).await);
+                    check_minimal_actions(&model, cx).await;
                 }
                 model.update(cx, |m, _| m.open_settings());
                 check_window(&model, Mode::Settings, &format!("settings-{label}"), cx).await;
@@ -1537,6 +1736,7 @@ fn native_panels_and_tray_lifecycle() {
                 model.read(cx).mode == Mode::Bubble && model.read(cx).snip.screenshot.is_none()
             })
             .await;
+            check_local_snip(&model, sample.unwrap(), cx).await;
             model.update(cx, |m, _| {
                 m.quitting = true;
                 m.wake.send();

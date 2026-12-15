@@ -460,9 +460,12 @@ pub(super) fn prepare_for_render(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
-fn plain_text(raw: &str) -> String {
-    ResultText::new(raw).plain.to_string()
+pub(crate) fn plain_text(raw: &str) -> String {
+    if looks_like_markdown(raw) {
+        crate::translate::source::strip_markdown(raw)
+    } else {
+        raw.to_owned()
+    }
 }
 
 pub(super) fn preview_text(raw: &str) -> String {

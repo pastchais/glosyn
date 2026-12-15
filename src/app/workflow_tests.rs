@@ -300,22 +300,7 @@ fn tray_download_progress_tracks_current_events_and_source_changes() {
     }
 }
 
-#[test]
-fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
-    let mut app = offline_app();
-    app.settings.minimal_translation = true;
-    app.open_with_text("hello".into(), true);
-    finish_dictionary(&mut app);
-    app.handle_app_event(AppEvent::Selection {
-        seq: app.capture_seq,
-        result: Err("selection unavailable".into()),
-    });
-    assert_eq!(app.minimal.retry, MinimalRetry::Selection);
-    assert!(
-        app.active_run.is_none() && app.bubble.source.is_empty() && app.minimal_text().is_empty()
-    );
-
-    app.open_with_text("hello".into(), true);
+fn start_test_ocr(app: &mut GlosynApp) {
     let monitor = screen::MonitorInfo {
         x: 0,
         y: 0,
@@ -333,6 +318,109 @@ fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
         gpui_kit::point(10., 10.),
         &monitor,
     );
+}
+
+#[test]
+fn text_only_ocr_waits_for_explicit_translation_and_discards_previous_results() {
+    let mut app = offline_app();
+    app.settings.ocr_minimal = Some(false);
+    app.open_with_text("hello".into(), true);
+    finish_dictionary(&mut app);
+    app.settings.history_enabled = true;
+    app.snip.text_only = true;
+    start_test_ocr(&mut app);
+    assert_eq!(app.mode, Mode::Minimal);
+    let next_run = app.next_run_id;
+    app.handle_app_event(AppEvent::Ocr {
+        seq: app.capture_seq,
+        result: Ok("world".into()),
+    });
+    assert_eq!(app.minimal.ocr_text.as_deref(), Some("world"));
+    assert!(!app.minimal.loading && !app.minimal.recognizing);
+    assert!(app.active_run.is_none() && app.bubble.cards.is_empty());
+    assert!(app.translation_handles.is_empty() && app.lexical_handle.is_none());
+    assert!(app.bubble.source.is_empty() && app.bubble.last_edit.is_none());
+    assert_eq!(app.next_run_id, next_run);
+    assert!(!app.history_dirty && app.history.entries.is_empty() && app.history_writer.is_none());
+    app.settings.history_enabled = false;
+    app.translate_ocr_text();
+    assert!(app.minimal.ocr_text.is_none());
+    assert_eq!(app.next_run_id, next_run + 1);
+    finish_dictionary(&mut app);
+    assert_eq!(app.active_run.as_ref().unwrap().source, "world");
+}
+
+#[test]
+fn text_only_ocr_expansion_cancellation_and_retry_never_start_a_translation() {
+    for expand_first in [false, true] {
+        let mut app = offline_app();
+        app.snip.text_only = true;
+        start_test_ocr(&mut app);
+        let next_run = app.next_run_id;
+        if expand_first {
+            app.expand_minimal_to_bubble();
+        }
+        let text = "**Gate B12**\n09:35";
+        app.handle_app_event(AppEvent::Ocr {
+            seq: app.capture_seq,
+            result: Ok(text.into()),
+        });
+        if !expand_first {
+            app.expand_minimal_to_bubble();
+        }
+        assert_eq!(app.mode, Mode::Bubble);
+        assert_eq!(app.bubble.source, text);
+        assert!(app.translation_deadline().is_none());
+        assert!(!app.bubble.dirty && app.bubble.last_edit.is_none());
+        assert_eq!(app.next_run_id, next_run);
+        assert!(app.active_run.is_none() && app.primary_card().is_none());
+        app.on_source_edited("hello".into());
+        app.set_source_language("en");
+        app.set_target_language("zh-HANS");
+        app.set_temp_llm_profile("formal");
+        app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(5));
+        assert!(app.pending_translation().is_none());
+        assert!(app.bubble.local_ocr && app.active_run.is_none());
+        app.submit();
+        finish_dictionary(&mut app);
+        assert!(!app.bubble.local_ocr && app.primary_text().is_some());
+    }
+    let mut app = GlosynApp::for_test();
+    app.snip.text_only = true;
+    start_test_ocr(&mut app);
+    let seq = app.capture_seq;
+    app.handle_app_event(AppEvent::Ocr {
+        seq,
+        result: Err("OCR unavailable".into()),
+    });
+    app.retry_minimal();
+    assert!(app.snip.text_only && app.snip.pending_capture.is_some());
+    app.handle_app_event(AppEvent::Ocr {
+        seq,
+        result: Ok("late event".into()),
+    });
+    assert!(app.minimal.ocr_text.is_none() && app.active_run.is_none());
+    app.begin_snip();
+    assert!(!app.snip.text_only);
+}
+
+#[test]
+fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
+    let mut app = offline_app();
+    app.settings.minimal_translation = true;
+    app.open_with_text("hello".into(), true);
+    finish_dictionary(&mut app);
+    app.handle_app_event(AppEvent::Selection {
+        seq: app.capture_seq,
+        result: Err("selection unavailable".into()),
+    });
+    assert_eq!(app.minimal.retry, MinimalRetry::Selection);
+    assert!(
+        app.active_run.is_none() && app.bubble.source.is_empty() && app.minimal_text().is_empty()
+    );
+
+    app.open_with_text("hello".into(), true);
+    start_test_ocr(&mut app);
     for result in [Ok(" ".into()), Err("OCR unavailable".into())] {
         app.handle_app_event(AppEvent::Ocr {
             seq: app.capture_seq,
@@ -1958,21 +2046,137 @@ fn automatic_submission_obeys_delay_ime_and_manual_override() {
     app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(2));
     app.bubble.composing = true;
     app.drain_events();
-    assert!(app.active_run.is_none() && app.translation_deadline().is_none());
+    assert!(app.active_run.is_none() && app.pending_translation().is_none());
     app.bubble.composing = false;
     app.settings.auto_translate_ms = 0;
     app.drain_events();
-    assert!(app.active_run.is_none() && app.translation_deadline().is_none());
+    assert!(app.active_run.is_none() && app.pending_translation().is_none());
+    assert!(app.bubble.cards.is_empty() && app.translation_handles.is_empty());
     app.settings.auto_translate_ms = 350;
-    assert_eq!(
-        app.translation_deadline(),
-        app.bubble.last_edit.map(|t| t + Duration::from_millis(350))
-    );
+    let edit = Instant::now() - LOCAL_PREVIEW_DELAY;
+    app.bubble.last_edit = Some(edit);
+    let submit = edit + Duration::from_millis(350);
+    assert_eq!(app.translation_deadline(), Some(submit));
+    assert_eq!(app.next_deadline(), Some(edit + LOCAL_PREVIEW_DELAY));
+    app.drain_events();
+    assert!(app.bubble.dirty);
+    assert_eq!(app.next_deadline(), Some(submit));
+    finish_dictionary(&mut app);
+    let lookup = app.bubble.cards[0].run_id;
+    let definition = app.primary_text().unwrap().to_owned();
+    app.collapse_bubble_to_minimal();
+    assert_eq!(app.mode, Mode::Bubble);
+    assert_eq!(app.next_deadline(), Some(submit));
     app.submit();
     let id = app.active_run.as_ref().unwrap().id;
     app.drain_events();
-    assert!(app.translation_deadline().is_none());
+    assert!(app.pending_translation().is_none() && app.translation_handles.is_empty());
     assert_eq!(app.active_run.as_ref().unwrap().id, id);
+    assert_eq!(app.bubble.cards[0].run_id, lookup);
+    assert_eq!(app.primary_text(), Some(definition.as_str()));
+}
+
+#[test]
+fn typed_cache_preview_defers_network_reroute_and_history_until_submit() {
+    let mut app = offline_app();
+    app.settings.auto_translate_ms = 5000;
+    app.settings.history_enabled = true;
+    app.settings.services.enabled = vec![Service::Google.name(), Service::IndexTranslate.name()];
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "fr".into(),
+        foreign: "en".into(),
+    });
+    let request = Request {
+        text: "bonjour".into(),
+        source_lang: "auto".into(),
+        target_lang: "fr".into(),
+        translation_only: false,
+    };
+    let key = QueryKey::new(&request, Service::Google, &app.settings);
+    app.translation_cache.insert(
+        key,
+        &translate::ProviderResult {
+            text: request.text.clone(),
+            detected_lang: "fr".into(),
+            ..Default::default()
+        },
+    );
+    app.on_source_edited(request.text.clone());
+    app.bubble.last_edit = Some(Instant::now() - LOCAL_PREVIEW_DELAY);
+    app.drain_events();
+    assert_eq!(app.primary_text(), Some("bonjour"));
+    assert_eq!(app.bubble.target_lang, "fr");
+    assert!(app.bubble.dirty && !app.bubble.auto_rerouted);
+    assert!(app.translation_handles.is_empty() && app.lexical_handle.is_none());
+    assert_eq!(app.next_deadline(), app.translation_deadline());
+    app.choose_primary(Service::Google);
+    assert!(!app.history_dirty && app.history_writer.is_none());
+    app.on_source_edited("next".into());
+    assert!(app.primary_text().is_none() && app.history_writer.is_none());
+    app.settings.glossary = "bonjour = hello".into();
+    app.on_source_edited(request.text);
+    app.bubble.last_edit = Some(Instant::now() - LOCAL_PREVIEW_DELAY);
+    app.drain_events();
+    assert!(app.bubble.cards.is_empty() && app.translation_handles.is_empty());
+    assert_eq!(app.next_deadline(), app.translation_deadline());
+}
+
+#[test]
+fn typed_offline_preview_only_records_the_committed_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.auto_translate_ms = 5000;
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    for word in ["hello", "world"] {
+        app.on_source_edited(word.into());
+        app.bubble.last_edit = Some(Instant::now() - LOCAL_PREVIEW_DELAY);
+        app.drain_events();
+        finish_dictionary(&mut app);
+        assert!(app.primary_text().is_some() && !app.history_dirty);
+    }
+    app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(6));
+    app.drain_events();
+    assert!(!app.bubble.dirty && app.translation_handles.is_empty());
+    app.flush_history().unwrap();
+    let history = HistoryStore::try_load_from(&path).unwrap();
+    assert_eq!(history.entries.len(), 1);
+    assert_eq!(history.entries[0].source, "world");
+}
+
+#[test]
+fn typed_preview_keeps_a_history_deletion_when_the_debounce_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.auto_translate_ms = 5000;
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    app.open_with_text("hello".into(), false);
+    finish_dictionary(&mut app);
+    app.on_source_edited("hello".into());
+    app.bubble.last_edit = Some(Instant::now() - LOCAL_PREVIEW_DELAY);
+    app.drain_events();
+    assert!(app.bubble.dirty && app.primary_text().is_some());
+    assert!(
+        app.edit_history_at(&path, |h| h.remove("hello", "zh-HANS"))
+            .unwrap()
+    );
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(6));
+    app.drain_events();
+    assert!(!app.bubble.dirty && app.primary_text().is_some());
+    app.flush_history().unwrap();
+    assert!(
+        HistoryStore::try_load_from(&path)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
 }
 
 #[test]
@@ -2203,6 +2407,30 @@ fn measure_translation_requests() {
             elapsed[p95]
         );
     }
+    // Include the real input debounce in the time to a copyable cached result.
+    app.bubble.target_lang_manual = true;
+    let before = requests.load(Ordering::Relaxed);
+    let mut typed = Vec::new();
+    for _ in 0..50 {
+        let start = Instant::now();
+        app.on_source_edited("sample text 49".into());
+        while app.primary_text().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            let due = app.next_deadline().unwrap();
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            app.drain_events();
+        }
+        typed.push(start.elapsed().as_micros());
+        assert_eq!(app.primary_text(), Some("完整译文"));
+        assert!(app.bubble.dirty && app.translation_handles.is_empty());
+    }
+    typed.sort();
+    let count = requests.load(Ordering::Relaxed) - before;
+    assert_eq!(count, 0);
+    eprintln!(
+        "typed_cache n=50 requests={count} copyable_p50/p95={}/{}us",
+        typed[25], typed[47]
+    );
     server.abort();
 }
 

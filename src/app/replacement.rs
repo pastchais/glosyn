@@ -5,6 +5,10 @@ pub(super) struct Replacement {
     run_id: u64,
     target: Option<Target>,
     suggested_pair: Option<languages::LanguagePair>,
+    source_expanded: bool,
+    // An identical in-flight query can be reused across runs. A per-service retry
+    // gets a new event id even if the enclosing translation run stays the same.
+    texts: HashMap<Service, (u64, String)>,
     direct: bool,
     writing: bool,
     issue: Option<&'static str>,
@@ -55,12 +59,16 @@ impl GlosynApp {
             run_id: run.id,
             target: captured.target,
             suggested_pair,
+            source_expanded: false,
+            texts: HashMap::new(),
             direct: false,
             writing: false,
             issue,
         });
         // A provider may normalize the source even when it detects the same language.
-        self.maybe_reroute_same_language();
+        if !self.maybe_reroute_same_language() {
+            self.sync_replacement_texts();
+        }
         let direct = self.settings.direct_replacement
             && !self.bubble.auto_rerouted
             && self.settings.language_pair.is_some()
@@ -96,14 +104,107 @@ impl GlosynApp {
         if self.mode == Mode::Minimal
             && let Some(run) = &self.active_run
         {
-            preview.run_id = run.id;
+            if preview.run_id != run.id {
+                preview.texts.clear();
+                preview.run_id = run.id;
+            }
             preview.direct = false;
             self.replacement = Some(preview);
+            self.sync_replacement_texts();
         }
     }
 
     pub fn replacing(&self) -> bool {
         self.replacement.is_some()
+    }
+
+    pub fn replacement_source_expanded(&self) -> bool {
+        self.replacement.as_ref().is_some_and(|r| r.source_expanded)
+    }
+
+    pub fn toggle_replacement_source(&mut self) {
+        if let Some(r) = &mut self.replacement {
+            r.source_expanded = !r.source_expanded;
+        }
+    }
+
+    fn current_replacement(&self) -> Option<&Replacement> {
+        let preview = self.replacement.as_ref()?;
+        let run = self.active_run.as_ref()?;
+        (preview.run_id == run.id
+            && run.source == self.bubble.source
+            && run.target_lang == self.bubble.target_lang)
+            .then_some(preview)
+    }
+
+    pub(super) fn sync_replacement_texts(&mut self) {
+        let Some(preview) = &mut self.replacement else {
+            return;
+        };
+        // Completed cards are immutable. Preserve user edits when another provider
+        // finishes, without changing the provider result stored in history or cache.
+        for card in self.bubble.cards.iter().filter(|c| c.complete()) {
+            if preview
+                .texts
+                .get(&card.service)
+                .is_some_and(|(id, _)| *id == card.run_id)
+            {
+                continue;
+            }
+            preview.texts.insert(
+                card.service,
+                (card.run_id, crate::ui::plain_text(&card.text)),
+            );
+        }
+    }
+
+    pub fn replacement_candidates(&self) -> impl Iterator<Item = Service> + '_ {
+        let current = self.current_replacement().is_some();
+        self.bubble
+            .cards
+            .iter()
+            .filter(move |card| {
+                current
+                    && card.complete()
+                    && !matches!(card.service, Service::Dictionary | Service::SavedResult)
+            })
+            .map(|card| card.service)
+    }
+
+    pub fn replacement_candidate_text(&self, service: Service) -> Option<&str> {
+        let preview = self.current_replacement()?;
+        let card = self
+            .bubble
+            .cards
+            .iter()
+            .find(|c| c.service == service && c.complete())?;
+        let (task, text) = preview.texts.get(&service)?;
+        (*task == card.run_id).then_some(text.as_str())
+    }
+
+    pub fn replacement_text(&self) -> Option<&str> {
+        self.replacement_candidate_text(self.primary_card()?.service)
+    }
+
+    pub fn replacement_key(&self) -> Option<(u64, Service)> {
+        let preview = self.current_replacement()?;
+        let card = self.primary_card()?;
+        if preview.writing
+            || preview.direct
+            || matches!(card.service, Service::Dictionary | Service::SavedResult)
+        {
+            return None;
+        }
+        Some((card.run_id, card.service))
+    }
+
+    pub fn edit_replacement(&mut self, key: (u64, Service), text: String) {
+        if self.replacement_key() == Some(key)
+            && let Some(r) = &mut self.replacement
+        {
+            let (task, service) = key;
+            r.texts.insert(service, (task, text));
+        }
     }
 
     pub fn suggested_pair(&self) -> Option<&languages::LanguagePair> {
@@ -175,22 +276,38 @@ impl GlosynApp {
         if matches!(card.service, Service::Dictionary | Service::SavedResult) {
             return Some("仅有释义，请复制或启用翻译服务。");
         }
-        if card.text.trim() == self.bubble.source.trim() {
+        let text = self.replacement_text()?;
+        if text.trim().is_empty() || text.contains('\0') {
+            return Some("请输入有效译文。");
+        }
+        if text.trim() == self.bubble.source.trim() {
             return Some("译文与原文相同，请核对翻译方向。");
         }
         None
     }
 
     pub fn can_replace(&self) -> bool {
-        self.replacement.as_ref().is_some_and(|r| {
-            r.target.is_some()
-                && self.active_run.as_ref().is_some_and(|run| {
-                    run.id == r.run_id
-                        && run.source == self.bubble.source
-                        && run.target_lang == self.bubble.target_lang
-                })
-        }) && self.primary_card().is_some()
+        self.current_replacement()
+            .is_some_and(|r| r.target.is_some())
+            && self.replacement_text().is_some()
             && self.replacement_issue().is_none()
+    }
+
+    pub fn replacement_copy_only(&self) -> bool {
+        self.current_replacement()
+            .is_some_and(|r| r.target.is_none() && !r.writing)
+            && self
+                .replacement_text()
+                .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
+    }
+
+    pub fn accept_replacement(&mut self) {
+        if self.replacement_copy_only() {
+            let text = self.replacement_text().unwrap().to_owned();
+            self.copy_text(&text, "译文已复制");
+        } else {
+            self.confirm_replacement();
+        }
     }
 
     pub(super) fn poll_replacement(&mut self) {
@@ -211,18 +328,25 @@ impl GlosynApp {
         }
     }
 
-    pub fn confirm_replacement(&mut self) {
-        if !self.can_replace() || self.quitting {
-            return;
+    fn take_replacement_write(&mut self) -> Option<(Target, String, bool)> {
+        if self.quitting || !self.can_replace() {
+            return None;
         }
-        let translation = self.primary_text().unwrap().to_owned();
-        let r = self.replacement.as_mut().unwrap();
+        let translation = self.replacement_text()?.to_owned();
+        let r = self.replacement.as_mut()?;
         // Consume the target before dispatch. A double click, retry or late
         // translation can never issue a second write against this snapshot.
-        let target = r.target.take().unwrap();
+        let target = r.target.take()?;
         r.writing = true;
-        let preview = if r.direct { 0 } else { platform::main_window() };
-        if !r.direct && preview == 0 {
+        Some((target, translation, r.direct))
+    }
+
+    pub fn confirm_replacement(&mut self) {
+        let Some((target, translation, direct)) = self.take_replacement_write() else {
+            return;
+        };
+        let preview = if direct { 0 } else { platform::main_window() };
+        if !direct && preview == 0 {
             self.finish_replacement(Err("无法确认预览窗口，请复制译文。"));
             return;
         }
@@ -276,5 +400,140 @@ impl GlosynApp {
             self.suppress_focus_restore_once = self.mode != Mode::Hidden;
             self.request_hide();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview() -> GlosynApp {
+        let mut app = GlosynApp::for_test();
+        // The runtime is never polled. Drive provider completions deterministically.
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
+        app.preview_replacement(Captured {
+            text: "See you soon".into(),
+            target: Some(Target::browser_for_test()),
+        });
+        app
+    }
+
+    fn complete(app: &mut GlosynApp, service: Service, text: &str) {
+        let card = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        app.handle_run_event(RunEvent::Done {
+            run_id: card.run_id,
+            service,
+            result: Box::new(translate::ProviderResult {
+                text: text.into(),
+                ..Default::default()
+            }),
+        });
+    }
+
+    #[test]
+    fn edits_follow_the_selected_candidate_without_changing_provider_results() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "**再见**");
+        assert_eq!(app.primary_text(), Some("再见"));
+        assert_eq!(
+            app.replacement_candidates().collect::<Vec<_>>(),
+            [Service::Google]
+        );
+        let key = app.replacement_key().unwrap();
+        app.edit_replacement(key, "下次见！".into());
+        app.toggle_replacement_source();
+        complete(&mut app, Service::YoudaoWeb, "回头见");
+        assert_eq!(app.primary_text(), Some("下次见！"));
+        assert_eq!(app.primary_card().unwrap().text, "**再见**");
+        app.choose_primary(Service::YoudaoWeb);
+        app.edit_replacement(key, "旧编辑".into());
+        assert_eq!(app.replacement_text(), Some("回头见"));
+        assert_eq!(
+            app.replacement_candidate_text(Service::Google),
+            Some("下次见！")
+        );
+        app.choose_primary(Service::Google);
+        assert!(app.replacement_source_expanded());
+        assert_eq!(app.replacement_text(), Some("下次见！"));
+        assert!(app.can_replace());
+    }
+
+    #[test]
+    fn retry_and_language_change_reject_stale_edits_even_for_equal_length_results() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "甲译文");
+        let first = app.replacement_key().unwrap();
+        app.edit_replacement(first, "旧修改".into());
+        app.retry_card(Service::Google);
+        assert!(app.replacement_text().is_none());
+        complete(&mut app, Service::Google, "乙译文");
+        app.edit_replacement(first, "旧修改".into());
+        assert_eq!(app.replacement_text(), Some("乙译文"));
+        let second = app.replacement_key().unwrap();
+        app.set_target_language("fr");
+        complete(&mut app, Service::Google, "À bientôt");
+        app.edit_replacement(second, "再次过期".into());
+        assert_eq!(app.replacement_text(), Some("À bientôt"));
+        assert!(app.can_replace());
+    }
+
+    #[test]
+    fn a_failed_write_preserves_the_exact_edit_for_copy_only() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "**再见**");
+        let key = app.replacement_key().unwrap();
+        app.edit_replacement(key, app.bubble.source.clone());
+        assert!(!app.can_replace());
+        app.edit_replacement(key, "**字面内容**".into());
+        let (_, text, direct) = app.take_replacement_write().unwrap();
+        assert!(!direct);
+        assert_eq!(text, "**字面内容**");
+        assert!(app.take_replacement_write().is_none());
+        assert!(!app.replacement_copy_only());
+        app.edit_replacement(key, "迟到的编辑".into());
+        complete(&mut app, Service::YoudaoWeb, "回头见");
+        app.choose_primary(Service::YoudaoWeb);
+        app.finish_replacement(Err("选区已改变"));
+        assert!(app.replacement_copy_only());
+        assert_eq!(app.primary_text(), Some(text.as_str()));
+        assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn direct_replacement_dispatches_plain_text_once_and_closes_on_success() {
+        let mut app = preview();
+        app.replacement.as_mut().unwrap().direct = true;
+        app.set_mode(Mode::Hidden);
+        complete(&mut app, Service::Google, "**再见**");
+        assert!(app.replacement_key().is_none());
+        let (_, text, direct) = app.take_replacement_write().unwrap();
+        assert!(direct);
+        assert_eq!(text, "再见");
+        assert!(app.take_replacement_write().is_none());
+        app.finish_replacement(Ok(()));
+        assert!(!app.replacing());
+        assert_eq!(app.mode, Mode::Hidden);
+        assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn losing_focus_keeps_the_actual_preview_copyable() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "**再见**");
+        app.blur_replacement();
+        assert!(app.replacement_copy_only());
+        assert_eq!(app.replacement_text(), Some("再见"));
+        assert!(!app.can_replace());
     }
 }

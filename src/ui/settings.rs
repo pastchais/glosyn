@@ -630,7 +630,7 @@ impl Panel {
             [
                 direction,
                 setting("词典默认显示义项数", senses),
-                setting("停止输入后翻译", delay),
+                setting("停止输入后自动翻译", delay),
                 toggle(
                     &m,
                     "方向明确且可验证选区时直接替换",
@@ -648,7 +648,7 @@ impl Panel {
                 ),
                 toggle(
                     &m,
-                    "截图翻译默认使用极简浮窗",
+                    "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
                     d.screenshot_minimal(),
                     |d, v| d.ocr_minimal = Some(v),
                 ),

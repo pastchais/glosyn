@@ -234,6 +234,32 @@ pub fn is_convertible_source(text: &str) -> bool {
     is_identifier_like(text)
 }
 
+/// Only auto-expand conversions for a single token with a visible code boundary.
+pub fn is_code_identifier(text: &str) -> bool {
+    let token = text.trim().trim_matches('`');
+    if token.len() > 96
+        || token.contains(['/', '\\', '@'])
+        || token.contains(char::is_whitespace)
+        || !is_convertible_source(token)
+    {
+        return false;
+    }
+    let bytes = token.as_bytes();
+    let camel = bytes.windows(2).any(|pair| {
+        (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit()) && pair[1].is_ascii_uppercase()
+    });
+    let acronym = bytes.windows(3).any(|triple| {
+        triple[0].is_ascii_uppercase()
+            && triple[1].is_ascii_uppercase()
+            && triple[2].is_ascii_lowercase()
+    });
+    camel
+        || acronym
+        || token
+            .trim_matches(['.', '-', '_', ':'])
+            .contains(['.', '-', '_', ':'])
+}
+
 /// Whether two identifier/phrase strings resolve to the exact same case-insensitive
 /// word sequence, meaning their naming conversion outputs would be identical.
 pub fn same_words(a: &str, b: &str) -> bool {
@@ -256,8 +282,12 @@ fn capitalize(word: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn format(text: &str, style: &str) -> String {
-    let words = split_words(text);
+    format_words(&split_words(text), text, style)
+}
+
+fn format_words(words: &[String], text: &str, style: &str) -> String {
     if words.is_empty() {
         return String::new();
     }
@@ -300,7 +330,7 @@ pub fn format_candidates(text: &str, enabled_styles: &[String]) -> Vec<(String, 
     let single_word = words.len() == 1;
     let mut out: Vec<(String, String)> = Vec::with_capacity(enabled_styles.len());
     for style in enabled_styles {
-        let formatted = format(text, style);
+        let formatted = format_words(&words, text, style);
         if formatted.is_empty() {
             continue;
         }
@@ -315,6 +345,33 @@ pub fn format_candidates(text: &str, enabled_styles: &[String]) -> Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn naming_auto_expands_only_for_code_tokens() {
+        for token in [
+            "HTTPServer",
+            "retryIntervalMs",
+            "user_id",
+            "get-user",
+            "std::sync::Mutex",
+            "app.config",
+            "`getValue`",
+        ] {
+            assert!(is_code_identifier(token), "{token}");
+        }
+        for text in [
+            "configuration",
+            "Hello.",
+            "HTTP",
+            "Get user info",
+            "https://example.com",
+            "foo@example.com",
+            "获取用户配置",
+            "user_id is ready",
+        ] {
+            assert!(!is_code_identifier(text), "{text}");
+        }
+    }
 
     #[test]
     fn splits_acronyms_dots_namespaces_and_translator_annotations() {

@@ -4,6 +4,8 @@ mod settings;
 mod snip;
 pub(crate) mod style;
 
+pub(crate) use markdown::plain_text;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ pub struct Panel {
     mini_drag_from_bar: bool,
     focus: FocusHandle,
     composer: Option<Entity<TextareaState>>,
+    replacement_editor: Option<ReplacementEditor>,
+    compare_run: Option<u64>,
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
@@ -37,6 +41,11 @@ pub struct Panel {
     screenshot: Option<Arc<RenderImage>>,
     settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct ReplacementEditor {
+    key: (u64, crate::translate::Service),
+    input: Entity<TextareaState>,
 }
 
 enum FieldKind<'a> {
@@ -61,6 +70,13 @@ impl Panel {
         self.composer.clone().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn replacement_editor_for_test(&self) -> Option<Entity<TextareaState>> {
+        self.replacement_editor
+            .as_ref()
+            .map(|editor| editor.input.clone())
+    }
+
     pub fn new(model: Entity<GlosynApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mode = model.read(cx).mode;
         let focus = cx.focus_handle();
@@ -82,6 +98,15 @@ impl Panel {
                 if m.mode != this.mode {
                     return;
                 }
+                if this
+                    .replacement_editor
+                    .as_ref()
+                    .is_some_and(|editor| Some(editor.key) != m.replacement_key())
+                {
+                    this.replacement_editor = None;
+                    this.focus.focus(win, cx);
+                }
+                let m = this.model.read(cx);
                 if this.mode == Mode::Settings
                     && m.settings_ui.as_ref().is_some_and(|s| s.confirm_discard)
                 {
@@ -172,6 +197,8 @@ impl Panel {
             mini_drag_from_bar: false,
             focus,
             composer,
+            replacement_editor: None,
+            compare_run: None,
             fields: HashMap::new(),
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
@@ -259,6 +286,51 @@ impl Panel {
         Input::new(editor).small().into_any_element()
     }
 
+    fn start_editing_replacement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let (Some(key), Some(value)) = (m.replacement_key(), m.replacement_text()) else {
+            return;
+        };
+        let value = value.to_owned();
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .soft_wrap(true)
+                .default_value(value)
+        });
+        input.focus_handle(cx).focus(window, cx);
+        self.replacement_editor = Some(ReplacementEditor { key, input });
+        cx.notify();
+    }
+
+    fn finish_editing_replacement(
+        &mut self,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &self.replacement_editor else {
+            return;
+        };
+        if save {
+            let value = editor.input.read(cx).value().to_string();
+            if value.trim().is_empty() {
+                self.model.update(cx, |m, _| {
+                    m.notify("请输入替换内容".into(), true);
+                    m.wake.send();
+                });
+                return;
+            }
+            self.model.update(cx, |m, _| {
+                m.edit_replacement(editor.key, value);
+                m.wake.send();
+            });
+        }
+        self.replacement_editor = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.input_preference == InputPreference::CharacterInput {
             return;
@@ -268,6 +340,7 @@ impl Panel {
             && (self
                 .composer
                 .iter()
+                .chain(self.replacement_editor.iter().map(|editor| &editor.input))
                 .chain(self.textareas.values().map(|(e, _)| e))
                 .any(|e| e.focus_handle(cx).is_focused(window) && composing(e, window, cx))
                 || self.fields.values().any(|(e, _, _)| {
@@ -279,6 +352,15 @@ impl Panel {
             return;
         }
         if window.has_active_dialog(cx) {
+            return;
+        }
+        if self.replacement_editor.is_some() {
+            let save = key.key == "enter" && key.modifiers.control;
+            if save || key.key == "escape" {
+                self.finish_editing_replacement(save, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
             return;
         }
         if self.mode == Mode::Minimal
@@ -354,8 +436,10 @@ impl Panel {
             } else if key.key == "enter" && m.mode == Mode::Minimal {
                 if m.replacing() {
                     if key.modifiers == Modifiers::default() {
-                        m.confirm_replacement();
+                        m.accept_replacement();
                     }
+                } else if m.minimal.ocr_text.is_some() {
+                    m.copy_ocr_text();
                 } else {
                     m.expand_minimal_to_bubble();
                 }
@@ -376,18 +460,32 @@ impl Panel {
                     m.bubble.show_history = !m.bubble.show_history;
                 } else {
                     let mut cards = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
-                    let text = if same(hk.active_combo(config::HK_APP_COPY_PRIMARY)) {
+                    let primary = same(hk.active_combo(config::HK_APP_COPY_PRIMARY));
+                    if primary && m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
+                        m.copy_ocr_text();
+                        m.wake.send();
+                        return true;
+                    }
+                    let text = if primary {
                         m.primary_text()
                     } else if let Some(n) = (1..=9).find(|n| same(hk.numbered_copy(*n).as_deref()))
                     {
-                        cards
-                            .nth(n - 1)
-                            .filter(|c| c.complete())
-                            .map(|c| c.text.as_str())
+                        cards.nth(n - 1).filter(|c| c.complete()).and_then(|c| {
+                            if m.replacing() {
+                                m.replacement_candidate_text(c.service)
+                            } else {
+                                Some(c.text.as_str())
+                            }
+                        })
                     } else {
                         return false;
                     };
-                    if let Some(text) = text.map(str::to_owned) {
+                    if let Some(text) = text {
+                        let text = if m.replacing() {
+                            text.to_owned()
+                        } else {
+                            plain_text(text)
+                        };
                         m.copy_text(&text, "译文已复制");
                     } else {
                         m.notify(m.unavailable_result().into(), false);
