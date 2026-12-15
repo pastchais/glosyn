@@ -18,63 +18,182 @@
 </p>
 
 <p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#usage-workflows">Usage Workflows</a> ·
+  <a href="#translation-services">Translation Services</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#data--privacy">Data &amp; Privacy</a> ·
+  <a href="#build-from-source">Build from Source</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/pastchais/glosyn/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/pastchais/glosyn/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/pastchais/glosyn/releases"><img alt="Release" src="https://img.shields.io/github/v/release/pastchais/glosyn?include_prereleases" /></a>
   <img alt="Platform: Windows 10 / 11 x64" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-0078D4.svg" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/hero-light.png" />
+    <img alt="Glosyn floating translation panel and offline dictionary" src="assets/screenshots/hero-light.png" width="460" />
+  </picture>
+</p>
+
 ---
 
 ## Highlights
 
-- **Instant Triggers**: Translate selected text with double-tap `Ctrl`, a non-intrusive floating micro-badge, custom hotkeys, or direct input.
-- **Local Screenshot OCR**: Snip any region on screen and recognize text locally via Windows Media OCR — no image leaves your PC.
-- **Two Reading Modes**: Compare multiple services side by side in the full floating panel, or switch to the minimal overlay to show the first complete result — selection translation and screenshot OCR can each default to Minimal mode independently.
-- **Bidirectional Language Preferences and Replacement**: Set a native and a foreign language for automatic direction selection, then preview selected-text translations before writing them back. Guarded direct replacement is optional.
-- **Structured Dictionary & Vocabulary**: Built-in ECDICT offline dictionary (English–Chinese and Chinese reverse lookup) and zero-key Youdao Web dictionary with UK/US IPA phonetics, pronunciation playback, numbered multi-sense POS breakdowns (with expandable bilingual examples and configurable default sense count), clickable inflections & word-family lookup, and Markdown vocabulary export.
-- **Developer-Friendly Utilities**: Automatic URL-safe identifier splitting (`camelCase`, `snake_case`, `kebab-case`, `CONSTANT_CASE`, `PascalCase`), code-comment / Markdown stripping, temporary per-panel translation style switching (supported by Bilibili Index and LLM services), and on-demand custom glossary injection.
-- **Native & Privacy-First**: Single standalone `glosyn.exe` with a GPU-accelerated GPUI interface, headless background idle, dark/light theme, adjustable UI scaling (`90%`–`125%`), taskbar-adaptive tray icon, API keys stored in Windows Credential Manager, and SHA-256 verified self-updates.
+- **Instant Triggers**: Translate selected text via double-tap `Ctrl`, `Ctrl+Alt+D`, an optional floating micro-badge, or direct typing with `Ctrl+Alt+A`.
+- **Local Screenshot OCR**: Snip any screen region with local Windows Media OCR — zero images leave your PC; hold `Ctrl` while dragging to extract text without translating.
+- **Full & Minimal Reading Modes**: Compare multiple engines and dictionary entries side by side, or switch to the minimal overlay (configurable independently for selection and screenshot OCR).
+- **Bidirectional Language Preferences & Safe Replacement**: Set native and foreign languages for automatic direction switching, and preview selected-text replacements (`Ctrl+Alt+R`) before writing back.
+- **Structured Dictionary & Vocabulary**: Built-in offline ECDICT (EN↔ZH) and zero-key Youdao Web dictionary with IPA phonetics, audio playback, expandable examples, clickable inflections/word-family links, and `vocabulary.md` export.
+- **Developer Utilities**: Auto word-splitting for code identifiers, one-click naming-case conversion pills, per-panel translation styles (including `Explain`), and on-demand custom glossaries.
+- **Native & Privacy-First**: Single standalone `glosyn.exe`, GPU-accelerated GPUI UI, headless tray idle, API keys stored in Windows Credential Manager, and SHA-256 verified updates.
 
 ## Quick Start
 
-1. Download the latest `glosyn.exe` from [GitHub Releases](https://github.com/pastchais/glosyn/releases).
-2. Run `glosyn.exe` directly and press `Ctrl+Alt+A` to open the panel, type text, and press `Enter`. **Bilibili Index** and the **Offline ECDICT Dictionary** work out of the box with zero configuration (and **Youdao Web** / **Google Translate** can also be enabled without API keys).
-3. Right-click the system tray icon (or run `glosyn.exe --settings`) to open **Preferences**. Verify integrity by comparing `Get-FileHash` SHA-256 values against `SHA256SUMS.txt`.
+1. Download the latest portable `glosyn.exe` from [GitHub Releases](https://github.com/pastchais/glosyn/releases).
+2. Run `glosyn.exe` and press `Ctrl+Alt+A` to open the panel and start typing. **Bilibili Index** and **Offline ECDICT Dictionary** work out of the box with zero configuration (**Youdao Web** and **Google Translate** can also be enabled without API keys).
+3. Right-click the system tray icon (or run `glosyn.exe --settings`) to open **Preferences** and customize languages, shortcuts, and translation engines.
+
+> [!TIP]
+> Verify your download in PowerShell by comparing `Get-FileHash .\glosyn.exe` against `SHA256SUMS.txt` on the release page.
+
+## Usage Workflows
+
+### Interaction Overview
+
+```mermaid
+flowchart LR
+    T["Triggers"] --> S["Selection: Double-tap Ctrl / Ctrl+Alt+D / Micro-badge"]
+    T --> I["Direct Input: Ctrl+Alt+A"]
+    T --> O["Screenshot: Ctrl+Alt+S"]
+    T --> R["Replace: Ctrl+Alt+R"]
+
+    S --> M["Full Panel / Minimal Overlay"]
+    I --> M
+    O -->|"Drag to snip"| M
+    O -->|"Hold Ctrl + drag"| OT["Local text only → Enter to copy / edit & translate"]
+    R --> RP["Preview & edit candidates → Enter to write back / copy fallback"]
+```
+
+### 1. Selection & Direct-Input Translation
+
+- **Instant Selection**: Select text anywhere and **double-tap `Ctrl`** or press **`Ctrl+Alt+D`**.
+- **Optional Floating Micro-Badge**: Enable the selection micro-badge under **Settings → Shortcuts** to show a lightweight icon near your cursor when selecting text — it never touches the clipboard until you click it.
+- **Auto Direction**: Configure your native and foreign languages under **Settings → General → Translation & Overlay** so Glosyn automatically flips direction based on the detected input language.
+- **Fast Input & Paste**: Press `Ctrl+Alt+A` to type or click **Paste & Translate**. With auto-translate enabled, local cache and offline ECDICT results appear in ~40 ms while online engines stream concurrently after debounce.
+
+### 2. Screenshot OCR & Text-Only Extraction
+
+- **Snip & Translate**: Press **`Ctrl+Alt+S`**, drag across any screen region, and release to recognize and translate locally (right-click to re-select, `Esc` to cancel).
+- **Text-Only Extraction (`Ctrl` + Drag)**: Hold **`Ctrl`** while dragging to extract text without triggering translation — press `Enter` to copy the recognized text directly, or edit it before translating.
+- **Independent Minimal Mode**: Under **Settings → General → Translation & Overlay**, configure screenshot OCR to open in Minimal mode independently from selection translation, or press `Ctrl+Alt+F` anytime to toggle.
+
+> [!NOTE]
+> Local OCR relies on Windows Language OCR packs. If OCR fails on stripped/LTSC Windows builds or specific languages, install the corresponding language pack in Windows **Settings → Time & language → Language & region**.
+
+### 3. In-Place Translation & Replacement (`Ctrl+Alt+R`)
+
+1. Select text inside an editor, input box, or chat app and press **`Ctrl+Alt+R`**.
+2. By default, Glosyn opens a cancelable **Replacement Preview**: expand the source text, switch direction, pick another engine's candidate, or click **Edit** (`Ctrl+Enter` to finish editing).
+3. Press **`Enter`** to apply the replacement. Glosyn verifies window focus and selection before writing back and reads back to confirm. Where safe write-back isn't supported (e.g., browsers outside a fully selected single-line verifiable input), Glosyn safely falls back to copying the result instead of overwriting page content.
+
+> [!TIP]
+> Enable **Direct Replacement** under **Settings → General → Translation & Overlay** if you prefer skipping the preview step.
+
+### 4. Dictionary Lookup & Vocabulary Export
+
+- English words and Chinese reverse lookups surface structured **ECDICT** (and optional **Youdao Web**) cards featuring:
+  - UK/US IPA phonetics and audio playback (local Windows TTS by default; optional online Youdao pronunciation in General settings);
+  - Numbered part-of-speech senses with expandable bilingual examples (default sense count is configurable);
+  - **Clickable inflections** (one-click copy) and **word-family links** (click to look up).
+- Star entries to save them to your vocabulary, then press **`Ctrl+H`** to browse history, copy plain text or Markdown (`MD`), and export **`vocabulary.md`**.
+
+### 5. Developer Utilities (Naming Cases · Styles · Glossaries)
+
+- **Identifier Splitting & Case Conversion**: Code identifiers like `getUserProfile` or `user_auth_token` are split automatically for translation (URLs are skipped). When translating phrases into English identifiers, horizontal naming pills (`camelCase`, `PascalCase`, `snake_case`, `CONSTANT_CASE`, `kebab-case`) appear at the bottom with hover preview and one-click copy.
+- **Per-Panel Translation Styles**: Bilibili Index and LLM providers support quick style switching beside the input bar: **Standard**, **Technical** (keeps code symbols/CLI flags/API names intact), **Academic**, **Natural**, and **Explain** (translation followed by 2–4 concise notes on key terms or error semantics).
+- **On-Demand Custom Glossary**: Add rules under **Settings → General** — Glosyn injects only rules whose source terms actually appear in the current input:
+
+<details>
+<summary>Glossary syntax examples</summary>
+
+```text
+# Supports =>, ->, =, or : delimiters, plus # or // comments
+GPUI => GPUI
+Selection Capture => 划词取词
+glosyn.exe = glosyn.exe
+
+# Bare term keeps the original token untranslated
+ECDICT
+Windows Credential Manager
+```
+
+</details>
+
+### Screenshots
+
+| Minimal Overlay | In-Place Replacement Preview |
+| :---: | :---: |
+| <img src="assets/screenshots/minimal-overlay.png" alt="Minimal overlay mode" width="410" /> | <img src="assets/screenshots/replace-preview.png" alt="In-place replacement preview" width="410" /> |
+| **Developer Naming Pills & Hover Preview** | **Global & In-Panel Shortcuts** |
+| <img src="assets/screenshots/dev-naming.png" alt="Developer naming conversion with hover preview" width="410" /> | <img src="assets/screenshots/settings-hotkeys.png" alt="Shortcut preferences" width="410" /> |
 
 ## Translation Services
 
 Enable engines under **Settings → Translation Services**, drag handles to prioritize, and save. Enabled engines run concurrently; list order determines both card order and the preferred result in Minimal mode.
 
-| Category | Providers |
-| --- | --- |
-| Out-of-the-box | Bilibili Index, Google Translate, Youdao Web, Offline ECDICT Dictionary |
-| LLM / Self-hosted | SiliconFlow, Zhipu GLM, OpenAI-compatible endpoints |
-| Provider API Keys | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud |
+| Category | Providers | Notes |
+| --- | --- | --- |
+| **Out-of-the-box** | Bilibili Index, Google Translate, Youdao Web, Offline ECDICT Dictionary | Zero API keys required; Bilibili Index & ECDICT are enabled by default |
+| **LLM / Self-hosted** | SiliconFlow, Zhipu GLM, OpenAI, Custom OpenAI-compatible endpoints | Streaming, translation styles, and on-demand glossaries |
+| **Provider API Keys** | DeepL, Azure, Baidu, Tencent Cloud, Volcengine, Youdao Cloud | Keys saved securely in Windows Credential Manager |
 
-**Custom OpenAI-compatible endpoints.** Click **Add Custom Service**, enter a display name, base URL, model ID, and API key (optional for local servers). Any Chat Completions-compatible server works — e.g., local Ollama at `http://localhost:11434/v1` (loopback addresses automatically bypass system proxies) — with built-in model listing and connection testing before saving.
+<details>
+<summary>Connect local Ollama or any OpenAI-compatible server (3 steps)</summary>
+
+1. Under **Settings → Translation Services**, click **Add Custom Service**.
+2. Enter a display name, base URL (e.g., `http://localhost:11434/v1` for local Ollama — loopback addresses automatically bypass system proxies), model ID, and API key (optional for local servers).
+3. Fetch available models if needed and click **Test Connection** before saving.
+
+</details>
 
 ## Shortcuts
 
+### Global Shortcuts
+
+| Action | Default Shortcut | Notes |
+| --- | --- | --- |
+| Open translation panel | `Ctrl+Alt+A` | Shows panel and focuses input |
+| Translate selected text | `Ctrl+Alt+D` or double-tap `Ctrl` | Double-tap `Ctrl` can be toggled separately |
+| Translate and replace selection | `Ctrl+Alt+R` | Opens preview by default; `Enter` confirms |
+| Screenshot OCR translation | `Ctrl+Alt+S` | Hold `Ctrl` while dragging for text-only extraction |
+| Toggle minimal overlay | `Ctrl+Alt+F` | Switches between full panel and minimal mode |
+
+### In-Panel Shortcuts
+
 | Action | Default Shortcut |
 | --- | --- |
-| Open translation panel | `Ctrl+Alt+A` |
-| Translate selected text | `Ctrl+Alt+D` or double-tap `Ctrl` |
-| Translate and replace selected text | `Ctrl+Alt+R` |
-| Screenshot OCR translation | `Ctrl+Alt+S` |
-| Toggle minimal overlay | `Ctrl+Alt+F` |
+| Translate / confirm replacement / copy OCR source | `Enter` |
+| Save edited replacement candidate | `Ctrl+Enter` |
 | Copy primary result | `Ctrl+Shift+C` |
 | Copy result card 1–9 | `Ctrl+1` – `Ctrl+9` |
 | Pin panel / History & vocabulary | `Ctrl+P` / `Ctrl+H` |
+| Cancel replacement or close panel | `Esc` |
 
-The replacement shortcut opens a cancelable preview by default. Direct replacement is off until enabled under **Settings → Translation & Overlay**. Browsers support replacement only when a verifiable single-line input is fully selected. Every binding can be re-recorded or toggled under **Settings → Shortcuts** (toggling off preserves your saved binding). For numbered copy, record `Modifier + 1` once — e.g., setting `Alt+1` automatically maps card 3 to `Alt+3`.
+> [!TIP]
+> Every binding can be re-recorded or toggled under **Settings → Shortcuts** (toggling off preserves your saved binding). For numbered copy, record `Modifier + 1` once — e.g., setting `Alt+1` automatically maps card 3 to `Alt+3`.
 
 ## Data & Privacy
 
-- **Local-first**: Screenshot OCR, language detection, and default speech run locally on Windows. Selection capture uses UI Automation first and backs up/restores the clipboard (with in-panel recovery if needed). Online translation sends text to the enabled providers, and enabling Youdao online pronunciation in General settings sends an English word or short phrase to Youdao when you play it.
-- **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`.
-- **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`). You can disable history, migrate the data or custom dictionary directory in Settings, or export starred words to `vocabulary.md`.
-- **Verified updates**: Update checks are manual by default. Built-in mirrors, custom mirrors, or GitHub can deliver the binary. Glosyn verifies its SHA-256 against official GitHub release metadata or the official checksum manifest before installation. If verification is unavailable, you can retry the update.
+- **Local-first**: Screenshot OCR, language detection, and default TTS run locally on Windows. Selection capture uses native controls and UI Automation first, backing up/restoring the clipboard when fallback is needed (with in-panel recovery if another app modifies the clipboard in the meantime).
+- **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`, never in plaintext config files.
+- **Portable data layout**: Default config and history live in `%APPDATA%\glosyn\` (`settings.json`, `history.json`, and exported `vocabulary.md`). Disable history or relocate the data and dictionary directories anytime in Settings.
+- **Verified updates & diagnostics**: Update checks are manual by default, supporting built-in mirrors, custom mirrors, or direct GitHub downloads with SHA-256 verification against official release metadata/checksums. Export diagnostics reports under **Settings → About** when troubleshooting.
 
 ## Build from Source
 
