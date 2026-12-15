@@ -264,15 +264,12 @@ impl GlosynApp {
         if r.writing {
             return Some("正在核对原选区…");
         }
-        if r.issue.is_some() {
-            return r.issue;
-        }
+        let card = self.primary_card()?;
         if !self.bubble.source_mixed
             && languages::same_language(&self.bubble.detected, &self.bubble.target_lang)
         {
             return Some("原文已是目标语言，请切换目标语言。");
         }
-        let card = self.primary_card()?;
         if matches!(card.service, Service::Dictionary | Service::SavedResult) {
             return Some("仅有释义，请复制或启用翻译服务。");
         }
@@ -283,7 +280,7 @@ impl GlosynApp {
         if text.trim() == self.bubble.source.trim() {
             return Some("译文与原文相同，请核对翻译方向。");
         }
-        None
+        r.issue
     }
 
     pub fn can_replace(&self) -> bool {
@@ -408,6 +405,10 @@ mod tests {
     use super::*;
 
     fn preview() -> GlosynApp {
+        preview_for("See you soon", Some(Target::browser_for_test()))
+    }
+
+    fn preview_for(text: &str, target: Option<Target>) -> GlosynApp {
         let mut app = GlosynApp::for_test();
         // The runtime is never polled. Drive provider completions deterministically.
         app.runtime = Some(
@@ -418,8 +419,8 @@ mod tests {
         app.settings.history_enabled = false;
         app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
         app.preview_replacement(Captured {
-            text: "See you soon".into(),
-            target: Some(Target::browser_for_test()),
+            text: text.into(),
+            target,
         });
         app
     }
@@ -439,6 +440,90 @@ mod tests {
                 ..Default::default()
             }),
         });
+    }
+
+    #[test]
+    fn mixed_replacement_never_offers_an_echo_as_the_translation() {
+        let mut app = preview_for("i need 爱你", None);
+        app.settings.history_enabled = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        app.history_writer =
+            Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+        assert_eq!(app.bubble.target_lang, "zh-HANS");
+        let echo = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == Service::YoudaoWeb)
+            .unwrap();
+        let echo_query = echo.query.unwrap();
+        app.handle_run_event(RunEvent::Done {
+            run_id: echo.run_id,
+            service: Service::YoudaoWeb,
+            result: Box::new(translate::ProviderResult {
+                text: "i need 爱你".into(),
+                detected_lang: "zh-HANS".into(),
+                ..Default::default()
+            }),
+        });
+        assert!(app.minimal.loading);
+        assert!(app.primary_text().is_none());
+        assert!(app.replacement_issue().is_none());
+        assert!(!app.replacement_copy_only());
+        assert!(app.translation_cache.get(echo_query).is_none());
+
+        complete(&mut app, Service::Google, "我需要爱你");
+        assert_eq!(app.replacement_text(), Some("我需要爱你"));
+        assert_eq!(app.primary_text(), Some("我需要爱你"));
+        assert_eq!(
+            app.replacement_candidates().collect::<Vec<_>>(),
+            [Service::Google]
+        );
+        assert!(app.replacement_copy_only());
+        assert!(app.replacement_issue().unwrap().contains("只读"));
+        assert!(!app.can_replace());
+        app.flush_history().unwrap();
+        let history = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(
+            history
+                .lookup("i need 爱你", "zh-HANS")
+                .unwrap()
+                .translation,
+            "我需要爱你"
+        );
+    }
+
+    #[test]
+    fn mixed_echoes_clear_streaming_text_and_allow_retry_in_the_same_direction() {
+        let mut app = preview_for("i need 爱你", Some(Target::browser_for_test()));
+        app.toggle_replacement_target();
+        assert_eq!(app.bubble.target_lang, "en");
+        app.handle_run_event(RunEvent::Streaming {
+            run_id: app.active_run.as_ref().unwrap().id,
+            service: Service::Google,
+            offset: 0,
+            text: "i need 爱你".into(),
+        });
+        complete(&mut app, Service::Google, "  I need 爱你  ");
+        complete(&mut app, Service::YoudaoWeb, "i need 爱你");
+        assert!(
+            app.bubble
+                .cards
+                .iter()
+                .all(|c| !c.complete() && c.text.is_empty())
+        );
+        assert!(app.minimal.error.as_deref().unwrap().contains("原文"));
+        assert!(app.replacement_text().is_none());
+        assert!(!app.can_replace());
+        assert!(app.can_retry_minimal());
+
+        app.retry_minimal();
+        assert_eq!(app.bubble.target_lang, "en");
+        complete(&mut app, Service::YoudaoWeb, "I need to love you.");
+        complete(&mut app, Service::Google, "i need 爱你");
+        assert_eq!(app.replacement_text(), Some("I need to love you."));
+        assert!(app.can_replace());
     }
 
     #[test]

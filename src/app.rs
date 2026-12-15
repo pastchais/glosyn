@@ -1014,7 +1014,7 @@ impl GlosynApp {
         self.bubble.source = entry.source;
         self.bubble.local_ocr = false;
         self.bubble.detected.clear();
-        self.bubble.source_mixed = false;
+        self.bubble.source_mixed = langdetect::is_mixed_language(&self.bubble.source);
         self.bubble.auto_rerouted = false;
         self.bubble.lexical = None;
         self.bubble.dirty = false;
@@ -2033,6 +2033,22 @@ impl GlosynApp {
                 card.text.push_str(&text);
             }
             RunEvent::Done { result, .. } => {
+                card.streaming = false;
+                card.finished = true;
+                card.elapsed = card.started_at.map(|s| s.elapsed());
+                // A provider may classify the entire mixed sentence as the target
+                // language. An echo must not win the race or enter the cache.
+                if self.bubble.source_mixed
+                    && service != Service::Dictionary
+                    && result
+                        .text
+                        .trim()
+                        .eq_ignore_ascii_case(self.bubble.source.trim())
+                {
+                    card.text.clear();
+                    card.error = Some("翻译服务只返回了原文，请重试或切换目标语言。".into());
+                    return;
+                }
                 if self.settings.history_enabled
                     && let Some(key) = card.query
                 {
@@ -2044,10 +2060,7 @@ impl GlosynApp {
                 card.text = text;
                 card.detected_lang = detected.clone();
                 card.dictionary = res_dict.clone();
-                card.streaming = false;
                 card.error = None;
-                card.finished = true;
-                card.elapsed = card.started_at.map(|s| s.elapsed());
                 if !self.bubble.source_mixed
                     && self.bubble.detected.is_empty()
                     && !detected.is_empty()

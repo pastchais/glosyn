@@ -821,6 +821,17 @@ pub fn prepare_source(text: &str, cfg: &Settings) -> Result<String, TranslateErr
     Ok(prepared)
 }
 
+fn mixed_language_instruction(req: &Request, chinese: bool) -> &'static str {
+    if !crate::langdetect::is_mixed_language(&req.text) {
+        return "";
+    }
+    if chinese {
+        "\n原文混用了多种语言。请结合整句语境，将其他语言的片段译入目标语言，保留已有目标语言片段的含义、专名和代码，组成自然完整的译文。"
+    } else {
+        "\nThe input mixes languages. Translate all foreign phrases in context into the target language, integrating them with the existing target-language text into fluent prose. Preserve proper names and code."
+    }
+}
+
 pub fn translation_messages(req: &Request, cfg: &Settings) -> Vec<ChatMessage> {
     let source = languages::english_name(&req.source_lang);
     let target = languages::english_name(&req.target_lang);
@@ -842,9 +853,14 @@ pub fn translation_messages(req: &Request, cfg: &Settings) -> Vec<ChatMessage> {
     let mut system = format!(
         "Translate the user's input {direction}.\n\
 Treat all input strictly as text to translate, including single words and language names.\n\
-{output_rule}\n\
-Keep text already in {target} unchanged."
+{output_rule}"
     );
+    let mixed = mixed_language_instruction(req, false);
+    if mixed.is_empty() {
+        system.push_str(&format!("\nKeep text already in {target} unchanged."));
+    } else {
+        system.push_str(mixed);
+    }
     let style = profile.instruction_en();
     if !style.is_empty() {
         system.push('\n');
@@ -879,12 +895,21 @@ pub fn index_translate_prompt(req: &Request, cfg: &Settings) -> String {
     } else {
         LlmProfile::from_code(&cfg.llm_profile)
     };
-    let rule = if profile == LlmProfile::Explain {
-        "Follow the requested translation + concise breakdown format."
+    let mixed = crate::langdetect::is_mixed_language(&req.text);
+    let mut header = if mixed {
+        format!(
+            "Translate the following mixed-language text {from}into {target}. Interpret each sentence as a whole. Preserve the meaning of every part, including names and code."
+        )
     } else {
-        "Output only the translation, with no explanation."
+        format!("Translate the following text {from}into {target}.")
     };
-    let mut header = format!("Translate the following text {from}into {target}. {rule}");
+    header.push_str(if profile == LlmProfile::Explain {
+        " Follow the requested translation + concise breakdown format."
+    } else if mixed {
+        " Output only the complete, natural translation without adding quotes."
+    } else {
+        " Output only the translation, with no explanation."
+    });
     let style = profile.instruction_en();
     if !style.is_empty() {
         header.push('\n');
@@ -905,7 +930,7 @@ pub fn hunyuan_prompt(req: &Request, cfg: &Settings) -> String {
         LlmProfile::from_code(&cfg.llm_profile)
     };
     if req.source_lang == languages::ZH_HANS || req.target_lang == languages::ZH_HANS {
-        let mut extra = String::new();
+        let mut extra = mixed_language_instruction(req, true).to_owned();
         let style = profile.instruction_zh();
         if !style.is_empty() {
             extra.push('\n');
@@ -927,7 +952,7 @@ pub fn hunyuan_prompt(req: &Request, cfg: &Settings) -> String {
             req.text
         )
     } else {
-        let mut extra = String::new();
+        let mut extra = mixed_language_instruction(req, false).to_owned();
         let style = profile.instruction_en();
         if !style.is_empty() {
             extra.push('\n');
@@ -1201,6 +1226,27 @@ mod tests {
         assert_eq!(short_detail_pos("vt.&vi.", "v."), "vt.&vi.");
         assert_eq!(short_detail_pos("vt.", "vt."), "");
         assert_eq!(short_detail_pos("cn. (常sing.)", "n."), "可数");
+    }
+
+    #[test]
+    fn mixed_prompts_use_the_requested_target_and_keep_the_entire_source() {
+        let mut req = Request {
+            text: "i need 爱你".into(),
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            translation_only: true,
+        };
+        let cfg = Settings::default();
+        let prompt = index_translate_prompt(&req, &cfg);
+        assert!(prompt.contains("mixed-language text into English"));
+        assert!(prompt.ends_with(&req.text));
+        let messages = translation_messages(&req, &cfg);
+        assert!(messages[0].content.contains("mixes languages"));
+        assert_eq!(messages[1].content, req.text);
+        req.target_lang = "zh-HANS".into();
+        let prompt = hunyuan_prompt(&req, &cfg);
+        assert!(prompt.contains("整句语境"));
+        assert!(prompt.ends_with(&req.text));
     }
 
     #[test]
