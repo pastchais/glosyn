@@ -105,11 +105,11 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
         t.focus_ring = true;
         t.scrollbar_mode = ScrollbarMode::Always;
         let c = &mut t.colors;
-        c.background = color(0x101115, 0xf4f5f8);
-        c.sidebar = color(0x15171c, 0xf7f8fb);
+        c.background = color(0x131417, 0xf0efec);
+        c.sidebar = color(0x0e0f12, 0xebe9e4);
         c.popover = color(0x1b1d22, 0xffffff);
-        c.foreground = color(0xf2f3f6, 0x171b26);
-        c.muted_foreground = color(0xa0a7b6, 0x596273);
+        c.foreground = color(0xf2f3f6, 0x18181b);
+        c.muted_foreground = color(0x9398a6, 0x57534e);
         c.sidebar_foreground = c.foreground;
         c.popover_foreground = c.foreground;
         c.primary = color(0x4c9aff, 0x2563eb);
@@ -120,7 +120,7 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
         c.accent_foreground = color(0x7cb5ff, 0x1d4ed8);
         c.sidebar_accent = c.accent;
         c.sidebar_accent_foreground = c.accent_foreground;
-        c.border = overlay(0xffffff1c, 0x1724431c);
+        c.border = overlay(0xffffff16, 0x1c191718);
         c.sidebar_border = c.border;
         c.input = c.border;
         c.ring = overlay(0x4c9aff5c, 0x2563eb4e);
@@ -137,7 +137,7 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
         c.button_primary_hover = c.primary_hover;
         c.button_primary_active = c.primary_active;
         c.button_primary_foreground = c.primary_foreground;
-        c.muted = color(0x181a20, 0xedeff4);
+        c.muted = color(0x0d0e11, 0xeceae4);
         c.switch = overlay(0xffffff28, 0x18181b28);
         c.list_active = c.accent;
         c.list_hover = c.secondary_hover;

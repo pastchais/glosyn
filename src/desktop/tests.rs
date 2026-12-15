@@ -927,11 +927,12 @@ async fn check_window_when(
             "{name} outside monitor: {bounds:?}"
         );
         let image = mon.capture_region(x, y, w, h).unwrap();
-        let expected = model.read_with(cx, |m, _| match (mode, m.dark) {
-            (Mode::Minimal, true) => [27u8, 29, 34],
-            (Mode::Minimal, false) => [255, 255, 255],
-            (_, true) => [16, 17, 21],
-            (_, false) => [244, 245, 248],
+        let expected = model.read_with(cx, |m, _| {
+            if m.dark {
+                [19u8, 20, 23]
+            } else {
+                [240, 239, 236]
+            }
         });
         let mut background = 0;
         let mut text = 0;
@@ -1202,7 +1203,9 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         m.minimal.ocr_text = Some(original.into());
         m.wake.send();
     });
-    check_window(model, Mode::Minimal, "ocr-local", cx).await;
+    let original_size = check_window(model, Mode::Minimal, "ocr-local", cx)
+        .await
+        .dimensions();
     let verify = crate::selection::verify_clipboard_copy(original.into());
     press("enter", cx);
     wait_for(cx, "copy literal OCR text", |cx| {
@@ -1214,7 +1217,12 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     verify();
-    check_window(model, Mode::Minimal, "ocr-copied", cx).await;
+    let copied = check_window(model, Mode::Minimal, "ocr-copied", cx).await;
+    assert_eq!(
+        original_size,
+        copied.dimensions(),
+        "copy feedback resized OCR"
+    );
     click_dock(96.);
     check_window(model, Mode::Bubble, "ocr-edit", cx).await;
     model.update(cx, |m, _| {
