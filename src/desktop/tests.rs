@@ -1237,27 +1237,26 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     let ordinary = check_window(model, Mode::Minimal, "conversion-baseline", cx).await;
     model.update(cx, |m, _| {
         m.bubble.source = identifier.into();
+        m.bubble.cards[0].text = "加载配置".into();
         m.wake.send();
     });
     let compact = check_window(model, Mode::Minimal, "conversion", cx).await;
-    assert_eq!(compact.dimensions(), ordinary.dimensions());
-    let open_menu = || click(237., 72.);
-    open_menu();
-    let menu = check_window(model, Mode::Minimal, "conversion-menu", cx).await;
-    assert_ne!(compact, menu);
-    press("escape", cx);
-    check_window(model, Mode::Minimal, "conversion-dismissed", cx).await;
-    open_menu();
-    check_window(model, Mode::Minimal, "conversion-reopened", cx).await;
-    // Start on the first visible row, then wrap to the last, initially off screen.
-    pointer(WM_MOUSEMOVE, 0, 110., 20.);
-    check_window(model, Mode::Minimal, "conversion-first", cx).await;
-    press("up", cx);
-    check_window(model, Mode::Minimal, "conversion-last", cx).await;
+    let extra_height = compact.height() - ordinary.height();
+    assert!(extra_height > 0 && extra_height <= client_point(0., 40.).1 as u32);
+    let previous = crate::screen::cursor_position().unwrap();
+    let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
+    let (x, y) = client_point(86., 65.);
+    unsafe { SetCursorPos(l + x, t + y).unwrap() };
+    cx.background_executor()
+        .timer(Duration::from_millis(850))
+        .await;
+    let preview = check_window(model, Mode::Minimal, "conversion-preview", cx).await;
+    unsafe { SetCursorPos(previous.0, previous.1).unwrap() };
+    assert_eq!(preview.dimensions(), compact.dimensions());
     let verify =
         crate::selection::verify_clipboard_copy(crate::naming::format(identifier, "kebab"));
-    press("enter", cx);
-    wait_for(cx, "copy full identifier", |cx| {
+    click(294., 65.);
+    wait_for(cx, "copy full identifier with the last shortcut", |cx| {
         model
             .read(cx)
             .notice
@@ -1267,7 +1266,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     .await;
     verify();
     let copied = check_window(model, Mode::Minimal, "conversion-copied", cx).await;
-    assert_eq!(copied.dimensions(), ordinary.dimensions());
+    assert_eq!(copied.dimensions(), compact.dimensions());
     model.update(cx, |m, _| {
         m.bubble.source = "retry_interval_ms".into();
         m.bubble.cards[0].text = "重试间隔（毫秒）".into();
@@ -1275,11 +1274,9 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
         m.expand_minimal_to_bubble();
     });
     check_window(model, Mode::Bubble, "conversion-panel", cx).await;
-    click(117., 135.);
-    check_window(model, Mode::Bubble, "conversion-panel-menu", cx).await;
     let verify = crate::selection::verify_clipboard_copy("retryIntervalMs".into());
-    click(160., 161.);
-    wait_for(cx, "click naming format in full panel", |cx| {
+    click(98., 158.);
+    wait_for(cx, "copy camel case in the full panel", |cx| {
         model
             .read(cx)
             .notice

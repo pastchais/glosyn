@@ -508,6 +508,25 @@ impl Panel {
             {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
+            if !m.replacing()
+                && m.minimal.ocr_text.is_none()
+                && !m.settings.copy_formats.is_empty()
+                && naming::is_code_identifier(&m.bubble.source)
+            {
+                content = content.child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .pt(px(8.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(naming_buttons(
+                            &model,
+                            "minimal",
+                            &m.bubble.source,
+                            &m.settings.copy_formats,
+                        )),
+                );
+            }
             let mut dock = row()
                 .px(px(13.))
                 .h(rems(3.))
@@ -589,19 +608,6 @@ impl Panel {
                     dock = dock
                         .when_some(inline_notice, |r, n| r.child(notice(n, cx)))
                         .child(gap)
-                        .when(
-                            !m.settings.copy_formats.is_empty()
-                                && naming::is_code_identifier(&m.bubble.source),
-                            |r| {
-                                r.child(naming_menu(
-                                    &model,
-                                    "minimal",
-                                    &m.bubble.source,
-                                    &m.settings.copy_formats,
-                                    Anchor::BottomLeft,
-                                ))
-                            },
-                        )
                         .child(speak_button(
                             "minimal".into(),
                             derived.plain.clone(),
@@ -691,19 +697,6 @@ impl Panel {
                 actions = actions
                     .child(copy_button(&model, "source-copy", m.bubble.source.clone()))
                     .when(!m.bubble.local_ocr, |r| r.child(star(&model, m, cx)))
-                    .when(
-                        !m.settings.copy_formats.is_empty()
-                            && naming::is_convertible_source(&m.bubble.source),
-                        |r| {
-                            r.child(naming_menu(
-                                &model,
-                                "source",
-                                &m.bubble.source,
-                                &m.settings.copy_formats,
-                                Anchor::TopLeft,
-                            ))
-                        },
-                    )
                     .child(
                         div()
                             .text_xs()
@@ -757,7 +750,19 @@ impl Panel {
                             .appearance(false)
                             .bordered(false),
                     )
-                    .child(actions);
+                    .child(actions)
+                    .when(
+                        !m.settings.copy_formats.is_empty()
+                            && naming::is_convertible_source(&m.bubble.source),
+                        |well| {
+                            well.child(naming_buttons(
+                                &model,
+                                "source",
+                                &m.bubble.source,
+                                &m.settings.copy_formats,
+                            ))
+                        },
+                    );
                 top = top.child(well);
             }
             if m.settings.services.active().any(|s| {
@@ -1172,21 +1177,6 @@ impl Panel {
                     },
                 )
                 .child(div().flex_1())
-                .when(
-                    card.complete()
-                        && !m.settings.copy_formats.is_empty()
-                        && naming::is_identifier_like(&card.text)
-                        && !naming::same_words(&m.bubble.source, &card.text),
-                    |r| {
-                        r.child(naming_menu(
-                            &model,
-                            &id,
-                            &card.text,
-                            &m.settings.copy_formats,
-                            Anchor::TopRight,
-                        ))
-                    },
-                )
                 .when_some(card.elapsed, |r, t| {
                     r.child(
                         div()
@@ -1255,6 +1245,25 @@ impl Panel {
                         div()
                             .text_color(cx.theme().muted_foreground)
                             .child("正在翻译…"),
+                    );
+                }
+                if card.complete()
+                    && !m.settings.copy_formats.is_empty()
+                    && naming::is_identifier_like(&card.text)
+                    && !naming::same_words(&m.bubble.source, &card.text)
+                {
+                    body = body.child(
+                        div()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .pt_1()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(naming_buttons(
+                                &model,
+                                &id,
+                                &card.text,
+                                &m.settings.copy_formats,
+                            )),
                     );
                 }
             }
@@ -1548,56 +1557,26 @@ impl Panel {
     }
 }
 
-fn naming_menu(
-    model: &Entity<GlosynApp>,
-    prefix: &str,
-    source: &str,
-    styles: &[String],
-    anchor: Anchor,
-) -> impl IntoElement + use<> {
-    let model = model.clone();
-    let source = source.to_owned();
-    let styles = styles.to_vec();
-    command(format!("{prefix}-naming"), "命名")
-        .ghost()
-        .dropdown_caret(true)
-        .dropdown_menu_with_anchor(anchor, move |mut menu, window, _| {
-            // The menu shares the native window with the result, which can be just one line.
-            let viewport = window.viewport_size();
-            let width = (viewport.width - px(56.)).clamp(px(1.), px(320.));
-            for (style, value) in naming::format_candidates(&source, &styles) {
-                let preview: SharedString = value.clone().into();
-                let item = PopupMenuItem::element(move |_, cx| {
-                    let full = preview.clone();
-                    row()
-                        .id(format!("name-{style}"))
+fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles: &[String]) -> Div {
+    let mut items = row().flex_wrap().child(div().text_xs().child("命名转换"));
+    for (style, value) in naming::format_candidates(source, styles) {
+        let preview = value.clone();
+        items = items.child(
+            div()
+                .id(format!("{prefix}-preview-{style}"))
+                .tooltip(move |w, cx| {
+                    let width = (w.viewport_size().width - px(24.)).clamp(px(1.), px(320.));
+                    gpui_kit::component::tooltip::Tooltip::new(preview.clone())
                         .max_w(width)
-                        .gap_2()
-                        .tooltip(move |w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(full.clone())
-                                .max_w(width)
-                                .whitespace_normal()
-                                .build(w, cx)
-                        })
-                        .child(
-                            div()
-                                .w(rems(3.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(naming::label(&style)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .child(preview.clone()),
-                        )
-                });
-                menu = menu.item(item.on_click(action(&model, move |m| {
-                    m.copy_text(&value, "已复制转换结果");
-                })));
-            }
-            menu.scrollable(true).max_h(viewport.height - px(16.))
-        })
+                        .whitespace_normal()
+                        .build(w, cx)
+                })
+                .child(
+                    command(format!("{prefix}-name-{style}"), naming::label(&style)).on_click(
+                        action(model, move |m| m.copy_text(&value, "已复制转换结果")),
+                    ),
+                ),
+        );
+    }
+    items
 }
