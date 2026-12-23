@@ -36,11 +36,11 @@ fn application() -> Application {
         .with_windowing(WindowingRequest::Headless)
 }
 
-pub fn run(settings: Settings) {
+pub fn run(settings: Settings, settings_existed: bool) {
     application().run(move |cx| {
         gpui_kit::init(cx);
         let (wake, rx) = Wake::channel();
-        let model = cx.new(|_| GlosynApp::new(wake, settings));
+        let model = cx.new(|_| GlosynApp::new(wake, settings, settings_existed));
         crate::updater::cleanup_old_binary();
         drive(model, rx, cx);
     });
@@ -64,7 +64,12 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                 }
                 if active.is_some_and(|(old, _)| old != mode)
                     && let Some((old, handle)) = active.take() {
-                    let regular = |mode| matches!(mode, Mode::Settings | Mode::Bubble | Mode::Minimal);
+                    let regular = |mode| {
+                        matches!(
+                            mode,
+                            Mode::Settings | Mode::Bubble | Mode::Minimal | Mode::WhatsNew
+                        )
+                    };
                     let can_reuse = regular(mode) && regular(old);
                     if can_reuse && handle.update(cx, |_, w, cx| {
                         if w.is_window_active() { model.update(cx, |m, _| m.activation_changed(true)); }
@@ -138,6 +143,14 @@ fn dimensions(m: &GlosynApp) -> (f32, f32) {
                 .map_or(640., |s| s.logical_work_height() - 24.);
             ((780. * scale).min(w), (620. * scale).min(h))
         }
+        Mode::WhatsNew => {
+            let work = screen::monitor_at_cursor();
+            let w = work.as_ref().map_or(540., |s| s.logical_work_width() - 24.);
+            let h = work
+                .as_ref()
+                .map_or(500., |s| s.logical_work_height() - 24.);
+            ((540. * scale).min(w), (500. * scale).min(h))
+        }
         Mode::Snip => m
             .snip
             .screenshot
@@ -186,7 +199,7 @@ pub(crate) fn fit_translation_height(
         if (width - measured_width).abs() > 1 || (bottom - top - height).abs() <= 1 {
             return;
         }
-        let Some(mon) = screen::monitor_at_point(left, top) else {
+        let Some(mon) = screen::monitor_at_point((left + right) / 2, (top + bottom) / 2) else {
             return;
         };
         let top = top.clamp(
@@ -227,7 +240,7 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
             .screenshot
             .as_ref()
             .map(|s| (s.monitor.x, s.monitor.y)),
-        Mode::Settings => screen::monitor_at_cursor().map(|s| {
+        Mode::Settings | Mode::WhatsNew => screen::monitor_at_cursor().map(|s| {
             (
                 s.work_x + ((s.work_width as f32 - w * s.scale) / 2.) as i32,
                 s.work_y + ((s.work_height as f32 - h * s.scale) / 2.) as i32,
@@ -236,14 +249,19 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
         Mode::Badge => Some((m.badge.badge_phys_rect.0, m.badge.badge_phys_rect.1)),
         _ => m.window_position.or_else(|| position_bubble(w, h)),
     };
-    if let Some((mut x, mut y)) = pos
-        && let Some(mon) = screen::monitor_at_point(x, y)
-    {
-        let (width, height) = (
-            (w * mon.scale).round() as i32,
-            (h * mon.scale).round() as i32,
-        );
-        if matches!(m.mode, Mode::Bubble | Mode::Minimal) {
+    if let Some((mut x, mut y)) = pos {
+        let Some(probe) = screen::monitor_at_point(x, y) else {
+            return;
+        };
+        let mut width = (w * probe.scale).round() as i32;
+        let mut height = (h * probe.scale).round() as i32;
+        let mon = screen::monitor_at_point(x + width / 2, y + height / 2).unwrap_or(probe);
+        width = (w * mon.scale).round() as i32;
+        height = (h * mon.scale).round() as i32;
+        if matches!(
+            m.mode,
+            Mode::Bubble | Mode::Minimal | Mode::Settings | Mode::WhatsNew
+        ) {
             x = x.clamp(
                 mon.work_x,
                 (mon.work_x + mon.work_width as i32 - width).max(mon.work_x),
@@ -257,11 +275,36 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
         let mode = m.mode;
         update_native_window(model, m.window_revision, hwnd, cx, move || {
             platform::show_panel(hwnd, mode, x, y, width, height);
+            // Moving onto a monitor with a different DPI can make GPUI apply the
+            // scale a second time inside WM_DPICHANGED. Lock the physical bounds.
+            if let Some((left, top, right, bottom)) = platform::window_rect(hwnd)
+                && ((right - left - width).abs() > 1
+                    || (bottom - top - height).abs() > 1
+                    || left != x
+                    || top != y)
+            {
+                platform::place_window(hwnd, x, y, width, height);
+            }
             if mode != Mode::Badge {
                 platform::focus_window(hwnd);
             }
         });
     }
+}
+
+pub(crate) fn resize_bubble_window(
+    model: &Entity<GlosynApp>,
+    revision: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    cx: &App,
+) {
+    let hwnd = platform::main_window();
+    update_native_window(model, revision, hwnd, cx, move || {
+        platform::place_window(hwnd, x, y, width, height);
+    });
 }
 
 pub(crate) fn open_panel(

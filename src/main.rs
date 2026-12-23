@@ -57,9 +57,9 @@ fn main() {
             return;
         }
     }
-    let settings = loop {
-        match config::load() {
-            Ok(settings) => break settings,
+    let (settings, settings_existed) = loop {
+        match config::load_with_existed() {
+            Ok(loaded) => break loaded,
             Err(err) => {
                 use windows::Win32::UI::WindowsAndMessaging::{
                     IDRETRY, MB_ICONERROR, MB_RETRYCANCEL, MessageBoxW,
@@ -80,5 +80,5 @@ fn main() {
             }
         }
     };
-    desktop::run(settings);
+    desktop::run(settings, settings_existed);
 }

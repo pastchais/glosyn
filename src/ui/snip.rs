@@ -47,11 +47,19 @@ impl Panel {
             (pointer.x * scale).round() as i32,
             (pointer.y * scale).round() as i32
         );
-        let mut hint = if m.snip.text_only {
-            "仅提取文字  ·  拖动框选  ·  Tab 切换模式  ·  右键或 Esc 取消"
+        let repeat = if m.last_snip_region.is_some() {
+            "  ·  R 重译上次区域"
         } else {
-            "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Tab 切换模式  ·  右键或 Esc 取消"
+            ""
         };
+        let mut hint = format!(
+            "{}{repeat}",
+            if m.snip.text_only {
+                "仅提取文字  ·  拖动框选  ·  Tab 切换模式  ·  右键或 Esc 取消"
+            } else {
+                "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Tab 切换模式  ·  右键或 Esc 取消"
+            }
+        );
         let mut surface = div()
             .relative()
             .size_full()
@@ -79,13 +87,16 @@ impl Panel {
                 (w * scale).round() as u32,
                 (h * scale).round() as u32
             );
-            hint = if w <= 6. || h <= 6. {
-                "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            } else if m.snip.text_only {
-                "松开仅提取文字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            } else {
-                "松开翻译  ·  按住 Ctrl 仅取字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            };
+            hint = format!(
+                "{}{repeat}",
+                if w <= 6. || h <= 6. {
+                    "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+                } else if m.snip.text_only {
+                    "松开仅提取文字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+                } else {
+                    "松开翻译  ·  按住 Ctrl 仅取字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+                }
+            );
             surface = surface
                 .child(shade().top_0().left_0().right_0().h(top))
                 .child(shade().left_0().right_0().top(bottom).bottom_0())
@@ -104,7 +115,7 @@ impl Panel {
                 .child(
                     hud()
                         .absolute()
-                        .left(left)
+                        .left(px(a.x.min(b.x).clamp(0., (width - 110.).max(0.))))
                         .top((top - px(25.)).max(px(0.)))
                         .px_2()
                         .child(caption.clone()),
@@ -144,7 +155,15 @@ impl Panel {
             );
         }
         if let Some(photo) = &self.screenshot {
-            surface = surface.child(magnifier(photo, pointer, width, height, caption));
+            surface = surface.child(magnifier(
+                photo,
+                pointer,
+                width,
+                height,
+                caption,
+                accent,
+                m.snip.text_only,
+            ));
         }
         surface = surface.child(
             div()
@@ -226,6 +245,7 @@ impl Panel {
                                 mon.logical_y() + a.y.max(b.y) + 8.,
                             );
                             m.snip.text_only |= e.modifiers.control;
+                            m.remember_last_snip(&mon, (x, y, width, height), anchor);
                             m.start_ocr_from_snip(crop, anchor, &mon);
                         }
                     });
@@ -251,6 +271,8 @@ fn magnifier(
     width: f32,
     height: f32,
     caption: String,
+    accent: Rgba,
+    text_only: bool,
 ) -> Div {
     let (w, h, zoom) = (124., 82., 3.5);
     let x = if pointer.x + 22. + w + 12. <= width {
@@ -266,7 +288,14 @@ fn magnifier(
     let offset = |cursor: f32, lens: f32, screen: f32| {
         (cursor * zoom - lens / 2.).clamp(0., (screen * zoom - lens).max(0.))
     };
-    let cross = || div().absolute().bg(rgba(0x4c9affbe));
+    let cross_x = (pointer.x * zoom - offset(pointer.x, w, width)).clamp(0., w);
+    let cross_y = (pointer.y * zoom - offset(pointer.y, h, height)).clamp(0., h);
+    let cross_color = if text_only {
+        accent.opacity(0.75)
+    } else {
+        rgba(0x4c9affbe)
+    };
+    let cross = || div().absolute().bg(cross_color);
     let lens = div()
         .relative()
         .w(px(w))
@@ -281,16 +310,16 @@ fn magnifier(
                 .h(px(height * zoom))
                 .object_fit(ObjectFit::Fill),
         )
-        .child(cross().top(px(h / 2.)).left_0().w_full().h(px(1.)))
-        .child(cross().left(px(w / 2.)).top_0().h_full().w(px(1.)))
+        .child(cross().top(px(cross_y)).left_0().w_full().h(px(1.)))
+        .child(cross().left(px(cross_x)).top_0().h_full().w(px(1.)))
         .child(
             div()
                 .absolute()
-                .left(px(w / 2. - 2.5))
-                .top(px(h / 2. - 2.5))
+                .left(px(cross_x - 2.5))
+                .top(px(cross_y - 2.5))
                 .size(px(5.))
                 .border_1()
-                .border_color(rgb(0x7cb5ff)),
+                .border_color(cross_color),
         );
     hud()
         .absolute()

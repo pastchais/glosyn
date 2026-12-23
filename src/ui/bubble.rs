@@ -5,6 +5,7 @@ use crate::{
     translate::{DictionaryEntry, LlmProfile, Service},
 };
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::scroll::ScrollableElement;
 use std::{rc::Rc, sync::Weak};
 
 #[derive(Default)]
@@ -80,6 +81,54 @@ impl HistoryList {
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
     }
+
+    /// Entry from the snapshot used to build the list, not a later store revision.
+    pub(super) fn selected_entry(&self) -> Option<history::HistoryEntry> {
+        let store = self.snapshot.upgrade()?;
+        let index = self.selected_index()?;
+        store.entries.get(index).cloned()
+    }
+}
+
+#[derive(Default)]
+struct AltFlags {
+    primary: bool,
+    dictionary: bool,
+    suppressed: bool,
+    replacing_complete: bool,
+    candidate: bool,
+    complete: bool,
+    in_flight: bool,
+    failed: bool,
+}
+
+fn alternative_card_included(flags: &AltFlags) -> bool {
+    if flags.primary || flags.dictionary || flags.suppressed {
+        return false;
+    }
+    if flags.replacing_complete {
+        flags.candidate
+    } else {
+        flags.complete || flags.in_flight || flags.failed
+    }
+}
+
+fn show_compare_trigger(
+    expanded: bool,
+    alternatives: usize,
+    has_completed: bool,
+    has_inflight: bool,
+    has_failed: bool,
+    deferred: bool,
+    primary_ready: bool,
+) -> bool {
+    if alternatives == 0 && !deferred {
+        return false;
+    }
+    (expanded && alternatives > 0)
+        || has_completed
+        || ((has_inflight || has_failed) && primary_ready)
+        || (deferred && primary_ready)
 }
 
 fn history_row(
@@ -191,11 +240,17 @@ fn pos_badge(pos: &str, cx: &App) -> Div {
 
 impl Panel {
     fn alternative_translations(
-        &self,
+        &mut self,
         m: &GlosynApp,
         cx: &Context<Self>,
     ) -> Option<(Button, Option<Div>)> {
         let primary = m.primary_card()?;
+        if self.compare_run.is_some_and(|run| run != primary.run_id)
+            || self.replacement_editor.is_some()
+            || m.replacement_writing()
+        {
+            self.compare_run = None;
+        }
         let expanded = self.compare_run == Some(primary.run_id);
         let primary_ready = primary.complete() || expanded;
         let alternatives: Vec<_> = m
@@ -203,21 +258,36 @@ impl Panel {
             .cards
             .iter()
             .filter(|card| {
-                card.service != primary.service
-                    && card.service != Service::Dictionary
-                    && !card.is_suppressed()
-                    && if m.replacing() && card.complete() {
-                        m.replacement_candidates()
-                            .any(|service| service == card.service)
-                    } else {
-                        card.complete() || !card.is_terminal()
-                    }
+                alternative_card_included(&AltFlags {
+                    primary: card.service == primary.service,
+                    dictionary: card.service == Service::Dictionary,
+                    suppressed: card.is_suppressed(),
+                    replacing_complete: m.replacing() && card.complete(),
+                    candidate: m
+                        .replacement_candidates()
+                        .any(|service| service == card.service),
+                    complete: card.complete(),
+                    in_flight: !card.is_terminal(),
+                    failed: card.error.is_some(),
+                })
             })
             .collect();
         let has_completed = alternatives.iter().any(|card| card.complete());
         let has_inflight = alternatives.iter().any(|card| !card.is_terminal());
+        let has_failed = alternatives.iter().any(|card| card.error.is_some());
         let deferred = m.has_deferred_services();
-        if !has_completed && !(has_inflight && primary_ready) && !(deferred && primary_ready) {
+        if !show_compare_trigger(
+            expanded,
+            alternatives.len(),
+            has_completed,
+            has_inflight,
+            has_failed,
+            deferred,
+            primary_ready,
+        ) {
+            if alternatives.is_empty() && !deferred {
+                self.compare_run = None;
+            }
             return None;
         }
         let run = primary.run_id;
@@ -234,6 +304,7 @@ impl Panel {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.compare_run = (!expanded).then_some(run);
                 if !expanded {
+                    this.pending_compare_scroll = true;
                     this.model.update(cx, |app, _| {
                         if app.has_deferred_services() {
                             app.dispatch_deferred_services();
@@ -261,11 +332,12 @@ impl Panel {
                     } else {
                         card.text.clone()
                     }
-                } else if let Some(err) = &card.error {
-                    err.clone()
+                } else if card.error.is_some() {
+                    String::new()
                 } else {
                     continue;
                 };
+                let failed = card.error.clone();
                 let mut item = v_flex()
                     .id(format!("alternative-{}", service.name()))
                     .gap_1()
@@ -278,8 +350,24 @@ impl Panel {
                             .text_color(cx.theme().muted_foreground)
                             .child(style::dot(style::service_color(service)))
                             .child(service.label(&m.settings.services).to_owned()),
-                    )
-                    .child(div().text_sm().child(preview));
+                    );
+                if let Some(err) = failed {
+                    let configure = err.starts_with("未配置") || err.contains("凭据");
+                    item = item
+                        .child(div().text_sm().text_color(cx.theme().danger).child(err))
+                        .child(if configure {
+                            command(format!("alt-config-{}", service.name()), "去配置").on_click(
+                                action(&self.model, move |app| {
+                                    app.open_settings_for_service(service)
+                                }),
+                            )
+                        } else {
+                            command(format!("alt-retry-{}", service.name()), "重试")
+                                .on_click(action(&self.model, move |app| app.retry_card(service)))
+                        });
+                } else {
+                    item = item.child(div().text_sm().child(preview));
+                }
                 if card.complete() {
                     item = item
                         .cursor_pointer()
@@ -423,7 +511,11 @@ impl Panel {
                 .pb(px(12.))
                 .gap_2()
                 .text_size(rems(15. / 14.));
-            if comparing && let Some(card) = m.primary_card() {
+            if comparing
+                && self.replacement_editor.is_none()
+                && !m.replacement_writing()
+                && let Some(card) = m.primary_card()
+            {
                 content = content.child(
                     row()
                         .text_xs()
@@ -648,11 +740,13 @@ impl Panel {
             let compare = self.replacement_editor.is_none()
                 && !m.replacement_writing()
                 && m.minimal.ocr_text.is_none();
+            let mut compare_open = false;
             if compare && let Some((trigger, list)) = self.alternative_translations(m, cx) {
                 if let Some(list) = list {
                     content = content.child(list);
                 }
                 dock = dock.child(trigger);
+                compare_open = true;
             } else if !m.replacing()
                 && inline_notice.is_none()
                 && let Some(svc) = m.minimal.service
@@ -703,6 +797,9 @@ impl Panel {
                     MouseButton::Left,
                     cx.listener(|this, _, _, _| this.mini_drag_from_bar = false),
                 );
+                if compare_open && let Some(n) = inline_notice {
+                    bottom = bottom.child(div().px_3().pb_1().child(notice(n, cx)));
+                }
                 if m.minimal.ocr_text.is_some() {
                     dock = dock
                         .child(
@@ -723,7 +820,9 @@ impl Panel {
                         );
                 } else {
                     dock = dock
-                        .when_some(inline_notice, |r, n| r.child(notice(n, cx)))
+                        .when_some(inline_notice.filter(|_| !compare_open), |r, n| {
+                            r.child(notice(n, cx))
+                        })
                         .child(gap)
                         .child(speak_button(
                             "minimal".into(),
@@ -741,7 +840,17 @@ impl Panel {
                         );
                 }
                 bottom = bottom.child(
-                    dock.child(
+                    dock.when(m.minimal.pinned, |r| {
+                        r.child(follow_button(&model, m.settings.pin_follow_selection))
+                    })
+                    .when(m.last_snip_region.is_some(), |r| {
+                        r.child(
+                            command("repeat-snip-mini", "重译上次区域")
+                                .ghost()
+                                .on_click(action(&model, GlosynApp::repeat_last_snip)),
+                        )
+                    })
+                    .child(
                         pin(m.minimal.pinned, cx)
                             .on_click(action(&model, |m| m.minimal.pinned = !m.minimal.pinned)),
                     )
@@ -789,10 +898,10 @@ impl Panel {
                 );
             }
             let m = model.read(cx);
+            if !m.bubble.show_history {
+                self.history_list.clear_selection();
+            }
             let has_text = !m.bubble.source.trim().is_empty();
-            let empty_state = !has_text
-                && !m.bubble.recognizing
-                && !m.bubble.cards.iter().any(|c| !c.is_suppressed());
             let mut actions = row()
                 .flex_wrap()
                 .pt_1()
@@ -836,7 +945,14 @@ impl Panel {
                             .icon(Icon::empty().path("icons/clipboard.svg"))
                             .tooltip("支持文本与剪贴板图片")
                             .on_click(action(&model, GlosynApp::paste_and_translate)),
-                    );
+                    )
+                    .when(m.last_snip_region.is_some(), |r| {
+                        r.child(
+                            command("repeat-snip", "重译上次区域")
+                                .ghost()
+                                .on_click(action(&model, GlosynApp::repeat_last_snip)),
+                        )
+                    });
             }
             let submit_key = if m.settings.hotkeys.app.submit_with_ctrl_enter {
                 "Ctrl+Enter"
@@ -893,12 +1009,26 @@ impl Panel {
                     );
                 top = top.child(well);
             }
-            if empty_state {
+            if let Some(note) = m.whats_new.as_ref().filter(|note| note.deferred_banner) {
+                let version = note.version.clone();
                 top = top.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("双击 Ctrl 划词 · Ctrl+Alt+S 截图 · Ctrl+Alt+R 原地替换"),
+                    row()
+                        .px_1()
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary)
+                        .child(style::dot(cx.theme().accent_foreground))
+                        .child(format!("已更新至 v{version}"))
+                        .child(div().flex_1())
+                        .child(
+                            command("open-whats-new", "查看更新内容")
+                                .ghost()
+                                .on_click(action(&model, GlosynApp::open_whats_new)),
+                        )
+                        .child(
+                            tool("dismiss-whats-new", "x", "关闭提示")
+                                .on_click(action(&model, GlosynApp::dismiss_whats_new_banner)),
+                        ),
                 );
             }
             if m.settings.services.active().any(|s| {
@@ -995,7 +1125,7 @@ impl Panel {
             bottom = bottom.child(self.update_status(cx));
         }
         if let Some(controls) = self.clipboard_recovery_controls(cx) {
-            bottom = bottom.child(controls);
+            bottom = bottom.child(controls.px_3().py_1());
         }
         // Measure intrinsic content independently of the viewport. Only the result region scrolls.
         let sizes = std::rc::Rc::new(std::cell::Cell::new([0.; 3]));
@@ -1015,15 +1145,32 @@ impl Panel {
                     .child(top)
                     .on_children_prepainted(measure(0)),
             )
-            .child(
+            .child({
+                let scroll = self.translation_scroll.clone();
+                let pending = std::rc::Rc::new(std::cell::Cell::new(self.pending_compare_scroll));
+                self.pending_compare_scroll = false;
+                let pending_paint = pending.clone();
                 div()
-                    .on_children_prepainted(measure(1))
-                    .id("translation-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(content.flex_shrink_0()),
-            )
+                    .child(
+                        div()
+                            .on_children_prepainted(measure(1))
+                            .id("translation-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(content.flex_shrink_0()),
+                    )
+                    .vertical_scrollbar(&scroll)
+                    .on_children_prepainted(move |_, _, _| {
+                        if pending_paint.replace(false) {
+                            let max = scroll.max_offset().y;
+                            scroll.set_offset(point(px(0.), -max));
+                        }
+                    })
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1160,6 +1307,9 @@ impl Panel {
                     )
                 },
             )
+            .when(m.bubble.pinned, |r| {
+                r.child(follow_button(model, m.settings.pin_follow_selection))
+            })
             .child(
                 pin(m.bubble.pinned, cx)
                     .on_click(action(model, |m| m.bubble.pinned = !m.bubble.pinned)),
@@ -1404,8 +1554,8 @@ impl Panel {
                 }
                 if card.complete()
                     && !m.settings.copy_formats.is_empty()
-                    && naming::is_identifier_like(&card.text)
-                    && !naming::same_words(&m.bubble.source, &card.text)
+                    && naming::is_identifier_like(&derived.plain)
+                    && !naming::same_words(&m.bubble.source, &derived.plain)
                 {
                     body = body.child(
                         div()
@@ -1416,7 +1566,7 @@ impl Panel {
                             .child(naming_buttons(
                                 &model,
                                 &id,
-                                &card.text,
+                                &derived.plain,
                                 &m.settings.copy_formats,
                             )),
                     );
@@ -1633,12 +1783,17 @@ impl Panel {
 
     fn history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let model = self.model.clone();
-        let m = model.read(cx);
-        let starred = m.bubble.history_starred_only;
-        let query = m.bubble.history_query.clone();
-        let store = Arc::clone(&m.history);
-        let row_height = 44. * m.active_ui_scale();
-        let max_height = m.max_bubble_height();
+        let (starred, query, store, row_height, max_height, ui_scale) = {
+            let m = model.read(cx);
+            (
+                m.bubble.history_starred_only,
+                m.bubble.history_query.clone(),
+                Arc::clone(&m.history),
+                44. * m.active_ui_scale(),
+                m.max_bubble_height(),
+                m.active_ui_scale(),
+            )
+        };
         self.history_list.filter(&store, &query, starred);
         let search = self.field(
             "history-filter".into(),
@@ -1696,8 +1851,8 @@ impl Panel {
                     .child("暂无记录"),
             );
         }
-        // Show up to 7 rows, shrinking on short screens so the panel never overflows.
-        let available = (max_height - 170.).max(row_height);
+        // Leave scaled chrome (composer, route, status) so the result scroll is never clipped.
+        let available = (max_height - 360. * ui_scale).max(row_height);
         let max_rows = (available / row_height).floor().max(1.) as usize;
         let rows = count.min(max_rows.clamp(1, 7));
         out.child(
@@ -1727,6 +1882,17 @@ impl Panel {
     }
 }
 
+fn follow_button(model: &Entity<GlosynApp>, on: bool) -> Button {
+    command("pin-follow", "跟随")
+        .ghost()
+        .selected(on)
+        .tooltip("固定窗口时自动跟随划词")
+        .on_click(action(model, |m| {
+            let next = !m.settings.pin_follow_selection;
+            m.apply_instant_setting(|settings| settings.pin_follow_selection = next);
+        }))
+}
+
 fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles: &[String]) -> Div {
     let mut items = row().flex_wrap().child(div().text_xs().child("命名转换"));
     for (style, value) in naming::format_candidates(source, styles) {
@@ -1753,7 +1919,7 @@ fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles:
 
 #[cfg(test)]
 mod tests {
-    use super::HistoryList;
+    use super::{AltFlags, HistoryList, alternative_card_included, show_compare_trigger};
     use crate::history;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -1765,6 +1931,47 @@ mod tests {
             starred,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn failed_alternatives_stay_visible_and_empty_compare_hides() {
+        assert!(alternative_card_included(&AltFlags {
+            failed: true,
+            ..AltFlags::default()
+        }));
+        assert!(alternative_card_included(&AltFlags {
+            in_flight: true,
+            ..AltFlags::default()
+        }));
+        assert!(alternative_card_included(&AltFlags {
+            complete: true,
+            ..AltFlags::default()
+        }));
+        assert!(!alternative_card_included(&AltFlags {
+            primary: true,
+            complete: true,
+            failed: true,
+            ..AltFlags::default()
+        }));
+        assert!(!alternative_card_included(&AltFlags {
+            dictionary: true,
+            failed: true,
+            ..AltFlags::default()
+        }));
+        assert!(!alternative_card_included(&AltFlags {
+            suppressed: true,
+            failed: true,
+            ..AltFlags::default()
+        }));
+        assert!(show_compare_trigger(
+            true, 2, false, false, true, false, true
+        ));
+        assert!(!show_compare_trigger(
+            true, 0, false, false, false, false, true
+        ));
+        assert!(show_compare_trigger(
+            false, 0, false, false, false, true, true
+        ));
     }
 
     #[test]
