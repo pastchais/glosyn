@@ -30,8 +30,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput,
-    VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS, IsWindow};
 #[cfg(test)]
@@ -51,6 +51,10 @@ const UIA_MAX_ANCESTORS: usize = 48;
 const COPY_TIMEOUT: Duration = Duration::from_millis(1200);
 const COPY_SETTLE_TIMEOUT: Duration = Duration::from_millis(1200);
 const ELEVATED_COPY_ABORT_AFTER: Duration = Duration::from_millis(450);
+
+fn elevated_capture_message() -> &'static str {
+    "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn，也可使用截图翻译快捷键。"
+}
 
 #[derive(Clone, Default)]
 pub struct CaptureCancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -600,6 +604,11 @@ fn duplicate_format(format: u32, data: Option<HANDLE>) -> Result<SavedFormat, St
         });
     };
     unsafe {
+        if matches!(format, 3 | 9 | 14 | 0x80..=0x8f | 0x200..=0x3ff) {
+            return Err(format!(
+                "剪贴板包含无法备份的格式（{format}），为避免丢失内容已取消本次划词。"
+            ));
+        }
         if format == CF_BITMAP {
             return CopyImage(data, IMAGE_BITMAP, 0, 0, IMAGE_FLAGS(0))
                 .map(|handle| SavedFormat {
@@ -610,30 +619,34 @@ fn duplicate_format(format: u32, data: Option<HANDLE>) -> Result<SavedFormat, St
         }
         let global = HGLOBAL(data.0);
         let size = GlobalSize(global);
-        // Metafiles can contain nested handles; a shallow copy would dangle.
-        if size == 0 || matches!(format, 3 | 9 | 14 | 0x80..=0x8f | 0x200..=0x3ff) {
-            return Err(format!(
-                "剪贴板包含无法备份的格式（{format}），为避免丢失内容已取消本次划词。"
-            ));
-        }
-        let copy =
-            GlobalAlloc(GMEM_MOVEABLE, size).map_err(|err| format!("无法备份剪贴板内存：{err}"))?;
+        // Metafiles can contain nested handles. A shallow copy would dangle.
+        let copy = GlobalAlloc(GMEM_MOVEABLE, size.max(1))
+            .map_err(|err| format!("无法备份剪贴板内存：{err}"))?;
         let saved = SavedFormat {
             format,
             handle: Some(HANDLE(copy.0)),
         };
-        let ptr = GlobalLock(global);
-        if ptr.is_null() {
-            return Err(format!("无法读取剪贴板格式 {format}"));
-        }
+        let ptr = if size > 0 {
+            let ptr = GlobalLock(global);
+            if ptr.is_null() {
+                return Err(format!("无法读取剪贴板格式 {format}"));
+            }
+            Some(ptr)
+        } else {
+            None
+        };
         let dst = GlobalLock(copy);
         if dst.is_null() {
-            let _ = GlobalUnlock(global);
+            if ptr.is_some() {
+                let _ = GlobalUnlock(global);
+            }
             return Err(format!("无法备份剪贴板格式 {format}"));
         }
-        std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst.cast::<u8>(), size);
+        if let Some(ptr) = ptr {
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst.cast::<u8>(), size);
+            let _ = GlobalUnlock(global);
+        }
         let _ = GlobalUnlock(copy);
-        let _ = GlobalUnlock(global);
         Ok(saved)
     }
 }
@@ -705,10 +718,7 @@ pub(crate) fn read_clipboard() -> std::result::Result<Backup, String> {
             thread::sleep(Duration::from_millis(20));
         }
         let _open = OpenClipboardGuard;
-        let mut backup = Backup {
-            formats: Vec::new(),
-            sequence: 0,
-        };
+        let mut formats = Vec::new();
         let mut format = 0;
         loop {
             SetLastError(ERROR_SUCCESS);
@@ -719,6 +729,22 @@ pub(crate) fn read_clipboard() -> std::result::Result<Backup, String> {
                     return Err(format!("枚举剪贴板格式失败：{error:?}"));
                 }
                 break;
+            }
+            formats.push(format);
+        }
+        let has_primary = formats.iter().any(|format| {
+            matches!(*format, 1 | 7 | 8 | 13 | 17) || {
+                let name = clipboard_format_name(*format).to_ascii_lowercase();
+                name.contains("html") || name.contains("rtf")
+            }
+        });
+        let mut backup = Backup {
+            formats: Vec::new(),
+            sequence: 0,
+        };
+        for format in formats {
+            if has_primary && matches!(format, 3 | 14) {
+                continue;
             }
             SetLastError(ERROR_SUCCESS);
             let data = match GetClipboardData(format) {
@@ -745,13 +771,10 @@ pub(crate) fn write_clipboard_text(owner: isize, text: &str) -> Result<Clipboard
     unsafe {
         let open_deadline = Instant::now() + Duration::from_millis(200);
         let hwnd = HWND(owner as *mut _);
-        let open = || {
-            if owner != 0 && IsWindow(Some(hwnd)).as_bool() {
-                OpenClipboard(Some(hwnd))
-            } else {
-                OpenClipboard(None)
-            }
-        };
+        if owner == 0 || !IsWindow(Some(hwnd)).as_bool() {
+            return Err("无法创建剪贴板所有者窗口。".into());
+        }
+        let open = || OpenClipboard(Some(hwnd));
         while let Err(err) = open() {
             if Instant::now() >= open_deadline {
                 return Err(format!("无法打开剪贴板：{err}"));
@@ -760,6 +783,28 @@ pub(crate) fn write_clipboard_text(owner: isize, text: &str) -> Result<Clipboard
         }
         let _open = OpenClipboardGuard;
         EmptyClipboard().map_err(|err| format!("无法清空剪贴板：{err}"))?;
+        for name in [
+            windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"),
+            windows::core::w!("CanIncludeInClipboardHistory"),
+        ] {
+            let format = RegisterClipboardFormatW(name);
+            if format == 0 {
+                return Err("无法配置剪贴板隐私标记。".into());
+            }
+            let marker = GlobalAlloc(GMEM_MOVEABLE, 4)
+                .map_err(|err| format!("无法准备剪贴板隐私标记：{err}"))?;
+            let ptr = GlobalLock(marker).cast::<u32>();
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(HGLOBAL(marker.0)));
+                return Err("无法锁定剪贴板隐私标记。".into());
+            }
+            *ptr = 0;
+            let _ = GlobalUnlock(marker);
+            if let Err(err) = SetClipboardData(format, Some(HANDLE(marker.0))) {
+                let _ = GlobalFree(Some(HGLOBAL(marker.0)));
+                return Err(format!("无法发布剪贴板隐私标记：{err}"));
+            }
+        }
         let copy = GlobalAlloc(GMEM_MOVEABLE, bytes)
             .map_err(|err| format!("无法准备剪贴板内存：{err}"))?;
         let dst = GlobalLock(copy);
@@ -773,8 +818,8 @@ pub(crate) fn write_clipboard_text(owner: isize, text: &str) -> Result<Clipboard
             let _ = GlobalFree(Some(HGLOBAL(copy.0)));
             return Err(format!("无法写入剪贴板文本：{err}"));
         }
+        Ok(ClipboardStamp::current())
     }
-    Ok(ClipboardStamp::current())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -915,7 +960,7 @@ pub(crate) fn send_ctrl_key(vk: u16) -> u32 {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(key),
-                wScan: 0,
+                wScan: unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC) as u16 },
                 dwFlags: if up {
                     KEYBD_EVENT_FLAGS(0x0002)
                 } else {
@@ -952,6 +997,7 @@ fn send_ctrl_c() -> u32 {
 
 /// Capture selection without accepting results from a cancelled or changed target.
 /// Once Ctrl+C is sent, cancellation still runs clipboard cleanup.
+#[allow(dead_code)]
 pub fn capture_selected_text(
     target: isize,
     clipboard_owner: isize,
@@ -1032,10 +1078,7 @@ pub fn capture_selected_text_detailed(
                 }),
             );
             if target_integrity == crate::platform::IntegrityRelation::ElevatedTarget {
-                return Err(
-                    "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn，也可按 Ctrl+Alt+S 截图翻译。"
-                        .into(),
-                );
+                return Err(elevated_capture_message().into());
             }
             return Err("无法激活目标窗口，请手动复制后重试。".into());
         }
@@ -1081,6 +1124,9 @@ pub fn capture_selected_text_detailed(
     }
     if !refocused && crate::platform::foreground_window() != target {
         if !crate::platform::focus_window(target) {
+            if target_integrity == crate::platform::IntegrityRelation::ElevatedTarget {
+                return Err(elevated_capture_message().into());
+            }
             return Err("无法激活目标窗口，请手动复制后重试。".into());
         }
         thread::sleep(Duration::from_millis(80));
@@ -1110,6 +1156,9 @@ pub fn capture_selected_text_detailed(
         }),
     );
     if sent < 2 {
+        if target_integrity == crate::platform::IntegrityRelation::ElevatedTarget {
+            return Err(elevated_capture_message().into());
+        }
         return Err("无法发送复制快捷键，请手动复制后重试。".into());
     }
     // Partial input can include C-down, so it needs the same cleanup as a full copy.
@@ -1155,10 +1204,7 @@ pub fn capture_selected_text_detailed(
                         "elapsed_ms": sent_at.elapsed().as_millis() as u64,
                     }),
                 );
-                return Err(
-                    "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn，也可按 Ctrl+Alt+S 截图翻译。"
-                        .into(),
-                );
+                return Err(elevated_capture_message().into());
             }
             if Instant::now() < settle_deadline {
                 continue;
@@ -1175,7 +1221,12 @@ pub fn capture_selected_text_detailed(
             );
             return Err(failure.unwrap_or_else(|| "未等到目标窗口完成复制。".into()));
         }
-        if !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
+        let ownerless_but_focused = stamp.sequence != before_sequence
+            && stamp.owner_pid == 0
+            && crate::platform::foreground_window() == target;
+        if !ownerless_but_focused
+            && !stamp.matches_capture_source(before_sequence, target_pid, focus_pid)
+        {
             diagnostics::warn(
                 diagnostics::Category::Clipboard,
                 "clipboard_source_mismatch",
@@ -1195,10 +1246,18 @@ pub fn capture_selected_text_detailed(
             )));
         }
         if last_stamp.is_some_and(|first| first != stamp) {
-            return Err(CaptureError::RecoveryRequired(keep_backup(
-                backup,
-                "复制完成后剪贴板再次变化，已保留最新内容。",
-            )));
+            if stamp.belongs_to_capture(before_sequence, target_pid)
+                || stamp.belongs_to_capture(before_sequence, focus_pid)
+                || ownerless_but_focused
+            {
+                last_stamp = Some(stamp);
+                last_stamp_at = Some(Instant::now());
+            } else {
+                return Err(CaptureError::RecoveryRequired(keep_backup(
+                    backup,
+                    "复制完成后剪贴板再次变化，已保留最新内容。",
+                )));
+            }
         }
         if last_stamp.is_none() {
             last_stamp = Some(stamp);
@@ -1238,7 +1297,11 @@ pub fn capture_selected_text_detailed(
                 };
                 return if cancelled.is_cancelled() || crate::platform::foreground_window() != target
                 {
-                    Err(CaptureError::Cancelled)
+                    if let Some(warning) = restore_warning {
+                        Err(CaptureError::RecoveryRequired(warning))
+                    } else {
+                        Err(CaptureError::Cancelled)
+                    }
                 } else {
                     diagnostics::info(
                         diagnostics::Category::Clipboard,
@@ -1332,7 +1395,7 @@ pub fn clipboard_has_image() -> bool {
 }
 
 pub fn read_clipboard_image() -> Result<Option<image::RgbaImage>, String> {
-    unsafe {
+    let (png, dib_v5, dib) = unsafe {
         let open_deadline = Instant::now() + Duration::from_millis(200);
         while let Err(err) = OpenClipboard(None) {
             if Instant::now() >= open_deadline {
@@ -1342,31 +1405,61 @@ pub fn read_clipboard_image() -> Result<Option<image::RgbaImage>, String> {
         }
         let _open = OpenClipboardGuard;
         let png = RegisterClipboardFormatW(windows::core::w!("PNG"));
-        let mut last_error = None;
-        if png != 0
-            && IsClipboardFormatAvailable(png).is_ok()
-            && let Some(bytes) = clipboard_bytes(png)?
-        {
-            match image::load_from_memory(&bytes) {
-                Ok(image) => return Ok(Some(image.to_rgba8())),
-                Err(err) => last_error = Some(format!("无法解码剪贴板 PNG：{err}")),
-            }
+        let png_bytes = if png != 0 && IsClipboardFormatAvailable(png).is_ok() {
+            clipboard_bytes(png).ok().flatten()
+        } else {
+            None
+        };
+        let dib_v5_bytes = if IsClipboardFormatAvailable(17).is_ok() {
+            clipboard_bytes(17).ok().flatten()
+        } else {
+            None
+        };
+        let dib_bytes = if IsClipboardFormatAvailable(8).is_ok() {
+            clipboard_bytes(8).ok().flatten()
+        } else {
+            None
+        };
+        drop(_open);
+        (png_bytes, dib_v5_bytes, dib_bytes)
+    };
+    let mut last_error = None;
+    if let Some(bytes) = png {
+        match decode_clipboard_png(&bytes) {
+            Ok(image) => return Ok(Some(image)),
+            Err(err) => last_error = Some(err),
         }
-        for format in [17u32, 8] {
-            if IsClipboardFormatAvailable(format).is_ok()
-                && let Some(bytes) = clipboard_bytes(format)?
-            {
-                match decode_dib_to_rgba(&bytes) {
-                    Ok(image) => return Ok(Some(image)),
-                    Err(err) => last_error = Some(err),
-                }
-            }
-        }
-        if let Some(err) = last_error {
-            return Err(err);
-        }
-        Ok(None)
     }
+    for bytes in [dib_v5, dib].into_iter().flatten() {
+        match decode_dib_to_rgba(&bytes) {
+            Ok(image) => return Ok(Some(image)),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    if let Some(err) = last_error {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+fn decode_clipboard_png(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("剪贴板 PNG 头无效。".into());
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0
+        || height == 0
+        || width > MAX_DIB_EDGE
+        || height > MAX_DIB_EDGE
+        || pixels.saturating_mul(4) > MAX_DIB_BYTES
+    {
+        return Err("剪贴板 PNG 尺寸超出限制。".into());
+    }
+    image::load_from_memory(bytes)
+        .map(|image| image.to_rgba8())
+        .map_err(|err| format!("无法解码剪贴板 PNG：{err}"))
 }
 
 fn clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>, String> {
@@ -1377,7 +1470,7 @@ fn clipboard_bytes(format: u32) -> Result<Option<Vec<u8>>, String> {
         };
         let global = HGLOBAL(data.0);
         let size = GlobalSize(global);
-        if size == 0 {
+        if size == 0 || size > MAX_DIB_BYTES as usize {
             return Ok(None);
         }
         let ptr = GlobalLock(global);
@@ -1440,7 +1533,7 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
     }
     let (red, green, blue, alpha, mask_bytes) =
         dib_masks(bytes, header_size, compression, bit_count)?;
-    let palette_bytes = if header_size == 40 && compression == 0 {
+    let palette_bytes = if header_size >= 40 {
         let clr_used = read_u32(bytes, 32)? as usize;
         if clr_used > 65_536 {
             return Err("DIB 调色板超出限制。".into());
@@ -1462,7 +1555,7 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
     }
     let src = &bytes[pixel_offset..pixel_offset + pixel_bytes as usize];
     let mut image = image::RgbaImage::new(width, height);
-    let mut saw_alpha = false;
+    let mut all_alpha_nonzero = true;
     let top_down = height_raw < 0;
     for y in 0..height {
         let src_y = if top_down { y } else { height - 1 - y };
@@ -1481,7 +1574,7 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
                 } else {
                     mask_channel(value, masks.3)
                 };
-                saw_alpha |= alpha != 0;
+                all_alpha_nonzero &= alpha != 0;
                 image::Rgba([
                     mask_channel(value, masks.0),
                     mask_channel(value, masks.1),
@@ -1492,7 +1585,7 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
             image.put_pixel(x, y, pixel);
         }
     }
-    if bit_count == 32 && masks.3 != 0 && !saw_alpha {
+    if bit_count == 32 && masks.3 != 0 && !all_alpha_nonzero {
         for pixel in image.pixels_mut() {
             pixel.0[3] = 255;
         }
@@ -1508,34 +1601,59 @@ fn dib_masks(
 ) -> Result<(u32, u32, u32, u32, usize), String> {
     if compression == 0 {
         let masks = if bit_count == 32 {
-            (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000)
+            let alpha = if header_size == 124 {
+                read_u32(bytes, 52)?
+            } else {
+                0xFF00_0000
+            };
+            (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, alpha)
         } else {
             (0, 0, 0, 0)
         };
         return Ok((masks.0, masks.1, masks.2, masks.3, 0));
     }
+    if header_size == 52 {
+        let red = read_u32(bytes, 40)?;
+        let green = read_u32(bytes, 44)?;
+        let blue = read_u32(bytes, 48)?;
+        if red == 0 && green == 0 && blue == 0 {
+            return Err("DIB RGB 位掩码无效。".into());
+        }
+        return Ok((red, green, blue, 0, 0));
+    }
     if header_size >= 56 {
         if bytes.len() < 56 {
             return Err("DIB 掩码不完整。".into());
         }
-        return Ok((
-            read_u32(bytes, 40)?,
-            read_u32(bytes, 44)?,
-            read_u32(bytes, 48)?,
-            read_u32(bytes, 52)?,
-            0,
-        ));
+        let red = read_u32(bytes, 40)?;
+        let green = read_u32(bytes, 44)?;
+        let blue = read_u32(bytes, 48)?;
+        let alpha = read_u32(bytes, 52)?;
+        if red == 0 && green == 0 && blue == 0 {
+            return Err("DIB RGB 位掩码无效。".into());
+        }
+        let extra_masks = if header_size == 124
+            && bytes.len() >= 136
+            && read_u32(bytes, 124)? == red
+            && read_u32(bytes, 128)? == green
+            && read_u32(bytes, 132)? == blue
+        {
+            12
+        } else {
+            0
+        };
+        return Ok((red, green, blue, alpha, extra_masks));
     }
     if bytes.len() < header_size + 12 {
         return Err("DIB 位掩码不完整。".into());
     }
-    Ok((
-        read_u32(bytes, header_size)?,
-        read_u32(bytes, header_size + 4)?,
-        read_u32(bytes, header_size + 8)?,
-        0,
-        12,
-    ))
+    let red = read_u32(bytes, header_size)?;
+    let green = read_u32(bytes, header_size + 4)?;
+    let blue = read_u32(bytes, header_size + 8)?;
+    if red == 0 && green == 0 && blue == 0 {
+        return Err("DIB RGB 位掩码无效。".into());
+    }
+    Ok((red, green, blue, 0, 12))
 }
 
 fn mask_channel(pixel: u32, mask: u32) -> u8 {
@@ -1917,6 +2035,46 @@ mod tests {
         assert!(decode_dib_to_rgba(&dib(&info_header(8, 8, 32, 0), &[0, 1, 2, 3])).is_err());
         assert!(decode_dib_to_rgba(&dib(&info_header(1, -1, 24, 3), &[0; 16])).is_err());
         assert_eq!(mask_channel(0xFFFF_FFFF, 0x00FF_0001), 0);
+
+        let mut v2 = vec![0u8; 52];
+        v2[0..4].copy_from_slice(&52u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&1i32.to_le_bytes());
+        v2[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        v2[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v2[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v2[16..20].copy_from_slice(&3u32.to_le_bytes());
+        v2[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        v2[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        v2[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        v2.extend_from_slice(&[1, 2, 3, 0]);
+        assert_eq!(
+            decode_dib_to_rgba(&v2).unwrap().get_pixel(0, 0).0,
+            [3, 2, 1, 255]
+        );
+
+        let mut v5_rgb = vec![0u8; 124];
+        v5_rgb[0..4].copy_from_slice(&124u32.to_le_bytes());
+        v5_rgb[4..8].copy_from_slice(&1i32.to_le_bytes());
+        v5_rgb[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        v5_rgb[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v5_rgb[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v5_rgb.extend_from_slice(&[1, 2, 3, 128]);
+        assert_eq!(
+            decode_dib_to_rgba(&v5_rgb).unwrap().get_pixel(0, 0).0,
+            [3, 2, 1, 255]
+        );
+        assert!(
+            decode_clipboard_png(&{
+                let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+                bytes.extend_from_slice(&[0, 0, 0, 13]);
+                bytes.extend_from_slice(b"IHDR");
+                bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+                bytes.extend_from_slice(&1u32.to_be_bytes());
+                bytes
+            })
+            .is_err()
+        );
+        assert!(dib_masks(&[0; 52], 40, 3, 32).is_err());
 
         let mut with_palette = info_header(1, -1, 24, 0);
         with_palette[32..36].copy_from_slice(&1u32.to_le_bytes());

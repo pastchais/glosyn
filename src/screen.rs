@@ -156,15 +156,36 @@ fn cached_monitors() -> Option<Vec<MonitorInfo>> {
     Some(guard.1.clone())
 }
 
-/// Monitor containing the given physical screen point, falling back to primary.
+/// Monitor containing the given physical screen point, falling back to nearest.
 pub fn monitor_at_point(px: i32, py: i32) -> Option<MonitorInfo> {
     let monitors = cached_monitors()?;
     monitors
         .iter()
         .find(|m| m.contains(px, py))
         .cloned()
-        .or_else(|| monitors.iter().find(|m| m.is_primary).cloned())
-        .or_else(|| monitors.into_iter().next())
+        .or_else(|| nearest_monitor(&monitors, px, py).cloned())
+}
+
+fn nearest_monitor(monitors: &[MonitorInfo], px: i32, py: i32) -> Option<&MonitorInfo> {
+    monitors.iter().min_by_key(|monitor| {
+        let right = monitor.x.saturating_add(monitor.width as i32);
+        let bottom = monitor.y.saturating_add(monitor.height as i32);
+        let dx = if px < monitor.x {
+            i64::from(monitor.x) - i64::from(px)
+        } else if px >= right {
+            i64::from(px) - i64::from(right - 1)
+        } else {
+            0
+        };
+        let dy = if py < monitor.y {
+            i64::from(monitor.y) - i64::from(py)
+        } else if py >= bottom {
+            i64::from(py) - i64::from(bottom - 1)
+        } else {
+            0
+        };
+        dx * dx + dy * dy
+    })
 }
 
 /// Snapshot of all currently detected monitors for diagnostics.
@@ -250,5 +271,24 @@ mod tests {
         assert_eq!(ly, 100.0);
         assert_eq!(m.physical_position(gpui_kit::point(lx, ly)), (2120, 200));
         assert_eq!(m.logical_work_height(), 696.0);
+    }
+
+    #[test]
+    fn outside_points_choose_the_nearest_monitor() {
+        let monitor = |x, primary| MonitorInfo {
+            x,
+            y: 0,
+            width: 100,
+            height: 100,
+            work_x: x,
+            work_y: 0,
+            work_width: 100,
+            work_height: 100,
+            scale: 1.0,
+            is_primary: primary,
+        };
+        let monitors = [monitor(0, true), monitor(200, false)];
+        assert_eq!(nearest_monitor(&monitors, 155, 50).unwrap().x, 200);
+        assert_eq!(nearest_monitor(&monitors, 145, 50).unwrap().x, 0);
     }
 }

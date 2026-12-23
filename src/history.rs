@@ -16,6 +16,10 @@ use crate::{config, languages};
 
 pub const MAX_UNSTARRED: usize = 200;
 
+fn default_lookup_count() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -24,6 +28,10 @@ pub struct HistoryEntry {
     pub translation: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub phonetic: String,
+    #[serde(default = "default_lookup_count")]
+    pub lookup_count: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_app: String,
     pub source_lang: String,
     pub target_lang: String,
     pub service: String,
@@ -37,6 +45,8 @@ impl Default for HistoryEntry {
             source: String::new(),
             translation: String::new(),
             phonetic: String::new(),
+            lookup_count: 1,
+            source_app: String::new(),
             source_lang: "auto".into(),
             target_lang: "zh-HANS".into(),
             service: String::new(),
@@ -60,6 +70,7 @@ fn history_entry_bytes(entry: &HistoryEntry) -> usize {
     entry.source.len()
         + entry.translation.len()
         + entry.phonetic.len()
+        + entry.source_app.len()
         + entry.source_lang.len()
         + entry.target_lang.len()
         + entry.service.len()
@@ -79,6 +90,7 @@ impl PendingHistory {
                 entry.source.len()
                     + entry.translation.len()
                     + entry.phonetic.len()
+                    + entry.source_app.len()
                     + entry.source_lang.len()
                     + entry.target_lang.len()
                     + entry.service.len()
@@ -103,6 +115,10 @@ impl PendingHistory {
         let old_bytes = if let Some(index) = existing {
             let old = &self.entries[index].1;
             entry.starred |= old.starred;
+            entry.lookup_count = old.lookup_count.saturating_add(1);
+            if entry.source_app.is_empty() {
+                entry.source_app.clone_from(&old.source_app);
+            }
             if entry.phonetic.is_empty() {
                 entry.phonetic.clone_from(&old.phonetic);
             }
@@ -347,6 +363,11 @@ pub fn vocabulary_export_path() -> PathBuf {
     config::data_dir().join("vocabulary.md")
 }
 
+#[allow(dead_code)]
+pub fn vocabulary_anki_export_path() -> PathBuf {
+    config::data_dir().join("vocabulary-anki.tsv")
+}
+
 fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &str) -> bool {
     if a_target != b_target {
         return false;
@@ -447,6 +468,10 @@ impl HistoryStore {
                 same_lookup_key(&e.source, &e.target_lang, &item.source, &item.target_lang)
             }) {
                 existing.starred |= item.starred;
+                existing.lookup_count = existing.lookup_count.max(item.lookup_count);
+                if existing.source_app.is_empty() && !item.source_app.is_empty() {
+                    existing.source_app.clone_from(&item.source_app);
+                }
                 if existing.phonetic.is_empty() && !item.phonetic.is_empty() {
                     existing.phonetic = item.phonetic.clone();
                 }
@@ -469,6 +494,8 @@ impl HistoryStore {
         incoming.timestamp = now_secs();
 
         let mut was_starred = incoming.starred;
+        let mut lookup_count = incoming.lookup_count.max(1);
+        let mut source_app = String::new();
         let mut prev_phonetic = String::new();
         self.entries.retain(|existing| {
             let same = same_lookup_key(
@@ -479,6 +506,10 @@ impl HistoryStore {
             );
             if same {
                 was_starred |= existing.starred;
+                lookup_count = lookup_count.max(existing.lookup_count.saturating_add(1));
+                if source_app.is_empty() {
+                    source_app.clone_from(&existing.source_app);
+                }
                 if prev_phonetic.is_empty() && !existing.phonetic.is_empty() {
                     prev_phonetic = existing.phonetic.clone();
                 }
@@ -486,6 +517,10 @@ impl HistoryStore {
             !same
         });
         incoming.starred = was_starred;
+        incoming.lookup_count = lookup_count;
+        if incoming.source_app.is_empty() {
+            incoming.source_app = source_app;
+        }
         if incoming.phonetic.is_empty() {
             incoming.phonetic = prev_phonetic;
         }
@@ -608,6 +643,28 @@ impl HistoryStore {
         Ok((path, md))
     }
 
+    #[allow(dead_code)]
+    pub fn export_starred_anki_tsv_to(
+        &self,
+        history_path: &Path,
+        out_path: PathBuf,
+    ) -> Result<(PathBuf, usize), String> {
+        let snapshot = self.snapshot(history_path)?;
+        let mut output = String::new();
+        let mut count = 0;
+        for entry in snapshot.entries.iter().filter(|entry| entry.starred) {
+            output.push_str(&escape_tsv(&entry.source));
+            output.push('\t');
+            output.push_str(&escape_tsv(&entry.phonetic));
+            output.push('\t');
+            output.push_str(&escape_tsv(&entry.translation));
+            output.push_str("\tglosyn\n");
+            count += 1;
+        }
+        crate::atomic_file::write_text(&out_path, &output, "vocabulary-anki", "Anki TSV")?;
+        Ok((out_path, count))
+    }
+
     fn enforce_capacity(&mut self) {
         let mut unstarred_seen = 0usize;
         self.entries.retain(|entry| {
@@ -621,9 +678,71 @@ impl HistoryStore {
     }
 }
 
+#[allow(dead_code)]
+fn escape_tsv(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_history_json_defaults_lookup_count_and_source_app() {
+        let history: HistoryStore =
+            serde_json::from_str(r#"{"entries":[{"source":"hello","translation":"你好"}]}"#)
+                .unwrap();
+        assert_eq!(history.entries[0].lookup_count, 1);
+        assert!(history.entries[0].source_app.is_empty());
+    }
+
+    #[test]
+    fn recording_same_lookup_increments_count_and_keeps_source_app() {
+        let mut history = HistoryStore::default();
+        history.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            source_app: "code.exe".into(),
+            ..Default::default()
+        });
+        history.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "您好".into(),
+            ..Default::default()
+        });
+        let entry = history.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.lookup_count, 2);
+        assert_eq!(entry.source_app, "code.exe");
+    }
+
+    #[test]
+    fn anki_tsv_export_escapes_fields_and_reports_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("history.json");
+        let out_path = dir.path().join("vocabulary.tsv");
+        let mut history = HistoryStore::default();
+        history.record(HistoryEntry {
+            source: "line\tword".into(),
+            phonetic: "\"x\"\\\n".into(),
+            translation: "first\r\nsecond".into(),
+            starred: true,
+            ..Default::default()
+        });
+        history.save_to(&history_path).unwrap();
+        let (path, count) = history
+            .export_starred_anki_tsv_to(&history_path, out_path.clone())
+            .unwrap();
+        assert_eq!(path, out_path);
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "line\\tword\t\"x\"\\\\\\n\tfirst\\r\\nsecond\tglosyn\n"
+        );
+    }
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(24))]

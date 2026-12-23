@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod dictionary;
 pub mod providers;
+pub mod scene;
 pub mod source;
 
 use std::{borrow::Cow, fmt};

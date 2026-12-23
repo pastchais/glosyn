@@ -2013,6 +2013,7 @@ fn replacement_preview_keeps_manual_direction_and_ignores_cancelled_events() {
     let capture = || selection::replacement::Captured {
         text: "hello".into(),
         target: None,
+        warning: None,
     };
     app.settings.direct_replacement = true;
     app.preview_replacement(capture());
@@ -2043,7 +2044,7 @@ fn replacement_preview_keeps_manual_direction_and_ignores_cancelled_events() {
     });
     app.handle_app_event(AppEvent::ReplacementFinished {
         seq: first,
-        result: Ok(()),
+        result: Ok(selection::replacement::WriteResult { warning: None }),
     });
     assert!(!app.replacing());
     assert_eq!(app.mode, Mode::Hidden);
@@ -2184,7 +2185,8 @@ fn typed_cache_preview_defers_network_reroute_and_history_until_submit() {
     app.on_source_edited(request.text);
     app.bubble.last_edit = Some(Instant::now() - LOCAL_PREVIEW_DELAY);
     app.drain_events();
-    assert!(app.bubble.cards.is_empty() && app.translation_handles.is_empty());
+    assert_eq!(app.primary_text(), Some("bonjour"));
+    assert!(!app.bubble.cards.is_empty() && app.translation_handles.is_empty());
     assert_eq!(app.next_deadline(), app.translation_deadline());
 }
 
@@ -2357,7 +2359,8 @@ fn cache_hit_retry_disable_and_config_change_reach_the_correct_service() {
     finish_dictionary(&mut app);
     app.settings.glossary = "hello = 您好".into();
     app.open_with_text("hello".into(), false);
-    finish_dictionary(&mut app);
+    assert_eq!(app.primary_text(), Some(expected.as_str()));
+    assert!(app.translation_handles.is_empty());
     app.settings.history_enabled = false;
     app.open_with_text("hello".into(), false);
     finish_dictionary(&mut app);
@@ -2593,6 +2596,7 @@ fn mixed_language_replacement_is_not_blocked_and_respects_user_language_pair() {
     app.preview_replacement(selection::replacement::Captured {
         text: "i need 爱你".into(),
         target: Some(target),
+        warning: None,
     });
     assert!(app.bubble.source_mixed);
     assert!(app.bubble.detected.is_empty());
@@ -2665,6 +2669,7 @@ fn cached_native_language_reroute_keeps_replacement() {
     app.preview_replacement(selection::replacement::Captured {
         text: "bonjour".into(),
         target: Some(selection::replacement::Target::browser_for_test()),
+        warning: None,
     });
     assert_eq!(app.primary_text(), Some("hello"));
     assert_eq!(app.bubble.target_lang, "en");
@@ -2683,6 +2688,7 @@ fn monolingual_same_language_result_auto_reroutes_once_without_looping() {
     app.preview_replacement(selection::replacement::Captured {
         text: "bonjour".into(),
         target: Some(selection::replacement::Target::browser_for_test()),
+        warning: None,
     });
     // Local script detection only sees "latin", so target initially picks native ("fr")
     assert_eq!(app.bubble.target_lang, "fr");

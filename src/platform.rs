@@ -29,11 +29,28 @@ pub fn save_with_autostart(
     enabled: Option<bool>,
     persist: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    use winreg::{RegKey, RegValue, enums::HKEY_CURRENT_USER, types::ToRegValue};
+    use winreg::{
+        RegKey, RegValue,
+        enums::{HKEY_CURRENT_USER, KEY_READ},
+        types::ToRegValue,
+    };
     let Some(enabled) = enabled else {
         return persist();
     };
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if !enabled {
+        match hkcu
+            .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_READ)
+        {
+            Ok(key) => match key.get_raw_value("glosyn") {
+                Ok(_) => drop(key),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return persist(),
+                Err(error) => return Err(format!("无法读取开机启动项：{error}")),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return persist(),
+            Err(error) => return Err(format!("无法读取开机启动项：{error}")),
+        }
+    }
     let (key, _) = hkcu
         .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
         .map_err(|error| format!("无法打开开机启动项：{error}"))?;
@@ -230,7 +247,9 @@ static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 /// named mutex handle is intentionally kept alive until shutdown or self-update.
 pub fn ensure_single_instance() -> Result<bool, String> {
     use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
+    };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::PCWSTR;
 
@@ -246,6 +265,7 @@ pub fn ensure_single_instance() -> Result<bool, String> {
                     Ok(true)
                 }
             }
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(false),
             Err(err) => Err(format!("无法检查已运行的实例：{err}")),
         }
     }
@@ -255,21 +275,49 @@ pub fn ensure_single_instance() -> Result<bool, String> {
 /// an in-place self-update handoff.
 pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
     };
+    use windows::core::PWSTR;
 
     if pid == 0 || pid == std::process::id() {
         return Err("更新交接的进程编号无效。".into());
     }
     unsafe {
-        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+        let handle = match OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
             Ok(handle) => handle,
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(()),
             Err(e) => return Err(format!("无法检查旧版进程：{e}")),
         };
+        let mut path = vec![0u16; 32768];
+        let mut length = path.len() as u32;
+        if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(handle);
+            return Ok(());
+        }
+        let process = std::path::PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
+        if !process
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("glosyn.exe"))
+        {
+            let _ = CloseHandle(handle);
+            return Ok(());
+        }
         let wait = WaitForSingleObject(handle, timeout_ms);
         let error = windows::core::Error::from_win32();
         let _ = CloseHandle(handle);
@@ -840,27 +888,33 @@ fn is_borderless_fullscreen_window(
 
 /// Inspect why the current foreground window is (or is not) considered fullscreen busy.
 pub fn fullscreen_reason() -> FullscreenReason {
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
     use windows::Win32::UI::Shell::{
         QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, IsZoomed};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetCursorPos, GetWindowLongPtrW, IsZoomed,
+    };
 
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
+        let fg = foreground_window();
+        if fg == 0 || window_process_id(fg) == std::process::id() || is_shell_window(fg) {
+            return FullscreenReason::None;
+        }
+        let mut cursor = POINT::default();
+        let cursor_on_foreground_monitor = GetCursorPos(&mut cursor).is_ok()
+            && MonitorFromWindow(HWND(fg as *mut core::ffi::c_void), MONITOR_DEFAULTTONEAREST)
+                == MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if cursor_on_foreground_monitor && let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return FullscreenReason::D3dFullscreen;
             }
             if state == QUNS_PRESENTATION_MODE {
                 return FullscreenReason::PresentationMode;
             }
-        }
-        let fg = foreground_window();
-        if fg == 0 || window_process_id(fg) == std::process::id() || is_shell_window(fg) {
-            return FullscreenReason::None;
         }
         let Some(visible) = visible_window_rect(fg) else {
             return FullscreenReason::None;

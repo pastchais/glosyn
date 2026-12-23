@@ -420,7 +420,7 @@ pub enum AppEvent {
     },
     ReplacementFinished {
         seq: u64,
-        result: Result<(), &'static str>,
+        result: Result<selection::replacement::WriteResult, &'static str>,
     },
     Ocr {
         seq: u64,
@@ -1000,6 +1000,7 @@ impl GlosynApp {
         if translation_settings_changed(previous, &self.settings) {
             self.invalidate_cached_results();
         }
+        self.refresh_active_run_settings();
         if self.settings.service_enabled("dictionary") {
             translate::dictionary::warm_up({
                 let wake = self.wake.clone();
@@ -1029,6 +1030,17 @@ impl GlosynApp {
             trig.update_config(self.trigger_config());
         }
         self.refresh_tray_state();
+    }
+
+    fn refresh_active_run_settings(&mut self) {
+        let active_profile = self.active_llm_profile().to_owned();
+        let settings = &self.settings;
+        if let Some(run) = &mut self.active_run {
+            run.deferred_services
+                .retain(|service| settings.service_enabled(&service.name()));
+            run.settings = settings.clone();
+            run.settings.llm_profile = active_profile;
+        }
     }
 
     fn trigger_config(&self) -> TriggerConfig {
@@ -1687,13 +1699,15 @@ impl GlosynApp {
     }
 
     pub fn expand_minimal_to_bubble(&mut self) {
+        if self.replacement_writing() {
+            return;
+        }
         if self.replacement.is_some() {
             self.invalidate_capture();
         }
-        let active_profile = self.active_llm_profile().to_owned();
         if let Some(run) = &mut self.active_run {
             run.request.translation_only = false;
-            run.settings.llm_profile = active_profile;
+            run.request.polish = false;
         }
         self.dispatch_deferred_services();
         if let Some(text) = self.minimal.ocr_text.take() {
@@ -1842,6 +1856,10 @@ impl GlosynApp {
         let preview = intent == TranslationIntent::LocalPreview;
         let force = intent == TranslationIntent::Refresh;
         let explicit_target = intent == TranslationIntent::Reroute;
+        let previous_source = self.bubble.source.clone();
+        let previous_detected = self.bubble.detected.clone();
+        let preserve_polish_detection =
+            polish && previous_source == raw_text && !previous_detected.is_empty();
         if !self.begin_translation() {
             return;
         }
@@ -2050,7 +2068,11 @@ impl GlosynApp {
             handle.abort();
         }
         self.bubble.target_lang = resolved_target.clone();
-        self.bubble.detected = display_detected;
+        self.bubble.detected = if preserve_polish_detection {
+            previous_detected
+        } else {
+            display_detected
+        };
         self.bubble.source_mixed = source_mixed;
         self.bubble.cards = cards;
         self.bubble.lexical = self.bubble.cards.iter().find_map(|c| c.dictionary.clone());
@@ -2094,7 +2116,9 @@ impl GlosynApp {
         // (supports both English -> Chinese and short Chinese -> English in Bubble & Minimal).
         if !preview
             && !self.settings.service_enabled("dictionary")
-            && (translate::dictionary::is_english_word_query(&raw_text)
+            && !polish
+            && ((translate::dictionary::is_english_word_query(&raw_text)
+                && languages::canonical(&resolved_target) == languages::ZH_HANS)
                 || (translate::dictionary::is_short_cjk_word_query(&raw_text)
                     && resolved_target == "en"))
         {
@@ -2153,6 +2177,7 @@ impl GlosynApp {
             .runtime
             .as_ref()
             .map(|runtime| runtime.handle().clone())
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
             self.notify("异步运行时初始化失败，无法翻译。".into(), true);
             return;
@@ -2354,6 +2379,7 @@ impl GlosynApp {
                 run_id, service, ..
             } => (*run_id, *service),
         };
+        let replacement_polishing = self.replacement_polishing();
         let Some(card) = self
             .bubble
             .cards
@@ -2383,6 +2409,7 @@ impl GlosynApp {
                 // language. An echo must not win the race or enter the cache.
                 if self.bubble.source_mixed
                     && service != Service::Dictionary
+                    && !replacement_polishing
                     && result
                         .text
                         .trim()
@@ -2474,14 +2501,17 @@ impl GlosynApp {
     }
 
     fn promote_deferred_service(&mut self) {
-        if self.mode != Mode::Minimal || self.bubble.dirty || !self.has_deferred_services() {
+        if !(self.mode == Mode::Minimal || (self.mode == Mode::Hidden && self.replacing()))
+            || self.bubble.dirty
+            || !self.has_deferred_services()
+        {
             return;
         }
-        let Some(run_id) = self.active_run.as_ref().map(|run| run.id) else {
+        if self.active_run.is_none() {
             return;
-        };
+        }
         for card in &self.bubble.cards {
-            if card.run_id != run_id || card.service == Service::Dictionary {
+            if card.service == Service::Dictionary {
                 continue;
             }
             if !card.is_terminal() || card.complete() {
@@ -2527,28 +2557,70 @@ impl GlosynApp {
             .filter(|service| {
                 (!polish || service.supports_polish())
                     && !self.bubble.cards.iter().any(|card| {
-                        card.service == *service && card.run_id == run_id && !card.is_terminal()
+                        card.service == *service && (!card.is_terminal() || card.complete())
                     })
             })
             .collect();
         if services.is_empty() {
             return;
         }
-        settings.services.enabled = services.iter().map(|service| service.name()).collect();
-        for service in &services {
-            if self
-                .bubble
-                .cards
-                .iter()
-                .any(|card| card.service == *service && card.run_id == run_id)
+        let mut cached = Vec::new();
+        let mut misses = Vec::new();
+        for service in services {
+            let key = QueryKey::new(&req, service, &settings);
+            if self.settings.history_enabled
+                && let Some(result) = self.translation_cache.get(key)
             {
-                continue;
+                let mut card = CardState::new(service);
+                card.run_id = run_id;
+                card.query = Some(key);
+                let insert_at = self
+                    .bubble
+                    .cards
+                    .iter()
+                    .position(|existing| {
+                        service_rank(&self.settings, existing.service)
+                            > service_rank(&self.settings, service)
+                    })
+                    .unwrap_or(self.bubble.cards.len());
+                self.bubble.cards.insert(insert_at, card);
+                cached.push(RunEvent::Done {
+                    run_id,
+                    service,
+                    result: Box::new(result),
+                });
+            } else {
+                misses.push((service, key));
             }
+        }
+        if misses.is_empty() {
+            for event in cached {
+                self.apply_run_event(event);
+            }
+            return;
+        }
+        let Some(runtime) = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            if let Some(run) = &mut self.active_run {
+                run.deferred_services
+                    .extend(misses.into_iter().map(|(service, _)| service));
+            }
+            for event in cached {
+                self.apply_run_event(event);
+            }
+            return;
+        };
+        settings.services.enabled = misses.iter().map(|(service, _)| service.name()).collect();
+        for (service, key) in &misses {
             let mut card = CardState::new(*service);
             card.run_id = run_id;
             card.streaming = true;
             card.started_at = Some(Instant::now());
-            card.query = Some(QueryKey::new(&req, *service, &settings));
+            card.query = Some(*key);
             let insert_at = self
                 .bubble
                 .cards
@@ -2560,14 +2632,6 @@ impl GlosynApp {
                 .unwrap_or(self.bubble.cards.len());
             self.bubble.cards.insert(insert_at, card);
         }
-        let Some(runtime) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.handle().clone())
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-        else {
-            return;
-        };
         let wake = self.wake_callback();
         let _guard = runtime.enter();
         let handles = translate::run(
@@ -2579,6 +2643,9 @@ impl GlosynApp {
             wake,
         );
         self.translation_handles.extend(handles);
+        for event in cached {
+            self.apply_run_event(event);
+        }
     }
 
     fn maybe_reroute_same_language(&mut self) -> bool {
@@ -3486,6 +3553,9 @@ impl GlosynApp {
     }
 
     fn toggle_minimal(&mut self) {
+        if self.replacement_writing() {
+            return;
+        }
         let minimal = !self.settings.minimal_translation;
         if !self.save_quick_setting(|settings| settings.minimal_translation = minimal) {
             return;
@@ -3622,6 +3692,8 @@ impl GlosynApp {
             source: source.into(),
             translation: card.text.clone(),
             phonetic,
+            source_app: platform::process_executable_name(self.previous_foreground)
+                .unwrap_or_default(),
             source_lang: source_lang.into(),
             target_lang: target_lang.into(),
             service: card.service.name(),
@@ -4141,6 +4213,7 @@ impl GlosynApp {
         let was_auto_update = self.settings.update.auto_update;
         self.autostart_error = None;
         self.settings = draft;
+        self.refresh_active_run_settings();
         diagnostics::set_file_logging(self.settings.diagnostics_logging);
         self.invalidate_cached_results();
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
@@ -4480,6 +4553,16 @@ impl GlosynApp {
                     Some(text) => self.show_selection_badge(text, cursor_phys, source_hwnd),
                     None => self.show_deferred_selection_badge(cursor_phys, source_hwnd),
                 },
+                TriggerEvent::FollowSelection { text, source_hwnd } => {
+                    if !self.selection_paused
+                        && trigger::window_allowed(&self.trigger_config(), source_hwnd)
+                        && platform::window_integrity_relation(source_hwnd)
+                            != platform::IntegrityRelation::ElevatedTarget
+                    {
+                        self.previous_foreground = source_hwnd;
+                        self.open_with_text(text, self.settings.minimal_translation);
+                    }
+                }
                 TriggerEvent::DismissBadge => {
                     if self.mode == Mode::Badge {
                         self.request_hide();
@@ -4900,13 +4983,16 @@ fn letter_code(name: &str) -> Option<Code> {
 /// Settings that change what a translation request returns. UI-only settings
 /// (theme, scale, width, logging, ...) must not flush cached results.
 fn translation_settings_changed(previous: &Settings, next: &Settings) -> bool {
-    previous.services != next.services
+    let mut previous_services = previous.services.clone();
+    let mut next_services = next.services.clone();
+    previous_services.order.clear();
+    next_services.order.clear();
+    previous_services != next_services
         || previous.target_language != next.target_language
         || previous.language_pair != next.language_pair
         || previous.identifier != next.identifier
         || previous.llm_profile != next.llm_profile
         || previous.glossary != next.glossary
-        || previous.direct_replacement != next.direct_replacement
 }
 
 fn build_trigger_config(settings: &Settings) -> TriggerConfig {
@@ -4914,6 +5000,7 @@ fn build_trigger_config(settings: &Settings) -> TriggerConfig {
         double_ctrl: settings.hotkeys.double_ctrl,
         selection_badge: settings.hotkeys.selection_badge,
         selection_badge_ibeam: settings.hotkeys.selection_badge_ibeam,
+        follow_selection: false,
         fullscreen_dnd: settings.fullscreen_dnd,
         excluded_apps: settings.hotkeys.excluded_apps.clone(),
         paused: false,
@@ -5515,6 +5602,60 @@ mod tests {
         let mut next = base.clone();
         next.services.enabled.clear();
         assert!(translation_settings_changed(&base, &next));
+
+        let mut next = base.clone();
+        next.services.order.reverse();
+        next.direct_replacement = !base.direct_replacement;
+        assert!(!translation_settings_changed(&base, &next));
+    }
+
+    #[test]
+    fn settings_refresh_prunes_deferred_services_and_preserves_active_profile_override() {
+        let mut app = GlosynApp::for_test();
+        app.settings.services.enabled = vec![Service::Google.name()];
+        app.bubble.llm_profile_override = Some("academic".into());
+        let mut run = TranslationRun::fixture(9, "hello", "en", "zh-HANS");
+        run.deferred_services = vec![Service::Google, Service::YoudaoWeb];
+        app.active_run = Some(run);
+        app.refresh_active_run_settings();
+        let run = app.active_run.as_ref().unwrap();
+        assert_eq!(run.deferred_services, vec![Service::Google]);
+        assert_eq!(run.settings.llm_profile, "academic");
+    }
+
+    #[test]
+    fn deferred_services_use_cache_before_runtime_and_never_leave_stuck_cards() {
+        let mut cached = GlosynApp::for_test();
+        cached.settings.history_enabled = true;
+        let mut run = TranslationRun::fixture(10, "hello", "en", "zh-HANS");
+        run.deferred_services = vec![Service::Google];
+        let key = QueryKey::new(&run.request, Service::Google, &run.settings);
+        cached.translation_cache.insert(
+            key,
+            &translate::ProviderResult {
+                text: "你好".into(),
+                ..Default::default()
+            },
+        );
+        cached.active_run = Some(run);
+        cached.dispatch_deferred_services();
+        assert!(cached.bubble.cards.iter().any(|card| {
+            card.service == Service::Google && card.complete() && card.text == "你好"
+        }));
+        assert!(!cached.bubble.cards.iter().any(|card| card.streaming));
+        assert!(cached.translation_handles.is_empty());
+
+        let mut no_runtime = GlosynApp::for_test();
+        no_runtime.settings.history_enabled = false;
+        let mut run = TranslationRun::fixture(11, "hello", "en", "zh-HANS");
+        run.deferred_services = vec![Service::Google];
+        no_runtime.active_run = Some(run);
+        no_runtime.dispatch_deferred_services();
+        assert!(no_runtime.bubble.cards.is_empty());
+        assert_eq!(
+            no_runtime.active_run.as_ref().unwrap().deferred_services,
+            vec![Service::Google]
+        );
     }
 
     #[test]

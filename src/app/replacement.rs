@@ -52,10 +52,9 @@ impl GlosynApp {
         let Some(run) = self.active_run.as_ref().filter(|run| run.id >= first_run) else {
             return;
         };
-        let issue = captured
-            .target
-            .is_none()
+        let issue = (captured.target.is_none() && captured.warning.is_none())
             .then_some("选区只读或无法验证，请复制译文。");
+        let warning = captured.warning;
         self.replacement = Some(Replacement {
             run_id: run.id,
             target: captured.target,
@@ -100,6 +99,12 @@ impl GlosynApp {
         // editor in front until either writing or falling back to a preview.
         if direct {
             self.set_mode(Mode::Hidden);
+        }
+        if let Some(warning) = warning {
+            self.notify(warning, true);
+            if selection::has_backup() {
+                self.show_bubble(None);
+            }
         }
     }
 
@@ -259,15 +264,18 @@ impl GlosynApp {
     }
 
     pub(super) fn sync_replacement_polish_with_target(&mut self) {
-        if self.replacement.is_none() || self.bubble.detected.is_empty() {
+        if self.replacement.is_none() {
             return;
         }
-        let same = languages::same_language(&self.bubble.detected, &self.bubble.target_lang);
+        let polish_language = self.polish_language();
+        let same = languages::same_language(&polish_language, &self.bubble.target_lang);
         let can_polish = self.can_polish_replacement();
         let Some(replacement) = &mut self.replacement else {
             return;
         };
-        if same && can_polish {
+        if replacement.polish && !same {
+            replacement.polish = false;
+        } else if same && can_polish {
             replacement.polish = true;
             replacement.direct = false;
         } else if !same {
@@ -279,9 +287,80 @@ impl GlosynApp {
         if !self.bubble.detected.is_empty() {
             languages::canonical(&self.bubble.detected).to_owned()
         } else if !self.bubble.source_lang.is_empty() && self.bubble.source_lang != "auto" {
-            self.bubble.source_lang.clone()
+            languages::canonical(&self.bubble.source_lang).to_owned()
         } else {
-            self.settings.reading_language().to_owned()
+            let mut has_han = false;
+            let mut has_kana = false;
+            let mut has_hangul = false;
+            let mut has_cyrillic = false;
+            let mut has_latin = false;
+            for ch in self.bubble.source.chars() {
+                let code = ch as u32;
+                if matches!(code, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D) {
+                    has_kana = true;
+                } else if matches!(
+                    code,
+                    0x3400..=0x4DBF
+                        | 0x4E00..=0x9FFF
+                        | 0xF900..=0xFAFF
+                        | 0x20000..=0x323AF
+                ) {
+                    has_han = true;
+                } else if matches!(code, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF) {
+                    has_hangul = true;
+                } else if matches!(code, 0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F) {
+                    has_cyrillic = true;
+                } else if ch.is_ascii_alphabetic()
+                    || matches!(
+                        code,
+                        0x00C0..=0x024F
+                            | 0x1E00..=0x1EFF
+                            | 0x2C60..=0x2C7F
+                            | 0xA720..=0xA7FF
+                    )
+                {
+                    has_latin = true;
+                }
+            }
+            if has_kana {
+                "ja".into()
+            } else if has_hangul {
+                "ko".into()
+            } else if has_cyrillic {
+                "ru".into()
+            } else if has_han {
+                languages::ZH_HANS.into()
+            } else if has_latin {
+                let detected = langdetect::detect(&self.bubble.source);
+                self.settings
+                    .language_pair
+                    .as_ref()
+                    .and_then(|pair| {
+                        [pair.native.as_str(), pair.foreign.as_str()]
+                            .into_iter()
+                            .find(|language| {
+                                languages::same_language(language, &detected)
+                                    && matches!(
+                                        languages::canonical(language),
+                                        "en" | "fr" | "de" | "es" | "pt" | "it"
+                                    )
+                            })
+                            .or_else(|| {
+                                [pair.foreign.as_str(), pair.native.as_str()]
+                                    .into_iter()
+                                    .find(|language| {
+                                        matches!(
+                                            languages::canonical(language),
+                                            "en" | "fr" | "de" | "es" | "pt" | "it"
+                                        )
+                                    })
+                            })
+                    })
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "en".into())
+            } else {
+                self.settings.reading_language().to_owned()
+            }
         }
     }
 
@@ -290,14 +369,10 @@ impl GlosynApp {
             return;
         }
         if self.replacement_polishing() {
+            let direction = self.polish_language();
             self.replacement.as_mut().unwrap().polish = false;
             self.bubble.target_lang_manual = false;
-            let direction = if self.bubble.detected.is_empty() {
-                self.bubble.source_lang.as_str()
-            } else {
-                self.bubble.detected.as_str()
-            };
-            self.bubble.target_lang = self.settings.translation_target(direction, "");
+            self.bubble.target_lang = self.settings.translation_target(&direction, "");
             self.submit();
             return;
         }
@@ -404,7 +479,8 @@ impl GlosynApp {
         }
         if self.can_replace() {
             self.confirm_replacement();
-        } else if self.bubble.cards.iter().all(CardState::is_terminal)
+        } else if (self.bubble.cards.iter().all(CardState::is_terminal)
+            && !self.has_deferred_services())
             || self.replacement_issue().is_some()
         {
             self.replacement.as_mut().unwrap().direct = false;
@@ -456,33 +532,49 @@ impl GlosynApp {
         }
     }
 
-    pub(super) fn finish_replacement(&mut self, result: Result<(), &'static str>) {
+    pub(super) fn finish_replacement(
+        &mut self,
+        result: Result<selection::replacement::WriteResult, &'static str>,
+    ) {
         let Some(r) = &mut self.replacement else {
             return;
         };
         if !r.writing {
             return;
         }
-        if let Err(error) = result {
-            diagnostics::warn(
-                diagnostics::Category::Replacement,
-                "write_failed",
-                serde_json::json!({ "reason": error }),
-            );
-            r.issue = Some(error);
-            r.direct = false;
-            r.writing = false;
-            if self.mode == Mode::Hidden {
-                self.set_mode(Mode::Minimal);
+        match result {
+            Err(error) => {
+                diagnostics::warn(
+                    diagnostics::Category::Replacement,
+                    "write_failed",
+                    serde_json::json!({ "reason": error }),
+                );
+                r.issue = Some(error);
+                r.direct = false;
+                r.writing = false;
+                if self.mode == Mode::Hidden {
+                    self.set_mode(Mode::Minimal);
+                }
             }
-        } else {
-            diagnostics::info(
-                diagnostics::Category::Replacement,
-                "write_succeeded",
-                serde_json::json!({}),
-            );
-            self.suppress_focus_restore_once = self.mode != Mode::Hidden;
-            self.request_hide();
+            Ok(result) => {
+                diagnostics::info(
+                    diagnostics::Category::Replacement,
+                    "write_succeeded",
+                    serde_json::json!({}),
+                );
+                if let Some(warning) = result.warning {
+                    r.writing = false;
+                    r.direct = false;
+                    r.issue = Some("剪贴板备份需要处理，请查看恢复控件。");
+                    self.notify(warning, true);
+                    if self.mode == Mode::Hidden {
+                        self.show_bubble(None);
+                    }
+                } else {
+                    self.suppress_focus_restore_once = self.mode != Mode::Hidden;
+                    self.request_hide();
+                }
+            }
         }
     }
 }
@@ -508,6 +600,7 @@ mod tests {
         app.preview_replacement(Captured {
             text: text.into(),
             target,
+            warning: None,
         });
         app
     }
@@ -719,6 +812,106 @@ mod tests {
     }
 
     #[test]
+    fn hidden_direct_replacement_keeps_the_minimal_fallback_cascade_alive() {
+        let mut app = preview();
+        app.replacement.as_mut().unwrap().direct = true;
+        app.mode = Mode::Hidden;
+        let run_id = app.active_run.as_ref().unwrap().id;
+        app.handle_run_event(RunEvent::Failed {
+            run_id,
+            service: Service::Google,
+            message: "provider failed".into(),
+            partial: String::new(),
+        });
+        assert_eq!(app.mode, Mode::Hidden);
+        assert!(app.translation_handles.contains_key(&Service::YoudaoWeb));
+        assert!(!app.has_deferred_services());
+        assert!(
+            app.bubble
+                .cards
+                .iter()
+                .any(|card| card.service == Service::YoudaoWeb && card.streaming)
+        );
+    }
+
+    #[test]
+    fn direct_replacement_waits_when_terminal_cards_have_deferred_services() {
+        let mut app = preview();
+        app.replacement.as_mut().unwrap().direct = true;
+        app.mode = Mode::Hidden;
+        let run = app.active_run.as_mut().unwrap();
+        run.deferred_services = vec![Service::YoudaoWeb];
+        let card = app
+            .bubble
+            .cards
+            .iter_mut()
+            .find(|card| card.service == Service::Google)
+            .unwrap();
+        card.streaming = false;
+        card.finished = true;
+        card.error = Some("failed".into());
+        app.poll_replacement();
+        assert!(app.replacement.as_ref().unwrap().direct);
+    }
+
+    #[test]
+    fn polish_language_uses_script_and_clears_polish_for_a_different_target() {
+        let mut app = preview_for("bonjour", Some(Target::browser_for_test()));
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "en".into(),
+            foreign: "fr".into(),
+        });
+        app.bubble.detected.clear();
+        app.bubble.source_lang = "auto".into();
+        assert_eq!(app.polish_language(), "fr");
+        app.replacement.as_mut().unwrap().polish = true;
+        app.bubble.target_lang = "en".into();
+        app.sync_replacement_polish_with_target();
+        assert!(!app.replacement_polishing());
+    }
+
+    #[test]
+    fn polish_keeps_a_previously_detected_provider_language() {
+        let mut app = preview_for("hello", Some(Target::browser_for_test()));
+        app.bubble.detected = "en".into();
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        app.toggle_replacement_polish();
+        assert_eq!(app.bubble.detected, "en");
+        assert!(app.active_run.as_ref().unwrap().request.polish);
+    }
+
+    #[test]
+    fn natural_mixed_text_completes_instead_of_becoming_an_echo_error_during_polish() {
+        let mut app = preview_for("i need 爱你", Some(Target::browser_for_test()));
+        let run_id = app.active_run.as_ref().unwrap().id;
+        app.replacement.as_mut().unwrap().polish = true;
+        app.active_run.as_mut().unwrap().request.polish = true;
+        let card = app
+            .bubble
+            .cards
+            .iter_mut()
+            .find(|card| card.service == Service::Google)
+            .unwrap();
+        card.streaming = true;
+        card.finished = false;
+        app.handle_run_event(RunEvent::Done {
+            run_id,
+            service: Service::Google,
+            result: Box::new(translate::ProviderResult {
+                text: "i need 爱你".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            app.replacement_issue(),
+            Some("原文表达已较自然，无需替换。")
+        );
+    }
+
+    #[test]
     fn exiting_polish_for_native_source_returns_to_configured_foreign_language() {
         let mut app = GlosynApp::for_test();
         app.runtime = Some(
@@ -735,6 +928,7 @@ mod tests {
         app.preview_replacement(Captured {
             text: "こんにちは".into(),
             target: Some(Target::paste_fallback_for_test()),
+            warning: None,
         });
         assert_eq!(app.bubble.target_lang, "fr");
         assert!(app.replacement_uses_paste_fallback());
@@ -757,7 +951,7 @@ mod tests {
         assert!(direct);
         assert_eq!(text, "再见");
         assert!(app.take_replacement_write().is_none());
-        app.finish_replacement(Ok(()));
+        app.finish_replacement(Ok(selection::replacement::WriteResult { warning: None }));
         assert!(!app.replacing());
         assert_eq!(app.mode, Mode::Hidden);
         assert!(app.take_replacement_write().is_none());

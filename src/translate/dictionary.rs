@@ -96,6 +96,131 @@ fn slot() -> &'static DictionaryCache {
     ENTRIES.get_or_init(Default::default)
 }
 
+fn valid_ascii_word(word: &str, min: usize, max: usize) -> bool {
+    let len = word.len();
+    (min..=max).contains(&len) && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+fn bounded_damerau(left: &[u8], right: &[u8]) -> Option<u8> {
+    if left.len().abs_diff(right.len()) > 2 {
+        return None;
+    }
+    let mut previous_previous = vec![0u8; right.len() + 1];
+    let mut previous: Vec<u8> = (0..=right.len()).map(|value| value as u8).collect();
+    for left_index in 1..=left.len() {
+        let mut current = vec![0u8; right.len() + 1];
+        current[0] = left_index as u8;
+        for right_index in 1..=right.len() {
+            current[right_index] = (previous[right_index].saturating_add(1))
+                .min(current[right_index - 1].saturating_add(1))
+                .min(
+                    previous[right_index - 1]
+                        .saturating_add(u8::from(left[left_index - 1] != right[right_index - 1])),
+                );
+            if left_index > 1
+                && right_index > 1
+                && left[left_index - 1] == right[right_index - 2]
+                && left[left_index - 2] == right[right_index - 1]
+            {
+                current[right_index] =
+                    current[right_index].min(previous_previous[right_index - 2].saturating_add(1));
+            }
+        }
+        previous_previous = previous;
+        previous = current;
+    }
+    (previous[right.len()] <= 2).then_some(previous[right.len()])
+}
+
+#[allow(dead_code)]
+pub fn suggest_corrections(word: &str, limit: usize) -> Vec<String> {
+    if limit == 0 || !valid_ascii_word(word, 3, 32) {
+        return Vec::new();
+    }
+    let snapshot = slot().current.read().expect("dictionary snapshot");
+    let Some(dictionary) = snapshot.as_ref() else {
+        return Vec::new();
+    };
+    suggest_corrections_in(&dictionary.words, word, limit)
+}
+
+fn suggest_corrections_in(words: &DictMap, word: &str, limit: usize) -> Vec<String> {
+    if limit == 0 || !valid_ascii_word(word, 3, 32) {
+        return Vec::new();
+    }
+    let query = word.to_ascii_lowercase();
+    let mut suggestions: Vec<(u8, String)> = words
+        .keys()
+        .filter(|candidate| {
+            candidate.len().abs_diff(query.len()) <= 2
+                && candidate.len() >= 3
+                && candidate.len() <= 32
+                && candidate.bytes().all(|byte| byte.is_ascii_alphabetic())
+        })
+        .filter_map(|candidate| {
+            bounded_damerau(query.as_bytes(), candidate.as_bytes())
+                .map(|distance| (distance, candidate.clone()))
+        })
+        .collect();
+    suggestions.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.len().cmp(&right.1.len()))
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    suggestions
+        .into_iter()
+        .take(limit)
+        .map(|(_, word)| word)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn prefix_completions(prefix: &str, limit: usize) -> Vec<(String, String)> {
+    if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
+        return Vec::new();
+    }
+    let snapshot = slot().current.read().expect("dictionary snapshot");
+    let Some(dictionary) = snapshot.as_ref() else {
+        return Vec::new();
+    };
+    prefix_completions_in(&dictionary.words, prefix, limit)
+}
+
+fn prefix_completions_in(words: &DictMap, prefix: &str, limit: usize) -> Vec<(String, String)> {
+    if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
+        return Vec::new();
+    }
+    let prefix = prefix.to_ascii_lowercase();
+    let mut matches: Vec<_> = words
+        .iter()
+        .filter(|(word, _)| {
+            word.len() <= 32
+                && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+                && word.starts_with(&prefix)
+        })
+        .map(|(word, entry)| {
+            let meaning = entry
+                .meanings
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default()
+                .chars()
+                .take(96)
+                .collect();
+            (word.clone(), meaning)
+        })
+        .collect();
+    matches.sort_by(|left, right| {
+        left.0
+            .len()
+            .cmp(&right.0.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    matches.into_iter().take(limit).collect()
+}
+
 fn parse_csv_into<R: Read>(
     reader: R,
     delimiter: u8,
@@ -867,6 +992,44 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_corrections_and_prefix_completion_are_bounded_and_sorted() {
+        let mut words = DictMap::new();
+        words.insert(
+            "ephemeral".into(),
+            RawEntry {
+                phonetic: String::new(),
+                meanings: "adj. 短暂的\nsecond meaning".into(),
+            },
+        );
+        words.insert(
+            "ephemeris".into(),
+            RawEntry {
+                phonetic: String::new(),
+                meanings: "n. 星历表".into(),
+            },
+        );
+        words.insert(
+            "receive".into(),
+            RawEntry {
+                phonetic: String::new(),
+                meanings: "v. 收到".into(),
+            },
+        );
+        assert!(suggest_corrections_in(&words, "ephemerl", 5).contains(&"ephemeral".into()));
+        assert!(suggest_corrections_in(&words, "recieve", 5).contains(&"receive".into()));
+        assert_eq!(
+            prefix_completions_in(&words, "ephem", 5),
+            vec![
+                ("ephemeral".into(), "adj. 短暂的".into()),
+                ("ephemeris".into(), "n. 星历表".into()),
+            ]
+        );
+        assert!(suggest_corrections_in(&words, "a", 5).is_empty());
+        assert!(prefix_completions_in(&words, "ab-", 5).is_empty());
+        assert_eq!(suggest_corrections_in(&words, "ephemerl", 1).len(), 1);
+    }
 
     #[test]
     fn corrupted_gzip_is_not_a_successful_dictionary_load() {

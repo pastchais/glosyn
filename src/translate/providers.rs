@@ -155,10 +155,17 @@ fn is_wrapped_in_quotes(text: &str) -> bool {
     let trimmed = text.trim();
     const PAIRS: &[(char, char)] = &[('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
     PAIRS.iter().any(|&(open, close)| {
-        trimmed
+        let Some(inner) = trimmed
             .strip_prefix(open)
             .and_then(|s| s.strip_suffix(close))
-            .is_some()
+        else {
+            return false;
+        };
+        if open == close {
+            !inner.contains(open)
+        } else {
+            !inner.contains(open) && !inner.contains(close)
+        }
     })
 }
 
@@ -170,6 +177,13 @@ fn clean_openai_text(text: &str, source: &str) -> String {
             if let Some(inner) = trimmed
                 .strip_prefix(open)
                 .and_then(|s| s.strip_suffix(close))
+                .filter(|inner| {
+                    if open == close {
+                        !inner.contains(open)
+                    } else {
+                        !inner.contains(open) && !inner.contains(close)
+                    }
+                })
             {
                 trimmed = inner.trim();
                 break;
@@ -1469,7 +1483,7 @@ async fn youdao_web(
     let http = youdao_web_client()?;
 
     let word = dictionary::clean_lookup_word(&req.text);
-    let lexical = if dict_seed.is_empty() {
+    let lexical = if req.translation_only || dict_seed.is_empty() {
         None
     } else if req.target_lang == languages::ZH_HANS && dictionary::allows_english_lookup(req) {
         youdao_lookup(&http, word, dict_seed).await.ok()
@@ -1881,8 +1895,11 @@ async fn youdao_lookup_cjk(
     }
 
     if by_pos.is_empty() {
-        return dictionary::lookup_cjk_pos(cjk_word)?
-            .ok_or_else(|| TranslateError::Message("有道汉英词典未找到该词条".into()));
+        let word = cjk_word.to_owned();
+        let result = dictionary::in_background(move || dictionary::lookup_cjk_pos(&word))
+            .await
+            .map_err(TranslateError::Message)??;
+        return result.ok_or_else(|| TranslateError::Message("有道汉英词典未找到该词条".into()));
     }
 
     let mut pos_items = Vec::new();
@@ -2199,6 +2216,10 @@ mod tests {
         assert_eq!(
             clean_openai_text("“你好世界”", "\"Hello world\""),
             "“你好世界”"
+        );
+        assert_eq!(
+            clean_openai_text("\"Hello\" and \"World\"", "你好"),
+            "\"Hello\" and \"World\""
         );
     }
 

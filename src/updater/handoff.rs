@@ -10,8 +10,7 @@ use windows::Win32::Foundation::{
     DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, PAGE_READONLY,
-    UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
@@ -32,8 +31,6 @@ use super::{
     verified_hash,
 };
 
-const ARCHIVE_SECTION_PREFIX: &str = "Local\\GlosynArchive";
-const MANIFEST_SECTION_PREFIX: &str = "Local\\GlosynManifest";
 const MAX_SHARED_MANIFEST_BYTES: usize =
     signature::MAX_MANIFEST_BYTES + signature::MAX_SIG_BYTES + 8;
 
@@ -142,18 +139,12 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 // The unelevated process opens the file. The helper receives only this bounded, read-only section.
-fn share_file_section(
-    prefix: &str,
-    id: &str,
-    path: &Path,
-    max_bytes: usize,
-) -> Result<(OwnedHandle, usize), String> {
+fn share_file_section(path: &Path, max_bytes: usize) -> Result<(OwnedHandle, usize), String> {
     let archive = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = archive.metadata().map_err(|e| e.to_string())?.len();
     if !(1..=max_bytes as u64).contains(&len) {
         return Err("暂存更新包大小无效".into());
     }
-    let name = wide(OsStr::new(&format!("{prefix}-{id}")));
     let mapping = unsafe {
         CreateFileMappingW(
             HANDLE(archive.as_raw_handle()),
@@ -161,7 +152,7 @@ fn share_file_section(
             PAGE_READONLY,
             0,
             0,
-            PCWSTR(name.as_ptr()),
+            PCWSTR::null(),
         )
     }
     .map_err(|e| e.to_string())?;
@@ -171,20 +162,15 @@ fn share_file_section(
     ))
 }
 
-fn read_shared_section(
-    prefix: &str,
-    id: &str,
+fn read_mapped_handle(
+    mapping: &OwnedHandle,
     len: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if !(1..=max_bytes).contains(&len) {
         return Err("暂存更新包大小无效".into());
     }
-    let name = wide(OsStr::new(&format!("{prefix}-{id}")));
-    let handle = unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) }
-        .map_err(|e| e.to_string())?;
-    let mapping = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    let view = unsafe { MapViewOfFile(native(&mapping), FILE_MAP_READ, 0, 0, len) };
+    let view = unsafe { MapViewOfFile(native(mapping), FILE_MAP_READ, 0, 0, len) };
     if view.Value.is_null() {
         return Err("无法映射暂存更新包".into());
     }
@@ -193,12 +179,58 @@ fn read_shared_section(
     Ok(bytes)
 }
 
-fn share_archive(id: &str, path: &Path) -> Result<(OwnedHandle, usize), String> {
-    share_file_section(ARCHIVE_SECTION_PREFIX, id, path, MAX_ZIP_BYTES)
+fn duplicate_parent_mapping(
+    pid: u32,
+    raw: usize,
+    executable: &Path,
+) -> Result<OwnedHandle, String> {
+    use std::os::windows::ffi::OsStringExt;
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+            false,
+            pid,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    let parent = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let mut path = vec![0u16; 32768];
+    let mut length = path.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            native(&parent),
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    if std::fs::canonicalize(OsString::from_wide(&path[..length as usize]))
+        .map_err(|error| error.to_string())?
+        != executable
+            .canonicalize()
+            .map_err(|error| error.to_string())?
+    {
+        return Err("更新发起进程不匹配。".into());
+    }
+    let mut duplicate = HANDLE::default();
+    unsafe {
+        DuplicateHandle(
+            native(&parent),
+            HANDLE(raw as *mut _),
+            GetCurrentProcess(),
+            &mut duplicate,
+            FILE_MAP_READ.0,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
 }
 
-fn read_shared_archive(id: &str, len: usize) -> Result<Vec<u8>, String> {
-    read_shared_section(ARCHIVE_SECTION_PREFIX, id, len, MAX_ZIP_BYTES)
+fn share_archive(path: &Path) -> Result<(OwnedHandle, usize), String> {
+    share_file_section(path, MAX_ZIP_BYTES)
 }
 
 fn encode_manifest(manifest: &SignedManifest) -> Result<Vec<u8>, String> {
@@ -261,7 +293,7 @@ pub(super) fn install_elevated(
     }
     let id = format!("{:032x}", GUID::new().map_err(|e| e.to_string())?.to_u128());
     let signals = Signals::new()?;
-    let (_mapping, len) = share_archive(&id, archive)?;
+    let (mapping, len) = share_archive(archive)?;
 
     let mut _manifest_file = None;
     let mut _manifest_mapping = None;
@@ -270,12 +302,7 @@ pub(super) fn install_elevated(
         && let Ok(encoded) = encode_manifest(manifest)
         && let Ok(mut temp) = tempfile::NamedTempFile::new()
         && std::io::Write::write_all(&mut temp, &encoded).is_ok()
-        && let Ok((mapping, mlen)) = share_file_section(
-            MANIFEST_SECTION_PREFIX,
-            &id,
-            temp.path(),
-            MAX_SHARED_MANIFEST_BYTES,
-        )
+        && let Ok((mapping, mlen)) = share_file_section(temp.path(), MAX_SHARED_MANIFEST_BYTES)
     {
         manifest_len = mlen;
         _manifest_file = Some(temp);
@@ -284,15 +311,13 @@ pub(super) fn install_elevated(
 
     let [ready, commit, cancel] = signals.handles();
     let pid = std::process::id();
-    let args = if manifest_len > 0 {
-        OsString::from(format!(
-            "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel} {manifest_len}"
-        ))
-    } else {
-        OsString::from(format!(
-            "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel}"
-        ))
-    };
+    let manifest_handle = _manifest_mapping
+        .as_ref()
+        .map_or(0, |handle| native(handle).0 as usize);
+    let args = OsString::from(format!(
+        "--install-update {id} {tag} {len} {pid} {ready} {commit} {cancel} {} {manifest_handle} {manifest_len}",
+        native(&mapping).0 as usize,
+    ));
     let (file, args) = (wide(exe.as_os_str()), wide(&args));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -321,6 +346,7 @@ pub(super) fn install_elevated(
         };
         unsafe { SetEvent(native(reply)) }.map_err(|e| e.to_string())?;
     } else if ready != WAIT_OBJECT_0 {
+        let _ = unsafe { SetEvent(native(&signals.cancel)) };
         return Err("等待管理员安装程序超时或失败".into());
     }
     if unsafe { WaitForSingleObject(native(&helper), 120_000) } != WAIT_OBJECT_0 {
@@ -375,13 +401,41 @@ async fn official_release(tag: &str, client: &reqwest::Client) -> Result<Release
 
 pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     let args: Vec<_> = args.collect();
-    let (id, tag, len, pid, ready, commit, cancel, manifest_len_arg) = match args.as_slice() {
-        [id, tag, len, pid, ready, commit, cancel] => {
-            (id, tag, len, pid, ready, commit, cancel, None)
-        }
-        [id, tag, len, pid, ready, commit, cancel, manifest_len] => {
-            (id, tag, len, pid, ready, commit, cancel, Some(manifest_len))
-        }
+    let (
+        id,
+        tag,
+        len,
+        pid,
+        ready,
+        commit,
+        cancel,
+        archive_handle,
+        manifest_handle,
+        manifest_len_arg,
+    ) = match args.as_slice() {
+        [
+            id,
+            tag,
+            len,
+            pid,
+            ready,
+            commit,
+            cancel,
+            archive_handle,
+            manifest_handle,
+            manifest_len,
+        ] => (
+            id,
+            tag,
+            len,
+            pid,
+            ready,
+            commit,
+            cancel,
+            archive_handle,
+            manifest_handle,
+            manifest_len,
+        ),
         _ => return 2,
     };
     let (Some(id), Some(tag)) = (id.to_str(), tag.to_str()) else {
@@ -400,34 +454,56 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     }) else {
         return 2;
     };
-    let manifest_len = match manifest_len_arg {
-        Some(raw) => match raw.to_str().and_then(|s| s.parse::<usize>().ok()) {
-            Some(v) if v <= MAX_SHARED_MANIFEST_BYTES => v,
-            _ => return 2,
-        },
-        None => 0,
+    let manifest_len = match manifest_len_arg
+        .to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        Some(v) if v <= MAX_SHARED_MANIFEST_BYTES => v,
+        _ => return 2,
     };
+    let Some(archive_handle) = archive_handle
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|handle| *handle != 0)
+    else {
+        return 2;
+    };
+    let manifest_handle = manifest_handle
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
     let Ok(current) = std::env::current_exe() else {
         return 2;
     };
     let Ok(signals) = Signals::from_parent(pid, [ready, commit, cancel], &current) else {
         return 2;
     };
+    let Ok(archive_mapping) = duplicate_parent_mapping(pid, archive_handle, &current) else {
+        return 2;
+    };
     let Some(len) = len.to_str().and_then(|s| s.parse().ok()) else {
         return 2;
     };
-    let Ok(payload) = read_shared_archive(id, len) else {
+    let Ok(payload) = read_mapped_handle(&archive_mapping, len, MAX_ZIP_BYTES) else {
         return 3;
+    };
+
+    let manifest_mapping = if manifest_len > 0 {
+        if manifest_handle == 0 {
+            return 2;
+        }
+        let Ok(mapping) = duplicate_parent_mapping(pid, manifest_handle, &current) else {
+            return 2;
+        };
+        Some(mapping)
+    } else {
+        None
     };
 
     let offline_digest = if manifest_len > 0
         && let Some(pk) = signature::builtin_public_key()
-        && let Ok(raw) = read_shared_section(
-            MANIFEST_SECTION_PREFIX,
-            id,
-            manifest_len,
-            MAX_SHARED_MANIFEST_BYTES,
-        )
+        && let Some(mapping) = &manifest_mapping
+        && let Ok(raw) = read_mapped_handle(mapping, manifest_len, MAX_SHARED_MANIFEST_BYTES)
         && let Ok(manifest) = decode_manifest(&raw)
     {
         verify_payload_with_signed_manifest(&payload, tag, &manifest, &pk).ok()
@@ -475,6 +551,7 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     let Ok(bytes) = extract_executable_bytes(&payload) else {
         return 3;
     };
+    super::cleanup_old_binary();
     if install_verified(&current, &bytes, &digest, || signals.await_launch()).is_err() {
         return 4;
     }
@@ -489,14 +566,20 @@ mod tests {
     fn windows_handoff_shares_read_only_bytes_and_requires_launch_confirmation() {
         use std::io::Write;
         for commit in [false, true] {
-            let id = format!("{:032x}", GUID::new().unwrap().to_u128());
             let signals = Signals::new().unwrap();
             let handles = signals.handles();
             let mut file = tempfile::NamedTempFile::new().unwrap();
             file.write_all(b"portable archive").unwrap();
-            let (_mapping, size) = share_archive(&id, file.path()).unwrap();
+            let (mapping, size) = share_archive(file.path()).unwrap();
+            let raw_mapping = native(&mapping).0 as usize;
+            let executable = std::env::current_exe().unwrap();
             let helper = std::thread::spawn(move || {
-                assert_eq!(read_shared_archive(&id, size).unwrap(), b"portable archive");
+                let mapping =
+                    duplicate_parent_mapping(std::process::id(), raw_mapping, &executable).unwrap();
+                assert_eq!(
+                    read_mapped_handle(&mapping, size, MAX_ZIP_BYTES).unwrap(),
+                    b"portable archive"
+                );
                 Signals::from_parent(
                     std::process::id(),
                     handles,
@@ -541,23 +624,10 @@ mod tests {
         };
 
         let encoded = encode_manifest(&manifest).unwrap();
-        let id = format!("{:032x}", GUID::new().unwrap().to_u128());
         let mut temp = tempfile::NamedTempFile::new().unwrap();
         temp.write_all(&encoded).unwrap();
-        let (_mapping, mlen) = share_file_section(
-            MANIFEST_SECTION_PREFIX,
-            &id,
-            temp.path(),
-            MAX_SHARED_MANIFEST_BYTES,
-        )
-        .unwrap();
-        let raw = read_shared_section(
-            MANIFEST_SECTION_PREFIX,
-            &id,
-            mlen,
-            MAX_SHARED_MANIFEST_BYTES,
-        )
-        .unwrap();
+        let (mapping, mlen) = share_file_section(temp.path(), MAX_SHARED_MANIFEST_BYTES).unwrap();
+        let raw = read_mapped_handle(&mapping, mlen, MAX_SHARED_MANIFEST_BYTES).unwrap();
         let decoded = decode_manifest(&raw).unwrap();
         assert_eq!(decoded, manifest);
 

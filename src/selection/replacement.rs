@@ -15,7 +15,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    UIA_EditControlTypeId, UIA_ValuePatternId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -32,6 +32,12 @@ const PASSWORD: &str = "密码框不支持翻译替换。";
 pub(crate) struct Captured {
     pub text: String,
     pub target: Option<Target>,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WriteResult {
+    pub warning: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -284,9 +290,16 @@ fn probe_document(
     ) || class.starts_with("windowsforms10.richedit");
     if rich || class == "edit" || class.starts_with("windowsforms10.edit.") {
         let style = unsafe { GetWindowLongW(HWND(control as *mut _), GWL_STYLE) };
-        if style & ES_PASSWORD != 0
-            || message(control, EM_GETPASSWORDCHAR, 0, 0).ok_or(CHANGED)? != 0
+        let pw_char = message(control, EM_GETPASSWORDCHAR, 0, 0);
+        if pw_char.is_none()
+            && platform::window_integrity_relation(root)
+                == platform::IntegrityRelation::ElevatedTarget
         {
+            return Err(
+                "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn，也可使用截图翻译快捷键。",
+            );
+        }
+        if style & ES_PASSWORD != 0 || pw_char.ok_or(CHANGED)? != 0 {
             return Err(PASSWORD);
         }
         return Ok(
@@ -305,6 +318,11 @@ fn probe_document(
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let element = uia.GetFocusedElement().ok()?;
+            if element.CurrentProcessId().ok()? as u32 != platform::window_process_id(root)
+                || !element.CurrentIsEnabled().ok()?.as_bool()
+            {
+                return Some(Ok(DocumentProbe::ReadOnly));
+            }
             if element.CurrentIsPassword().ok()?.as_bool() {
                 return Some(Err(PASSWORD));
             }
@@ -320,7 +338,23 @@ fn probe_document(
             {
                 return Some(Ok(DocumentProbe::ReadOnly));
             }
-            Some(Ok(DocumentProbe::Fallback))
+            let control_type = element.CurrentControlType().ok()?;
+            let editable = control_type == UIA_EditControlTypeId
+                || (control_type == UIA_DocumentControlTypeId
+                    && element.CurrentIsKeyboardFocusable().ok()?.as_bool()
+                    && element
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok()
+                        .is_some_and(|value| {
+                            value
+                                .CurrentIsReadOnly()
+                                .is_ok_and(|readonly| !readonly.as_bool())
+                        }));
+            Some(Ok(if editable {
+                DocumentProbe::Fallback
+            } else {
+                DocumentProbe::ReadOnly
+            }))
         })
         .ok_or("无法核对输入框，请重新选中后再试。")?
 }
@@ -370,18 +404,31 @@ pub(crate) fn capture(
             return Ok(Captured {
                 text,
                 target: Some(target),
+                warning: None,
             });
         }
-        if matches!(doc.editor, Editor::Browser(_)) && doc.writable {
+        if matches!(doc.editor, Editor::Browser(_))
+            && doc.writable
+            && epoch == crate::trigger::foreground_epoch()
+        {
             let target = paste_fallback_target(root, owner, pid, control, epoch, &text);
-            return Ok(Captured { text, target });
+            return Ok(Captured {
+                text,
+                target,
+                warning: None,
+            });
         }
-        return Ok(Captured { text, target: None });
+        return Ok(Captured {
+            text,
+            target: None,
+            warning: None,
+        });
     }
     if focused_control(root) != Some(control) || root != platform::foreground_window() {
         return Err(CaptureError::Cancelled);
     }
-    let text = capture_selected_text(root, owner, cancelled)?;
+    let captured = capture_selected_text_detailed(root, owner, cancelled)?;
+    let text = captured.text;
     diagnostics::info(
         diagnostics::Category::Replacement,
         "capture_fallback_editor",
@@ -391,12 +438,17 @@ pub(crate) fn capture(
             "readonly": matches!(probe, DocumentProbe::ReadOnly),
         }),
     );
-    let target = if matches!(probe, DocumentProbe::ReadOnly) {
-        None
-    } else {
-        paste_fallback_target(root, owner, pid, control, epoch, &text)
-    };
-    Ok(Captured { text, target })
+    let target =
+        if matches!(probe, DocumentProbe::ReadOnly) || captured.warning.is_some() || has_backup() {
+            None
+        } else {
+            paste_fallback_target(root, owner, pid, control, epoch, &text)
+        };
+    Ok(Captured {
+        text,
+        target,
+        warning: captured.warning,
+    })
 }
 
 fn paste_fallback_target(
@@ -496,7 +548,7 @@ impl Target {
         translation: &str,
         preview: isize,
         cancelled: &CaptureCancellation,
-    ) -> Result<(), &'static str> {
+    ) -> Result<WriteResult, &'static str> {
         if self.is_paste_fallback() {
             let Editor::PasteFallback {
                 owner,
@@ -584,7 +636,9 @@ impl Target {
                 if doc.units != units || replacement.chars().any(char::is_control) {
                     return Err("请选中输入框中的全部单行文字，或复制译文。");
                 }
-                return self.write_browser(replacement, cancelled);
+                return self
+                    .write_browser(replacement, cancelled)
+                    .map(|()| WriteResult { warning: None });
             }
             Editor::PasteFallback { .. } => return Err(CHANGED),
         }
@@ -594,7 +648,7 @@ impl Target {
             && after.editor == self.editor
             && after.units == doc.units
         {
-            return Ok(());
+            return Ok(WriteResult { warning: None });
         }
         Err(UNCERTAIN)
     }
@@ -614,7 +668,7 @@ impl Target {
         translation: &str,
         preview: isize,
         cancelled: &CaptureCancellation,
-    ) -> Result<(), &'static str> {
+    ) -> Result<WriteResult, &'static str> {
         if preview == 0 {
             return Err("请先确认预览后再替换。");
         }
@@ -630,30 +684,6 @@ impl Target {
         {
             return Err(CHANGED);
         }
-        if !platform::focus_window(self.root) {
-            return Err(CHANGED);
-        }
-        let deadline = Instant::now() + Duration::from_millis(250);
-        loop {
-            let focused = platform::foreground_window() == self.root
-                && platform::window_process_id(self.root) == self.pid
-                && window_alive(self.root);
-            if focused || cancelled.is_cancelled() || Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if platform::foreground_window() != self.root
-            || platform::window_process_id(self.root) != self.pid
-            || !window_alive(self.root)
-            || cancelled.is_cancelled()
-        {
-            return Err(CHANGED);
-        }
-        let replacement = preserve_spacing(original, translation, "\n");
-        if replacement.trim().is_empty() || replacement.contains('\0') {
-            return Err("译文内容无效，请核对后复制。");
-        }
         if has_backup() {
             return Err("上次剪贴板备份仍可恢复，请先选择保留哪份内容。");
         }
@@ -661,6 +691,30 @@ impl Target {
             .try_lock()
             .map_err(|_| "上一次剪贴板操作尚未完成，请稍后重试。")?;
         let backup = read_clipboard().map_err(|_| "无法备份剪贴板，已取消替换。")?;
+        let replacement = preserve_spacing(original, translation, "\n");
+        if replacement.trim().is_empty() || replacement.contains('\0') {
+            return Err("译文内容无效，请核对后复制。");
+        }
+        if !platform::focus_window(self.root) {
+            return Err(CHANGED);
+        }
+        let settled_epoch = crate::trigger::foreground_epoch();
+        thread::sleep(Duration::from_millis(65));
+        if platform::foreground_window() != self.root
+            || platform::window_process_id(self.root) != self.pid
+            || !window_alive(self.root)
+            || settled_epoch != crate::trigger::foreground_epoch()
+            || cancelled.is_cancelled()
+        {
+            return Err(CHANGED);
+        }
+        if ClipboardStamp::current().sequence != backup.sequence {
+            return Err(CHANGED);
+        }
+        let replacement = replacement
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
         let own_window = HWND(owner as *mut _);
         if cancelled.is_cancelled()
             || keys_held()
@@ -672,7 +726,15 @@ impl Target {
         let stamp = match write_clipboard_text(owner, &replacement) {
             Ok(stamp) => stamp,
             Err(_) => {
-                if restore_clipboard_force(&backup, own_window).is_err() {
+                let current = ClipboardStamp::current();
+                let restore = if current.sequence == backup.sequence {
+                    restore_clipboard_force(&backup, own_window)
+                } else if current.owner_pid == self.pid {
+                    restore_clipboard(&backup, current, own_window)
+                } else {
+                    Err("剪贴板已被其他应用修改。".into())
+                };
+                if restore.is_err() {
                     let _ = keep_backup(backup, "写入译文失败，原剪贴板需要手动恢复。");
                 }
                 return Err("无法写入剪贴板，已取消替换。");
@@ -683,23 +745,41 @@ impl Target {
             || platform::foreground_window() != self.root
             || platform::window_process_id(self.root) != self.pid
         {
-            if restore_clipboard(&backup, stamp, own_window).is_err()
-                && restore_clipboard_force(&backup, own_window).is_err()
+            if ClipboardStamp::current() == stamp
+                && restore_clipboard(&backup, stamp, own_window).is_err()
             {
                 let _ = keep_backup(backup, "替换已取消，原剪贴板需要手动恢复。");
             }
             return Err(CHANGED);
         }
         if send_ctrl_key(0x56) < 4 {
-            let _ = restore_clipboard(&backup, stamp, own_window)
-                .or_else(|_| restore_clipboard_force(&backup, own_window));
+            let restore_result = if ClipboardStamp::current() == stamp {
+                restore_clipboard(&backup, stamp, own_window)
+            } else {
+                Err("剪贴板在粘贴期间发生变化，已保留最新内容。".into())
+            };
+            if let Err(error) = restore_result {
+                let _ = keep_backup(backup, &error);
+            }
             return Err("无法发送粘贴快捷键，请复制译文。");
         }
-        thread::sleep(Duration::from_millis(140));
-        if let Err(err) = restore_clipboard(&backup, stamp, own_window) {
-            let _ = keep_backup(backup, &err);
+        let deadline = Instant::now() + Duration::from_millis(280);
+        while Instant::now() < deadline
+            && !cancelled.is_cancelled()
+            && ClipboardStamp::current() == stamp
+        {
+            thread::sleep(Duration::from_millis(40));
         }
-        Ok(())
+        if ClipboardStamp::current() != stamp {
+            return Ok(WriteResult { warning: None });
+        }
+        if let Err(err) = restore_clipboard(&backup, stamp, own_window) {
+            let warning = keep_backup(backup, &err);
+            return Ok(WriteResult {
+                warning: Some(warning),
+            });
+        }
+        Ok(WriteResult { warning: None })
     }
 
     fn write_browser_value(

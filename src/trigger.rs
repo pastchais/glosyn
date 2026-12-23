@@ -80,6 +80,10 @@ pub enum TriggerEvent {
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     },
+    FollowSelection {
+        text: String,
+        source_hwnd: isize,
+    },
     DismissBadge,
 }
 
@@ -88,6 +92,7 @@ pub struct TriggerConfig {
     pub double_ctrl: bool,
     pub selection_badge: bool,
     pub selection_badge_ibeam: bool,
+    pub follow_selection: bool,
     pub fullscreen_dnd: bool,
     pub excluded_apps: String,
     /// Runtime do-not-disturb: suppresses DoubleCtrl and HoverSelection triggers.
@@ -95,7 +100,8 @@ pub struct TriggerConfig {
 }
 
 fn hooks_needed(cfg: &TriggerConfig, badge_visible: bool) -> bool {
-    badge_visible || (!cfg.paused && (cfg.double_ctrl || cfg.selection_badge))
+    badge_visible
+        || (!cfg.paused && (cfg.double_ctrl || cfg.selection_badge || cfg.follow_selection))
 }
 
 /// Pure, deterministic state machine for detecting two clean consecutive taps
@@ -107,6 +113,7 @@ pub struct DoubleCtrlDetector {
     interrupted: bool,
     first_tap_up: Option<Instant>,
     source_hwnd: isize,
+    other_modifiers: std::collections::HashSet<u32>,
 }
 
 impl DoubleCtrlDetector {
@@ -116,6 +123,7 @@ impl DoubleCtrlDetector {
         self.down_at = None;
         self.interrupted = false;
         self.first_tap_up = None;
+        self.other_modifiers.clear();
     }
 
     pub fn on_key_in_window(
@@ -140,6 +148,13 @@ impl DoubleCtrlDetector {
     pub fn on_key(&mut self, vk: u32, is_down: bool, now: Instant) -> bool {
         let is_ctrl = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
         if !is_ctrl {
+            if is_modifier(vk) {
+                if is_down {
+                    self.other_modifiers.insert(vk);
+                } else {
+                    self.other_modifiers.remove(&vk);
+                }
+            }
             self.interrupted = true;
             self.first_tap_up = None;
             return false;
@@ -150,7 +165,7 @@ impl DoubleCtrlDetector {
             if !self.ctrl_down {
                 self.ctrl_down = true;
                 self.down_at = Some(now);
-                self.interrupted = false;
+                self.interrupted = !self.other_modifiers.is_empty();
             } else if self
                 .down_at
                 .is_some_and(|t| now.saturating_duration_since(t) > MAX_TAP_HOLD)
@@ -188,6 +203,10 @@ impl DoubleCtrlDetector {
     }
 }
 
+fn is_modifier(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
+}
+
 /// Case-insensitive process exclusion check. Accepts comma, semicolon, or
 /// newline-separated names with or without `.exe` (e.g. `code, WindowsTerminal.exe`).
 pub fn is_app_excluded(exe_name: &str, raw_list: &str) -> bool {
@@ -197,7 +216,7 @@ pub fn is_app_excluded(exe_name: &str, raw_list: &str) -> bool {
     }
     let exe_stem = exe.strip_suffix(".exe").unwrap_or(&exe);
     raw_list
-        .split([',', ';', '\n', '\r'])
+        .split([',', ';', '，', '；', '、', '\n', '\r'])
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .any(|entry| {
@@ -244,6 +263,7 @@ enum GestureEvent {
         source_hwnd: isize,
     },
     PointerDown,
+    Reset,
 }
 
 #[derive(Clone, Copy)]
@@ -252,15 +272,18 @@ enum MouseEvent {
         at: Instant,
         pos: (i32, i32),
         injected: bool,
+        source_hwnd: isize,
     },
     LeftUp {
         at: Instant,
         pos: (i32, i32),
         injected: bool,
+        source_hwnd: isize,
     },
     RightDown {
         pos: (i32, i32),
     },
+    Reset,
 }
 
 static HOOK_KEY_TX: OnceLock<Sender<GestureEvent>> = OnceLock::new();
@@ -318,11 +341,13 @@ unsafe extern "system" fn low_level_mouse_proc(
                     at: Instant::now(),
                     pos,
                     injected,
+                    source_hwnd: platform::foreground_window(),
                 },
                 WM_LBUTTONUP => MouseEvent::LeftUp {
                     at: Instant::now(),
                     pos,
                     injected,
+                    source_hwnd: platform::foreground_window(),
                 },
                 _ => MouseEvent::RightDown { pos },
             };
@@ -336,6 +361,8 @@ pub struct TriggerHandle {
     shared: Arc<Mutex<TriggerConfig>>,
     badge_visible: Arc<AtomicBool>,
     suspended: Arc<AtomicBool>,
+    key_tx: Sender<GestureEvent>,
+    mouse_tx: Sender<MouseEvent>,
 }
 
 impl TriggerHandle {
@@ -343,6 +370,10 @@ impl TriggerHandle {
         let visible = self.badge_visible.load(Ordering::Relaxed);
         HOOK_ACTIVE.store(hooks_needed(&cfg, visible), Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.lock() {
+            if cfg.paused && !guard.paused {
+                let _ = self.key_tx.send(GestureEvent::Reset);
+                let _ = self.mouse_tx.send(MouseEvent::Reset);
+            }
             *guard = cfg;
         }
     }
@@ -368,8 +399,8 @@ pub fn spawn(
     let (ev_tx, ev_rx) = unbounded::<TriggerEvent>();
     let (key_tx, key_rx) = unbounded::<GestureEvent>();
     let (mouse_tx, mouse_rx) = unbounded::<MouseEvent>();
-    let _ = HOOK_KEY_TX.set(key_tx);
-    let _ = HOOK_MOUSE_TX.set(mouse_tx);
+    let _ = HOOK_KEY_TX.set(key_tx.clone());
+    let _ = HOOK_MOUSE_TX.set(mouse_tx.clone());
     HOOK_ACTIVE.store(hooks_needed(&initial, false), Ordering::Relaxed);
 
     let shared = Arc::new(Mutex::new(initial));
@@ -386,7 +417,7 @@ pub fn spawn(
             return;
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -401,11 +432,21 @@ pub fn spawn(
         let wake_k = wake.clone();
         std::thread::spawn(move || {
             let mut detector = DoubleCtrlDetector::default();
+            let mut was_paused = false;
             while let Ok(raw) = key_rx.recv() {
                 if suspended_k.load(Ordering::Relaxed) {
                     detector.reset();
                     continue;
                 }
+                let cfg = shared_k
+                    .lock()
+                    .ok()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                if cfg.paused && !was_paused {
+                    detector.reset();
+                }
+                was_paused = cfg.paused;
                 let GestureEvent::Key {
                     vk,
                     is_down,
@@ -413,7 +454,11 @@ pub fn spawn(
                     source_hwnd,
                 } = raw
                 else {
-                    detector.on_pointer_click();
+                    match raw {
+                        GestureEvent::PointerDown => detector.on_pointer_click(),
+                        GestureEvent::Reset => detector.reset(),
+                        GestureEvent::Key { .. } => unreachable!(),
+                    }
                     continue;
                 };
                 let is_ctrl_vk = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
@@ -431,25 +476,23 @@ pub fn spawn(
                         continue;
                     }
                 }
-                if detector.on_key_in_window(vk, is_down, at, source_hwnd) {
-                    let cfg = shared_k.lock().ok().map(|g| g.clone()).unwrap_or_default();
-                    if cfg.double_ctrl
-                        && !cfg.paused
-                        && platform::foreground_window() == source_hwnd
-                    {
-                        if let Some(reason) = window_block_reason(&cfg, source_hwnd) {
-                            diagnostics::info(
-                                diagnostics::Category::Trigger,
-                                "double_ctrl_blocked",
-                                serde_json::json!({
-                                    "reason": reason,
-                                    "exe": platform::process_executable_name(source_hwnd),
-                                }),
-                            );
-                        } else {
-                            let _ = tx_k.send(TriggerEvent::DoubleCtrl { source_hwnd });
-                            wake_k();
-                        }
+                if detector.on_key_in_window(vk, is_down, at, source_hwnd)
+                    && cfg.double_ctrl
+                    && !cfg.paused
+                    && platform::foreground_window() == source_hwnd
+                {
+                    if let Some(reason) = window_block_reason(&cfg, source_hwnd) {
+                        diagnostics::info(
+                            diagnostics::Category::Trigger,
+                            "double_ctrl_blocked",
+                            serde_json::json!({
+                                "reason": reason,
+                                "exe": platform::process_executable_name(source_hwnd),
+                            }),
+                        );
+                    } else {
+                        let _ = tx_k.send(TriggerEvent::DoubleCtrl { source_hwnd });
+                        wake_k();
                     }
                 }
             }
@@ -464,8 +507,9 @@ pub fn spawn(
         let tx_m = ev_tx;
         let wake_m = wake;
         std::thread::spawn(move || {
-            let mut down_state: Option<(Instant, (i32, i32), bool)> = None;
-            let mut last_click_up: Option<(Instant, (i32, i32))> = None;
+            let mut down_state: Option<(Instant, (i32, i32), bool, isize)> = None;
+            let mut last_click_up: Option<(Instant, (i32, i32), isize)> = None;
+            let mut was_paused = false;
 
             while let Ok(ev) = mouse_rx.recv() {
                 if suspended_m.load(Ordering::Relaxed) {
@@ -473,18 +517,27 @@ pub fn spawn(
                     continue;
                 }
                 let cfg = shared_m.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                if cfg.paused && !was_paused {
+                    down_state = None;
+                    last_click_up = None;
+                }
+                was_paused = cfg.paused;
                 let visible = badge_vis_m.load(Ordering::Relaxed);
-                let capture = cfg.selection_badge && !cfg.paused;
+                let capture = (cfg.selection_badge || cfg.follow_selection) && !cfg.paused;
                 if !capture && !visible {
                     down_state = None;
                     continue;
                 }
 
                 match ev {
+                    MouseEvent::Reset => {
+                        down_state = None;
+                        last_click_up = None;
+                    }
                     MouseEvent::RightDown { pos } => {
                         down_state = None;
                         if visible {
-                            let (cx, cy) = screen::cursor_position().unwrap_or(pos);
+                            let (cx, cy) = pos;
                             let on_badge = platform::window_rect(platform::main_window())
                                 .is_some_and(|(l, t, r, b)| {
                                     cx >= l && cx <= r && cy >= t && cy <= b
@@ -495,8 +548,13 @@ pub fn spawn(
                             }
                         }
                     }
-                    MouseEvent::LeftDown { at, pos, injected } => {
-                        let cursor_pos = screen::cursor_position().unwrap_or(pos);
+                    MouseEvent::LeftDown {
+                        at,
+                        pos,
+                        injected,
+                        source_hwnd,
+                    } => {
+                        let cursor_pos = pos;
                         if visible {
                             let on_badge = platform::window_rect(platform::main_window())
                                 .is_some_and(|(l, t, r, b)| {
@@ -515,19 +573,25 @@ pub fn spawn(
                         }
                         if capture && !injected {
                             let ibeam = platform::is_cursor_ibeam();
-                            down_state = Some((at, cursor_pos, ibeam));
+                            down_state = Some((at, cursor_pos, ibeam, source_hwnd));
                         } else {
                             down_state = None;
                         }
                     }
-                    MouseEvent::LeftUp { at, pos, injected } => {
-                        let Some((down_at, down_pos, down_ibeam)) = down_state.take() else {
+                    MouseEvent::LeftUp {
+                        at,
+                        pos,
+                        injected,
+                        source_hwnd,
+                    } => {
+                        let Some((down_at, down_pos, down_ibeam, down_hwnd)) = down_state.take()
+                        else {
                             continue;
                         };
-                        if !capture || injected {
+                        if !capture || injected || down_hwnd != source_hwnd {
                             continue;
                         }
-                        let up_pos = screen::cursor_position().unwrap_or(pos);
+                        let up_pos = pos;
                         let scale = screen::monitor_at_point(up_pos.0, up_pos.1)
                             .map_or(1.0, |m| m.scale.max(1.0));
                         let dx = (up_pos.0 - down_pos.0) as f32;
@@ -537,13 +601,14 @@ pub fn spawn(
                         let click_tol_px = (6.0 * scale).round() as i32;
                         let dragged = dist >= min_drag_px
                             && at.saturating_duration_since(down_at) >= Duration::from_millis(45);
-                        let double_clicked = last_click_up.is_some_and(|(t, p)| {
+                        let double_clicked = last_click_up.is_some_and(|(t, p, hwnd)| {
                             at.saturating_duration_since(t) <= Duration::from_millis(450)
                                 && (up_pos.0 - p.0).abs() <= click_tol_px
                                 && (up_pos.1 - p.1).abs() <= click_tol_px
+                                && hwnd == source_hwnd
                         });
                         if dist < 6.0 * scale {
-                            last_click_up = Some((at, up_pos));
+                            last_click_up = Some((at, up_pos, source_hwnd));
                         } else {
                             last_click_up = None;
                         }
@@ -581,14 +646,24 @@ pub fn spawn(
                                         "text": diagnostics::text_summary(trimmed),
                                     }),
                                 );
-                                let _ = tx_m.send(TriggerEvent::HoverSelection {
-                                    text: Some(trimmed.to_owned()),
-                                    cursor_phys: up_pos,
-                                    source_hwnd: fg,
-                                });
+                                if cfg.follow_selection
+                                    && platform::window_integrity_relation(fg)
+                                        != platform::IntegrityRelation::ElevatedTarget
+                                {
+                                    let _ = tx_m.send(TriggerEvent::FollowSelection {
+                                        text: trimmed.to_owned(),
+                                        source_hwnd: fg,
+                                    });
+                                } else if cfg.selection_badge {
+                                    let _ = tx_m.send(TriggerEvent::HoverSelection {
+                                        text: Some(trimmed.to_owned()),
+                                        cursor_phys: up_pos,
+                                        source_hwnd: fg,
+                                    });
+                                }
                                 wake_m();
-                                continue;
                             }
+                            continue;
                         }
                         let integrity = platform::window_integrity_relation(fg);
                         if cfg.selection_badge_ibeam
@@ -636,6 +711,8 @@ pub fn spawn(
             shared,
             badge_visible,
             suspended,
+            key_tx: key_tx.clone(),
+            mouse_tx: mouse_tx.clone(),
         },
         ev_rx,
     )
@@ -651,6 +728,7 @@ mod tests {
             double_ctrl: true,
             selection_badge: true,
             selection_badge_ibeam: true,
+            follow_selection: false,
             fullscreen_dnd: false,
             excluded_apps: String::new(),
             paused: false,
@@ -741,12 +819,48 @@ mod tests {
     }
 
     #[test]
+    fn double_ctrl_never_fires_while_another_modifier_is_held() {
+        let mut detector = DoubleCtrlDetector::default();
+        let start = Instant::now();
+        assert!(!detector.on_key(0x10, true, start));
+        assert!(!detector.on_key(VK_LCONTROL, true, start + Duration::from_millis(10)));
+        assert!(!detector.on_key(VK_LCONTROL, false, start + Duration::from_millis(30)));
+        assert!(!detector.on_key(VK_LCONTROL, true, start + Duration::from_millis(80)));
+        assert!(!detector.on_key(VK_LCONTROL, false, start + Duration::from_millis(100)));
+        assert!(!detector.on_key(0x10, false, start + Duration::from_millis(120)));
+        assert!(!detector.on_key(VK_LCONTROL, true, start + Duration::from_millis(160)));
+        assert!(!detector.on_key(VK_LCONTROL, false, start + Duration::from_millis(180)));
+        assert!(!detector.on_key(VK_LCONTROL, true, start + Duration::from_millis(220)));
+        assert!(detector.on_key(VK_LCONTROL, false, start + Duration::from_millis(240)));
+    }
+
+    #[test]
     fn matches_excluded_process_names_flexibly() {
         let list = "Code.exe, WindowsTerminal; game_client\ndevenv.exe";
         assert!(is_app_excluded("code.exe", list));
         assert!(is_app_excluded("Windowsterminal.EXE", list));
         assert!(is_app_excluded("game_client.exe", list));
         assert!(is_app_excluded("devenv", list));
+        assert!(is_app_excluded(
+            "code.exe",
+            "chrome，code；editor、terminal"
+        ));
         assert!(!is_app_excluded("notepad.exe", list));
+    }
+
+    #[test]
+    fn follow_selection_keeps_mouse_hooks_enabled_without_badges() {
+        let config = TriggerConfig {
+            follow_selection: true,
+            ..TriggerConfig::default()
+        };
+        assert!(hooks_needed(&config, false));
+        assert!(!hooks_needed(
+            &TriggerConfig {
+                paused: true,
+                ..config
+            },
+            false
+        ));
     }
 }

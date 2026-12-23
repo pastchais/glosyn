@@ -8,7 +8,7 @@ const MAX_ENTRIES: usize = 300;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryKey([u8; 32]);
 
 impl QueryKey {
@@ -22,8 +22,17 @@ impl QueryKey {
         field(&req.text);
         field(&req.source_lang);
         field(&req.target_lang);
-        field(&settings.llm_profile);
-        field(&settings.glossary);
+        if matches!(
+            service,
+            Service::IndexTranslate
+                | Service::OpenAI
+                | Service::SiliconFlow
+                | Service::Zhipu
+                | Service::Custom(_)
+        ) {
+            field(&settings.llm_profile);
+            field(&settings.glossary);
+        }
         let services = &settings.services;
         match service {
             Service::OpenAI => {
@@ -144,5 +153,32 @@ mod tests {
         req.polish = true;
         let polished = QueryKey::new(&req, Service::OpenAI, &settings);
         assert!(translated != polished);
+    }
+
+    #[test]
+    fn only_llm_services_hash_profiles_and_glossaries() {
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        };
+        let first = Settings::default();
+        let mut second = first.clone();
+        second.llm_profile = "academic".into();
+        second.glossary = "hello = 你好".into();
+        assert_eq!(
+            QueryKey::new(&req, Service::Google, &first),
+            QueryKey::new(&req, Service::Google, &second)
+        );
+        assert_ne!(
+            QueryKey::new(&req, Service::IndexTranslate, &first),
+            QueryKey::new(&req, Service::IndexTranslate, &second)
+        );
+        assert_ne!(
+            QueryKey::new(&req, Service::OpenAI, &first),
+            QueryKey::new(&req, Service::OpenAI, &second)
+        );
     }
 }

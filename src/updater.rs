@@ -28,6 +28,56 @@ const JSDELIVR_VERSIONS_API: &str = "https://data.jsdelivr.com/v1/packages/gh/pa
 pub const RELEASES_PAGE_URL: &str = "https://github.com/pastchais/glosyn/releases";
 const MAX_ZIP_BYTES: usize = 128 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub struct PendingWhatsNew {
+    pub from_version: String,
+    pub to_tag: String,
+    pub to_version: String,
+    pub notes: String,
+    pub html_url: String,
+}
+
+#[allow(dead_code)]
+fn pending_whats_new_path() -> std::path::PathBuf {
+    config::data_dir()
+        .join("updates")
+        .join("pending-whats-new.json")
+}
+
+#[allow(dead_code)]
+pub fn save_pending_whats_new(pending: &PendingWhatsNew) -> Result<(), String> {
+    save_pending_whats_new_to(&pending_whats_new_path(), pending)
+}
+
+fn save_pending_whats_new_to(path: &Path, pending: &PendingWhatsNew) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(pending).map_err(|error| error.to_string())?;
+    crate::atomic_file::write_text(path, &json, "pending-whats-new", "更新说明")
+}
+
+#[allow(dead_code)]
+pub fn take_pending_whats_new(current_version: &str) -> Result<Option<PendingWhatsNew>, String> {
+    take_pending_whats_new_from(&pending_whats_new_path(), current_version)
+}
+
+fn take_pending_whats_new_from(
+    path: &Path,
+    current_version: &str,
+) -> Result<Option<PendingWhatsNew>, String> {
+    let json = match fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取更新说明：{error}")),
+    };
+    let pending: PendingWhatsNew =
+        serde_json::from_str(&json).map_err(|error| format!("更新说明格式无效：{error}"))?;
+    fs::remove_file(path).map_err(|error| format!("无法清理已读取的更新说明：{error}"))?;
+    if pending.to_version != current_version {
+        return Ok(None);
+    }
+    Ok(Some(pending))
+}
+
 const BUILTIN_DOWNLOAD_MIRRORS: &[&str] = &[
     "https://cdn.gh-proxy.org/",
     "https://hk.gh-proxy.org/",
@@ -290,13 +340,15 @@ struct SemVer {
 }
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
-    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let raw = raw.trim();
+    let s = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
     if s.is_empty() {
         return None;
     }
     let without_build = s.split('+').next().unwrap_or(s);
     let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) => (c, (!p.trim().is_empty()).then(|| p.trim().to_owned())),
+        Some((c, p)) if !p.trim().is_empty() => (c, Some(p.trim().to_owned())),
+        Some(_) => return None,
         None => (without_build, None),
     };
     let mut parts = core.split('.');
@@ -716,6 +768,9 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
                     exe_asset = Some((url.to_owned(), name.to_owned(), digest, size));
                 }
             } else if lower.ends_with(".zip") {
+                if lower.contains("macos") || lower.contains("linux") {
+                    continue;
+                }
                 let preferred =
                     lower.contains("windows") || lower.contains("glosyn") || zip_asset.is_none();
                 if preferred {
@@ -2267,8 +2322,25 @@ fn install_verified_reader(
     let backup = std::path::PathBuf::from(backup_name);
     replace_executable_with_retries(current, &candidate, &backup)?;
     if let Err(error) = launch() {
-        fs::rename(&backup, current)
-            .map_err(|e| format!("{error}；回滚失败：{e}，旧版保留在 {}", backup.display()))?;
+        let mut restore_error = None;
+        for delay_ms in [0u64, 75, 200, 400] {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            match fs::rename(&backup, current) {
+                Ok(()) => {
+                    restore_error = None;
+                    break;
+                }
+                Err(err) => restore_error = Some(err),
+            }
+        }
+        if let Some(restore_error) = restore_error {
+            return Err(format!(
+                "{error}；回滚失败：{restore_error}，旧版保留在 {}",
+                backup.display()
+            ));
+        }
         return Err(error);
     }
     // The replacement removes the backup only after its own initialization succeeds.
@@ -2394,7 +2466,16 @@ fn cleanup_update_backups(current: &Path) {
             && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
             && entry.file_type().is_ok_and(|ty| ty.is_file())
         {
-            let _ = fs::remove_file(entry.path());
+            for delay_ms in [0u64, 60, 180] {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {}
+                }
+            }
         }
     }
 }
@@ -2641,6 +2722,42 @@ mod tests {
         assert!(is_newer_version("0.2.0", "v0.3.0-beta.1"));
         assert!(is_newer_version("0.3.0-beta.1", "v0.3.0"));
         assert!(!is_newer_version("0.3.0", "v0.3.0-rc.1"));
+    }
+
+    #[test]
+    fn semver_rejects_empty_prereleases_and_multiple_v_prefixes() {
+        assert!(parse_semver("1.2.3-").is_none());
+        assert!(parse_semver("vv1.2.3").is_none());
+        assert_eq!(
+            parse_semver("v1.2.3-alpha").unwrap().pre.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    #[test]
+    fn pending_whats_new_is_consumed_and_removed_for_matching_or_old_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-whats-new.json");
+        let pending = PendingWhatsNew {
+            from_version: "0.3.0".into(),
+            to_tag: "v0.4.0".into(),
+            to_version: "0.4.0".into(),
+            notes: "New features".into(),
+            html_url: "https://example.invalid/release".into(),
+        };
+        save_pending_whats_new_to(&path, &pending).unwrap();
+        assert_eq!(
+            take_pending_whats_new_from(&path, "0.4.0").unwrap(),
+            Some(pending.clone())
+        );
+        assert!(!path.exists());
+        save_pending_whats_new_to(&path, &pending).unwrap();
+        assert!(
+            take_pending_whats_new_from(&path, "0.4.1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!path.exists());
     }
 
     #[test]
