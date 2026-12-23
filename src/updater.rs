@@ -29,7 +29,6 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/pastchais/glosyn/release
 const MAX_ZIP_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[allow(dead_code)]
 pub struct PendingWhatsNew {
     pub from_version: String,
     pub to_tag: String,
@@ -38,14 +37,12 @@ pub struct PendingWhatsNew {
     pub html_url: String,
 }
 
-#[allow(dead_code)]
 fn pending_whats_new_path() -> std::path::PathBuf {
     config::data_dir()
         .join("updates")
         .join("pending-whats-new.json")
 }
 
-#[allow(dead_code)]
 pub fn save_pending_whats_new(pending: &PendingWhatsNew) -> Result<(), String> {
     save_pending_whats_new_to(&pending_whats_new_path(), pending)
 }
@@ -55,7 +52,6 @@ fn save_pending_whats_new_to(path: &Path, pending: &PendingWhatsNew) -> Result<(
     crate::atomic_file::write_text(path, &json, "pending-whats-new", "更新说明")
 }
 
-#[allow(dead_code)]
 pub fn take_pending_whats_new(current_version: &str) -> Result<Option<PendingWhatsNew>, String> {
     take_pending_whats_new_from(&pending_whats_new_path(), current_version)
 }

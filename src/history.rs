@@ -363,7 +363,6 @@ pub fn vocabulary_export_path() -> PathBuf {
     config::data_dir().join("vocabulary.md")
 }
 
-#[allow(dead_code)]
 pub fn vocabulary_anki_export_path() -> PathBuf {
     config::data_dir().join("vocabulary-anki.tsv")
 }
@@ -643,7 +642,6 @@ impl HistoryStore {
         Ok((path, md))
     }
 
-    #[allow(dead_code)]
     pub fn export_starred_anki_tsv_to(
         &self,
         history_path: &Path,
@@ -678,7 +676,6 @@ impl HistoryStore {
     }
 }
 
-#[allow(dead_code)]
 fn escape_tsv(value: &str) -> String {
     value
         .replace('\\', "\\\\")

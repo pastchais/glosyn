@@ -607,6 +607,11 @@ impl Panel {
                     return false;
                 }
             } else if m.mode == Mode::Snip
+                && key.key.eq_ignore_ascii_case("l")
+                && key.modifiers == Modifiers::default()
+            {
+                m.cycle_ocr_language();
+            } else if m.mode == Mode::Snip
                 && key.key == "tab"
                 && key.modifiers == Modifiers::default()
             {
@@ -814,11 +819,7 @@ fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
     let primary = same(hk.active_combo(config::HK_APP_COPY_PRIMARY));
     let numbered = (1..=9).find(|n| same(hk.numbered_copy(*n).as_deref()));
     if pin {
-        if m.mode == Mode::Minimal {
-            m.minimal.pinned = !m.minimal.pinned;
-        } else {
-            m.bubble.pinned = !m.bubble.pinned;
-        }
+        m.toggle_pin();
         return Some(true);
     }
     if history {

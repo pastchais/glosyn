@@ -694,6 +694,14 @@ impl Panel {
             {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
+            if !m.replacing() && m.minimal.ocr_text.is_none() {
+                if let Some(strip) = spelling_suggestions_bar(&model, m, "mini", true, cx) {
+                    content = content.child(strip);
+                }
+                if let Some(reminder) = frequent_lookup_banner(&model, m, "mini", cx) {
+                    content = content.child(reminder);
+                }
+            }
             let naming_source = if m.replacing()
                 || m.minimal.ocr_text.is_some()
                 || m.settings.copy_formats.is_empty()
@@ -845,14 +853,12 @@ impl Panel {
                     })
                     .when(m.last_snip_region.is_some(), |r| {
                         r.child(
-                            command("repeat-snip-mini", "重译上次区域")
-                                .ghost()
+                            tool("repeat-snip-mini", "crop", "重译上次截图区域")
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     })
                     .child(
-                        pin(m.minimal.pinned, cx)
-                            .on_click(action(&model, |m| m.minimal.pinned = !m.minimal.pinned)),
+                        pin(m.minimal.pinned, cx).on_click(action(&model, GlosynApp::toggle_pin)),
                     )
                     .child(
                         tool("close", "x", "关闭")
@@ -1009,6 +1015,12 @@ impl Panel {
                     );
                 top = top.child(well);
             }
+            if m.bubble.dirty
+                && has_text
+                && let Some(completions) = prefix_completions_bar(&model, &m.bubble.source, cx)
+            {
+                top = top.child(completions);
+            }
             if let Some(note) = m.whats_new.as_ref().filter(|note| note.deferred_banner) {
                 let version = note.version.clone();
                 top = top.child(
@@ -1064,6 +1076,35 @@ impl Panel {
                     );
                 }
                 top = top.child(profiles);
+            }
+            if m.settings.app_scene_presets
+                && let Some(scene) = &m.bubble.active_scene
+            {
+                top = top.child(
+                    row()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().accent_foreground)
+                        .child(
+                            row()
+                                .gap_0()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(cx.theme().accent)
+                                .child(format!("场景：{} ({})", scene.label, scene.app_name))
+                                .child(
+                                    tool("clear-scene", "x", "关闭当前应用场景")
+                                        .on_click(action(&model, GlosynApp::clear_active_scene)),
+                                ),
+                        ),
+                );
+            }
+            if let Some(strip) = spelling_suggestions_bar(&model, m, "bubble", false, cx) {
+                top = top.child(strip);
+            }
+            if let Some(reminder) = frequent_lookup_banner(&model, m, "bubble", cx) {
+                top = top.child(reminder);
             }
             let visible = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
             let count = visible.clone().count();
@@ -1310,10 +1351,7 @@ impl Panel {
             .when(m.bubble.pinned, |r| {
                 r.child(follow_button(model, m.settings.pin_follow_selection))
             })
-            .child(
-                pin(m.bubble.pinned, cx)
-                    .on_click(action(model, |m| m.bubble.pinned = !m.bubble.pinned)),
-            )
+            .child(pin(m.bubble.pinned, cx).on_click(action(model, GlosynApp::toggle_pin)))
             .child(
                 tool("settings", "settings", "偏好设置")
                     .on_click(action(model, GlosynApp::open_settings)),
@@ -1827,8 +1865,14 @@ impl Panel {
                     )
                     .child(div().flex_1())
                     .child(
-                        tool("export", "download", "导出生词本")
+                        tool("export", "download", "导出生词本 (Markdown)")
                             .on_click(action(&model, GlosynApp::export_vocabulary)),
+                    )
+                    .child(
+                        command("export-anki", "Anki")
+                            .ghost()
+                            .tooltip("导出 Anki TSV 词表")
+                            .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
                     )
                     .child(
                         tool("clear-history", "list-x", "清空未收藏历史").on_click(action(
@@ -1891,6 +1935,123 @@ fn follow_button(model: &Entity<GlosynApp>, on: bool) -> Button {
             let next = !m.settings.pin_follow_selection;
             m.apply_instant_setting(|settings| settings.pin_follow_selection = next);
         }))
+}
+
+fn prefix_completions_bar(model: &Entity<GlosynApp>, source: &str, cx: &App) -> Option<Div> {
+    let trimmed = source.trim();
+    let matches = crate::translate::dictionary::prefix_completions(trimmed, 4);
+    let items: Vec<_> = matches
+        .into_iter()
+        .filter(|(word, _)| !word.eq_ignore_ascii_case(trimmed))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mut bar = row().flex_wrap().gap_1();
+    for (idx, (word, meaning)) in items.into_iter().enumerate() {
+        let short_meaning: String = meaning.chars().take(18).collect();
+        let label = if short_meaning.is_empty() {
+            word.clone()
+        } else {
+            format!("{word} · {short_meaning}")
+        };
+        let pick = word.clone();
+        bar = bar.child(
+            command(format!("prefix-{idx}"), label)
+                .ghost()
+                .tooltip(format!("点击查词 {word}"))
+                .on_click(action(model, move |m| {
+                    m.open_with_text(pick.clone(), false);
+                })),
+        );
+    }
+    Some(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(bar),
+    )
+}
+
+fn spelling_suggestions_bar(
+    model: &Entity<GlosynApp>,
+    m: &GlosynApp,
+    prefix: &str,
+    minimal: bool,
+    cx: &App,
+) -> Option<Div> {
+    if m.bubble.dirty
+        || m.bubble.local_ocr
+        || m.bubble.lexical.is_some()
+        || m.minimal.dictionary.is_some()
+        || m.bubble.cards.iter().any(|card| card.dictionary.is_some())
+        || !m.bubble.cards.iter().all(|card| card.is_terminal())
+    {
+        return None;
+    }
+    let cleaned = crate::translate::dictionary::clean_lookup_word(&m.bubble.source);
+    if !crate::translate::dictionary::is_english_word_query(cleaned) {
+        return None;
+    }
+    let raw_suggestions = crate::translate::dictionary::suggest_corrections(cleaned, 4);
+    // Exact dictionary match (edit distance 0) means the word is spelled correctly.
+    if raw_suggestions
+        .first()
+        .is_some_and(|first| first.eq_ignore_ascii_case(cleaned))
+    {
+        return None;
+    }
+    let suggestions: Vec<_> = raw_suggestions
+        .into_iter()
+        .filter(|word| !word.eq_ignore_ascii_case(cleaned))
+        .take(3)
+        .collect();
+    if suggestions.is_empty() {
+        return None;
+    }
+    let mut bar = row().flex_wrap().gap_1().child(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("您是不是想查："),
+    );
+    for (idx, word) in suggestions.into_iter().enumerate() {
+        let pick = word.clone();
+        bar = bar.child(
+            command(format!("{prefix}-spell-{idx}"), word).on_click(action(model, move |app| {
+                app.open_with_text(pick.clone(), minimal);
+            })),
+        );
+    }
+    Some(bar)
+}
+
+fn frequent_lookup_banner(
+    model: &Entity<GlosynApp>,
+    m: &GlosynApp,
+    prefix: &str,
+    cx: &App,
+) -> Option<Div> {
+    if m.bubble.dirty || m.bubble.local_ocr || m.bubble.source.trim().is_empty() {
+        return None;
+    }
+    let entry = m.history.lookup(&m.bubble.source, &m.bubble.target_lang)?;
+    if entry.starred || entry.lookup_count < 3 {
+        return None;
+    }
+    Some(
+        row()
+            .gap_1()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(style::dot(cx.theme().accent_foreground))
+            .child(format!("已查询 {} 次", entry.lookup_count))
+            .child(
+                command(format!("{prefix}-star-frequent"), "加入生词本")
+                    .ghost()
+                    .on_click(action(model, GlosynApp::toggle_current_star)),
+            ),
+    )
 }
 
 fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles: &[String]) -> Div {

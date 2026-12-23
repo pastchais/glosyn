@@ -142,18 +142,22 @@ impl Panel {
                     .h(px(1.))
                     .bg(accent.opacity(0.3)),
             );
-        if m.snip.text_only {
-            surface = surface.child(
-                div()
-                    .absolute()
-                    .top(px(16.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(hud().px_3().py_1().child("仅本机提字（不联网）")),
-            );
-        }
+        let ocr_label = m.ocr_language_display();
+        let top_badge = if m.snip.text_only {
+            format!("仅本机提字（不联网）  ·  OCR: {ocr_label}（L 切换）")
+        } else {
+            format!("OCR: {ocr_label}（L 切换）")
+        };
+        surface = surface.child(
+            div()
+                .absolute()
+                .top(px(16.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(hud().px_3().py_1().child(top_badge)),
+        );
         if let Some(photo) = &self.screenshot {
             surface = surface.child(magnifier(
                 photo,

@@ -132,7 +132,6 @@ fn bounded_damerau(left: &[u8], right: &[u8]) -> Option<u8> {
     (previous[right.len()] <= 2).then_some(previous[right.len()])
 }
 
-#[allow(dead_code)]
 pub fn suggest_corrections(word: &str, limit: usize) -> Vec<String> {
     if limit == 0 || !valid_ascii_word(word, 3, 32) {
         return Vec::new();
@@ -175,7 +174,6 @@ fn suggest_corrections_in(words: &DictMap, word: &str, limit: usize) -> Vec<Stri
         .collect()
 }
 
-#[allow(dead_code)]
 pub fn prefix_completions(prefix: &str, limit: usize) -> Vec<(String, String)> {
     if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
         return Vec::new();

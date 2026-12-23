@@ -5,7 +5,6 @@ use gpui_kit::component::scroll::ScrollableElement;
 const EMBEDDED_CHANGELOG: &str = include_str!("../../CHANGELOG.md");
 const FALLBACK_NOTE: &str = "本版说明未写入本地更新日志，可在 GitHub 发布记录查看完整内容。";
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn changelog_for_version(version: &str) -> Option<String> {
     changelog_section(EMBEDDED_CHANGELOG, version)
 }

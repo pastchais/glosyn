@@ -1,5 +1,4 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct AppScene {
     pub app_name: String,
     pub label: &'static str,
@@ -8,7 +7,6 @@ pub struct AppScene {
     pub flatten_newlines: bool,
 }
 
-#[allow(dead_code)]
 pub fn detect_for_executable(exe_name: &str) -> Option<AppScene> {
     let name = exe_name
         .rsplit(['\\', '/'])

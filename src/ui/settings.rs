@@ -730,15 +730,12 @@ impl Panel {
                 setting(
                     "截图识别语言",
                     div()
-                        .w(px(156.))
+                        .w(px(176.))
                         .bg(cx.theme().secondary)
                         .rounded(px(7.))
                         .child(choice(
-                            command("ocr-lang", config::ocr_language_label(&d.ocr_language)),
-                            config::OCR_LANGUAGE_PRESETS
-                                .iter()
-                                .map(|(code, label)| ((*code).to_owned(), (*label).to_owned()))
-                                .collect(),
+                            command("ocr-lang", m.read(cx).ocr_language_display()),
+                            s.ocr_languages.clone(),
                             d.ocr_language.clone(),
                             &m,
                             |m, value| m.apply_instant_setting(|s| s.ocr_language = value.into()),

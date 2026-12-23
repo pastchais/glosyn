@@ -238,6 +238,8 @@ pub struct BubbleState {
     pub lexical: Option<translate::DictionaryEntry>,
     /// Temporary translation style override for the active Bubble session (`None` uses Settings default).
     pub llm_profile_override: Option<String>,
+    /// Context-aware scene detected from the foreground app that initiated translation.
+    pub active_scene: Option<translate::scene::AppScene>,
 }
 
 pub struct BadgeState {
@@ -339,6 +341,7 @@ pub struct SettingsUi {
     pub manual_save: bool,
     pub hold_hotkeys: bool,
     pub proxy_status: String,
+    pub ocr_languages: Vec<(String, String)>,
     pub confirm_discard: bool,
     pub visible_secrets: HashSet<String>,
 }
@@ -372,6 +375,7 @@ impl SettingsUi {
             manual_save: false,
             hold_hotkeys: false,
             proxy_status: crate::ui::settings_proxy_status(),
+            ocr_languages: ocr_language_options(),
             confirm_discard: false,
             visible_secrets: HashSet::new(),
         }
@@ -1097,6 +1101,9 @@ impl GlosynApp {
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
             self.bubble.llm_profile_override = None;
         }
+        if !self.settings.app_scene_presets {
+            self.bubble.active_scene = None;
+        }
         if self.settings.ui_scale != previous.ui_scale {
             self.window_revision = self.window_revision.wrapping_add(1);
         }
@@ -1146,10 +1153,84 @@ impl GlosynApp {
         }
     }
 
+    fn pin_follow_active(&self) -> bool {
+        self.settings.pin_follow_selection
+            && !self.selection_paused
+            && ((self.mode == Mode::Bubble && self.bubble.pinned)
+                || (self.mode == Mode::Minimal
+                    && self.minimal.pinned
+                    && self.replacement.is_none()))
+    }
+
     fn trigger_config(&self) -> TriggerConfig {
         let mut cfg = build_trigger_config(&self.settings);
         cfg.paused = self.selection_paused;
+        cfg.follow_selection = self.pin_follow_active();
         cfg
+    }
+
+    fn sync_trigger_config(&self) {
+        if let Some(trig) = &self.trigger_handle {
+            trig.update_config(self.trigger_config());
+        }
+    }
+
+    pub fn toggle_pin(&mut self) {
+        if self.mode == Mode::Minimal {
+            self.minimal.pinned = !self.minimal.pinned;
+        } else {
+            self.bubble.pinned = !self.bubble.pinned;
+        }
+        self.sync_trigger_config();
+    }
+
+    fn refresh_active_scene(&mut self) {
+        if !self.settings.app_scene_presets || self.previous_foreground == 0 {
+            self.bubble.active_scene = None;
+            return;
+        }
+        self.bubble.active_scene = platform::process_executable_name(self.previous_foreground)
+            .and_then(|exe| translate::scene::detect_for_executable(&exe));
+    }
+
+    pub fn clear_active_scene(&mut self) {
+        if self.bubble.active_scene.take().is_some()
+            && self.mode == Mode::Bubble
+            && self.can_resubmit_source()
+        {
+            self.submit();
+        }
+    }
+
+    pub fn cycle_ocr_language(&mut self) {
+        let options = ocr_language_options();
+        if options.len() <= 1 {
+            return;
+        }
+        let current = self.settings.ocr_language.trim();
+        let next_idx = options
+            .iter()
+            .position(|(code, _)| code.eq_ignore_ascii_case(current))
+            .map(|idx| (idx + 1) % options.len())
+            .unwrap_or(0);
+        let next_code = options[next_idx].0.clone();
+        self.apply_instant_setting(|settings| settings.ocr_language.clone_from(&next_code));
+    }
+
+    pub fn ocr_language_display(&self) -> String {
+        let code = self.settings.ocr_language.trim();
+        if code.is_empty() {
+            return "自动".into();
+        }
+        if let Some(ui) = &self.settings_ui
+            && let Some((_, label)) = ui
+                .ocr_languages
+                .iter()
+                .find(|(tag, _)| tag.eq_ignore_ascii_case(code))
+        {
+            return label.clone();
+        }
+        config::ocr_language_label(code)
     }
 
     pub fn minimal_width(&self) -> f32 {
@@ -1200,11 +1281,18 @@ impl GlosynApp {
     }
 
     /// Active translation style for the Bubble panel: temporary session override
-    /// when set, otherwise the persisted default from Settings.
+    /// when set, then foreground app scene preset when enabled, otherwise Settings default.
     pub fn active_llm_profile(&self) -> &str {
         self.bubble
             .llm_profile_override
             .as_deref()
+            .or_else(|| {
+                self.settings
+                    .app_scene_presets
+                    .then_some(self.bubble.active_scene.as_ref())
+                    .flatten()
+                    .map(|scene| scene.llm_profile)
+            })
             .unwrap_or(self.settings.llm_profile.as_str())
     }
 
@@ -1367,16 +1455,8 @@ impl GlosynApp {
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     ) {
-        let pinned = (self.mode == Mode::Bubble && self.bubble.pinned)
-            || (self.mode == Mode::Minimal && self.minimal.pinned);
-        if pinned
-            && self.settings.pin_follow_selection
-            && !deferred_capture
-            && !text.trim().is_empty()
-            && self.replacement.is_none()
-        {
-            let minimal = self.mode == Mode::Minimal;
-            self.open_with_text(text, minimal);
+        if self.pin_follow_active() && !deferred_capture && !text.trim().is_empty() {
+            self.follow_selected_text(text, source_hwnd);
             return;
         }
         if self.replacement.is_some() || !matches!(self.mode, Mode::Hidden | Mode::Badge) {
@@ -1450,6 +1530,7 @@ impl GlosynApp {
         self.bubble.detected.clear();
         self.bubble.source_mixed = false;
         self.bubble.auto_rerouted = false;
+        self.bubble.active_scene = None;
         self.bubble.target_lang_manual = false;
         self.bubble.target_lang = self.settings.reading_language().into();
         self.bubble_height = 156.0;
@@ -1677,10 +1758,11 @@ impl GlosynApp {
 
         let tx = self.event_sender();
         let wake_ctx = self.wake.clone();
+        let ocr_lang = self.settings.ocr_language.clone();
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Ocr {
                 seq,
-                result: crate::ocr::recognize(&crop),
+                result: crate::ocr::recognize_with_language(&crop, Some(&ocr_lang)),
             });
             wake_ctx.send();
         });
@@ -1728,10 +1810,11 @@ impl GlosynApp {
         }
         let tx = self.event_sender();
         let wake_ctx = self.wake.clone();
+        let ocr_lang = self.settings.ocr_language.clone();
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Ocr {
                 seq,
-                result: crate::ocr::recognize(&image),
+                result: crate::ocr::recognize_with_language(&image, Some(&ocr_lang)),
             });
             wake_ctx.send();
         });
@@ -1780,13 +1863,14 @@ impl GlosynApp {
         self.snip.busy = true;
         let tx = self.event_sender();
         let wake_ctx = self.wake.clone();
+        let ocr_lang = self.settings.ocr_language.clone();
         std::thread::spawn(move || {
             if was_visible {
                 let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
             }
             let _ = tx.send(AppEvent::Ocr {
                 seq,
-                result: recapture_snip_region(&region),
+                result: recapture_snip_region(&region, &ocr_lang),
             });
             wake_ctx.send();
         });
@@ -1794,7 +1878,15 @@ impl GlosynApp {
 
     fn bootstrap_release_notes(&mut self, existed: bool, hidden: bool, start_settings: bool) {
         let current = crate::updater::current_version();
-        let updated_from = updated_from_arg();
+        let pending = crate::updater::take_pending_whats_new(current)
+            .ok()
+            .flatten();
+        let updated_from = updated_from_arg().or_else(|| {
+            pending
+                .as_ref()
+                .map(|item| item.from_version.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
         let decision = release_startup(
             existed,
             updated_from.as_deref(),
@@ -1812,7 +1904,13 @@ impl GlosynApp {
                     &self.settings.update.last_seen_version,
                     current,
                 );
-                let notes = crate::ui::whats_new::changelog_since(from.as_deref(), current);
+                let mut notes = crate::ui::whats_new::changelog_since(from.as_deref(), current);
+                if crate::ui::whats_new::changelog_for_version(current).is_none()
+                    && let Some(item) = pending.as_ref()
+                    && !item.notes.trim().is_empty()
+                {
+                    notes = item.notes.trim().to_owned();
+                }
                 let return_mode = if start_settings {
                     Mode::Settings
                 } else if hidden {
@@ -1883,6 +1981,7 @@ impl GlosynApp {
     }
 
     pub fn dismiss_whats_new_banner(&mut self) {
+        self.mark_release_seen(false);
         if let Some(state) = &mut self.whats_new {
             state.deferred_banner = false;
         }
@@ -1932,6 +2031,7 @@ impl GlosynApp {
         self.window_revision = self.window_revision.wrapping_add(1);
         if let Some(trigger) = &self.trigger_handle {
             trigger.set_badge_visible(mode == Mode::Badge);
+            trigger.update_config(self.trigger_config());
         }
         self.wake.send();
     }
@@ -1990,6 +2090,7 @@ impl GlosynApp {
         self.bubble.show_services = false;
         self.bubble.show_history = false;
         self.bubble.recognizing = false;
+        self.bubble.active_scene = None;
         self.bubble.focus_composer = true;
         if let Some(text) = text {
             if !self.abort_translations() {
@@ -2110,6 +2211,7 @@ impl GlosynApp {
         self.suspend_settings();
         self.sync_system_theme();
         self.remember_foreground();
+        self.refresh_active_scene();
         let in_place = std::mem::take(&mut self.snip.anchor_in_place);
         self.bubble.recognizing = false;
         self.minimal.recognizing = false;
@@ -2140,6 +2242,34 @@ impl GlosynApp {
             }
         }
         self.start_translation(trimmed, "auto".into(), String::new());
+    }
+
+    pub fn follow_selected_text(&mut self, text: String, source_hwnd: isize) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() || !self.pin_follow_active() || !self.prepare_translation_change() {
+            return;
+        }
+        if source_hwnd != 0 && platform::window_process_id(source_hwnd) != std::process::id() {
+            self.previous_foreground = source_hwnd;
+        }
+        self.sync_system_theme();
+        self.refresh_active_scene();
+        self.bubble.recognizing = false;
+        self.minimal.recognizing = false;
+        self.bubble.source_lang = "auto".into();
+        self.bubble.target_lang_manual = false;
+        if self.mode == Mode::Minimal {
+            self.minimal = MinimalState {
+                loading: true,
+                pinned: true,
+                ..Default::default()
+            };
+        } else {
+            self.bubble.source = trimmed.clone();
+            self.bubble.target_lang = self.settings.reading_language().into();
+        }
+        self.start_translation(trimmed, "auto".into(), String::new());
+        self.wake.send();
     }
 
     pub fn start_translation(
@@ -2206,7 +2336,15 @@ impl GlosynApp {
             pinned: self.minimal.pinned,
             ..Default::default()
         };
-        let prepared = match translate::prepare_source(&raw_text, &self.settings) {
+        let mut prepare_settings = self.settings.clone();
+        if !polish
+            && self.settings.app_scene_presets
+            && let Some(scene) = &self.bubble.active_scene
+        {
+            prepare_settings.identifier.strip_code_comments |= scene.strip_code_comments;
+            prepare_settings.identifier.flatten_newlines |= scene.flatten_newlines;
+        }
+        let prepared = match translate::prepare_source(&raw_text, &prepare_settings) {
             Ok(prepared) => prepared,
             Err(err) => {
                 self.reject_translation(err.user_message());
@@ -3220,6 +3358,15 @@ impl GlosynApp {
         let path = crate::history::vocabulary_export_path();
         self.begin_history_task(move |history| {
             let (path, _) = history.export_starred_markdown_to(&history_path, path)?;
+            Ok(HistoryTaskOutcome::Exported(path))
+        });
+    }
+
+    pub(crate) fn export_vocabulary_anki(&mut self) {
+        let history_path = crate::history::history_path();
+        let path = crate::history::vocabulary_anki_export_path();
+        self.begin_history_task(move |history| {
+            let (path, _) = history.export_starred_anki_tsv_to(&history_path, path)?;
             Ok(HistoryTaskOutcome::Exported(path))
         });
     }
@@ -4401,7 +4548,15 @@ impl GlosynApp {
         let writer = self.history_writer.take();
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
+        let pending_notes = crate::updater::PendingWhatsNew {
+            from_version: crate::updater::current_version().to_owned(),
+            to_tag: info.tag.clone(),
+            to_version: info.version.clone(),
+            notes: info.notes.clone(),
+            html_url: info.html_url.clone(),
+        };
         std::thread::spawn(move || {
+            let _ = crate::updater::save_pending_whats_new(&pending_notes);
             let result = writer.map(HistoryWriter::stop).transpose().and_then(|_| {
                 crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden)
             });
@@ -4623,6 +4778,9 @@ impl GlosynApp {
         self.invalidate_cached_results();
         if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
             self.bubble.llm_profile_override = None;
+        }
+        if !self.settings.app_scene_presets {
+            self.bubble.active_scene = None;
         }
 
         if self.settings.update.auto_check && !was_auto_check {
@@ -4968,13 +5126,12 @@ impl GlosynApp {
                     None => self.show_deferred_selection_badge(cursor_phys, source_hwnd),
                 },
                 TriggerEvent::FollowSelection { text, source_hwnd } => {
-                    if !self.selection_paused
+                    if self.pin_follow_active()
                         && trigger::window_allowed(&self.trigger_config(), source_hwnd)
                         && platform::window_integrity_relation(source_hwnd)
                             != platform::IntegrityRelation::ElevatedTarget
                     {
-                        self.previous_foreground = source_hwnd;
-                        self.open_with_text(text, self.settings.minimal_translation);
+                        self.follow_selected_text(text, source_hwnd);
                     }
                 }
                 TriggerEvent::DismissBadge => {
@@ -5156,7 +5313,27 @@ fn release_from_version(
     (!seen.is_empty() && !same_version(seen, current)).then(|| seen.to_owned())
 }
 
-fn recapture_snip_region(region: &LastSnipRegion) -> Result<String, String> {
+fn ocr_language_options() -> Vec<(String, String)> {
+    let mut out = vec![(String::new(), "自动".to_owned())];
+    let installed = crate::ocr::available_languages();
+    if installed.is_empty() {
+        for (code, label) in config::OCR_LANGUAGE_PRESETS.iter().skip(1) {
+            out.push(((*code).to_owned(), (*label).to_owned()));
+        }
+    } else {
+        for (tag, display) in installed {
+            if !out
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(&tag))
+            {
+                out.push((tag, display));
+            }
+        }
+    }
+    out
+}
+
+fn recapture_snip_region(region: &LastSnipRegion, ocr_language: &str) -> Result<String, String> {
     let monitors = xcap::Monitor::all().map_err(|err| format!("无法枚举显示器：{err}"))?;
     let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
     let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
@@ -5188,7 +5365,7 @@ fn recapture_snip_region(region: &LastSnipRegion) -> Result<String, String> {
         return Err("上次选区已超出当前屏幕范围。".into());
     }
     let crop = image::imageops::crop_imm(&image, x, y, width, height).to_image();
-    crate::ocr::recognize(&crop)
+    crate::ocr::recognize_with_language(&crop, Some(ocr_language))
 }
 
 fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
@@ -5690,6 +5867,50 @@ mod tests {
             release_startup(true, Some("0.4.0"), "0.3.0", "0.4.0", false, false),
             ReleaseStartup::ShowNotes
         );
+    }
+
+    #[test]
+    fn pin_follow_updates_trigger_config_and_keeps_pinned_panel_in_place() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.pin_follow_selection = true;
+        app.mode = Mode::Bubble;
+        app.bubble.pinned = false;
+        assert!(!app.trigger_config().follow_selection);
+
+        app.toggle_pin();
+        assert!(app.bubble.pinned);
+        assert!(app.trigger_config().follow_selection);
+
+        let rev_before = app.window_revision;
+        app.follow_selected_text("hello world".into(), 0);
+        assert_eq!(app.mode, Mode::Bubble);
+        assert!(app.bubble.pinned);
+        assert_eq!(app.bubble.source, "hello world");
+        assert_eq!(app.window_revision, rev_before);
+
+        app.selection_paused = true;
+        assert!(!app.trigger_config().follow_selection);
+    }
+
+    #[test]
+    fn app_scene_applies_profile_unless_overridden_and_respects_toggle() {
+        let mut app = GlosynApp::for_test();
+        app.settings.llm_profile = "standard".into();
+        app.settings.app_scene_presets = true;
+        app.bubble.active_scene = crate::translate::scene::detect_for_executable("Code.exe");
+        assert_eq!(app.active_llm_profile(), "technical");
+
+        app.bubble.llm_profile_override = Some("academic".into());
+        assert_eq!(app.active_llm_profile(), "academic");
+
+        app.bubble.llm_profile_override = None;
+        app.settings.app_scene_presets = false;
+        assert_eq!(app.active_llm_profile(), "standard");
     }
 
     #[test]

@@ -8,7 +8,6 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HSTRING;
 
-#[allow(dead_code)]
 pub fn available_languages() -> Vec<(String, String)> {
     OcrEngine::AvailableRecognizerLanguages()
         .ok()
@@ -83,10 +82,6 @@ fn engine(language_tag: Option<&str>) -> std::result::Result<OcrEngine, String> 
     } else {
         format!("无法启动 Windows OCR 语言引擎：{}", errors.join(" / "))
     })
-}
-
-pub fn recognize(image: &RgbaImage) -> std::result::Result<String, String> {
-    recognize_with_language(image, None)
 }
 
 pub fn recognize_with_language(
