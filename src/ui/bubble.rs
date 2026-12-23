@@ -15,6 +15,8 @@ pub(super) struct HistoryList {
     starred_count: usize,
     indices: Rc<[usize]>,
     scroll: UniformListScrollHandle,
+    /// Keyboard-highlighted position inside `indices`.
+    selected: Option<usize>,
 }
 
 impl HistoryList {
@@ -27,6 +29,8 @@ impl HistoryList {
         if filter_changed {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
+        // Any rebuild may reorder or remove rows, so the old highlight is stale.
+        self.selected = None;
         self.snapshot = snapshot;
         self.query = query.to_owned();
         self.starred_only = starred_only;
@@ -45,6 +49,37 @@ impl HistoryList {
             })
             .collect();
     }
+
+    /// Move the keyboard highlight within the filtered rows. Returns false only
+    /// when there is nothing to highlight.
+    pub(super) fn move_selection(&mut self, delta: isize) -> bool {
+        let len = self.indices.len();
+        if len == 0 {
+            self.selected = None;
+            return false;
+        }
+        let next = match self.selected {
+            Some(current) => (current as isize + delta).clamp(0, len as isize - 1) as usize,
+            None if delta >= 0 => 0,
+            None => len - 1,
+        };
+        self.selected = Some(next);
+        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        true
+    }
+
+    /// Original `HistoryStore::entries` index of the highlighted row.
+    pub(super) fn selected_index(&self) -> Option<usize> {
+        self.selected.and_then(|pos| self.indices.get(pos).copied())
+    }
+
+    pub(super) fn selected_position(&self) -> Option<usize> {
+        self.selected.filter(|pos| *pos < self.indices.len())
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+    }
 }
 
 fn history_row(
@@ -52,6 +87,7 @@ fn history_row(
     store: &Arc<history::HistoryStore>,
     index: usize,
     height: f32,
+    selected: bool,
     cx: &App,
 ) -> Div {
     let entry = &store.entries[index];
@@ -69,6 +105,9 @@ fn history_row(
     row()
         .h(px(height))
         .w_full()
+        .when(selected, |r| {
+            r.bg(cx.theme().accent.opacity(0.14)).rounded(px(6.))
+        })
         .child(
             v_flex()
                 .id(("entry", index))
@@ -508,11 +547,24 @@ impl Panel {
             {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
-            if !m.replacing()
-                && m.minimal.ocr_text.is_none()
-                && !m.settings.copy_formats.is_empty()
-                && naming::is_code_identifier(&m.bubble.source)
+            let naming_source = if m.replacing()
+                || m.minimal.ocr_text.is_some()
+                || m.settings.copy_formats.is_empty()
             {
+                None
+            } else if naming::is_code_identifier(&m.bubble.source) {
+                Some(("minimal", m.bubble.source.clone()))
+            } else if !derived.plain.is_empty()
+                && m.primary_card()
+                    .is_some_and(|card| card.complete() && card.service != Service::Dictionary)
+                && naming::is_identifier_like(&derived.plain)
+                && !naming::same_words(&m.bubble.source, &derived.plain)
+            {
+                Some(("minimal-result", derived.plain.to_string()))
+            } else {
+                None
+            };
+            if let Some((prefix, source)) = naming_source {
                 content = content.child(
                     div()
                         .border_t_1()
@@ -521,8 +573,8 @@ impl Panel {
                         .text_color(cx.theme().muted_foreground)
                         .child(naming_buttons(
                             &model,
-                            "minimal",
-                            &m.bubble.source,
+                            prefix,
+                            &source,
                             &m.settings.copy_formats,
                         )),
                 );
@@ -673,6 +725,9 @@ impl Panel {
             }
             let m = model.read(cx);
             let has_text = !m.bubble.source.trim().is_empty();
+            let empty_state = !has_text
+                && !m.bubble.recognizing
+                && !m.bubble.cards.iter().any(|c| !c.is_suppressed());
             let mut actions = row()
                 .flex_wrap()
                 .pt_1()
@@ -704,11 +759,19 @@ impl Panel {
                             .child(m.bubble.source.chars().count().to_string()),
                     );
             } else {
-                actions = actions.child(
-                    command("paste", "粘贴并翻译")
-                        .icon(Icon::empty().path("icons/clipboard.svg"))
-                        .on_click(action(&model, GlosynApp::paste_and_translate)),
-                );
+                actions = actions
+                    .child(
+                        command("screenshot", "截图翻译")
+                            .icon(Icon::empty().path("icons/crop.svg"))
+                            .ghost()
+                            .on_click(action(&model, |m| m.begin_snip())),
+                    )
+                    .child(
+                        command("paste", "粘贴并翻译")
+                            .icon(Icon::empty().path("icons/clipboard.svg"))
+                            .tooltip("支持文本与剪贴板图片")
+                            .on_click(action(&model, GlosynApp::paste_and_translate)),
+                    );
             }
             let submit_key = if m.settings.hotkeys.app.submit_with_ctrl_enter {
                 "Ctrl+Enter"
@@ -753,7 +816,7 @@ impl Panel {
                     .child(actions)
                     .when(
                         !m.settings.copy_formats.is_empty()
-                            && naming::is_convertible_source(&m.bubble.source),
+                            && naming::is_convertible_source_strict(&m.bubble.source),
                         |well| {
                             well.child(naming_buttons(
                                 &model,
@@ -764,6 +827,14 @@ impl Panel {
                         },
                     );
                 top = top.child(well);
+            }
+            if empty_state {
+                top = top.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("双击 Ctrl 划词 · Ctrl+Alt+S 截图 · Ctrl+Alt+R 原地替换"),
+                );
             }
             if m.settings.services.active().any(|s| {
                 matches!(
@@ -1047,7 +1118,17 @@ impl Panel {
                     )
                     .child(route),
             )
-            .child(drag_gap().min_w(px(8.)))
+            .child(drag_gap().min_w(px(8.)).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.model.update(cx, |m, _| {
+                            m.reset_bubble_width();
+                            m.wake.send();
+                        });
+                    }
+                }),
+            ))
             .child(toolbar)
     }
 
@@ -1166,14 +1247,23 @@ impl Panel {
                     multiple && card.complete() && svc != crate::translate::Service::Dictionary,
                     |r| {
                         let selected = primary == Some(svc);
-                        r.child(
-                            command(
-                                format!("primary-{id}"),
-                                if selected { "首选" } else { "设为首选" },
+                        if selected {
+                            r.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .text_xs()
+                                    .bg(cx.theme().muted)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("首选"),
                             )
-                            .selected(selected)
-                            .on_click(action(&model, move |m| m.choose_primary(svc))),
-                        )
+                        } else {
+                            r.child(
+                                command(format!("primary-{id}"), "设为首选")
+                                    .ghost()
+                                    .on_click(action(&model, move |m| m.choose_primary(svc))),
+                            )
+                        }
                     },
                 )
                 .child(div().flex_1())
@@ -1483,6 +1573,7 @@ impl Panel {
         let query = m.bubble.history_query.clone();
         let store = Arc::clone(&m.history);
         let row_height = 44. * m.active_ui_scale();
+        let max_height = m.max_bubble_height();
         self.history_list.filter(&store, &query, starred);
         let search = self.field(
             "history-filter".into(),
@@ -1530,6 +1621,7 @@ impl Panel {
             )
             .child(search);
         let indices = Rc::clone(&self.history_list.indices);
+        let selected = self.history_list.selected_position();
         let count = indices.len();
         if count == 0 {
             return out.child(
@@ -1539,14 +1631,27 @@ impl Panel {
                     .child("暂无记录"),
             );
         }
+        // Show up to 7 rows, shrinking on short screens so the panel never overflows.
+        let available = (max_height - 170.).max(row_height);
+        let max_rows = (available / row_height).floor().max(1.) as usize;
+        let rows = count.min(max_rows.clamp(1, 7));
         out.child(
             uniform_list("history-rows", count, move |range, _, cx| {
                 range
-                    .map(|i| history_row(&model, &store, indices[i], row_height, cx))
+                    .map(|i| {
+                        history_row(
+                            &model,
+                            &store,
+                            indices[i],
+                            row_height,
+                            selected == Some(i),
+                            cx,
+                        )
+                    })
                     .collect()
             })
             .track_scroll(&self.history_list.scroll)
-            .h(px(row_height * count.min(3) as f32))
+            .h(px(row_height * rows as f32))
             .w_full(),
         )
     }
@@ -1579,4 +1684,73 @@ fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles:
         );
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HistoryList;
+    use crate::history;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn entry(source: &str, translation: &str, starred: bool) -> history::HistoryEntry {
+        history::HistoryEntry {
+            source: source.into(),
+            translation: translation.into(),
+            starred,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn history_selection_moves_clamps_and_clears() {
+        let mut list = HistoryList {
+            indices: Rc::from([4usize, 9, 12]),
+            ..Default::default()
+        };
+        assert!(list.move_selection(1));
+        assert_eq!(list.selected_position(), Some(0));
+        assert_eq!(list.selected_index(), Some(4));
+        assert!(list.move_selection(-1));
+        assert_eq!(list.selected_index(), Some(4));
+        assert!(list.move_selection(5));
+        assert_eq!(list.selected_index(), Some(12));
+        assert!(list.move_selection(-1));
+        assert_eq!(list.selected_index(), Some(9));
+        list.clear_selection();
+        assert_eq!(list.selected_index(), None);
+        assert!(list.move_selection(-1));
+        assert_eq!(list.selected_index(), Some(12));
+
+        let mut empty = HistoryList::default();
+        assert!(!empty.move_selection(1));
+        assert_eq!(empty.selected_index(), None);
+    }
+
+    #[test]
+    fn history_filter_rebuild_resets_selection_and_unchanged_filter_keeps_it() {
+        let mut store = history::HistoryStore::default();
+        store.entries.push(entry("alpha", "阿尔法", false));
+        store.entries.push(entry("beta", "贝塔", true));
+        let store = Arc::new(store);
+        let mut list = HistoryList::default();
+        list.filter(&store, "", false);
+        assert_eq!(list.indices.len(), 2);
+        assert!(list.move_selection(1));
+        assert_eq!(list.selected_index(), Some(0));
+
+        list.filter(&store, "", false);
+        assert_eq!(list.selected_index(), Some(0));
+
+        list.filter(&store, "beta", false);
+        assert_eq!(list.indices.len(), 1);
+        assert_eq!(list.selected_index(), None);
+
+        list.filter(&store, "", true);
+        assert_eq!(list.indices.len(), 1);
+        assert_eq!(list.selected_index(), None);
+        list.move_selection(1);
+        list.filter(&store, "", true);
+        assert_eq!(list.selected_index(), Some(1));
+    }
 }

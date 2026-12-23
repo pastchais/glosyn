@@ -146,12 +146,27 @@ pub struct BubbleSettings {
 }
 
 pub const DEFAULT_DICT_SENSE_LIMIT: usize = 3;
+pub const DEFAULT_BUBBLE_WIDTH: f32 = 480.0;
+pub const MIN_BUBBLE_WIDTH: f32 = 400.0;
+pub const MAX_BUBBLE_WIDTH: f32 = 820.0;
 
 pub fn clamp_ui_scale(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.85, 1.35)
     } else {
         1.0
+    }
+}
+
+pub fn default_bubble_width() -> f32 {
+    DEFAULT_BUBBLE_WIDTH
+}
+
+pub fn clamp_bubble_width(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_BUBBLE_WIDTH, MAX_BUBBLE_WIDTH)
+    } else {
+        DEFAULT_BUBBLE_WIDTH
     }
 }
 
@@ -189,6 +204,9 @@ pub struct Settings {
     pub fullscreen_dnd: bool,
     pub diagnostics_logging: bool,
     pub ui_scale: f32,
+    /// Logical width of the full translation bubble (`400..=820`).
+    #[serde(default = "default_bubble_width")]
+    pub bubble_width: f32,
     /// Default number of senses displayed per POS before collapsing (`0` = all).
     #[serde(default = "default_dict_sense_limit")]
     pub dict_sense_limit: usize,
@@ -212,13 +230,27 @@ impl Default for ServiceSettings {
 }
 
 impl ServiceSettings {
+    #[cfg(test)]
     pub fn add_custom(&mut self) -> crate::translate::Service {
+        self.add_custom_preset("自定义服务", "", "")
+    }
+
+    /// Add an OpenAI-compatible custom service with the given preset fields.
+    pub fn add_custom_preset(
+        &mut self,
+        name: &str,
+        base_url: &str,
+        model: &str,
+    ) -> crate::translate::Service {
         let id = Uuid::new_v4();
         let service = crate::translate::Service::Custom(id);
         self.custom.push(CustomService {
             id,
-            name: "自定义服务".into(),
-            api: OpenAISettings::default(),
+            name: name.into(),
+            api: OpenAISettings {
+                base_url: base_url.into(),
+                model: model.into(),
+            },
         });
         self.order.push(service.name());
         self.enabled.push(service.name());
@@ -488,6 +520,7 @@ impl Default for Settings {
             fullscreen_dnd: true,
             diagnostics_logging: false,
             ui_scale: 1.0,
+            bubble_width: default_bubble_width(),
             dict_sense_limit: DEFAULT_DICT_SENSE_LIMIT,
         }
     }
@@ -947,6 +980,7 @@ impl Settings {
         if !self.ui_scale.is_finite() || !(0.85..=1.35).contains(&self.ui_scale) {
             self.ui_scale = 1.0;
         }
+        self.bubble_width = clamp_bubble_width(self.bubble_width);
         if self.dict_sense_limit > 10 {
             self.dict_sense_limit = 10;
         }
@@ -965,6 +999,7 @@ fn dedupe(items: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Service;
 
     #[test]
     fn locked_or_malformed_settings_are_preserved_and_missing_is_distinct() {
@@ -1252,6 +1287,52 @@ mod tests {
         let mut huge: Settings = serde_json::from_str(r#"{"dictSenseLimit":99}"#).unwrap();
         huge.normalize();
         assert_eq!(huge.dict_sense_limit, 10);
+    }
+
+    #[test]
+    fn bubble_width_defaults_clamps_and_deserializes_legacy_configs() {
+        assert_eq!(Settings::default().bubble_width, 480.0);
+        let mut legacy: Settings = serde_json::from_str("{}").unwrap();
+        legacy.normalize();
+        assert_eq!(legacy.bubble_width, 480.0);
+        let saved: Settings = serde_json::from_str(r#"{"bubbleWidth":620}"#).unwrap();
+        assert_eq!(saved.bubble_width, 620.0);
+
+        assert_eq!(clamp_bubble_width(f32::NAN), 480.0);
+        assert_eq!(clamp_bubble_width(f32::INFINITY), 480.0);
+        assert_eq!(clamp_bubble_width(100.0), 400.0);
+        assert_eq!(clamp_bubble_width(9999.0), 820.0);
+        assert_eq!(clamp_bubble_width(512.0), 512.0);
+
+        let mut narrow: Settings = serde_json::from_str(r#"{"bubbleWidth":120}"#).unwrap();
+        narrow.normalize();
+        assert_eq!(narrow.bubble_width, 400.0);
+    }
+
+    #[test]
+    fn custom_service_presets_create_configured_services() {
+        let mut services = ServiceSettings::default();
+        let svc =
+            services.add_custom_preset("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat");
+        let Service::Custom(id) = svc else {
+            panic!("expected custom service");
+        };
+        let entry = services.custom.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(entry.name, "DeepSeek");
+        assert_eq!(entry.api.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(entry.api.model, "deepseek-chat");
+        let name = svc.name();
+        assert!(services.enabled.contains(&name));
+        assert!(services.order.contains(&name));
+        assert_eq!(services.resolve(&name), Some(svc));
+        assert!(services.validate_models().is_ok());
+
+        let blank = services.add_custom_preset("自定义 OpenAI 兼容", "", "");
+        let Service::Custom(blank_id) = blank else {
+            panic!("expected custom service");
+        };
+        assert!(services.custom.iter().any(|c| c.id == blank_id));
+        assert_eq!(services.custom.len(), 2);
     }
 
     #[test]

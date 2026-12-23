@@ -134,6 +134,67 @@ fn toggle(
 ) -> Div {
     setting(label, switch(model, label, label, on, set))
 }
+/// A switch saved and applied immediately, without going through the draft.
+fn instant_switch(
+    model: &Entity<GlosynApp>,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+    set: impl Fn(&mut Settings, bool) + 'static,
+) -> Switch {
+    let model = model.clone();
+    Switch::new(id)
+        .accessibility_label(label)
+        .checked(on)
+        .on_click(move |v, _, cx| {
+            let value = *v;
+            model.update(cx, |m, _| {
+                m.apply_instant_setting(|s| set(s, value));
+            });
+        })
+}
+fn instant_toggle(
+    model: &Entity<GlosynApp>,
+    label: &'static str,
+    on: bool,
+    set: impl Fn(&mut Settings, bool) + 'static,
+) -> Div {
+    setting(label, instant_switch(model, label, label, on, set))
+}
+/// Preset templates offered by the "add custom service" menu:
+/// (menu label, service name, base URL, default model, fetch models after adding).
+const CUSTOM_SERVICE_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
+    (
+        "DeepSeek",
+        "DeepSeek",
+        "https://api.deepseek.com/v1",
+        "deepseek-chat",
+        false,
+    ),
+    (
+        "Ollama（本机）",
+        "Ollama",
+        "http://localhost:11434/v1",
+        "qwen2.5:7b",
+        true,
+    ),
+    (
+        "LM Studio（本机）",
+        "LM Studio",
+        "http://localhost:1234/v1",
+        "",
+        true,
+    ),
+    (
+        "OpenRouter",
+        "OpenRouter",
+        "https://openrouter.ai/api/v1",
+        "openai/gpt-4o-mini",
+        false,
+    ),
+    ("自定义 OpenAI 兼容", "自定义服务", "", "", false),
+];
+
 #[derive(Clone)]
 struct ServiceDrag {
     service: String,
@@ -165,12 +226,10 @@ fn service_drop_targets(model: &Entity<GlosynApp>, index: usize) -> Div {
             })
             .on_drop(move |drag: &ServiceDrag, _, cx| {
                 model.update(cx, |m, _| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft
-                            .services
+                    m.apply_instant_setting(|s| {
+                        s.services
                             .move_service(&drag.service, index + usize::from(after));
-                        m.wake.send();
-                    }
+                    });
                 });
             })
     };
@@ -400,7 +459,7 @@ impl Panel {
                 .child(if changed {
                     "有未保存的修改"
                 } else if s.saved_at.is_some() {
-                    "已保存"
+                    "已自动保存"
                 } else {
                     "已同步"
                 })
@@ -501,12 +560,7 @@ impl Panel {
             ],
             d.dark_mode,
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.dark_mode = v;
-                    m.dark = v.unwrap_or_else(platform::is_dark_mode);
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.dark_mode = v),
             cx,
         );
         let scale = segments(
@@ -514,12 +568,7 @@ impl Panel {
             &[("125%", 1.22), ("110%", 1.10), ("100%", 1.), ("90%", 0.92)],
             d.ui_scale,
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.ui_scale = v;
-                    m.window_revision += 1;
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.ui_scale = v),
             cx,
         );
         let appearance = group(
@@ -540,11 +589,7 @@ impl Panel {
                         .collect(),
                     value.into(),
                     &m,
-                    move |m, value| {
-                        if let Some(s) = &mut m.settings_ui {
-                            set(&mut s.draft, value);
-                        }
-                    },
+                    move |m, value| m.apply_instant_setting(|s| set(s, value)),
                 ))
         };
         let direction = if let Some(pair) = &d.language_pair {
@@ -581,10 +626,11 @@ impl Panel {
                 ))
                 .child(setting(
                     "智能双向翻译",
-                    command("set-languages", "设置母语与常用外语").on_click(edit(&m, |ui| {
-                        ui.draft.language_pair = Some(languages::LanguagePair::suggested(
-                            &ui.draft.target_language,
-                        ));
+                    command("set-languages", "设置母语与常用外语").on_click(action(&m, |m| {
+                        m.apply_instant_setting(|s| {
+                            s.language_pair =
+                                Some(languages::LanguagePair::suggested(&s.target_language));
+                        });
                     })),
                 ))
         };
@@ -600,11 +646,7 @@ impl Panel {
             ],
             d.dict_sense_limit,
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.dict_sense_limit = v;
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.dict_sense_limit = v),
             cx,
         );
         let delay = segments(
@@ -618,11 +660,7 @@ impl Panel {
             ],
             d.auto_translate_ms,
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.auto_translate_ms = v;
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.auto_translate_ms = v),
             cx,
         );
         let translation = group(
@@ -631,35 +669,35 @@ impl Panel {
                 direction,
                 setting("词典默认显示义项数", senses),
                 setting("停止输入后自动翻译", delay),
-                toggle(
+                instant_toggle(
                     &m,
                     "方向明确且可验证选区时直接替换",
                     d.direct_replacement,
-                    |d, v| d.direct_replacement = v,
+                    |s, v| s.direct_replacement = v,
                 ),
-                toggle(&m, "有道在线发音", d.online_pronunciation, |d, v| {
-                    d.online_pronunciation = v
+                instant_toggle(&m, "有道在线发音", d.online_pronunciation, |s, v| {
+                    s.online_pronunciation = v
                 }),
-                toggle(
+                instant_toggle(
                     &m,
                     "划词翻译默认使用极简浮窗",
                     d.minimal_translation,
-                    |d, v| d.minimal_translation = v,
+                    |s, v| s.minimal_translation = v,
                 ),
-                toggle(
+                instant_toggle(
                     &m,
                     "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
                     d.screenshot_minimal(),
-                    |d, v| d.ocr_minimal = Some(v),
+                    |s, v| s.ocr_minimal = Some(v),
                 ),
-                toggle(
+                instant_toggle(
                     &m,
                     "失焦后自动收起浮窗",
                     d.bubble.auto_hide,
-                    |d, v| d.bubble.auto_hide = v,
+                    |s, v| s.bubble.auto_hide = v,
                 ),
-                toggle(&m, "全屏勿扰模式", d.fullscreen_dnd, |d, v| {
-                    d.fullscreen_dnd = v
+                instant_toggle(&m, "全屏勿扰模式", d.fullscreen_dnd, |s, v| {
+                    s.fullscreen_dnd = v
                 }),
                 toggle(&m, "开机自动启动", d.open_at_login, |d, v| {
                     d.open_at_login = v
@@ -675,11 +713,7 @@ impl Panel {
                 .collect(),
             d.llm_profile.clone(),
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.llm_profile = v.into();
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.llm_profile = v.into()),
         );
         // Source-text preprocessors applied before sending requests to translators
         // (translation results automatically render Markdown in the UI):
@@ -690,29 +724,29 @@ impl Panel {
         let preprocess = group(
             "原文预处理",
             [
-                toggle(
+                instant_toggle(
                     &m,
                     "自动拆分代码标识符",
                     d.identifier.auto_split,
-                    |d, v| d.identifier.auto_split = v,
+                    |s, v| s.identifier.auto_split = v,
                 ),
-                toggle(
+                instant_toggle(
                     &m,
                     "清理原文 Markdown 标记",
                     d.identifier.strip_markdown,
-                    |d, v| d.identifier.strip_markdown = v,
+                    |s, v| s.identifier.strip_markdown = v,
                 ),
-                toggle(
+                instant_toggle(
                     &m,
                     "剥离代码注释符号",
                     d.identifier.strip_code_comments,
-                    |d, v| d.identifier.strip_code_comments = v,
+                    |s, v| s.identifier.strip_code_comments = v,
                 ),
-                toggle(
+                instant_toggle(
                     &m,
                     "合并多余断行",
                     d.identifier.flatten_newlines,
-                    |d, v| d.identifier.flatten_newlines = v,
+                    |s, v| s.identifier.flatten_newlines = v,
                 ),
             ],
             cx,
@@ -722,8 +756,8 @@ impl Panel {
             styles = styles.child(
                 command(style, naming::label(style))
                     .selected(d.copy_formats.iter().any(|s| s == style))
-                    .on_click(edit(&m, move |s| {
-                        toggle_name(&mut s.draft.copy_formats, style)
+                    .on_click(action(&m, move |m| {
+                        m.apply_instant_setting(|s| toggle_name(&mut s.copy_formats, style));
                     })),
             );
         }
@@ -921,33 +955,73 @@ impl Panel {
             }
         }
         let scroll = scroll.clone();
-        let mut body = page().gap_2().child(
-            row()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .flex_1()
-                        .child("并发引擎与优先级"),
-                )
-                .child(command("add", "添加自定义服务").on_click(edit(&model, |s| {
-                    let svc = s.draft.services.add_custom();
-                    s.expanded = Some(svc);
-                    s.scroll_to_service = Some(svc);
-                })))
-                .child(
-                    tool("reset-order", "list-restart", "恢复默认顺序").on_click(edit(
-                        &model,
-                        |s| {
-                            s.draft.services.order = config::DEFAULT_ORDER
-                                .iter()
-                                .map(|s| s.to_string())
-                                .collect();
-                            s.draft.normalize();
-                        },
-                    )),
-                ),
-        );
+        let network = if let Some(url) = platform::system_proxy_url() {
+            format!("网络：系统代理 ({url})")
+        } else if platform::has_env_proxy() {
+            "网络：环境变量代理".into()
+        } else {
+            "网络：直连模式".into()
+        };
+        let menu_model = model.clone();
+        let mut body = page()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(network),
+            )
+            .child(
+                row()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .flex_1()
+                            .child("并发引擎与优先级"),
+                    )
+                    .child(
+                        command("add", "添加自定义服务")
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for &(label, name, base_url, preset_model, fetch) in
+                                    CUSTOM_SERVICE_PRESETS
+                                {
+                                    let model = menu_model.clone();
+                                    menu = menu.item(PopupMenuItem::new(label).on_click(action(
+                                        &model,
+                                        move |m| {
+                                            let Some(s) = &mut m.settings_ui else { return };
+                                            let svc = s.draft.services.add_custom_preset(
+                                                name,
+                                                base_url,
+                                                preset_model,
+                                            );
+                                            s.expanded = Some(svc);
+                                            s.scroll_to_service = Some(svc);
+                                            if fetch {
+                                                m.fetch_models(svc);
+                                            }
+                                        },
+                                    )));
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        tool("reset-order", "list-restart", "恢复默认顺序").on_click(action(
+                            &model,
+                            |m| {
+                                m.apply_instant_setting(|s| {
+                                    s.services.order = config::DEFAULT_ORDER
+                                        .iter()
+                                        .map(|s| s.to_string())
+                                        .collect();
+                                });
+                            },
+                        )),
+                    ),
+            );
         for (index, name) in list.order.iter().enumerate() {
             let Some(svc) = list.resolve(name) else {
                 continue;
@@ -1037,11 +1111,10 @@ impl Panel {
                             let model = model.clone();
                             move |_, _, cx| {
                                 model.update(cx, |m, _| {
-                                    if let Some(s) = &mut m.settings_ui {
-                                        toggle_name(&mut s.draft.services.enabled, &key);
-                                    }
-                                    m.wake.send();
-                                })
+                                    m.apply_instant_setting(|s| {
+                                        toggle_name(&mut s.services.enabled, &key)
+                                    });
+                                });
                             }
                         }),
                 )
@@ -1073,17 +1146,19 @@ impl Panel {
                 .child(
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
-                        .on_click(edit(&model, move |s| {
-                            s.draft
-                                .services
-                                .move_service(&key_up, index.saturating_sub(1))
+                        .on_click(action(&model, move |m| {
+                            m.apply_instant_setting(|s| {
+                                s.services.move_service(&key_up, index.saturating_sub(1))
+                            });
                         })),
                 )
                 .child(
                     tool(format!("down-{id}"), "arrow-down", "下移")
                         .disabled(index + 1 == list.order.len())
-                        .on_click(edit(&model, move |s| {
-                            s.draft.services.move_service(&key_down, index + 2)
+                        .on_click(action(&model, move |m| {
+                            m.apply_instant_setting(|s| {
+                                s.services.move_service(&key_down, index + 2)
+                            });
                         })),
                 )
                 .child(
@@ -1453,9 +1528,12 @@ impl Panel {
                     |d, v| d.hotkeys.app.submit_with_ctrl_enter = v,
                 ),
                 v_flex()
-                    .child(toggle(&m, "双击 Ctrl 划词翻译", hk.double_ctrl, |d, v| {
-                        d.hotkeys.double_ctrl = v
-                    }))
+                    .child(instant_toggle(
+                        &m,
+                        "双击 Ctrl 划词翻译",
+                        hk.double_ctrl,
+                        |s, v| s.hotkeys.double_ctrl = v,
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -1463,15 +1541,18 @@ impl Panel {
                             .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
                     ),
                 v_flex()
-                    .child(toggle(&m, "划词悬浮微图标", hk.selection_badge, |d, v| {
-                        d.hotkeys.selection_badge = v
-                    }))
+                    .child(instant_toggle(
+                        &m,
+                        "划词悬浮微图标",
+                        hk.selection_badge,
+                        |s, v| s.hotkeys.selection_badge = v,
+                    ))
                     .when(hk.selection_badge, |col| {
-                        col.child(toggle(
+                        col.child(instant_toggle(
                             &m,
                             "非 UIA 应用文本光标兜底（仅点击微图标时取词）",
                             hk.selection_badge_ibeam,
-                            |d, v| d.hotkeys.selection_badge_ibeam = v,
+                            |s, v| s.hotkeys.selection_badge_ibeam = v,
                         ))
                         .child(
                             div()
@@ -1534,32 +1615,28 @@ impl Panel {
                 .collect(),
             u.mirror.clone(),
             &m,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.update.mirror = v.into();
-                }
-            },
+            |m, v| m.apply_instant_setting(|s| s.update.mirror = v.into()),
         );
         let mut rows = vec![
-            toggle(
+            instant_toggle(
                 &m,
                 "启动及后台自动检测新版本",
                 u.auto_check,
-                |d, v| {
-                    d.update.auto_check = v;
+                |s, v| {
+                    s.update.auto_check = v;
                     if !v {
-                        d.update.auto_update = false;
+                        s.update.auto_update = false;
                     }
                 },
             ),
-            toggle(
+            instant_toggle(
                 &m,
                 "发现新版本后自动后台下载并等待重启更新",
                 u.auto_update,
-                |d, v| {
-                    d.update.auto_update = v;
+                |s, v| {
+                    s.update.auto_update = v;
                     if v {
-                        d.update.auto_check = true;
+                        s.update.auto_check = true;
                     }
                 },
             ),
@@ -1568,11 +1645,11 @@ impl Panel {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child("自动检查仅探测版本；开启自动更新后会在后台下载并校验，窗口隐藏且无需管理员权限时自动重启生效，否则在此处等待手动重启。"),
-            toggle(
+            instant_toggle(
                 &m,
                 "接收预览版更新 (Pre-release)",
                 u.include_prerelease,
-                |d, v| d.update.include_prerelease = v,
+                |s, v| s.update.include_prerelease = v,
             ),
             setting("下载加速镜像", mirror),
         ];
@@ -1856,11 +1933,11 @@ impl Panel {
             "故障排查与诊断",
             [
                 v_flex()
-                    .child(toggle(
+                    .child(instant_toggle(
                         &m,
                         "持续写入诊断日志文件（diagnostics.log）",
                         s.draft.diagnostics_logging,
-                        |d, v| d.diagnostics_logging = v,
+                        |s, v| s.diagnostics_logging = v,
                     ))
                     .child(
                         div()

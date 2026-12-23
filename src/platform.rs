@@ -952,8 +952,11 @@ pub enum TrayMenuAction {
     Open,
     Selection,
     Ocr,
+    TranslateClipboard,
     Settings,
     CheckUpdate,
+    ToggleMinimal,
+    TogglePauseSelection,
     Quit,
 }
 
@@ -962,8 +965,11 @@ pub struct TrayMenuState {
     pub panel_hotkey: String,
     pub selection_hotkey: String,
     pub ocr_hotkey: String,
+    pub minimal_hotkey: String,
     pub update_label: Option<String>,
     pub warning: Option<String>,
+    pub minimal_default: bool,
+    pub selection_paused: bool,
 }
 
 const TRAY_CMD_OPEN: u32 = 1001;
@@ -972,14 +978,20 @@ const TRAY_CMD_SETTINGS: u32 = 1003;
 const TRAY_CMD_QUIT: u32 = 1004;
 const TRAY_CMD_SELECTION: u32 = 1005;
 const TRAY_CMD_UPDATE: u32 = 1006;
+const TRAY_CMD_TRANSLATE_CLIPBOARD: u32 = 1007;
+const TRAY_CMD_TOGGLE_MINIMAL: u32 = 1008;
+const TRAY_CMD_TOGGLE_PAUSE_SELECTION: u32 = 1009;
 
 fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
     match cmd as u32 {
         TRAY_CMD_OPEN => Some(TrayMenuAction::Open),
         TRAY_CMD_SELECTION => Some(TrayMenuAction::Selection),
         TRAY_CMD_OCR => Some(TrayMenuAction::Ocr),
+        TRAY_CMD_TRANSLATE_CLIPBOARD => Some(TrayMenuAction::TranslateClipboard),
         TRAY_CMD_SETTINGS => Some(TrayMenuAction::Settings),
         TRAY_CMD_UPDATE => Some(TrayMenuAction::CheckUpdate),
+        TRAY_CMD_TOGGLE_MINIMAL => Some(TrayMenuAction::ToggleMinimal),
+        TRAY_CMD_TOGGLE_PAUSE_SELECTION => Some(TrayMenuAction::TogglePauseSelection),
         TRAY_CMD_QUIT => Some(TrayMenuAction::Quit),
         _ => None,
     }
@@ -1029,9 +1041,9 @@ pub fn destroy_window(hwnd: isize) {
 pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMenuAction> {
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
     };
     use windows::core::PCWSTR;
 
@@ -1053,8 +1065,11 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
         let open_text = with_hk("打开翻译面板", &state.panel_hotkey);
         let sel_text = with_hk("划词翻译", &state.selection_hotkey);
         let ocr_text = with_hk("截图翻译", &state.ocr_hotkey);
+        let clipboard_text = to_wide("翻译剪贴板");
         let settings_text = to_wide("偏好设置…");
         let update_text = to_wide(state.update_label.as_deref().unwrap_or("检查更新…"));
+        let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
+        let pause_text = to_wide("暂停自动划词（免打扰）");
         let quit_text = to_wide("退出 Glosyn");
 
         let _ = AppendMenuW(
@@ -1075,6 +1090,12 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             TRAY_CMD_OCR as usize,
             PCWSTR(ocr_text.as_ptr()),
         );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_CMD_TRANSLATE_CLIPBOARD as usize,
+            PCWSTR(clipboard_text.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
@@ -1092,6 +1113,29 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             let warn_text = to_wide(&format!("快捷键：{warning}"));
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(warn_text.as_ptr()));
         }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let minimal_flags = if state.minimal_default {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            minimal_flags,
+            TRAY_CMD_TOGGLE_MINIMAL as usize,
+            PCWSTR(minimal_text.as_ptr()),
+        );
+        let pause_flags = if state.selection_paused {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            pause_flags,
+            TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
+            PCWSTR(pause_text.as_ptr()),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
@@ -1179,6 +1223,22 @@ mod tests {
         assert_eq!(
             tray_action_from_cmd(TRAY_CMD_SETTINGS as i32),
             Some(TrayMenuAction::Settings)
+        );
+        assert_eq!(
+            tray_action_from_cmd(TRAY_CMD_TRANSLATE_CLIPBOARD as i32),
+            Some(TrayMenuAction::TranslateClipboard)
+        );
+        assert_eq!(
+            tray_action_from_cmd(TRAY_CMD_TOGGLE_MINIMAL as i32),
+            Some(TrayMenuAction::ToggleMinimal)
+        );
+        assert_eq!(
+            tray_action_from_cmd(TRAY_CMD_TOGGLE_PAUSE_SELECTION as i32),
+            Some(TrayMenuAction::TogglePauseSelection)
+        );
+        assert_eq!(
+            tray_action_from_cmd(TRAY_CMD_UPDATE as i32),
+            Some(TrayMenuAction::CheckUpdate)
         );
         assert_eq!(
             tray_action_from_cmd(TRAY_CMD_QUIT as i32),

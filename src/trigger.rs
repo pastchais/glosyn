@@ -90,6 +90,12 @@ pub struct TriggerConfig {
     pub selection_badge_ibeam: bool,
     pub fullscreen_dnd: bool,
     pub excluded_apps: String,
+    /// Runtime do-not-disturb: suppresses DoubleCtrl and HoverSelection triggers.
+    pub paused: bool,
+}
+
+fn hooks_needed(cfg: &TriggerConfig, badge_visible: bool) -> bool {
+    badge_visible || (!cfg.paused && (cfg.double_ctrl || cfg.selection_badge))
 }
 
 /// Pure, deterministic state machine for detecting two clean consecutive taps
@@ -334,7 +340,8 @@ pub struct TriggerHandle {
 
 impl TriggerHandle {
     pub fn update_config(&self, cfg: TriggerConfig) {
-        HOOK_ACTIVE.store(cfg.double_ctrl || cfg.selection_badge, Ordering::Relaxed);
+        let visible = self.badge_visible.load(Ordering::Relaxed);
+        HOOK_ACTIVE.store(hooks_needed(&cfg, visible), Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.lock() {
             *guard = cfg;
         }
@@ -345,10 +352,7 @@ impl TriggerHandle {
         if visible {
             HOOK_ACTIVE.store(true, Ordering::Relaxed);
         } else if let Ok(guard) = self.shared.lock() {
-            HOOK_ACTIVE.store(
-                guard.double_ctrl || guard.selection_badge,
-                Ordering::Relaxed,
-            );
+            HOOK_ACTIVE.store(hooks_needed(&guard, false), Ordering::Relaxed);
         }
     }
 
@@ -366,10 +370,7 @@ pub fn spawn(
     let (mouse_tx, mouse_rx) = unbounded::<MouseEvent>();
     let _ = HOOK_KEY_TX.set(key_tx);
     let _ = HOOK_MOUSE_TX.set(mouse_tx);
-    HOOK_ACTIVE.store(
-        initial.double_ctrl || initial.selection_badge,
-        Ordering::Relaxed,
-    );
+    HOOK_ACTIVE.store(hooks_needed(&initial, false), Ordering::Relaxed);
 
     let shared = Arc::new(Mutex::new(initial));
     let badge_visible = Arc::new(AtomicBool::new(false));
@@ -432,7 +433,10 @@ pub fn spawn(
                 }
                 if detector.on_key_in_window(vk, is_down, at, source_hwnd) {
                     let cfg = shared_k.lock().ok().map(|g| g.clone()).unwrap_or_default();
-                    if cfg.double_ctrl && platform::foreground_window() == source_hwnd {
+                    if cfg.double_ctrl
+                        && !cfg.paused
+                        && platform::foreground_window() == source_hwnd
+                    {
                         if let Some(reason) = window_block_reason(&cfg, source_hwnd) {
                             diagnostics::info(
                                 diagnostics::Category::Trigger,
@@ -470,7 +474,8 @@ pub fn spawn(
                 }
                 let cfg = shared_m.lock().ok().map(|g| g.clone()).unwrap_or_default();
                 let visible = badge_vis_m.load(Ordering::Relaxed);
-                if !cfg.selection_badge && !visible {
+                let capture = cfg.selection_badge && !cfg.paused;
+                if !capture && !visible {
                     down_state = None;
                     continue;
                 }
@@ -508,7 +513,7 @@ pub fn spawn(
                                 continue;
                             }
                         }
-                        if cfg.selection_badge && !injected {
+                        if capture && !injected {
                             let ibeam = platform::is_cursor_ibeam();
                             down_state = Some((at, cursor_pos, ibeam));
                         } else {
@@ -519,7 +524,7 @@ pub fn spawn(
                         let Some((down_at, down_pos, down_ibeam)) = down_state.take() else {
                             continue;
                         };
-                        if !cfg.selection_badge || injected {
+                        if !capture || injected {
                             continue;
                         }
                         let up_pos = screen::cursor_position().unwrap_or(pos);
@@ -639,6 +644,35 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_config_keeps_hooks_off_until_badge_is_visible() {
+        let cfg = TriggerConfig {
+            double_ctrl: true,
+            selection_badge: true,
+            selection_badge_ibeam: true,
+            fullscreen_dnd: false,
+            excluded_apps: String::new(),
+            paused: false,
+        };
+        assert!(hooks_needed(&cfg, false));
+        assert!(hooks_needed(&cfg, true));
+
+        let paused = TriggerConfig {
+            paused: true,
+            ..cfg.clone()
+        };
+        assert!(!hooks_needed(&paused, false));
+        assert!(hooks_needed(&paused, true));
+
+        let idle = TriggerConfig::default();
+        assert!(!hooks_needed(&idle, false));
+        let idle_with_badge = TriggerConfig {
+            paused: true,
+            ..idle
+        };
+        assert!(hooks_needed(&idle_with_badge, true));
+    }
 
     #[test]
     fn double_ctrl_fires_only_on_two_clean_short_taps() {

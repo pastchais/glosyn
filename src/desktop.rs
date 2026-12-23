@@ -164,6 +164,9 @@ pub(crate) fn fit_translation_height(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if model.read(cx).bubble_resizing {
+        return;
+    }
     let hwnd = platform::main_window();
     let Ok(handle) = window.window_handle() else {
         return;
