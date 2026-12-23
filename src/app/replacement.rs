@@ -48,16 +48,30 @@ impl GlosynApp {
             .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
         let first_run = self.next_run_id;
         self.open_with_text(captured.text, true);
+        let policy = self
+            .settings
+            .app_scene_presets
+            .then_some(self.bubble.active_scene.as_ref())
+            .flatten()
+            .map_or(config::ReplacementPolicy::Auto, |scene| {
+                scene.replacement_policy
+            });
+        let copy_only = policy == config::ReplacementPolicy::CopyOnly;
+        let target = (!copy_only).then_some(captured.target).flatten();
         // Cache hits can finish and start another run before open_with_text returns.
         let Some(run) = self.active_run.as_ref().filter(|run| run.id >= first_run) else {
             return;
         };
-        let issue = (captured.target.is_none() && captured.warning.is_none())
-            .then_some("选区只读或无法验证，请复制译文。");
+        let issue = if copy_only {
+            Some("已按当前应用规则设为仅复制，请复制译文。")
+        } else {
+            (target.is_none() && captured.warning.is_none())
+                .then_some("选区只读或无法验证，请复制译文。")
+        };
         let warning = captured.warning;
         self.replacement = Some(Replacement {
             run_id: run.id,
-            target: captured.target,
+            target,
             suggested_pair,
             source_expanded: false,
             texts: HashMap::new(),
@@ -79,6 +93,7 @@ impl GlosynApp {
                 .as_ref()
                 .and_then(|replacement| replacement.target.as_ref())
                 .is_some_and(Target::supports_direct)
+            && policy != config::ReplacementPolicy::AlwaysPreview
             && langdetect::clear_direction(&self.bubble.source, &self.bubble.detected);
         if let Some(replacement) = &mut self.replacement {
             replacement.direct = direct;

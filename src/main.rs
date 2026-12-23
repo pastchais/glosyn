@@ -39,22 +39,29 @@ fn main() {
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--install-update")) {
         std::process::exit(updater::run_install_helper(args));
     }
-    if let Some(prev_pid) = parse_wait_pid()
+    let wait_pid = parse_wait_pid();
+    if let Some(prev_pid) = wait_pid
         && let Err(err) = platform::wait_for_process_exit(prev_pid, 30_000)
     {
         platform::show_error(&err);
         return;
     }
-    match platform::ensure_single_instance() {
-        Ok(true) => {}
-        Err(err) => {
-            platform::show_error(&err);
-            return;
-        }
-        Ok(false) => {
-            let open_settings = std::env::args().any(|arg| arg == "--settings");
-            platform::signal_existing_instance(open_settings);
-            return;
+    let handoff_deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    loop {
+        match platform::ensure_single_instance() {
+            Ok(true) => break,
+            Err(err) => {
+                platform::show_error(&err);
+                return;
+            }
+            Ok(false) if wait_pid.is_some() && std::time::Instant::now() < handoff_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(false) => {
+                let open_settings = std::env::args().any(|arg| arg == "--settings");
+                platform::signal_existing_instance(open_settings);
+                return;
+            }
         }
     }
     let (settings, settings_existed) = loop {

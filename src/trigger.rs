@@ -84,6 +84,9 @@ pub enum TriggerEvent {
         text: String,
         source_hwnd: isize,
     },
+    FollowSelectionCapture {
+        source_hwnd: isize,
+    },
     DismissBadge,
 }
 
@@ -254,6 +257,36 @@ pub fn window_allowed(cfg: &TriggerConfig, hwnd: isize) -> bool {
     window_block_reason(cfg, hwnd).is_none()
 }
 
+fn drag_down_matches_source(down_hwnd: isize, down_point_hwnd: isize, source_hwnd: isize) -> bool {
+    down_hwnd == source_hwnd
+        || platform::window_process_id(down_hwnd) == std::process::id()
+        || down_point_hwnd == source_hwnd
+}
+
+fn follow_capture_allowed(
+    cfg: &TriggerConfig,
+    uia_text: Option<&str>,
+    beamed: bool,
+    integrity: platform::IntegrityRelation,
+) -> bool {
+    cfg.follow_selection
+        && uia_text.is_none()
+        && beamed
+        && integrity != platform::IntegrityRelation::ElevatedTarget
+}
+
+fn deferred_badge_allowed(
+    cfg: &TriggerConfig,
+    beamed: bool,
+    integrity: platform::IntegrityRelation,
+) -> bool {
+    cfg.selection_badge
+        && !cfg.follow_selection
+        && cfg.selection_badge_ibeam
+        && beamed
+        && integrity != platform::IntegrityRelation::ElevatedTarget
+}
+
 #[derive(Clone, Copy)]
 enum GestureEvent {
     Key {
@@ -284,6 +317,15 @@ enum MouseEvent {
         pos: (i32, i32),
     },
     Reset,
+}
+
+#[derive(Clone, Copy)]
+struct MouseDownState {
+    at: Instant,
+    pos: (i32, i32),
+    ibeam: bool,
+    source_hwnd: isize,
+    point_hwnd: isize,
 }
 
 static HOOK_KEY_TX: OnceLock<Sender<GestureEvent>> = OnceLock::new();
@@ -507,7 +549,7 @@ pub fn spawn(
         let tx_m = ev_tx;
         let wake_m = wake;
         std::thread::spawn(move || {
-            let mut down_state: Option<(Instant, (i32, i32), bool, isize)> = None;
+            let mut down_state: Option<MouseDownState> = None;
             let mut last_click_up: Option<(Instant, (i32, i32), isize)> = None;
             let mut was_paused = false;
 
@@ -573,7 +615,15 @@ pub fn spawn(
                         }
                         if capture && !injected {
                             let ibeam = platform::is_cursor_ibeam();
-                            down_state = Some((at, cursor_pos, ibeam, source_hwnd));
+                            let point_hwnd =
+                                platform::window_root_at_point(cursor_pos.0, cursor_pos.1);
+                            down_state = Some(MouseDownState {
+                                at,
+                                pos: cursor_pos,
+                                ibeam,
+                                source_hwnd,
+                                point_hwnd,
+                            });
                         } else {
                             down_state = None;
                         }
@@ -584,23 +634,29 @@ pub fn spawn(
                         injected,
                         source_hwnd,
                     } => {
-                        let Some((down_at, down_pos, down_ibeam, down_hwnd)) = down_state.take()
-                        else {
+                        let Some(down) = down_state.take() else {
                             continue;
                         };
-                        if !capture || injected || down_hwnd != source_hwnd {
+                        if !capture
+                            || injected
+                            || !drag_down_matches_source(
+                                down.source_hwnd,
+                                down.point_hwnd,
+                                source_hwnd,
+                            )
+                        {
                             continue;
                         }
                         let up_pos = pos;
                         let scale = screen::monitor_at_point(up_pos.0, up_pos.1)
                             .map_or(1.0, |m| m.scale.max(1.0));
-                        let dx = (up_pos.0 - down_pos.0) as f32;
-                        let dy = (up_pos.1 - down_pos.1) as f32;
+                        let dx = (up_pos.0 - down.pos.0) as f32;
+                        let dy = (up_pos.1 - down.pos.1) as f32;
                         let dist = (dx * dx + dy * dy).sqrt();
                         let min_drag_px = 8.0 * scale;
                         let click_tol_px = (6.0 * scale).round() as i32;
                         let dragged = dist >= min_drag_px
-                            && at.saturating_duration_since(down_at) >= Duration::from_millis(45);
+                            && at.saturating_duration_since(down.at) >= Duration::from_millis(45);
                         let double_clicked = last_click_up.is_some_and(|(t, p, hwnd)| {
                             at.saturating_duration_since(t) <= Duration::from_millis(450)
                                 && (up_pos.0 - p.0).abs() <= click_tol_px
@@ -620,6 +676,9 @@ pub fn spawn(
                         // Give the target control a moment to commit its selection range.
                         std::thread::sleep(Duration::from_millis(55));
                         let fg = platform::foreground_window();
+                        if fg != source_hwnd {
+                            continue;
+                        }
                         if let Some(reason) = window_block_reason(&cfg, fg) {
                             diagnostics::info(
                                 diagnostics::Category::Trigger,
@@ -633,43 +692,49 @@ pub fn spawn(
                             );
                             continue;
                         }
-                        if let Some(text) = selection::capture_via_uia_at_point(fg, up_pos) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() && trimmed.chars().count() <= 4_000 {
-                                diagnostics::info(
-                                    diagnostics::Category::Trigger,
-                                    "badge_uia_ready",
-                                    serde_json::json!({
-                                        "exe": platform::process_executable_name(fg),
-                                        "dragged": dragged,
-                                        "double_clicked": double_clicked,
-                                        "text": diagnostics::text_summary(trimmed),
-                                    }),
-                                );
-                                if cfg.follow_selection
-                                    && platform::window_integrity_relation(fg)
-                                        != platform::IntegrityRelation::ElevatedTarget
-                                {
-                                    let _ = tx_m.send(TriggerEvent::FollowSelection {
-                                        text: trimmed.to_owned(),
-                                        source_hwnd: fg,
-                                    });
-                                } else if cfg.selection_badge {
-                                    let _ = tx_m.send(TriggerEvent::HoverSelection {
-                                        text: Some(trimmed.to_owned()),
-                                        cursor_phys: up_pos,
-                                        source_hwnd: fg,
-                                    });
-                                }
+                        let uia_text =
+                            selection::capture_via_uia_at_point(fg, up_pos).and_then(|text| {
+                                let trimmed = text.trim();
+                                (!trimmed.is_empty() && trimmed.chars().count() <= 4_000)
+                                    .then(|| trimmed.to_owned())
+                            });
+                        if let Some(text) = uia_text.as_deref() {
+                            diagnostics::info(
+                                diagnostics::Category::Trigger,
+                                "badge_uia_ready",
+                                serde_json::json!({
+                                    "exe": platform::process_executable_name(fg),
+                                    "dragged": dragged,
+                                    "double_clicked": double_clicked,
+                                    "text": diagnostics::text_summary(text),
+                                }),
+                            );
+                            if cfg.follow_selection
+                                && platform::window_integrity_relation(fg)
+                                    != platform::IntegrityRelation::ElevatedTarget
+                            {
+                                let _ = tx_m.send(TriggerEvent::FollowSelection {
+                                    text: text.to_owned(),
+                                    source_hwnd: fg,
+                                });
+                                wake_m();
+                            } else if !cfg.follow_selection && cfg.selection_badge {
+                                let _ = tx_m.send(TriggerEvent::HoverSelection {
+                                    text: Some(text.to_owned()),
+                                    cursor_phys: up_pos,
+                                    source_hwnd: fg,
+                                });
                                 wake_m();
                             }
                             continue;
                         }
                         let integrity = platform::window_integrity_relation(fg);
-                        if cfg.selection_badge_ibeam
-                            && (down_ibeam || up_ibeam)
-                            && integrity != platform::IntegrityRelation::ElevatedTarget
-                        {
+                        let beamed = down.ibeam || up_ibeam;
+                        if follow_capture_allowed(&cfg, None, beamed, integrity) {
+                            let _ =
+                                tx_m.send(TriggerEvent::FollowSelectionCapture { source_hwnd: fg });
+                            wake_m();
+                        } else if deferred_badge_allowed(&cfg, beamed, integrity) {
                             diagnostics::info(
                                 diagnostics::Category::Trigger,
                                 "badge_ibeam_fallback",
@@ -694,7 +759,7 @@ pub fn spawn(
                                     "exe": platform::process_executable_name(fg),
                                     "class": platform::window_class_name(fg),
                                     "integrity": integrity.as_str(),
-                                    "down_ibeam": down_ibeam,
+                                    "down_ibeam": down.ibeam,
                                     "up_ibeam": up_ibeam,
                                     "ibeam_fallback_enabled": cfg.selection_badge_ibeam,
                                 }),
@@ -721,6 +786,45 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_drag_accepts_target_point_after_glosyn_had_focus() {
+        assert!(drag_down_matches_source(10, 20, 20));
+        assert!(drag_down_matches_source(20, 30, 20));
+        assert!(!drag_down_matches_source(10, 30, 20));
+    }
+
+    #[test]
+    fn follow_capture_uses_safe_ibeam_fallback_without_showing_badges() {
+        let cfg = TriggerConfig {
+            follow_selection: true,
+            selection_badge_ibeam: true,
+            ..Default::default()
+        };
+        assert!(follow_capture_allowed(
+            &cfg,
+            None,
+            true,
+            platform::IntegrityRelation::Accessible
+        ));
+        assert!(!follow_capture_allowed(
+            &cfg,
+            Some("text"),
+            true,
+            platform::IntegrityRelation::Accessible
+        ));
+        assert!(!deferred_badge_allowed(
+            &cfg,
+            true,
+            platform::IntegrityRelation::Accessible
+        ));
+        assert!(!follow_capture_allowed(
+            &cfg,
+            None,
+            true,
+            platform::IntegrityRelation::ElevatedTarget
+        ));
+    }
 
     #[test]
     fn paused_config_keeps_hooks_off_until_badge_is_visible() {

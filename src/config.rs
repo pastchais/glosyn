@@ -44,6 +44,79 @@ pub struct CustomService {
     pub api: OpenAISettings,
 }
 
+pub const MAX_CUSTOM_STYLES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomLlmStyle {
+    pub id: Uuid,
+    pub name: String,
+    pub short_label: String,
+    pub prompt: String,
+}
+
+impl CustomLlmStyle {
+    pub fn code(&self) -> String {
+        format!("custom:{}", self.id)
+    }
+}
+
+impl Default for CustomLlmStyle {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            short_label: String::new(),
+            prompt: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementPolicy {
+    #[default]
+    Auto,
+    AlwaysPreview,
+    CopyOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSceneRule {
+    pub id: Uuid,
+    pub app_pattern: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub llm_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_language: String,
+    #[serde(default)]
+    pub strip_code_comments: Option<bool>,
+    #[serde(default)]
+    pub flatten_newlines: Option<bool>,
+    #[serde(default)]
+    pub replacement_policy: ReplacementPolicy,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for AppSceneRule {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            app_pattern: String::new(),
+            label: String::new(),
+            llm_profile: String::new(),
+            target_language: String::new(),
+            strip_code_comments: None,
+            flatten_newlines: None,
+            replacement_policy: ReplacementPolicy::Auto,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OpenAISettings {
@@ -253,6 +326,10 @@ pub struct Settings {
     /// Reserved for per-foreground-app translation presets. On by default.
     #[serde(default = "default_true")]
     pub app_scene_presets: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_styles: Vec<CustomLlmStyle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_scene_rules: Vec<AppSceneRule>,
 }
 
 impl Default for ServiceSettings {
@@ -568,6 +645,8 @@ impl Default for Settings {
             ocr_language: String::new(),
             pin_follow_selection: false,
             app_scene_presets: true,
+            custom_styles: Vec::new(),
+            app_scene_rules: Vec::new(),
         }
     }
 }
@@ -751,7 +830,7 @@ fn migrate_storage_files(
     migrate_files(
         &old.effective_data_dir(),
         &new.effective_data_dir(),
-        &["vocabulary.md"],
+        &["vocabulary.md", "vocabulary-anki.tsv"],
         changes,
     )?;
     migrate_files(
@@ -1029,9 +1108,40 @@ impl Settings {
         self.update.last_seen_version = self.update.last_seen_version.trim().to_string();
         self.ocr_language = self.ocr_language.trim().to_string();
 
-        let valid_profiles = ["standard", "technical", "academic", "natural", "explain"];
-        if !valid_profiles.contains(&self.llm_profile.as_str()) {
+        self.llm_profile = self.llm_profile.trim().to_owned();
+        self.custom_styles.truncate(MAX_CUSTOM_STYLES);
+        for style in &mut self.custom_styles {
+            style.name = style.name.trim().to_owned();
+            style.short_label = style.short_label.trim().to_owned();
+            style.prompt = style.prompt.trim().chars().take(1_500).collect();
+            if style.short_label.is_empty() {
+                style.short_label = style.name.chars().take(4).collect();
+            }
+        }
+        let custom_style_codes: std::collections::HashSet<_> = self
+            .custom_styles
+            .iter()
+            .map(CustomLlmStyle::code)
+            .collect();
+        let valid_profile = |code: &str| {
+            ["standard", "technical", "academic", "natural", "explain"].contains(&code)
+                || custom_style_codes.contains(code)
+        };
+        if !valid_profile(&self.llm_profile) {
             self.llm_profile = "standard".into();
+        }
+        for rule in &mut self.app_scene_rules {
+            rule.app_pattern = rule.app_pattern.trim().to_owned();
+            rule.label = rule.label.trim().to_owned();
+            rule.llm_profile = rule.llm_profile.trim().to_owned();
+            if !rule.llm_profile.is_empty() && !valid_profile(&rule.llm_profile) {
+                rule.llm_profile.clear();
+            }
+            rule.target_language = rule.target_language.trim().to_owned();
+            if !rule.target_language.is_empty() {
+                rule.target_language =
+                    crate::languages::canonical(&rule.target_language).to_owned();
+            }
         }
         if !self.ui_scale.is_finite() || !(0.85..=1.35).contains(&self.ui_scale) {
             self.ui_scale = 1.0;
@@ -1228,6 +1338,42 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_custom_styles_and_scene_rules() {
+        let mut settings = Settings::default();
+        let style = CustomLlmStyle {
+            name: "  First Style  ".into(),
+            short_label: "   ".into(),
+            prompt: format!(" {} ", "é".repeat(1_501)),
+            ..Default::default()
+        };
+        let style_code = style.code();
+        settings.custom_styles = vec![style; MAX_CUSTOM_STYLES + 1];
+        settings.llm_profile = style_code.clone();
+        settings.app_scene_rules = vec![AppSceneRule {
+            app_pattern: "  code; slack  ".into(),
+            label: "  Review  ".into(),
+            llm_profile: "custom:00000000-0000-0000-0000-000000000000".into(),
+            target_language: "zh".into(),
+            replacement_policy: ReplacementPolicy::CopyOnly,
+            ..Default::default()
+        }];
+        settings.normalize();
+
+        assert_eq!(settings.custom_styles.len(), MAX_CUSTOM_STYLES);
+        assert_eq!(settings.custom_styles[0].name, "First Style");
+        assert_eq!(settings.custom_styles[0].short_label, "Firs");
+        assert_eq!(settings.custom_styles[0].prompt.chars().count(), 1_500);
+        assert_eq!(settings.llm_profile, style_code);
+        assert!(settings.app_scene_rules[0].llm_profile.is_empty());
+        assert_eq!(settings.app_scene_rules[0].target_language, "zh-HANS");
+        assert_eq!(settings.app_scene_rules[0].app_pattern, "code; slack");
+        assert_eq!(
+            settings.app_scene_rules[0].replacement_policy,
+            ReplacementPolicy::CopyOnly
+        );
+    }
+
+    #[test]
     fn preserves_empty_copy_formats_and_canonical_order() {
         let mut s = Settings::default();
         s.copy_formats.clear();
@@ -1265,6 +1411,28 @@ mod tests {
         };
         migrate_storage_files(&old, &new, &mut FileChanges::default()).unwrap();
         assert!(new_dir.join("vocabulary.md").is_file());
+    }
+
+    #[test]
+    fn migrates_anki_vocabulary_export_with_the_data_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let old_dir = fixture.path().join("old-data");
+        let new_dir = fixture.path().join("new-data");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("vocabulary-anki.tsv"), "source\ttarget\n").unwrap();
+        let old = StoragePaths {
+            data_dir: old_dir.display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        let new = StoragePaths {
+            data_dir: new_dir.display().to_string(),
+            dictionary_dir: String::new(),
+        };
+        migrate_storage_files(&old, &new, &mut FileChanges::default()).unwrap();
+        assert_eq!(
+            fs::read_to_string(new_dir.join("vocabulary-anki.tsv")).unwrap(),
+            "source\ttarget\n"
+        );
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct PendingWhatsNew {
     pub to_version: String,
     pub notes: String,
     pub html_url: String,
+    #[serde(default)]
+    pub open_in_settings: bool,
 }
 
 fn pending_whats_new_path() -> std::path::PathBuf {
@@ -2232,6 +2234,7 @@ pub fn apply_staged_and_restart(
     staged: &StagedUpdate,
     tag: &str,
     start_hidden: bool,
+    start_settings: bool,
 ) -> Result<(), String> {
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     let launch = || {
@@ -2242,6 +2245,8 @@ pub fn apply_staged_and_restart(
             .arg(current_version());
         if start_hidden {
             cmd.arg("--hidden");
+        } else if start_settings {
+            cmd.arg("--settings");
         }
         cmd.spawn()
             .map(|_| ())
@@ -2740,6 +2745,7 @@ mod tests {
             to_version: "0.4.0".into(),
             notes: "New features".into(),
             html_url: "https://example.invalid/release".into(),
+            open_in_settings: true,
         };
         save_pending_whats_new_to(&path, &pending).unwrap();
         assert_eq!(
@@ -2754,6 +2760,15 @@ mod tests {
                 .is_none()
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn pending_whats_new_defaults_to_regular_start_for_legacy_files() {
+        let pending: PendingWhatsNew = serde_json::from_str(
+            r#"{"from_version":"0.4.0","to_tag":"v0.5.0","to_version":"0.5.0","notes":"Notes","html_url":"https://example.invalid"}"#,
+        )
+        .unwrap();
+        assert!(!pending.open_in_settings);
     }
 
     #[test]

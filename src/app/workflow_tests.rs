@@ -11,6 +11,63 @@ fn offline_app() -> GlosynApp {
 }
 
 #[test]
+fn follow_selection_updates_minimal_source_without_unpinning_or_repositioning() {
+    let mut app = offline_app();
+    app.settings.pin_follow_selection = true;
+    app.mode = Mode::Minimal;
+    app.minimal.pinned = true;
+    app.window_position = Some((80, 120));
+
+    app.follow_selected_text("  hello  ".into(), 0);
+
+    assert_eq!(app.bubble.source, "hello");
+    assert!(app.minimal.pinned);
+    assert_eq!(app.window_position, Some((80, 120)));
+}
+
+#[test]
+fn follow_selection_skips_a_clean_duplicate_result() {
+    let mut app = offline_app();
+    app.settings.pin_follow_selection = true;
+    app.mode = Mode::Bubble;
+    app.bubble.pinned = true;
+    app.bubble.source = "hello".into();
+    let mut card = CardState::new(Service::Google);
+    card.text = "你好".into();
+    card.finished = true;
+    app.bubble.cards.push(card);
+    let next_run_id = app.next_run_id;
+
+    app.follow_selected_text(" hello ".into(), 0);
+
+    assert_eq!(app.next_run_id, next_run_id);
+    assert_eq!(app.bubble.source, "hello");
+}
+
+#[test]
+fn scene_target_keeps_the_language_pair_native_direction() {
+    let mut app = offline_app();
+    app.settings.language_pair = Some(crate::languages::LanguagePair {
+        native: "zh-HANS".into(),
+        foreign: "en".into(),
+    });
+    app.bubble.active_scene = Some(crate::translate::scene::AppScene {
+        app_name: "custom.exe".into(),
+        label: "custom".into(),
+        llm_profile: None,
+        target_language: Some("fr".into()),
+        strip_code_comments: None,
+        flatten_newlines: None,
+        replacement_policy: crate::config::ReplacementPolicy::Auto,
+        is_custom: true,
+    });
+
+    app.start_translation("你好".into(), "auto".into(), String::new());
+
+    assert_eq!(app.bubble.target_lang, "en");
+}
+
+#[test]
 fn minimal_mode_falls_through_when_the_first_online_service_fails() {
     let mut app = offline_app();
     app.settings.history_enabled = false;

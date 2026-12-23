@@ -311,10 +311,12 @@ pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
             return Ok(());
         }
         let process = std::path::PathBuf::from(String::from_utf16_lossy(&path[..length as usize]));
-        if !process
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("glosyn.exe"))
-        {
+        let current_exe = std::env::current_exe().ok();
+        let current_exe_name = current_exe
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str());
+        if !is_glosyn_handoff_image(&process, current_exe_name) {
             let _ = CloseHandle(handle);
             return Ok(());
         }
@@ -327,6 +329,35 @@ pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> Result<(), String> {
             _ => Err(format!("等待旧版进程失败：{error}")),
         }
     }
+}
+
+fn is_glosyn_handoff_image(path: &std::path::Path, current_exe_name: Option<&str>) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let bases = [Some("glosyn.exe"), current_exe_name];
+    if bases
+        .into_iter()
+        .flatten()
+        .any(|base| file_name.eq_ignore_ascii_case(base))
+    {
+        return true;
+    }
+    bases.into_iter().flatten().any(|base| {
+        let prefix = format!("{base}.glosyn-update-");
+        let Some(uuid) = file_name
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(&prefix))
+            .and_then(|_| file_name.get(prefix.len()..))
+            .and_then(|suffix| suffix.get(..suffix.len().saturating_sub(4)))
+        else {
+            return false;
+        };
+        file_name
+            .get(file_name.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".old"))
+            && uuid::Uuid::parse_str(uuid).is_ok()
+    })
 }
 
 static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -677,6 +708,32 @@ pub fn window_class_name(hwnd: isize) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+pub fn window_title(hwnd: isize) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    if hwnd == 0 {
+        return None;
+    }
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    let length = unsafe { GetWindowTextLengthW(window) };
+    if length <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    let written = unsafe { GetWindowTextW(window, &mut buffer) };
+    (written > 0).then(|| String::from_utf16_lossy(&buffer[..written as usize]))
+}
+
+pub fn window_root_at_point(x: i32, y: i32) -> isize {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let window = unsafe { WindowFromPoint(POINT { x, y }) };
+    if window.0.is_null() {
+        return 0;
+    }
+    unsafe { GetAncestor(window, GA_ROOT) }.0 as isize
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegrityRelation {
     Accessible,
@@ -1011,6 +1068,7 @@ pub enum TrayMenuAction {
     CheckUpdate,
     ToggleMinimal,
     TogglePauseSelection,
+    TogglePinFollow,
     Quit,
 }
 
@@ -1024,6 +1082,7 @@ pub struct TrayMenuState {
     pub warning: Option<String>,
     pub minimal_default: bool,
     pub selection_paused: bool,
+    pub pin_follow_selection: bool,
 }
 
 const TRAY_CMD_OPEN: u32 = 1001;
@@ -1035,6 +1094,7 @@ const TRAY_CMD_UPDATE: u32 = 1006;
 const TRAY_CMD_TRANSLATE_CLIPBOARD: u32 = 1007;
 const TRAY_CMD_TOGGLE_MINIMAL: u32 = 1008;
 const TRAY_CMD_TOGGLE_PAUSE_SELECTION: u32 = 1009;
+const TRAY_CMD_TOGGLE_PIN_FOLLOW: u32 = 1010;
 
 fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
     match cmd as u32 {
@@ -1046,6 +1106,7 @@ fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
         TRAY_CMD_UPDATE => Some(TrayMenuAction::CheckUpdate),
         TRAY_CMD_TOGGLE_MINIMAL => Some(TrayMenuAction::ToggleMinimal),
         TRAY_CMD_TOGGLE_PAUSE_SELECTION => Some(TrayMenuAction::TogglePauseSelection),
+        TRAY_CMD_TOGGLE_PIN_FOLLOW => Some(TrayMenuAction::TogglePinFollow),
         TRAY_CMD_QUIT => Some(TrayMenuAction::Quit),
         _ => None,
     }
@@ -1124,6 +1185,12 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
         let update_text = to_wide(state.update_label.as_deref().unwrap_or("检查更新…"));
         let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
         let pause_text = to_wide("暂停自动划词（免打扰）");
+        let pin_follow_label = if state.pin_follow_selection && state.selection_paused {
+            "固定窗口跟随划词（已暂停）"
+        } else {
+            "固定窗口跟随划词"
+        };
+        let pin_follow_text = to_wide(pin_follow_label);
         let quit_text = to_wide("退出 Glosyn");
 
         let _ = AppendMenuW(
@@ -1189,6 +1256,17 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             pause_flags,
             TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
             PCWSTR(pause_text.as_ptr()),
+        );
+        let pin_follow_flags = if state.pin_follow_selection {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            pin_follow_flags,
+            TRAY_CMD_TOGGLE_PIN_FOLLOW as usize,
+            PCWSTR(pin_follow_text.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -1291,6 +1369,10 @@ mod tests {
             Some(TrayMenuAction::TogglePauseSelection)
         );
         assert_eq!(
+            tray_action_from_cmd(TRAY_CMD_TOGGLE_PIN_FOLLOW as i32),
+            Some(TrayMenuAction::TogglePinFollow)
+        );
+        assert_eq!(
             tray_action_from_cmd(TRAY_CMD_UPDATE as i32),
             Some(TrayMenuAction::CheckUpdate)
         );
@@ -1298,6 +1380,31 @@ mod tests {
             tray_action_from_cmd(TRAY_CMD_QUIT as i32),
             Some(TrayMenuAction::Quit)
         );
+    }
+
+    #[test]
+    fn recognizes_glosyn_handoff_image_names_and_rejects_spoofs() {
+        let token = uuid::Uuid::new_v4().to_string();
+        assert!(is_glosyn_handoff_image(
+            std::path::Path::new("glosyn.exe"),
+            None
+        ));
+        assert!(is_glosyn_handoff_image(
+            std::path::Path::new(&format!("glosyn.exe.glosyn-update-{token}.old")),
+            None
+        ));
+        assert!(is_glosyn_handoff_image(
+            std::path::Path::new(&format!("custom.exe.glosyn-update-{token}.old")),
+            Some("Custom.exe")
+        ));
+        assert!(!is_glosyn_handoff_image(
+            std::path::Path::new("notepad.exe"),
+            Some("custom.exe")
+        ));
+        assert!(!is_glosyn_handoff_image(
+            std::path::Path::new("glosyn.exe.glosyn-update-not-a-guid.old"),
+            None
+        ));
     }
 
     #[test]

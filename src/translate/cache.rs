@@ -32,6 +32,14 @@ impl QueryKey {
         ) {
             field(&settings.llm_profile);
             field(&settings.glossary);
+            if let Some(style) = settings
+                .llm_profile
+                .strip_prefix("custom:")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .and_then(|id| settings.custom_styles.iter().find(|style| style.id == id))
+            {
+                field(&style.prompt);
+            }
         }
         let services = &settings.services;
         match service {
@@ -176,6 +184,33 @@ mod tests {
             QueryKey::new(&req, Service::IndexTranslate, &first),
             QueryKey::new(&req, Service::IndexTranslate, &second)
         );
+        assert_ne!(
+            QueryKey::new(&req, Service::OpenAI, &first),
+            QueryKey::new(&req, Service::OpenAI, &second)
+        );
+    }
+
+    #[test]
+    fn edits_to_a_custom_style_prompt_invalidate_llm_cache_keys() {
+        let style = crate::config::CustomLlmStyle {
+            prompt: "First prompt".into(),
+            ..Default::default()
+        };
+        let code = style.code();
+        let first = Settings {
+            llm_profile: code.clone(),
+            custom_styles: vec![style.clone()],
+            ..Default::default()
+        };
+        let mut second = first.clone();
+        second.custom_styles[0].prompt = "Updated prompt".into();
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        };
         assert_ne!(
             QueryKey::new(&req, Service::OpenAI, &first),
             QueryKey::new(&req, Service::OpenAI, &second)

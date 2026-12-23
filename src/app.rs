@@ -498,6 +498,11 @@ pub enum AppEvent {
         seq: u64,
         result: Result<selection::CaptureResult, selection::CaptureError>,
     },
+    FollowCaptured {
+        seq: u64,
+        source_hwnd: isize,
+        result: Result<String, selection::CaptureError>,
+    },
     ReplacementCaptured {
         seq: u64,
         result: Result<selection::replacement::Captured, selection::CaptureError>,
@@ -733,6 +738,7 @@ impl GlosynApp {
             &crate::updater::UpdateState::Idle,
             settings.minimal_translation,
             false,
+            settings.pin_follow_selection,
         )));
         let tray_popup_hwnd = platform::create_tray_popup_host();
         {
@@ -1046,6 +1052,25 @@ impl GlosynApp {
         self.wake.send();
     }
 
+    fn toggle_pin_follow_selection(&mut self) {
+        let was_enabled = self.settings.pin_follow_selection;
+        self.apply_instant_setting(|settings| {
+            settings.pin_follow_selection = !settings.pin_follow_selection;
+        });
+        if self.settings.pin_follow_selection == was_enabled {
+            return;
+        }
+        let status = if self.settings.pin_follow_selection && self.selection_paused {
+            "已开启固定窗口跟随划词（当前自动划词已暂停，可在托盘恢复）"
+        } else if self.settings.pin_follow_selection {
+            "已开启固定窗口跟随划词"
+        } else {
+            "已关闭固定窗口跟随划词"
+        };
+        self.notify(status.into(), false);
+        self.wake.send();
+    }
+
     /// Persist and apply a setting immediately while preserving every unsaved
     /// draft edit (credentials, URLs, paths, hotkeys, glossary) in the settings UI.
     fn instant_setting_blocked(&mut self) -> bool {
@@ -1103,6 +1128,10 @@ impl GlosynApp {
         }
         if !self.settings.app_scene_presets {
             self.bubble.active_scene = None;
+        } else if !previous.app_scene_presets
+            || previous.app_scene_rules != self.settings.app_scene_rules
+        {
+            self.refresh_active_scene();
         }
         if self.settings.ui_scale != previous.ui_scale {
             self.window_revision = self.window_revision.wrapping_add(1);
@@ -1189,8 +1218,15 @@ impl GlosynApp {
             self.bubble.active_scene = None;
             return;
         }
+        let title = platform::window_title(self.previous_foreground);
         self.bubble.active_scene = platform::process_executable_name(self.previous_foreground)
-            .and_then(|exe| translate::scene::detect_for_executable(&exe));
+            .and_then(|exe| {
+                translate::scene::detect_scene(
+                    &exe,
+                    title.as_deref(),
+                    &self.settings.app_scene_rules,
+                )
+            });
     }
 
     pub fn clear_active_scene(&mut self) {
@@ -1291,7 +1327,7 @@ impl GlosynApp {
                     .app_scene_presets
                     .then_some(self.bubble.active_scene.as_ref())
                     .flatten()
-                    .map(|scene| scene.llm_profile)
+                    .and_then(|scene| scene.llm_profile.as_deref())
             })
             .unwrap_or(self.settings.llm_profile.as_str())
     }
@@ -1433,6 +1469,36 @@ impl GlosynApp {
                 Arc::make_mut(history).edit(&path, |h| h.toggle_star(&src, &target, fallback))?;
             Ok(HistoryTaskOutcome::Starred(starred))
         });
+    }
+
+    #[allow(dead_code)]
+    pub fn flashcard_deck(&self, limit: usize) -> Vec<crate::history::HistoryEntry> {
+        self.history.flashcard_deck(limit)
+    }
+
+    #[allow(dead_code)]
+    pub fn record_flashcard_review(&mut self, source: &str, target_lang: &str, known: bool) {
+        if let Some(writer) = &self.history_writer {
+            if let Err(error) = writer.save_review(source, target_lang, known) {
+                self.notify(error, true);
+            }
+            return;
+        }
+        let path = crate::history::history_path();
+        let mut next = match self.history.snapshot(&path) {
+            Ok(next) => next,
+            Err(error) => {
+                self.notify(error, true);
+                return;
+            }
+        };
+        if !next.record_review(source, target_lang, known) {
+            return;
+        }
+        match next.save_to(&path) {
+            Ok(()) => self.history = Arc::new(next),
+            Err(error) => self.notify(error, true),
+        }
     }
 
     pub fn show_selection_badge(
@@ -1881,6 +1947,8 @@ impl GlosynApp {
         let pending = crate::updater::take_pending_whats_new(current)
             .ok()
             .flatten();
+        let start_settings =
+            start_settings || pending.as_ref().is_some_and(|item| item.open_in_settings);
         let updated_from = updated_from_arg().or_else(|| {
             pending
                 .as_ref()
@@ -2246,7 +2314,24 @@ impl GlosynApp {
 
     pub fn follow_selected_text(&mut self, text: String, source_hwnd: isize) {
         let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() || !self.pin_follow_active() || !self.prepare_translation_change() {
+        if trimmed.is_empty() || !self.pin_follow_active() {
+            return;
+        }
+        let existing_results_are_clean = self
+            .bubble
+            .cards
+            .iter()
+            .any(|card| card.service != Service::Dictionary && card.complete())
+            && self
+                .bubble
+                .cards
+                .iter()
+                .all(|card| card.complete() || card.is_suppressed());
+        if trimmed == self.bubble.source.trim() && existing_results_are_clean {
+            self.bubble.source = trimmed;
+            return;
+        }
+        if !self.prepare_translation_change() {
             return;
         }
         if source_hwnd != 0 && platform::window_process_id(source_hwnd) != std::process::id() {
@@ -2258,14 +2343,14 @@ impl GlosynApp {
         self.minimal.recognizing = false;
         self.bubble.source_lang = "auto".into();
         self.bubble.target_lang_manual = false;
+        self.bubble.source.clone_from(&trimmed);
         if self.mode == Mode::Minimal {
-            self.minimal = MinimalState {
-                loading: true,
-                pinned: true,
-                ..Default::default()
-            };
+            self.minimal.pinned = true;
+            self.minimal.loading = true;
+            self.minimal.recognizing = false;
+            self.minimal.error = None;
+            self.minimal.ocr_text = None;
         } else {
-            self.bubble.source = trimmed.clone();
             self.bubble.target_lang = self.settings.reading_language().into();
         }
         self.start_translation(trimmed, "auto".into(), String::new());
@@ -2341,8 +2426,12 @@ impl GlosynApp {
             && self.settings.app_scene_presets
             && let Some(scene) = &self.bubble.active_scene
         {
-            prepare_settings.identifier.strip_code_comments |= scene.strip_code_comments;
-            prepare_settings.identifier.flatten_newlines |= scene.flatten_newlines;
+            if let Some(strip_code_comments) = scene.strip_code_comments {
+                prepare_settings.identifier.strip_code_comments = strip_code_comments;
+            }
+            if let Some(flatten_newlines) = scene.flatten_newlines {
+                prepare_settings.identifier.flatten_newlines = flatten_newlines;
+            }
         }
         let prepared = match translate::prepare_source(&raw_text, &prepare_settings) {
             Ok(prepared) => prepared,
@@ -2358,19 +2447,38 @@ impl GlosynApp {
         } else {
             languages::canonical(&detected).to_string()
         };
+        let direction = if source_lang == "auto" {
+            &detected
+        } else {
+            &source_lang
+        };
+        let scene_target = (!explicit_target && !self.bubble.target_lang_manual)
+            .then(|| {
+                self.settings
+                    .app_scene_presets
+                    .then_some(self.bubble.active_scene.as_ref())
+                    .flatten()
+                    .and_then(|scene| scene.target_language.as_deref())
+            })
+            .flatten()
+            .filter(|target| {
+                !languages::same_language(direction, target)
+                    && !self
+                        .settings
+                        .language_pair
+                        .as_ref()
+                        .is_some_and(|pair| languages::same_language(direction, &pair.native))
+            });
         let effective_requested = if explicit_target {
             target_lang.as_str()
+        } else if let Some(scene_target) = scene_target {
+            scene_target
         } else if !self.bubble.target_lang_manual
             && (source_lang == "auto" || self.settings.language_pair.is_some())
         {
             ""
         } else {
             target_lang.as_str()
-        };
-        let direction = if source_lang == "auto" {
-            &detected
-        } else {
-            &source_lang
         };
         let resolved_target = self
             .settings
@@ -3532,6 +3640,22 @@ impl GlosynApp {
                     Err(selection::CaptureError::Cancelled) => (),
                 }
             }
+            AppEvent::FollowCaptured {
+                seq,
+                source_hwnd,
+                result: Ok(text),
+            } if seq == self.capture_seq
+                && self.pin_follow_active()
+                && trigger::window_allowed(&self.trigger_config(), source_hwnd)
+                && platform::window_integrity_relation(source_hwnd)
+                    != platform::IntegrityRelation::ElevatedTarget =>
+            {
+                self.follow_selected_text(text, source_hwnd);
+            }
+            AppEvent::FollowCaptured { seq, .. } if seq == self.capture_seq => {
+                self.selection_cancel = None;
+            }
+            AppEvent::FollowCaptured { .. } => (),
             AppEvent::Lexical {
                 run_id,
                 card,
@@ -4022,6 +4146,37 @@ impl GlosynApp {
             return;
         }
         self.start_selection_capture(source_hwnd);
+    }
+
+    fn capture_follow_selection_from(&mut self, source_hwnd: isize) {
+        let cfg = self.trigger_config();
+        if !cfg.follow_selection
+            || platform::foreground_window() != source_hwnd
+            || !trigger::window_allowed(&cfg, source_hwnd)
+            || platform::window_integrity_relation(source_hwnd)
+                == platform::IntegrityRelation::ElevatedTarget
+        {
+            return;
+        }
+        let seq = self.next_capture_seq();
+        let cancelled = selection::CaptureCancellation::default();
+        self.selection_cancel = Some(cancelled.clone());
+        let clipboard_owner = self.tray_popup_hwnd;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = if platform::foreground_window() == source_hwnd {
+                selection::capture_selected_text(source_hwnd, clipboard_owner, &cancelled)
+            } else {
+                Err(selection::CaptureError::Cancelled)
+            };
+            let _ = tx.send(AppEvent::FollowCaptured {
+                seq,
+                source_hwnd,
+                result,
+            });
+            wake.send();
+        });
     }
 
     fn start_selection_capture(&mut self, target: isize) {
@@ -4548,17 +4703,24 @@ impl GlosynApp {
         let writer = self.history_writer.take();
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
+        let start_settings = self.mode == Mode::Settings;
         let pending_notes = crate::updater::PendingWhatsNew {
             from_version: crate::updater::current_version().to_owned(),
             to_tag: info.tag.clone(),
             to_version: info.version.clone(),
             notes: info.notes.clone(),
             html_url: info.html_url.clone(),
+            open_in_settings: start_settings,
         };
         std::thread::spawn(move || {
             let _ = crate::updater::save_pending_whats_new(&pending_notes);
             let result = writer.map(HistoryWriter::stop).transpose().and_then(|_| {
-                crate::updater::apply_staged_and_restart(&staged, &info.tag, start_hidden)
+                crate::updater::apply_staged_and_restart(
+                    &staged,
+                    &info.tag,
+                    start_hidden,
+                    pending_notes.open_in_settings,
+                )
             });
             let _ = tx.send(AppEvent::UpdateInstalled {
                 info,
@@ -4853,6 +5015,7 @@ impl GlosynApp {
                 &self.update_state,
                 self.settings.minimal_translation,
                 self.selection_paused,
+                self.settings.pin_follow_selection,
             );
         }
         if let Some(tray) = &self._tray {
@@ -5027,6 +5190,9 @@ impl GlosynApp {
                 platform::TrayMenuAction::TogglePauseSelection => {
                     self.toggle_pause_selection();
                 }
+                platform::TrayMenuAction::TogglePinFollow => {
+                    self.toggle_pin_follow_selection();
+                }
                 platform::TrayMenuAction::Selection => {
                     self.capture_selection();
                     self.wake.send();
@@ -5133,6 +5299,9 @@ impl GlosynApp {
                     {
                         self.follow_selected_text(text, source_hwnd);
                     }
+                }
+                TriggerEvent::FollowSelectionCapture { source_hwnd } => {
+                    self.capture_follow_selection_from(source_hwnd);
                 }
                 TriggerEvent::DismissBadge => {
                     if self.mode == Mode::Badge {
@@ -5636,6 +5805,9 @@ fn translation_settings_changed(previous: &Settings, next: &Settings) -> bool {
         || previous.identifier != next.identifier
         || previous.llm_profile != next.llm_profile
         || previous.glossary != next.glossary
+        || previous.custom_styles != next.custom_styles
+        || previous.app_scene_presets != next.app_scene_presets
+        || previous.app_scene_rules != next.app_scene_rules
 }
 
 fn build_trigger_config(settings: &Settings) -> TriggerConfig {
@@ -5656,6 +5828,7 @@ fn build_tray_menu_state(
     update_state: &crate::updater::UpdateState,
     minimal_default: bool,
     selection_paused: bool,
+    pin_follow_selection: bool,
 ) -> platform::TrayMenuState {
     let eff = hotkeys.map(|h| &h.effective);
     let resolve = |action| {
@@ -5691,6 +5864,7 @@ fn build_tray_menu_state(
         minimal_hotkey: resolve(HotkeyAction::Minimal),
         minimal_default,
         selection_paused,
+        pin_follow_selection,
         update_label,
         warning: errors.first().cloned(),
     }

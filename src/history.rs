@@ -32,6 +32,12 @@ pub struct HistoryEntry {
     pub lookup_count: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_app: String,
+    #[serde(default)]
+    pub review_count: u32,
+    #[serde(default)]
+    pub mastery: u8,
+    #[serde(default)]
+    pub last_reviewed_at: u64,
     pub source_lang: String,
     pub target_lang: String,
     pub service: String,
@@ -47,6 +53,9 @@ impl Default for HistoryEntry {
             phonetic: String::new(),
             lookup_count: 1,
             source_app: String::new(),
+            review_count: 0,
+            mastery: 0,
+            last_reviewed_at: 0,
             source_lang: "auto".into(),
             target_lang: "zh-HANS".into(),
             service: String::new(),
@@ -79,6 +88,7 @@ fn history_entry_bytes(entry: &HistoryEntry) -> usize {
 #[derive(Default)]
 struct PendingHistory {
     entries: Vec<(u64, HistoryEntry)>,
+    reviews: Vec<(u64, String, String, bool)>,
     version: u64,
 }
 
@@ -95,7 +105,12 @@ impl PendingHistory {
                     + entry.target_lang.len()
                     + entry.service.len()
             })
-            .sum()
+            .sum::<usize>()
+            + self
+                .reviews
+                .iter()
+                .map(|(_, source, target, _)| source.len() + target.len())
+                .sum::<usize>()
     }
 
     fn record(&mut self, mut entry: HistoryEntry) -> Result<(), String> {
@@ -116,6 +131,9 @@ impl PendingHistory {
             let old = &self.entries[index].1;
             entry.starred |= old.starred;
             entry.lookup_count = old.lookup_count.saturating_add(1);
+            entry.review_count = entry.review_count.max(old.review_count);
+            entry.mastery = entry.mastery.max(old.mastery);
+            entry.last_reviewed_at = entry.last_reviewed_at.max(old.last_reviewed_at);
             if entry.source_app.is_empty() {
                 entry.source_app.clone_from(&old.source_app);
             }
@@ -126,7 +144,7 @@ impl PendingHistory {
         } else {
             0
         };
-        if (existing.is_none() && self.entries.len() >= MAX_PENDING_ENTRIES)
+        if (existing.is_none() && self.entries.len() + self.reviews.len() >= MAX_PENDING_ENTRIES)
             || self.bytes() - old_bytes + history_entry_bytes(&entry) > MAX_PENDING_BYTES
         {
             return Err(
@@ -141,8 +159,31 @@ impl PendingHistory {
         Ok(())
     }
 
+    fn save_review(&mut self, source: &str, target_lang: &str, known: bool) -> Result<(), String> {
+        let source = source.trim();
+        if source.is_empty() {
+            return Ok(());
+        }
+        if self.entries.len() + self.reviews.len() >= MAX_PENDING_ENTRIES
+            || self.bytes() + source.len() + target_lang.len() > MAX_PENDING_BYTES
+        {
+            return Err(
+                "待保存历史已达到容量上限。请解除历史文件占用后重试；当前结果尚未保存。".into(),
+            );
+        }
+        self.version += 1;
+        self.reviews.push((
+            self.version,
+            source.to_owned(),
+            target_lang.to_owned(),
+            known,
+        ));
+        Ok(())
+    }
+
     fn acknowledge(&mut self, version: u64) {
         self.entries.retain(|(changed, _)| *changed > version);
+        self.reviews.retain(|(changed, ..)| *changed > version);
     }
 }
 
@@ -228,7 +269,7 @@ impl HistoryWriter {
                         break;
                     }
                     let reply = flush.lock().expect("history barrier").take();
-                    let (version, batch) = {
+                    let (version, batch, reviews) = {
                         let pending = queue.lock().expect("pending history");
                         (
                             pending.version,
@@ -237,13 +278,23 @@ impl HistoryWriter {
                                 .iter()
                                 .map(|(_, entry)| entry.clone())
                                 .collect::<Vec<_>>(),
+                            pending
+                                .reviews
+                                .iter()
+                                .map(|(_, source, target, known)| {
+                                    (source.clone(), target.clone(), *known)
+                                })
+                                .collect::<Vec<_>>(),
                         )
                     };
                     let mut status = Ok(());
-                    if !batch.is_empty() {
+                    if !batch.is_empty() || !reviews.is_empty() {
                         let result = current.snapshot(&path).and_then(|mut next| {
                             for entry in batch {
                                 next.record(entry);
+                            }
+                            for (source, target, known) in reviews {
+                                next.record_review(&source, &target, known);
                             }
                             next.save_to(&path)?;
                             Ok(Arc::new(next))
@@ -267,7 +318,10 @@ impl HistoryWriter {
                         }
                         last_error = status.as_ref().err().cloned();
                     }
-                    retry = !queue.lock().expect("pending history").entries.is_empty();
+                    retry = {
+                        let pending = queue.lock().expect("pending history");
+                        !pending.entries.is_empty() || !pending.reviews.is_empty()
+                    };
                     if let Some((reply, notify)) = reply {
                         let _ = reply.send(status);
                         if notify {
@@ -301,6 +355,17 @@ impl HistoryWriter {
             .lock()
             .expect("pending history")
             .record(entry)?;
+        self.signal()
+    }
+
+    pub fn save_review(&self, source: &str, target_lang: &str, known: bool) -> Result<(), String> {
+        if self.worker.is_finished() {
+            return Err("历史写入线程已停止。".into());
+        }
+        self.pending
+            .lock()
+            .expect("pending history")
+            .save_review(source, target_lang, known)?;
         self.signal()
     }
 
@@ -468,6 +533,9 @@ impl HistoryStore {
             }) {
                 existing.starred |= item.starred;
                 existing.lookup_count = existing.lookup_count.max(item.lookup_count);
+                existing.review_count = existing.review_count.max(item.review_count);
+                existing.mastery = existing.mastery.max(item.mastery);
+                existing.last_reviewed_at = existing.last_reviewed_at.max(item.last_reviewed_at);
                 if existing.source_app.is_empty() && !item.source_app.is_empty() {
                     existing.source_app.clone_from(&item.source_app);
                 }
@@ -496,6 +564,9 @@ impl HistoryStore {
         let mut lookup_count = incoming.lookup_count.max(1);
         let mut source_app = String::new();
         let mut prev_phonetic = String::new();
+        let mut review_count = incoming.review_count;
+        let mut mastery = incoming.mastery;
+        let mut last_reviewed_at = incoming.last_reviewed_at;
         self.entries.retain(|existing| {
             let same = same_lookup_key(
                 &existing.source,
@@ -506,6 +577,9 @@ impl HistoryStore {
             if same {
                 was_starred |= existing.starred;
                 lookup_count = lookup_count.max(existing.lookup_count.saturating_add(1));
+                review_count = review_count.max(existing.review_count);
+                mastery = mastery.max(existing.mastery);
+                last_reviewed_at = last_reviewed_at.max(existing.last_reviewed_at);
                 if source_app.is_empty() {
                     source_app.clone_from(&existing.source_app);
                 }
@@ -517,6 +591,9 @@ impl HistoryStore {
         });
         incoming.starred = was_starred;
         incoming.lookup_count = lookup_count;
+        incoming.review_count = review_count;
+        incoming.mastery = mastery;
+        incoming.last_reviewed_at = last_reviewed_at;
         if incoming.source_app.is_empty() {
             incoming.source_app = source_app;
         }
@@ -525,6 +602,42 @@ impl HistoryStore {
         }
         self.entries.insert(0, incoming);
         self.enforce_capacity();
+    }
+
+    pub fn record_review(&mut self, source: &str, target_lang: &str, known: bool) -> bool {
+        let source = source.trim();
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| same_lookup_key(&entry.source, &entry.target_lang, source, target_lang))
+        else {
+            return false;
+        };
+        entry.review_count = entry.review_count.saturating_add(1);
+        entry.mastery = if known {
+            entry.mastery.saturating_add(1).min(3)
+        } else {
+            0
+        };
+        entry.last_reviewed_at = now_secs();
+        true
+    }
+
+    pub fn flashcard_deck(&self, limit: usize) -> Vec<HistoryEntry> {
+        let mut deck: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.starred)
+            .cloned()
+            .collect();
+        deck.sort_by(|left, right| {
+            left.mastery
+                .cmp(&right.mastery)
+                .then_with(|| left.last_reviewed_at.cmp(&right.last_reviewed_at))
+                .then_with(|| right.lookup_count.cmp(&left.lookup_count))
+        });
+        deck.truncate(limit);
+        deck
     }
 
     pub fn lookup(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
@@ -695,6 +808,9 @@ mod tests {
                 .unwrap();
         assert_eq!(history.entries[0].lookup_count, 1);
         assert!(history.entries[0].source_app.is_empty());
+        assert_eq!(history.entries[0].review_count, 0);
+        assert_eq!(history.entries[0].mastery, 0);
+        assert_eq!(history.entries[0].last_reviewed_at, 0);
     }
 
     #[test]
@@ -714,6 +830,170 @@ mod tests {
         let entry = history.lookup("hello", "zh-HANS").unwrap();
         assert_eq!(entry.lookup_count, 2);
         assert_eq!(entry.source_app, "code.exe");
+    }
+
+    #[test]
+    fn lookup_dedup_and_merge_preserve_review_metadata() {
+        let mut history = HistoryStore::default();
+        history.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            starred: true,
+            review_count: 4,
+            mastery: 2,
+            last_reviewed_at: 50,
+            ..Default::default()
+        });
+        history.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "您好".into(),
+            ..Default::default()
+        });
+        let entry = history.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.review_count, 4);
+        assert_eq!(entry.mastery, 2);
+        assert_eq!(entry.last_reviewed_at, 50);
+
+        let mut other = HistoryStore::default();
+        other.entries.push(HistoryEntry {
+            source: "hello".into(),
+            translation: "嗨".into(),
+            review_count: 8,
+            mastery: 3,
+            last_reviewed_at: 90,
+            ..Default::default()
+        });
+        history.merge_missing_from(&other);
+        let entry = history.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.review_count, 8);
+        assert_eq!(entry.mastery, 3);
+        assert_eq!(entry.last_reviewed_at, 90);
+    }
+
+    #[test]
+    fn pending_lookup_dedup_preserves_review_metadata() {
+        let mut pending = PendingHistory::default();
+        pending
+            .record(HistoryEntry {
+                source: "hello".into(),
+                translation: "你好".into(),
+                review_count: 5,
+                mastery: 1,
+                last_reviewed_at: 80,
+                ..Default::default()
+            })
+            .unwrap();
+        pending
+            .record(HistoryEntry {
+                source: "hello".into(),
+                translation: "您好".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let entry = &pending.entries[0].1;
+        assert_eq!(entry.review_count, 5);
+        assert_eq!(entry.mastery, 1);
+        assert_eq!(entry.last_reviewed_at, 80);
+    }
+
+    #[test]
+    fn reviews_advance_mastery_reset_unknown_and_reject_missing_entries() {
+        let mut history = HistoryStore::default();
+        history.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            starred: true,
+            ..Default::default()
+        });
+        assert!(!history.record_review("missing", "zh-HANS", true));
+        for _ in 0..5 {
+            assert!(history.record_review("hello", "zh-HANS", true));
+        }
+        let entry = history.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.review_count, 5);
+        assert_eq!(entry.mastery, 3);
+        assert!(entry.last_reviewed_at > 0);
+        assert!(history.record_review("hello", "zh-HANS", false));
+        let entry = history.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.review_count, 6);
+        assert_eq!(entry.mastery, 0);
+    }
+
+    #[test]
+    fn flashcard_deck_orders_stars_by_mastery_review_age_and_lookup_count() {
+        let history = HistoryStore {
+            entries: vec![
+                HistoryEntry {
+                    source: "mastered".into(),
+                    translation: "a".into(),
+                    starred: true,
+                    mastery: 3,
+                    ..Default::default()
+                },
+                HistoryEntry {
+                    source: "recent".into(),
+                    translation: "b".into(),
+                    starred: true,
+                    mastery: 1,
+                    last_reviewed_at: 20,
+                    lookup_count: 20,
+                    ..Default::default()
+                },
+                HistoryEntry {
+                    source: "old-often-looked-up".into(),
+                    translation: "c".into(),
+                    starred: true,
+                    mastery: 1,
+                    last_reviewed_at: 10,
+                    lookup_count: 5,
+                    ..Default::default()
+                },
+                HistoryEntry {
+                    source: "old-frequently-looked-up".into(),
+                    translation: "d".into(),
+                    starred: true,
+                    mastery: 1,
+                    last_reviewed_at: 10,
+                    lookup_count: 9,
+                    ..Default::default()
+                },
+                HistoryEntry {
+                    source: "unstarred".into(),
+                    translation: "e".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let deck = history.flashcard_deck(3);
+        assert_eq!(
+            deck.iter()
+                .map(|entry| entry.source.as_str())
+                .collect::<Vec<_>>(),
+            ["old-frequently-looked-up", "old-often-looked-up", "recent"]
+        );
+        assert!(history.flashcard_deck(0).is_empty());
+    }
+
+    #[test]
+    fn history_writer_persists_flashcard_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut initial = HistoryStore::default();
+        initial.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            starred: true,
+            ..Default::default()
+        });
+        let mut current = Arc::new(initial);
+        let writer = HistoryWriter::new(path, current.clone(), || {}).unwrap();
+        writer.save_review("hello", "zh-HANS", true).unwrap();
+        writer.flush(&mut current).unwrap();
+        writer.stop().unwrap();
+        let entry = current.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(entry.review_count, 1);
+        assert_eq!(entry.mastery, 1);
     }
 
     #[test]
