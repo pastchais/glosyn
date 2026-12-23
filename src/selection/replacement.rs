@@ -20,7 +20,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetClassNameW, GetWindowLongW,
+    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetClassNameW, GetWindowLongW, IsWindow,
     SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
@@ -42,6 +42,10 @@ enum Editor {
         limit: usize,
     },
     Browser(Vec<i32>),
+    PasteFallback {
+        owner: isize,
+        original_text: String,
+    },
 }
 
 struct Document {
@@ -333,6 +337,16 @@ pub(crate) fn capture(
                 target: Some(target),
             });
         }
+        if matches!(doc.editor, Editor::Browser(_))
+            && doc.writable
+            && let Some(target) =
+                paste_fallback_target(root, owner, pid, control, epoch, &text, cancelled)?
+        {
+            return Ok(Captured {
+                text,
+                target: Some(target),
+            });
+        }
         return Ok(Captured { text, target: None });
     }
     if focused_control(root) != Some(control) || root != platform::foreground_window() {
@@ -347,7 +361,69 @@ pub(crate) fn capture(
             "control_class": platform::window_class_name(control),
         }),
     );
-    Ok(Captured { text, target: None })
+    let target = paste_fallback_target(root, owner, pid, control, epoch, &text, cancelled)?;
+    Ok(Captured { text, target })
+}
+
+fn paste_fallback_target(
+    root: isize,
+    owner: isize,
+    pid: u32,
+    control: isize,
+    epoch: Option<u64>,
+    text: &str,
+    cancelled: &CaptureCancellation,
+) -> Result<Option<Target>, &'static str> {
+    if owner == 0 || text.trim().is_empty() {
+        return Ok(None);
+    }
+    if platform::window_integrity_relation(root) == platform::IntegrityRelation::ElevatedTarget {
+        return Ok(None);
+    }
+    if focused_value_readonly(cancelled)? {
+        return Ok(None);
+    }
+    Ok(Some(Target {
+        epoch,
+        root,
+        pid,
+        control,
+        editor: Editor::PasteFallback {
+            owner,
+            original_text: text.to_owned(),
+        },
+        range: 0..0,
+        digest: [0; 32],
+    }))
+}
+
+fn focused_value_readonly(cancelled: &CaptureCancellation) -> Result<bool, &'static str> {
+    match uia_gate().query(cancelled, Duration::from_millis(400), || unsafe {
+        let _com = ComGuard::init_mta()?;
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = uia.GetFocusedElement().ok()?;
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return Some(Err(PASSWORD));
+        }
+        if let Ok(value) =
+            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && value
+                .CurrentIsReadOnly()
+                .ok()
+                .is_some_and(|flag| flag.as_bool())
+        {
+            return Some(Ok(true));
+        }
+        Some(Ok(false))
+    }) {
+        Some(result) => result,
+        None => Ok(false),
+    }
+}
+
+fn window_alive(hwnd: isize) -> bool {
+    unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
 }
 
 fn preserve_spacing(original: &str, translation: &str, newline: &str) -> String {
@@ -375,12 +451,33 @@ impl Target {
         }
     }
 
+    #[cfg(test)]
+    pub fn paste_fallback_for_test() -> Self {
+        Self {
+            epoch: Some(1),
+            root: 1,
+            pid: 1,
+            control: 1,
+            editor: Editor::PasteFallback {
+                owner: 1,
+                original_text: " hello\n".into(),
+            },
+            range: 0..0,
+            digest: [0; 32],
+        }
+    }
+
     pub fn supports_direct(&self) -> bool {
-        self.epoch.is_some()
+        !self.is_paste_fallback()
+            && self.epoch.is_some()
             && (matches!(self.editor, Editor::Edit { rich: false, .. })
                 || matches!(self.editor, Editor::Edit { rich: true, .. })
                     && platform::process_executable_name(self.root)
                         .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe")))
+    }
+
+    pub fn is_paste_fallback(&self) -> bool {
+        matches!(self.editor, Editor::PasteFallback { .. })
     }
 
     fn focused(&self) -> bool {
@@ -395,6 +492,16 @@ impl Target {
         preview: isize,
         cancelled: &CaptureCancellation,
     ) -> Result<(), &'static str> {
+        if self.is_paste_fallback() {
+            let Editor::PasteFallback {
+                owner,
+                ref original_text,
+            } = self.editor
+            else {
+                unreachable!("paste fallback editor");
+            };
+            return self.write_paste(owner, original_text, translation, preview, cancelled);
+        }
         if !wait_for_input_release(Duration::from_millis(900), cancelled)
             || cancelled.is_cancelled()
         {
@@ -436,6 +543,7 @@ impl Target {
             Editor::Edit { rich: true, .. } => "\r",
             Editor::Edit { .. } => "\r\n",
             Editor::Browser(_) => "\n",
+            Editor::PasteFallback { .. } => "\n",
         };
         if translation.trim().is_empty() || translation.contains('\0') {
             return Err("译文内容无效，请核对后复制。");
@@ -473,6 +581,7 @@ impl Target {
                 }
                 return self.write_browser(replacement, cancelled);
             }
+            Editor::PasteFallback { .. } => return Err(CHANGED),
         }
         if self.focused()
             && !cancelled.is_cancelled()
@@ -486,6 +595,109 @@ impl Target {
     }
 
     fn write_browser(
+        self,
+        replacement: String,
+        cancelled: &CaptureCancellation,
+    ) -> Result<(), &'static str> {
+        self.write_browser_value(replacement, cancelled)
+    }
+
+    fn write_paste(
+        &self,
+        owner: isize,
+        original: &str,
+        translation: &str,
+        preview: isize,
+        cancelled: &CaptureCancellation,
+    ) -> Result<(), &'static str> {
+        if preview == 0 {
+            return Err("请先确认预览后再替换。");
+        }
+        if !wait_for_input_release(Duration::from_millis(900), cancelled)
+            || cancelled.is_cancelled()
+        {
+            return Err(CHANGED);
+        }
+        if platform::foreground_window() != preview
+            || platform::window_process_id(preview) != std::process::id()
+            || platform::window_process_id(self.root) != self.pid
+            || !window_alive(self.root)
+        {
+            return Err(CHANGED);
+        }
+        if !platform::focus_window(self.root) {
+            return Err(CHANGED);
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            let focused = platform::foreground_window() == self.root
+                && platform::window_process_id(self.root) == self.pid
+                && window_alive(self.root);
+            if focused || cancelled.is_cancelled() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if platform::foreground_window() != self.root
+            || platform::window_process_id(self.root) != self.pid
+            || !window_alive(self.root)
+            || cancelled.is_cancelled()
+        {
+            return Err(CHANGED);
+        }
+        let replacement = preserve_spacing(original, translation, "\n");
+        if replacement.trim().is_empty() || replacement.contains('\0') {
+            return Err("译文内容无效，请核对后复制。");
+        }
+        if has_backup() {
+            return Err("上次剪贴板备份仍可恢复，请先选择保留哪份内容。");
+        }
+        let _guard = super::CLIPBOARD_CAPTURE
+            .try_lock()
+            .map_err(|_| "上一次剪贴板操作尚未完成，请稍后重试。")?;
+        let backup = read_clipboard().map_err(|_| "无法备份剪贴板，已取消替换。")?;
+        let own_window = HWND(owner as *mut _);
+        if cancelled.is_cancelled()
+            || keys_held()
+            || platform::foreground_window() != self.root
+            || platform::window_process_id(self.root) != self.pid
+        {
+            return Err(CHANGED);
+        }
+        let stamp = match write_clipboard_text(owner, &replacement) {
+            Ok(stamp) => stamp,
+            Err(_) => {
+                if restore_clipboard_force(&backup, own_window).is_err() {
+                    let _ = keep_backup(backup, "写入译文失败，原剪贴板需要手动恢复。");
+                }
+                return Err("无法写入剪贴板，已取消替换。");
+            }
+        };
+        if cancelled.is_cancelled()
+            || keys_held()
+            || platform::foreground_window() != self.root
+            || platform::window_process_id(self.root) != self.pid
+        {
+            if restore_clipboard(&backup, stamp, own_window).is_err()
+                && restore_clipboard_force(&backup, own_window).is_err()
+            {
+                let _ = keep_backup(backup, "替换已取消，原剪贴板需要手动恢复。");
+            }
+            return Err(CHANGED);
+        }
+        if send_ctrl_key(0x56) < 4 {
+            let _ = restore_clipboard(&backup, stamp, own_window)
+                .or_else(|_| restore_clipboard_force(&backup, own_window));
+            return Err("无法发送粘贴快捷键，请复制译文。");
+        }
+        thread::sleep(Duration::from_millis(140));
+        if let Err(err) = restore_clipboard(&backup, stamp, own_window) {
+            let _ = keep_backup(backup, &err);
+        }
+        Ok(())
+    }
+
+    fn write_browser_value(
         self,
         replacement: String,
         cancelled: &CaptureCancellation,

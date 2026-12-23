@@ -12,6 +12,7 @@ pub(super) struct Replacement {
     direct: bool,
     writing: bool,
     issue: Option<&'static str>,
+    polish: bool,
 }
 
 impl GlosynApp {
@@ -64,6 +65,7 @@ impl GlosynApp {
             direct: false,
             writing: false,
             issue,
+            polish: false,
         });
         // A provider may normalize the source even when it detects the same language.
         if !self.maybe_reroute_same_language() {
@@ -71,6 +73,7 @@ impl GlosynApp {
         }
         let direct = self.settings.direct_replacement
             && !self.bubble.auto_rerouted
+            && !self.replacement_polishing()
             && self.settings.language_pair.is_some()
             && self
                 .replacement
@@ -236,6 +239,76 @@ impl GlosynApp {
         self.replacement.as_ref().is_some_and(|r| r.writing)
     }
 
+    pub fn replacement_polishing(&self) -> bool {
+        self.replacement.as_ref().is_some_and(|r| r.polish)
+    }
+
+    pub fn can_polish_replacement(&self) -> bool {
+        self.replacement.is_some()
+            && self
+                .settings
+                .services
+                .active()
+                .any(|service| service.supports_polish())
+    }
+
+    pub fn replacement_uses_paste_fallback(&self) -> bool {
+        self.current_replacement()
+            .and_then(|replacement| replacement.target.as_ref())
+            .is_some_and(Target::is_paste_fallback)
+    }
+
+    pub(super) fn sync_replacement_polish_with_target(&mut self) {
+        if self.replacement.is_none() || self.bubble.detected.is_empty() {
+            return;
+        }
+        let same = languages::same_language(&self.bubble.detected, &self.bubble.target_lang);
+        let can_polish = self.can_polish_replacement();
+        let Some(replacement) = &mut self.replacement else {
+            return;
+        };
+        if same && can_polish {
+            replacement.polish = true;
+            replacement.direct = false;
+        } else if !same {
+            replacement.polish = false;
+        }
+    }
+
+    fn polish_language(&self) -> String {
+        if !self.bubble.detected.is_empty() {
+            languages::canonical(&self.bubble.detected).to_owned()
+        } else if !self.bubble.source_lang.is_empty() && self.bubble.source_lang != "auto" {
+            self.bubble.source_lang.clone()
+        } else {
+            self.settings.reading_language().to_owned()
+        }
+    }
+
+    pub fn toggle_replacement_polish(&mut self) {
+        if self.replacement_writing() || self.replacement.is_none() {
+            return;
+        }
+        if self.replacement_polishing() {
+            self.replacement.as_mut().unwrap().polish = false;
+            self.bubble.target_lang_manual = false;
+            self.bubble.target_lang = self.settings.reading_language().into();
+            self.submit();
+            return;
+        }
+        if !self.can_polish_replacement() {
+            return;
+        }
+        let target = self.polish_language();
+        if let Some(replacement) = &mut self.replacement {
+            replacement.polish = true;
+            replacement.direct = false;
+        }
+        self.bubble.target_lang = target;
+        self.bubble.target_lang_manual = true;
+        self.submit();
+    }
+
     pub fn alternate_replacement_target(&self) -> Option<String> {
         let alt = if let Some(pair) = &self.settings.language_pair {
             if languages::same_language(&self.bubble.target_lang, &pair.native) {
@@ -267,8 +340,13 @@ impl GlosynApp {
         let card = self.primary_card()?;
         if !self.bubble.source_mixed
             && languages::same_language(&self.bubble.detected, &self.bubble.target_lang)
+            && !self.replacement_polishing()
         {
-            return Some("原文已是目标语言，请切换目标语言。");
+            return Some(if self.can_polish_replacement() {
+                "原文已是目标语言，请切换目标语言。"
+            } else {
+                "同语种润色需启用 Bilibili 或大模型服务。"
+            });
         }
         if matches!(card.service, Service::Dictionary | Service::SavedResult) {
             return Some("仅有释义，请复制或启用翻译服务。");
@@ -278,7 +356,11 @@ impl GlosynApp {
             return Some("请输入有效译文。");
         }
         if text.trim() == self.bubble.source.trim() {
-            return Some("译文与原文相同，请核对翻译方向。");
+            return Some(if self.replacement_polishing() {
+                "原文表达已较自然，无需替换。"
+            } else {
+                "译文与原文相同，请核对翻译方向。"
+            });
         }
         r.issue
     }
@@ -455,12 +537,12 @@ mod tests {
             .bubble
             .cards
             .iter()
-            .find(|card| card.service == Service::YoudaoWeb)
+            .find(|card| card.service == Service::Google)
             .unwrap();
         let echo_query = echo.query.unwrap();
         app.handle_run_event(RunEvent::Done {
             run_id: echo.run_id,
-            service: Service::YoudaoWeb,
+            service: Service::Google,
             result: Box::new(translate::ProviderResult {
                 text: "i need 爱你".into(),
                 detected_lang: "zh-HANS".into(),
@@ -473,12 +555,12 @@ mod tests {
         assert!(!app.replacement_copy_only());
         assert!(app.translation_cache.get(echo_query).is_none());
 
-        complete(&mut app, Service::Google, "我需要爱你");
+        complete(&mut app, Service::YoudaoWeb, "我需要爱你");
         assert_eq!(app.replacement_text(), Some("我需要爱你"));
         assert_eq!(app.primary_text(), Some("我需要爱你"));
         assert_eq!(
             app.replacement_candidates().collect::<Vec<_>>(),
-            [Service::Google]
+            [Service::YoudaoWeb]
         );
         assert!(app.replacement_copy_only());
         assert!(app.replacement_issue().unwrap().contains("只读"));
@@ -520,8 +602,8 @@ mod tests {
 
         app.retry_minimal();
         assert_eq!(app.bubble.target_lang, "en");
-        complete(&mut app, Service::YoudaoWeb, "I need to love you.");
         complete(&mut app, Service::Google, "i need 爱你");
+        complete(&mut app, Service::YoudaoWeb, "I need to love you.");
         assert_eq!(app.replacement_text(), Some("I need to love you."));
         assert!(app.can_replace());
     }
@@ -538,6 +620,7 @@ mod tests {
         let key = app.replacement_key().unwrap();
         app.edit_replacement(key, "下次见！".into());
         app.toggle_replacement_source();
+        app.dispatch_deferred_services();
         complete(&mut app, Service::YoudaoWeb, "回头见");
         assert_eq!(app.primary_text(), Some("下次见！"));
         assert_eq!(app.primary_card().unwrap().text, "**再见**");
@@ -587,12 +670,47 @@ mod tests {
         assert!(app.take_replacement_write().is_none());
         assert!(!app.replacement_copy_only());
         app.edit_replacement(key, "迟到的编辑".into());
+        app.dispatch_deferred_services();
         complete(&mut app, Service::YoudaoWeb, "回头见");
         app.choose_primary(Service::YoudaoWeb);
         app.finish_replacement(Err("选区已改变"));
         assert!(app.replacement_copy_only());
         assert_eq!(app.primary_text(), Some(text.as_str()));
         assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn same_language_polish_needs_a_capable_service_and_can_round_trip() {
+        let mut app = preview_for("hello", Some(Target::browser_for_test()));
+        complete(&mut app, Service::Google, "你好");
+        assert!(!app.can_polish_replacement());
+        app.set_target_language("en");
+        complete(&mut app, Service::Google, "See you soon");
+        assert_eq!(
+            app.replacement_issue(),
+            Some("同语种润色需启用 Bilibili 或大模型服务。")
+        );
+        assert!(!app.replacement_polishing());
+
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        app.set_target_language("en");
+        assert!(app.replacement_polishing());
+        assert!(app.active_run.as_ref().unwrap().request.polish);
+        assert_eq!(app.bubble.target_lang, "en");
+        assert!(!app.replacement.as_ref().unwrap().direct);
+        complete(&mut app, Service::IndexTranslate, "hello");
+        assert_eq!(
+            app.replacement_issue(),
+            Some("原文表达已较自然，无需替换。")
+        );
+
+        app.toggle_replacement_polish();
+        assert!(!app.replacement_polishing());
+        assert_eq!(app.bubble.target_lang, "zh-HANS");
+        assert!(!app.active_run.as_ref().unwrap().request.polish);
     }
 
     #[test]

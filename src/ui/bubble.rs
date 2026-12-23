@@ -157,20 +157,31 @@ impl Panel {
         cx: &Context<Self>,
     ) -> Option<(Button, Option<Div>)> {
         let primary = m.primary_card()?;
-        let mut alternatives = m
+        let expanded = self.compare_run == Some(primary.run_id);
+        let primary_ready = primary.complete() || expanded;
+        let alternatives: Vec<_> = m
             .bubble
             .cards
             .iter()
             .filter(|card| {
-                card.complete()
-                    && card.service != primary.service
+                card.service != primary.service
                     && card.service != Service::Dictionary
-                    && (!m.replacing() || m.replacement_candidates().any(|s| s == card.service))
+                    && !card.is_suppressed()
+                    && if m.replacing() && card.complete() {
+                        m.replacement_candidates()
+                            .any(|service| service == card.service)
+                    } else {
+                        card.complete() || !card.is_terminal()
+                    }
             })
-            .peekable();
-        alternatives.peek()?;
+            .collect();
+        let has_completed = alternatives.iter().any(|card| card.complete());
+        let has_inflight = alternatives.iter().any(|card| !card.is_terminal());
+        let deferred = m.has_deferred_services();
+        if !has_completed && !(has_inflight && primary_ready) && !(deferred && primary_ready) {
+            return None;
+        }
         let run = primary.run_id;
-        let expanded = self.compare_run == Some(run);
         let label = if expanded {
             "收起对照"
         } else if m.replacing() {
@@ -183,46 +194,66 @@ impl Panel {
             .selected(expanded)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.compare_run = (!expanded).then_some(run);
+                if !expanded {
+                    this.model.update(cx, |app, _| {
+                        if app.has_deferred_services() {
+                            app.dispatch_deferred_services();
+                        }
+                    });
+                }
                 cx.notify();
             }));
         let list = expanded.then(|| {
             let mut list = v_flex().gap_1();
-            for card in alternatives {
+            for card in &alternatives {
                 let service = card.service;
-                let preview: SharedString =
-                    if let Some(edited) = m.replacement_candidate_text(service) {
-                        edited.to_owned().into()
-                    } else if let Some(cached) = self.result_text.get(service) {
-                        cached.plain.clone()
+                let preview: String = if !card.is_terminal() {
+                    if card.text.trim().is_empty() {
+                        "正在翻译…".to_owned()
                     } else {
-                        continue;
-                    };
-                list = list.child(
-                    v_flex()
-                        .id(format!("alternative-{}", service.name()))
-                        .gap_1()
-                        .p_2()
-                        .rounded(px(8.))
-                        .bg(cx.theme().muted)
+                        card.text.clone()
+                    }
+                } else if card.complete() {
+                    if let Some(edited) = m.replacement_candidate_text(service) {
+                        edited.to_owned()
+                    } else if let Some(cached) = self.result_text.get(service) {
+                        cached.plain.to_string()
+                    } else {
+                        card.text.clone()
+                    }
+                } else if let Some(err) = &card.error {
+                    err.clone()
+                } else {
+                    continue;
+                };
+                let mut item = v_flex()
+                    .id(format!("alternative-{}", service.name()))
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        row()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(style::dot(style::service_color(service)))
+                            .child(service.label(&m.settings.services).to_owned()),
+                    )
+                    .child(div().text_sm().child(preview));
+                if card.complete() {
+                    item = item
                         .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().accent))
-                        .child(
-                            row()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(style::dot(style::service_color(service)))
-                                .child(service.label(&m.settings.services).to_owned()),
-                        )
-                        .child(div().text_sm().child(preview))
+                        .hover(|style| style.bg(cx.theme().accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.compare_run = None;
-                            this.model.update(cx, |m, _| {
-                                m.choose_primary(service);
-                                m.wake.send();
+                            this.model.update(cx, |app, _| {
+                                app.choose_primary(service);
+                                app.wake.send();
                             });
                             cx.notify();
-                        })),
-                );
+                        }));
+                }
+                list = list.child(item);
             }
             list
         });
@@ -264,6 +295,8 @@ impl Panel {
                     "confirm-replace",
                     if copy_only {
                         "复制译文  Enter"
+                    } else if m.replacement_uses_paste_fallback() {
+                        "粘贴替换  Enter"
                     } else {
                         "替换  Enter"
                     },
@@ -369,6 +402,11 @@ impl Panel {
                 } else {
                     languages::short_name(&m.bubble.detected)
                 };
+                let source = if m.replacement_polishing() {
+                    format!("润色 · {}", languages::short_name(&m.bubble.target_lang))
+                } else {
+                    source.to_owned()
+                };
                 let alt_target = m.alternate_replacement_target();
                 let route = row()
                     .px_3()
@@ -402,6 +440,19 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::toggle_replacement_target)),
                         )
                     });
+                let polish_tip = if m.can_polish_replacement() {
+                    "用原文语种润色，再次点击恢复翻译"
+                } else {
+                    "同语种润色需启用 Bilibili 或大模型服务"
+                };
+                let route = route.child(
+                    command("replace-polish", "润色")
+                        .ghost()
+                        .selected(m.replacement_polishing())
+                        .disabled(locked || !m.can_polish_replacement())
+                        .tooltip(polish_tip)
+                        .on_click(action(&model, GlosynApp::toggle_replacement_polish)),
+                );
                 top = top.child(route);
                 if let Some(pair) = m.suggested_pair() {
                     top = top.child(
@@ -497,6 +548,11 @@ impl Panel {
                     content = content.child("正在翻译…");
                 }
             } else if !result.is_empty()
+                && !m
+                    .minimal
+                    .dictionary
+                    .as_ref()
+                    .is_some_and(|entry| result.trim().eq_ignore_ascii_case(entry.headword.trim()))
                 && (m.minimal.service != Some(crate::translate::Service::Dictionary)
                     || m.minimal.dictionary.is_none())
             {
@@ -570,6 +626,16 @@ impl Panel {
                     });
             }
             if m.replacing() {
+                if m.replacement_uses_paste_fallback() && m.can_replace() {
+                    bottom = bottom.child(
+                        div()
+                            .px_3()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("确认后将通过受保护剪贴板写回原窗口，可用 Ctrl+Z 撤销"),
+                    );
+                }
                 if let Some(issue) = m.replacement_issue() {
                     bottom = bottom.child(
                         div()

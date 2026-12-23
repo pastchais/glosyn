@@ -40,7 +40,7 @@ impl QueryKey {
             Service::Zhipu => field(&services.zhipu.model),
             _ => {}
         }
-        hash.update([req.translation_only as u8]);
+        hash.update([req.translation_only as u8, req.polish as u8]);
         Self(hash.finalize().into())
     }
 }
@@ -128,5 +128,21 @@ mod tests {
         cache.entries.front_mut().unwrap().inserted -= LIFETIME;
         assert!(cache.get(QueryKey([36; 32])).is_none());
         assert!(cache.get(QueryKey([99; 32])).is_some());
+    }
+
+    #[test]
+    fn polish_queries_do_not_share_translation_cache_keys() {
+        let settings = Settings::default();
+        let mut req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "en".into(),
+            translation_only: true,
+            polish: false,
+        };
+        let translated = QueryKey::new(&req, Service::OpenAI, &settings);
+        req.polish = true;
+        let polished = QueryKey::new(&req, Service::OpenAI, &settings);
+        assert!(translated != polished);
     }
 }

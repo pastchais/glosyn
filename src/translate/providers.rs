@@ -30,6 +30,9 @@ pub async fn translate(
     creds: &Credentials,
     emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
+    if req.polish && !service.supports_polish() {
+        return Err(TranslateError::Skip);
+    }
     match service {
         Service::IndexTranslate => index_translate(req, settings, emit).await,
         Service::Google => google(req).await,
@@ -2127,6 +2130,7 @@ mod tests {
             source_lang: "en".into(),
             target_lang: "zh-HANS".into(),
             translation_only: true,
+            polish: false,
         };
         for (key, host) in [("test:fx", "api-free.deepl.com"), ("test", "api.deepl.com")] {
             let built = deepl_request(&req, key).unwrap().build().unwrap();
@@ -2146,6 +2150,27 @@ mod tests {
         assert!(fields.get("Text").is_none());
         let response = json!({"Response": {"Source":"en", "Target":"zh", "TargetText":"你好", "RequestId":"example"}});
         assert_eq!(parse_tencent_response(&response).unwrap().text, "你好");
+    }
+
+    #[test]
+    fn polish_skips_providers_that_cannot_rewrite() {
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "en".into(),
+            translation_only: true,
+            polish: true,
+        };
+        let settings = Settings::default();
+        let creds = Credentials::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let emit = |_: usize, _: String| {};
+        let error = runtime
+            .block_on(translate(Service::Google, &req, &settings, &creds, &emit))
+            .unwrap_err();
+        assert!(error.is_skip());
+        assert!(Service::IndexTranslate.supports_polish());
+        assert!(!Service::Dictionary.supports_polish());
     }
 
     #[test]

@@ -37,15 +37,20 @@ impl Panel {
             point(p.x.into(), p.y.into())
         });
         let scale = m.snip.screenshot.as_ref().map_or(1., |s| s.monitor.scale);
+        let accent = if m.snip.text_only {
+            rgb(0x34d399)
+        } else {
+            rgb(0x4c9aff)
+        };
         let mut caption = format!(
             "{}, {} px",
             (pointer.x * scale).round() as i32,
             (pointer.y * scale).round() as i32
         );
         let mut hint = if m.snip.text_only {
-            "仅提取文字  ·  拖动框选  ·  右键或 Esc 取消"
+            "仅提取文字  ·  拖动框选  ·  Tab 切换模式  ·  右键或 Esc 取消"
         } else {
-            "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  右键或 Esc 取消"
+            "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Tab 切换模式  ·  右键或 Esc 取消"
         };
         let mut surface = div()
             .relative()
@@ -75,11 +80,11 @@ impl Panel {
                 (h * scale).round() as u32
             );
             hint = if w <= 6. || h <= 6. {
-                "继续拖动扩大选区  ·  右键重选  ·  Esc 取消"
+                "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
             } else if m.snip.text_only {
-                "松开仅提取文字  ·  右键重选  ·  Esc 取消"
+                "松开仅提取文字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
             } else {
-                "松开翻译  ·  按住 Ctrl 仅取字  ·  右键重选  ·  Esc 取消"
+                "松开翻译  ·  按住 Ctrl 仅取字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
             };
             surface = surface
                 .child(shade().top_0().left_0().right_0().h(top))
@@ -94,7 +99,7 @@ impl Panel {
                         .w(right - left)
                         .h(bottom - top)
                         .border_2()
-                        .border_color(rgb(0x4c9aff)),
+                        .border_color(accent),
                 )
                 .child(
                     hud()
@@ -115,7 +120,7 @@ impl Panel {
                     .top_0()
                     .bottom_0()
                     .w(px(1.))
-                    .bg(rgba(0x4c9aff4c)),
+                    .bg(accent.opacity(0.3)),
             )
             .child(
                 div()
@@ -124,8 +129,20 @@ impl Panel {
                     .left_0()
                     .right_0()
                     .h(px(1.))
-                    .bg(rgba(0x4c9aff4c)),
+                    .bg(accent.opacity(0.3)),
             );
+        if m.snip.text_only {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .top(px(16.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(hud().px_3().py_1().child("仅本机提字（不联网）")),
+            );
+        }
         if let Some(photo) = &self.screenshot {
             surface = surface.child(magnifier(photo, pointer, width, height, caption));
         }

@@ -10,6 +10,96 @@ fn offline_app() -> GlosynApp {
     app
 }
 
+#[test]
+fn minimal_mode_falls_through_when_the_first_online_service_fails() {
+    let mut app = offline_app();
+    app.settings.history_enabled = false;
+    app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
+    app.mode = Mode::Minimal;
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    assert!(app.translation_handles.contains_key(&Service::Google));
+    assert!(!app.translation_handles.contains_key(&Service::YoudaoWeb));
+    assert!(app.has_deferred_services());
+    assert!(app.minimal.loading);
+
+    let run_id = app
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == Service::Google)
+        .unwrap()
+        .run_id;
+    app.handle_run_event(RunEvent::Failed {
+        run_id,
+        service: Service::Google,
+        message: "offline".into(),
+        partial: String::new(),
+    });
+    assert!(app.translation_handles.contains_key(&Service::YoudaoWeb));
+    assert!(!app.has_deferred_services());
+    assert!(app.minimal.loading && app.minimal.error.is_none());
+}
+
+#[test]
+fn minimal_mixed_echo_dispatches_the_next_deferred_service() {
+    let mut app = offline_app();
+    app.settings.history_enabled = false;
+    app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
+    app.mode = Mode::Minimal;
+    app.start_translation("i need 爱你".into(), "auto".into(), String::new());
+    let run_id = app
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == Service::Google)
+        .unwrap()
+        .run_id;
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "i need 爱你".into(),
+            detected_lang: "zh-HANS".into(),
+            ..Default::default()
+        }),
+    });
+    assert!(app.minimal.loading && app.minimal.error.is_none());
+    assert!(app.primary_text().is_none());
+    assert!(app.translation_handles.contains_key(&Service::YoudaoWeb));
+}
+
+#[test]
+fn minimal_cache_hit_defers_uncached_services_until_the_panel_expands() {
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
+    let request = Request {
+        text: "hello".into(),
+        source_lang: "auto".into(),
+        target_lang: "zh-HANS".into(),
+        translation_only: true,
+        polish: false,
+    };
+    let key = QueryKey::new(&request, Service::YoudaoWeb, &app.settings);
+    app.translation_cache.insert(
+        key,
+        &translate::ProviderResult {
+            text: "你好".into(),
+            detected_lang: "en".into(),
+            ..Default::default()
+        },
+    );
+    app.mode = Mode::Minimal;
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    assert_eq!(app.primary_text(), Some("你好"));
+    assert!(!app.minimal.loading);
+    assert!(!app.translation_handles.contains_key(&Service::Google));
+    assert!(app.has_deferred_services());
+    app.expand_minimal_to_bubble();
+    assert!(app.translation_handles.contains_key(&Service::Google));
+    assert!(!app.has_deferred_services());
+}
+
 fn finish_dictionary(app: &mut GlosynApp) {
     let job = app
         .translation_handles
@@ -851,13 +941,7 @@ fn history_writes_once_for_completed_and_interrupted_runs() {
             })
             .unwrap(),
         );
-        app.active_run = Some(TranslationRun {
-            id: 1,
-            history_removed: false,
-            source: "sample".into(),
-            source_lang: "en".into(),
-            target_lang: "zh-HANS".into(),
-        });
+        app.active_run = Some(TranslationRun::fixture(1, "sample", "en", "zh-HANS"));
         for service in [Service::Google, Service::IndexTranslate] {
             let mut card = CardState::new(service);
             card.run_id = 1;
@@ -951,13 +1035,7 @@ fn slow_history_save_keeps_exit_nonblocking_and_preserves_the_current_result() {
         .unwrap();
     waiting.recv_timeout(Duration::from_secs(3)).unwrap();
     app.history_writer = Some(writer);
-    app.active_run = Some(TranslationRun {
-        id: 1,
-        source: "current".into(),
-        source_lang: "en".into(),
-        target_lang: "zh-HANS".into(),
-        history_removed: false,
-    });
+    app.active_run = Some(TranslationRun::fixture(1, "current", "en", "zh-HANS"));
     let mut card = CardState::new(Service::Google);
     card.run_id = 1;
     card.text = "complete".into();
@@ -1003,13 +1081,7 @@ fn full_history_backlog_prevents_discarding_a_finished_run() {
             .unwrap();
     }
     app.history_writer = Some(writer);
-    app.active_run = Some(TranslationRun {
-        id: 1,
-        source: "unsaved".into(),
-        source_lang: "en".into(),
-        target_lang: "zh-HANS".into(),
-        history_removed: false,
-    });
+    app.active_run = Some(TranslationRun::fixture(1, "unsaved", "en", "zh-HANS"));
     let mut card = CardState::new(Service::Google);
     card.run_id = 1;
     card.finished = true;
@@ -1185,10 +1257,7 @@ proptest::proptest! {
         on_write.recv_timeout(Duration::from_secs(3)).unwrap();
         app.history_writer = Some(writer);
         app.settings.history_enabled = true;
-        app.active_run = Some(TranslationRun {
-            id: 1, history_removed: false, source: source.clone(),
-            source_lang: "en".into(), target_lang: "zh-HANS".into(),
-        });
+        app.active_run = Some(TranslationRun::fixture(1, &source, "en", "zh-HANS"));
         let mut card = CardState::new(Service::Google);
         card.run_id = 1;
         card.text = "saved".into();
@@ -1909,12 +1978,8 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
     let rt = app.runtime.take().unwrap();
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let mut sockets = HashMap::new();
-            for _ in 0..2 {
-                let (socket, _, json) = receive_request(&listener).await;
-                sockets.insert(json["model"].as_str().unwrap().to_owned(), socket);
-            }
-            let mut first = sockets.remove("0").unwrap();
+            let (mut first, _, json) = receive_request(&listener).await;
+            assert_eq!(json["model"], "0");
             first.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").await.unwrap();
             first.shutdown().await.unwrap();
             drop(first);
@@ -1926,7 +1991,9 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
             assert!(app.bubble.cards[0].error.is_some());
             assert_eq!(app.bubble.cards[0].text, "partial");
             assert!(app.minimal_text().is_empty());
-            let mut second = sockets.remove("1").unwrap();
+            assert!(app.minimal.loading);
+            let (mut second, _, json) = receive_request(&listener).await;
+            assert_eq!(json["model"], "1");
             second.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\ndata: [DONE]").await.unwrap();
             second.shutdown().await.unwrap();
             drop(second);
@@ -1934,7 +2001,6 @@ fn truncated_model_stream_yields_failure_and_minimal_uses_the_other_service() {
                 let event = app.run_rx.recv().await.unwrap();
                 app.handle_run_event(event);
             }
-            assert!(app.bubble.cards[1].error.is_none());
             assert_eq!(app.minimal.service, Some(low));
             assert_eq!(app.minimal_text(), "complete");
         }).await.unwrap();
@@ -2091,6 +2157,7 @@ fn typed_cache_preview_defers_network_reroute_and_history_until_submit() {
         source_lang: "auto".into(),
         target_lang: "fr".into(),
         translation_only: false,
+        polish: false,
     };
     let key = QueryKey::new(&request, Service::Google, &app.settings);
     app.translation_cache.insert(
@@ -2192,13 +2259,12 @@ fn one_refresh_uses_priority_and_retry_failure_saves_remaining_result() {
         let first = app.settings.services.add_custom();
         let second = app.settings.services.add_custom();
         app.bubble.source = "two words".into();
-        app.active_run = Some(TranslationRun {
-            id: 0,
-            history_removed: false,
-            source: app.bubble.source.clone(),
-            source_lang: "en".into(),
-            target_lang: "zh-HANS".into(),
-        });
+        app.active_run = Some(TranslationRun::fixture(
+            0,
+            &app.bubble.source,
+            "en",
+            "zh-HANS",
+        ));
         app.bubble.cards = vec![CardState::new(first), CardState::new(second)];
         app.run_tx
             .send(RunEvent::Started {
@@ -2465,6 +2531,15 @@ fn custom_models_route_independent_requests_and_keep_the_first_complete_result()
             .iter()
             .map(|c| c.service)
             .collect::<Vec<_>>(),
+        [high]
+    );
+    app.dispatch_deferred_services();
+    assert_eq!(
+        app.bubble
+            .cards
+            .iter()
+            .map(|c| c.service)
+            .collect::<Vec<_>>(),
         [high, low]
     );
     let rt = app.runtime.take().unwrap();
@@ -2575,6 +2650,7 @@ fn cached_native_language_reroute_keeps_replacement() {
             source_lang: "auto".into(),
             target_lang: target.into(),
             translation_only: true,
+            polish: false,
         };
         let key = QueryKey::new(&request, Service::Google, &app.settings);
         app.translation_cache.insert(

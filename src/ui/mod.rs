@@ -413,6 +413,11 @@ impl Panel {
                 } else {
                     m.close_panel();
                 }
+            } else if m.mode == Mode::Snip
+                && key.key == "tab"
+                && key.modifiers == Modifiers::default()
+            {
+                m.toggle_snip_capture_mode();
             } else if m.mode == Mode::Settings && key.modifiers.control && key.key == "s" {
                 if m.settings_ui
                     .as_ref()

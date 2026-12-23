@@ -18,6 +18,16 @@ fn replacement_preserves_whitespace_and_newlines() {
     );
 }
 
+#[test]
+fn paste_fallback_never_supports_direct_write() {
+    let target = Target::paste_fallback_for_test();
+    assert!(target.is_paste_fallback());
+    assert!(!target.supports_direct());
+    let token = CaptureCancellation::default();
+    let error = target.write("你好", 0, &token).unwrap_err();
+    assert!(error.contains("预览"));
+}
+
 struct Fixture(Child);
 impl Drop for Fixture {
     fn drop(&mut self) {

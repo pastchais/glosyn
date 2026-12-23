@@ -1026,6 +1026,7 @@ mod tests {
             source_lang: "en".into(),
             target_lang: "fr".into(),
             translation_only: true,
+            polish: false,
         };
         assert!(matches!(translate(&req), Err(TranslateError::Skip)));
     }
@@ -1038,6 +1039,7 @@ mod tests {
                 source_lang: "auto".into(),
                 target_lang: target.into(),
                 translation_only: true,
+                polish: false,
             };
             let result = translate(&req).unwrap();
             assert!(result.dictionary.is_some() && !result.text.is_empty());

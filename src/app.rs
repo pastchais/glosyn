@@ -475,6 +475,31 @@ struct TranslationRun {
     source: String,
     source_lang: String,
     target_lang: String,
+    deferred_services: Vec<Service>,
+    request: Request,
+    settings: Settings,
+}
+
+impl TranslationRun {
+    #[cfg(test)]
+    fn fixture(id: u64, source: &str, source_lang: &str, target_lang: &str) -> Self {
+        Self {
+            id,
+            history_removed: false,
+            source: source.into(),
+            source_lang: source_lang.into(),
+            target_lang: target_lang.into(),
+            deferred_services: Vec::new(),
+            request: Request {
+                text: source.into(),
+                source_lang: source_lang.into(),
+                target_lang: target_lang.into(),
+                translation_only: false,
+                polish: false,
+            },
+            settings: Settings::default(),
+        }
+    }
 }
 
 pub struct GlosynApp {
@@ -966,6 +991,7 @@ impl GlosynApp {
         }
         self.bubble.target_lang = language.into();
         self.bubble.target_lang_manual = true;
+        self.sync_replacement_polish_with_target();
         if self.can_resubmit_source() {
             self.submit();
         }
@@ -1187,7 +1213,11 @@ impl GlosynApp {
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
         if pasted.is_empty() {
-            self.notify("剪贴板中没有可用的文本内容。".into(), true);
+            match selection::read_clipboard_image() {
+                Ok(Some(image)) => self.start_ocr_from_image(image),
+                Ok(None) => self.notify("剪贴板中没有可用的文本或图片内容。".into(), true),
+                Err(err) => self.notify(err, true),
+            }
             return;
         }
         self.bubble.focus_composer = true;
@@ -1199,6 +1229,40 @@ impl GlosynApp {
         };
         self.start_translation(pasted, source, target);
         self.wake.send();
+    }
+
+    #[allow(dead_code)]
+    pub fn translate_clipboard(&mut self) {
+        let hidden = !matches!(self.mode, Mode::Bubble | Mode::Minimal);
+        if hidden {
+            self.suspend_settings();
+            self.sync_system_theme();
+            self.remember_foreground();
+        }
+        let pasted = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut clipboard| clipboard.get_text().ok())
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        if !pasted.is_empty() {
+            if hidden {
+                self.open_with_text(pasted, self.settings.minimal_translation);
+            } else {
+                self.paste_and_translate();
+            }
+            return;
+        }
+        match selection::read_clipboard_image() {
+            Ok(Some(image)) => self.start_ocr_from_image(image),
+            Ok(None) => self.notify("剪贴板中没有可用的文本或图片内容。".into(), true),
+            Err(err) => self.notify(err, true),
+        }
+    }
+
+    pub fn toggle_snip_capture_mode(&mut self) {
+        if self.mode == Mode::Snip {
+            self.snip.text_only = !self.snip.text_only;
+        }
     }
 
     fn remember_foreground(&mut self) {
@@ -1329,6 +1393,55 @@ impl GlosynApp {
         });
     }
 
+    pub fn start_ocr_from_image(&mut self, image: image::RgbaImage) {
+        let use_minimal = match self.mode {
+            Mode::Minimal => true,
+            Mode::Bubble => false,
+            _ => self.settings.screenshot_minimal(),
+        };
+        if !self.try_clear_bubble() {
+            self.show_bubble(None);
+            return;
+        }
+        self.notice = None;
+        self.snip.text_only = false;
+        let seq = self.capture_seq;
+        self.snip.busy = true;
+        self.bubble.source_lang = "auto".into();
+        if use_minimal {
+            self.minimal_height = 108.0;
+            self.minimal = MinimalState {
+                loading: true,
+                recognizing: true,
+                ..Default::default()
+            };
+            if self.mode != Mode::Minimal {
+                let min_w = self.minimal_width();
+                self.window_position = position_bubble(min_w, self.minimal_height);
+                self.set_mode(Mode::Minimal);
+            }
+        } else {
+            self.bubble.recognizing = true;
+            self.bubble.show_services = false;
+            self.bubble.focus_composer = false;
+            self.bubble_height = 228.0;
+            if self.mode != Mode::Bubble {
+                let bub_w = self.bubble_width();
+                self.window_position = position_bubble(bub_w, self.bubble_height);
+                self.set_mode(Mode::Bubble);
+            }
+        }
+        let tx = self.event_sender();
+        let wake_ctx = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::Ocr {
+                seq,
+                result: crate::ocr::recognize(&image),
+            });
+            wake_ctx.send();
+        });
+    }
+
     pub fn copy_ocr_text(&mut self) {
         if let Some(text) = self.minimal.ocr_text.clone() {
             self.copy_text(&text, "已复制原文");
@@ -1418,6 +1531,7 @@ impl GlosynApp {
     }
 
     pub fn expand_minimal_to_bubble(&mut self) {
+        self.dispatch_deferred_services();
         if self.replacement.is_some() {
             self.invalidate_capture();
         }
@@ -1541,6 +1655,7 @@ impl GlosynApp {
             source_lang,
             target_lang,
             TranslationIntent::Submit,
+            false,
         );
     }
 
@@ -1561,6 +1676,7 @@ impl GlosynApp {
         source_lang: String,
         target_lang: String,
         intent: TranslationIntent,
+        polish: bool,
     ) {
         let preview = intent == TranslationIntent::LocalPreview;
         let force = intent == TranslationIntent::Refresh;
@@ -1640,6 +1756,7 @@ impl GlosynApp {
             source_lang,
             target_lang: resolved_target.clone(),
             translation_only: minimal,
+            polish,
         };
 
         let mut cards: Vec<_> = self
@@ -1660,9 +1777,14 @@ impl GlosynApp {
         if !minimal {
             run_settings.llm_profile = self.active_llm_profile().to_owned();
         }
+        let snapshot_settings = run_settings.clone();
         let run_id = self.next_run_id;
         self.next_run_id += 1;
         let mut cached = Vec::new();
+        let mut deferred_services = Vec::new();
+        let mut online_cache_hit = false;
+        let mut dispatched_online = 0usize;
+        let mut online_misses = Vec::new();
         let mut previous = std::mem::take(&mut self.translation_handles);
         if let Some(handle) = self.lexical_handle.take() {
             handle.abort();
@@ -1682,6 +1804,9 @@ impl GlosynApp {
                 if committing_preview && old.is_terminal() {
                     std::mem::swap(old, card);
                     self.history_dirty |= card.complete() && self.settings.history_enabled;
+                    if service != Service::Dictionary {
+                        dispatched_online += 1;
+                    }
                     return true;
                 }
                 if !old.is_terminal()
@@ -1689,6 +1814,9 @@ impl GlosynApp {
                 {
                     std::mem::swap(old, card);
                     self.translation_handles.insert(service, handle);
+                    if service != Service::Dictionary {
+                        dispatched_online += 1;
+                    }
                     return true;
                 }
             }
@@ -1700,12 +1828,19 @@ impl GlosynApp {
             } else if self.settings.history_enabled
                 && let Some(result) = self.translation_cache.get(key)
             {
+                if service != Service::Dictionary {
+                    online_cache_hit = true;
+                    dispatched_online += 1;
+                }
                 cached.push(RunEvent::Done {
                     run_id,
                     service,
                     result: Box::new(result),
                 });
                 return true;
+            }
+            if polish && !service.supports_polish() {
+                return false;
             }
             if preview
                 && (service != Service::Dictionary
@@ -1714,10 +1849,42 @@ impl GlosynApp {
             {
                 return false;
             }
+            let cascade = minimal && !preview && service != Service::Dictionary;
+            if cascade {
+                online_misses.push(service);
+                return false;
+            }
             card.query = Some(key);
             run_settings.services.enabled.push(service.name());
             true
         });
+        if minimal && !preview {
+            if online_cache_hit {
+                deferred_services.extend(online_misses);
+            } else if dispatched_online == 0
+                && let Some((first, rest)) = online_misses
+                    .split_first()
+                    .map(|(first, rest)| (*first, rest.to_vec()))
+            {
+                let mut card = CardState::new(first);
+                card.run_id = run_id;
+                card.streaming = true;
+                card.started_at = Some(Instant::now());
+                card.query = Some(QueryKey::new(&req, first, &run_settings));
+                let insert_at = cards
+                    .iter()
+                    .position(|existing| {
+                        service_rank(&self.settings, existing.service)
+                            > service_rank(&self.settings, first)
+                    })
+                    .unwrap_or(cards.len());
+                cards.insert(insert_at, card);
+                run_settings.services.enabled.push(first.name());
+                deferred_services.extend(rest);
+            } else {
+                deferred_services.extend(online_misses);
+            }
+        }
         for (_, handle) in previous {
             handle.abort();
         }
@@ -1745,6 +1912,9 @@ impl GlosynApp {
             source: raw_text.clone(),
             source_lang: req.source_lang.clone(),
             target_lang: resolved_target.clone(),
+            deferred_services,
+            request: req.clone(),
+            settings: snapshot_settings,
         });
         if !run_settings.services.enabled.is_empty() {
             let _guard = runtime.enter();
@@ -1843,6 +2013,7 @@ impl GlosynApp {
             source_lang: self.bubble.source_lang.clone(),
             target_lang: resolved_target.clone(),
             translation_only: self.mode == Mode::Minimal,
+            polish: self.replacement_polishing(),
         };
 
         let was_primary = self.primary_card().is_some_and(|c| c.service == service);
@@ -1861,6 +2032,8 @@ impl GlosynApp {
         self.minimal.select_result(&self.bubble.cards);
         self.history_dirty |= was_primary && !self.bubble.dirty && self.settings.history_enabled;
         self.bubble.target_lang = resolved_target;
+        let mut snapshot = self.settings.clone();
+        snapshot.llm_profile = self.active_llm_profile().to_owned();
         if self.active_run.is_none() {
             self.active_run = Some(TranslationRun {
                 id: run_id,
@@ -1868,13 +2041,17 @@ impl GlosynApp {
                 source: self.bubble.source.clone(),
                 source_lang: req.source_lang.clone(),
                 target_lang: req.target_lang.clone(),
+                deferred_services: Vec::new(),
+                request: req.clone(),
+                settings: snapshot.clone(),
             });
         } else if let Some(run) = &mut self.active_run {
             run.history_removed = false;
+            run.request = req.clone();
+            run.settings.llm_profile.clone_from(&snapshot.llm_profile);
         }
 
-        let mut settings = self.settings.clone();
-        settings.llm_profile = self.active_llm_profile().to_owned();
+        let mut settings = snapshot;
         settings.services.order = vec![service.name()];
         settings.services.enabled = vec![service.name()];
         let key = QueryKey::new(&req, service, &settings);
@@ -2102,6 +2279,7 @@ impl GlosynApp {
     }
 
     fn finish_run_events(&mut self) {
+        self.promote_deferred_service();
         self.minimal.select_result(&self.bubble.cards);
         // A cached same-language result can trigger a new online request. Wait for submit.
         if self.bubble.dirty || self.maybe_reroute_same_language() {
@@ -2111,7 +2289,127 @@ impl GlosynApp {
         self.record_finished_history();
     }
 
+    pub fn has_deferred_services(&self) -> bool {
+        self.active_run
+            .as_ref()
+            .is_some_and(|run| !run.deferred_services.is_empty())
+    }
+
+    pub fn dispatch_deferred_services(&mut self) {
+        let Some(run) = &mut self.active_run else {
+            return;
+        };
+        let polish = run.request.polish;
+        let pending: Vec<_> = std::mem::take(&mut run.deferred_services)
+            .into_iter()
+            .filter(|service| !polish || service.supports_polish())
+            .collect();
+        self.spawn_run_services(pending);
+    }
+
+    fn promote_deferred_service(&mut self) {
+        if self.mode != Mode::Minimal || self.bubble.dirty || !self.has_deferred_services() {
+            return;
+        }
+        let Some(run_id) = self.active_run.as_ref().map(|run| run.id) else {
+            return;
+        };
+        for card in &self.bubble.cards {
+            if card.run_id != run_id || card.service == Service::Dictionary {
+                continue;
+            }
+            if !card.is_terminal() || card.complete() {
+                return;
+            }
+        }
+        let Some(service) = self.pop_compatible_deferred() else {
+            return;
+        };
+        self.spawn_run_services(vec![service]);
+    }
+
+    fn pop_compatible_deferred(&mut self) -> Option<Service> {
+        let polish = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.request.polish);
+        let deferred = &mut self.active_run.as_mut()?.deferred_services;
+        let Some(index) = deferred
+            .iter()
+            .position(|service| !polish || service.supports_polish())
+        else {
+            deferred.clear();
+            return None;
+        };
+        let service = deferred[index];
+        deferred.drain(..=index);
+        Some(service)
+    }
+
+    fn spawn_run_services(&mut self, services: Vec<Service>) {
+        if services.is_empty() {
+            return;
+        }
+        let (run_id, req, mut settings) = if let Some(run) = self.active_run.as_ref() {
+            (run.id, run.request.clone(), run.settings.clone())
+        } else {
+            return;
+        };
+        let polish = req.polish;
+        let services: Vec<_> = services
+            .into_iter()
+            .filter(|service| {
+                (!polish || service.supports_polish())
+                    && !self.bubble.cards.iter().any(|card| {
+                        card.service == *service && card.run_id == run_id && !card.is_terminal()
+                    })
+            })
+            .collect();
+        if services.is_empty() {
+            return;
+        }
+        settings.services.enabled = services.iter().map(|service| service.name()).collect();
+        for service in &services {
+            if self
+                .bubble
+                .cards
+                .iter()
+                .any(|card| card.service == *service && card.run_id == run_id)
+            {
+                continue;
+            }
+            let mut card = CardState::new(*service);
+            card.run_id = run_id;
+            card.streaming = true;
+            card.started_at = Some(Instant::now());
+            card.query = Some(QueryKey::new(&req, *service, &settings));
+            self.bubble.cards.push(card);
+        }
+        let Some(runtime) = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let wake = self.wake_callback();
+        let _guard = runtime.enter();
+        let handles = translate::run(
+            run_id,
+            req,
+            settings,
+            self.credentials.clone(),
+            self.run_tx.clone(),
+            wake,
+        );
+        self.translation_handles.extend(handles);
+    }
+
     fn maybe_reroute_same_language(&mut self) -> bool {
+        if self.replacement_polishing() {
+            return false;
+        }
         if self.replacement_writing()
             || self.bubble.auto_rerouted
             || self.bubble.target_lang_manual
@@ -2151,7 +2449,13 @@ impl GlosynApp {
         }
         let text = self.bubble.source.clone();
         let source_lang = self.bubble.source_lang.clone();
-        self.translate_text(text, source_lang, next_target, TranslationIntent::Reroute);
+        self.translate_text(
+            text,
+            source_lang,
+            next_target,
+            TranslationIntent::Reroute,
+            false,
+        );
         self.bubble.detected = detected;
         if let Some(preview) = preview {
             self.resume_preview(preview);
@@ -3049,6 +3353,7 @@ impl GlosynApp {
         if self.replacement_writing() {
             return;
         }
+        let polish = self.replacement_polishing();
         let preview = self.replacement.take();
         let intent = if !self.bubble.dirty && self.bubble.cards.iter().all(CardState::is_terminal) {
             TranslationIntent::Refresh
@@ -3060,6 +3365,7 @@ impl GlosynApp {
             self.bubble.source_lang.clone(),
             self.bubble.target_lang.clone(),
             intent,
+            polish,
         );
         if let Some(preview) = preview {
             self.resume_preview(preview);
@@ -3808,6 +4114,7 @@ impl GlosynApp {
                 source_lang: "en".into(),
                 target_lang: "zh-HANS".into(),
                 translation_only: false,
+                polish: false,
             };
             let emit = |_, _: String| {};
             let probe = providers::translate(service, &req, &settings, &credentials, &emit);
@@ -4048,6 +4355,7 @@ impl GlosynApp {
                 self.bubble.source_lang.clone(),
                 self.bubble.target_lang.clone(),
                 intent,
+                self.replacement_polishing(),
             );
         }
 
@@ -4536,6 +4844,15 @@ fn truncate(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn service_rank(settings: &Settings, service: Service) -> usize {
+    settings
+        .services
+        .order
+        .iter()
+        .position(|name| name == &service.name())
+        .unwrap_or(usize::MAX)
+}
+
 impl MinimalState {
     fn select_result(&mut self, cards: &[CardState]) {
         let locked = self.service.filter(|_| !self.streaming);
@@ -4631,13 +4948,7 @@ mod tests {
     fn editing_source_rejects_old_completions_and_lexical_results() {
         let mut app = GlosynApp::for_test();
         app.settings.history_enabled = false;
-        app.active_run = Some(TranslationRun {
-            id: 1,
-            history_removed: false,
-            source: "alpha".into(),
-            source_lang: "en".into(),
-            target_lang: "zh-HANS".into(),
-        });
+        app.active_run = Some(TranslationRun::fixture(1, "alpha", "en", "zh-HANS"));
         let mut card = CardState::new(Service::Google);
         card.run_id = 1;
         app.bubble.cards.push(card);
@@ -4750,13 +5061,7 @@ mod tests {
         let mut app = GlosynApp::for_test();
         app.mode = Mode::Minimal;
         app.settings.history_enabled = false;
-        app.active_run = Some(TranslationRun {
-            id: 7,
-            history_removed: false,
-            source: "hello".into(),
-            source_lang: "en".into(),
-            target_lang: "zh-HANS".into(),
-        });
+        app.active_run = Some(TranslationRun::fixture(7, "hello", "en", "zh-HANS"));
         app.minimal.loading = true;
 
         let mut c1 = CardState::new(Service::OpenAI);
