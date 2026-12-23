@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::{
     app::{GlosynApp, Mode},
-    config,
+    config, platform, screen,
 };
 use gpui_kit::{
     component::{
@@ -37,10 +37,32 @@ pub struct Panel {
     expanded_senses: HashSet<String>,
     expanded_release_notes: bool,
     history_list: bubble::HistoryList,
+    resize_drag: Option<ResizeDrag>,
     result_text: markdown::ResultTextCache,
     screenshot: Option<Arc<RenderImage>>,
     settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    side: ResizeSide,
+    /// Physical pixels per base (ui_scale = 1) width unit.
+    unit: f32,
+    mon_scale: f32,
+    start_left: f32,
+    start_top: f32,
+    height: f32,
+    start_width: f32,
+    work_left: f32,
+    work_right: f32,
+    last_width: f32,
 }
 
 struct ReplacementEditor {
@@ -204,6 +226,7 @@ impl Panel {
             expanded_senses: HashSet::new(),
             expanded_release_notes: false,
             history_list: bubble::HistoryList::default(),
+            resize_drag: None,
             result_text: markdown::ResultTextCache::default(),
             screenshot,
             settings_scroll: HashMap::new(),
@@ -331,12 +354,108 @@ impl Panel {
         cx.notify();
     }
 
+    fn begin_resize(&mut self, side: ResizeSide, cx: &mut Context<Self>) {
+        let hwnd = platform::main_window();
+        let Some((left, top, right, bottom)) = platform::window_rect(hwnd) else {
+            return;
+        };
+        let Some(mon) = screen::monitor_at_point((left + right) / 2, top) else {
+            return;
+        };
+        let ui_scale = self.model.read(cx).active_ui_scale();
+        let unit = (mon.scale * ui_scale).max(0.1);
+        let start_width = ((right - left) as f32 / unit)
+            .clamp(config::MIN_BUBBLE_WIDTH, config::MAX_BUBBLE_WIDTH);
+        self.resize_drag = Some(ResizeDrag {
+            side,
+            unit,
+            mon_scale: mon.scale.max(0.1),
+            start_left: left as f32,
+            start_top: top as f32,
+            height: (bottom - top).max(1) as f32,
+            start_width,
+            work_left: mon.work_x as f32,
+            work_right: (mon.work_x + mon.work_width as i32) as f32,
+            last_width: start_width,
+        });
+        self.model.update(cx, |m, _| m.bubble_resizing = true);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn resize_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.resize_drag else {
+            return;
+        };
+        if !event.dragging() {
+            self.finish_resize(cx);
+            return;
+        }
+        let hwnd = platform::main_window();
+        let Some((cur_left, _, _, _)) = platform::window_rect(hwnd) else {
+            return;
+        };
+        let pointer = cur_left as f32 + f32::from(event.position.x) * drag.mon_scale;
+        let (new_left, width) = match drag.side {
+            ResizeSide::Right => {
+                let max_width = ((drag.work_right - drag.start_left) / drag.unit)
+                    .clamp(config::MIN_BUBBLE_WIDTH, config::MAX_BUBBLE_WIDTH);
+                let width = ((pointer - drag.start_left) / drag.unit)
+                    .clamp(config::MIN_BUBBLE_WIDTH, max_width);
+                (drag.start_left, width)
+            }
+            ResizeSide::Left => {
+                let right_edge = drag.start_left + drag.start_width * drag.unit;
+                let max_width = ((right_edge - drag.work_left) / drag.unit)
+                    .clamp(config::MIN_BUBBLE_WIDTH, config::MAX_BUBBLE_WIDTH);
+                let width =
+                    ((right_edge - pointer) / drag.unit).clamp(config::MIN_BUBBLE_WIDTH, max_width);
+                let left = (right_edge - width * drag.unit).max(drag.work_left);
+                (left, width)
+            }
+        };
+        let x = new_left.round() as i32;
+        let y = drag.start_top.round() as i32;
+        let w = (width * drag.unit).round().max(1.) as i32;
+        let h = drag.height.round().max(1.) as i32;
+        platform::place_window(hwnd, x, y, w, h);
+        if let Some(d) = &mut self.resize_drag {
+            d.last_width = width;
+        }
+        self.model.update(cx, |m, _| {
+            m.set_bubble_width(width, false);
+            m.window_position = Some((x, y));
+        });
+        cx.notify();
+    }
+
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.resize_drag.take() else {
+            return;
+        };
+        let hwnd = platform::main_window();
+        if let Some((left, top, _, bottom)) = platform::window_rect(hwnd) {
+            self.model.update(cx, |m, _| {
+                m.window_position = Some((left, top));
+                m.bubble_height = ((bottom - top) as f32 / drag.mon_scale).max(1.);
+                m.bubble_resizing = false;
+                m.set_bubble_width(drag.last_width, true);
+            });
+        } else {
+            self.model.update(cx, |m, _| {
+                m.bubble_resizing = false;
+                m.set_bubble_width(drag.last_width, true);
+            });
+        }
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.input_preference == InputPreference::CharacterInput {
             return;
         }
         let key = &event.keystroke;
-        if matches!(key.key.as_str(), "enter" | "escape")
+        if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down")
             && (self
                 .composer
                 .iter()
@@ -364,7 +483,7 @@ impl Panel {
             return;
         }
         // Let the open menu confirm or dismiss before the panel handles the same keys.
-        if matches!(key.key.as_str(), "enter" | "escape")
+        if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab")
             && (event
                 .context_stack
                 .iter()
@@ -379,6 +498,41 @@ impl Panel {
             window.prevent_default();
             cx.stop_propagation();
             return;
+        }
+        if self.mode == Mode::Bubble
+            && self.model.read(cx).bubble.show_history
+            && key.modifiers == Modifiers::default()
+            && matches!(key.key.as_str(), "up" | "down" | "enter")
+        {
+            let handled = match key.key.as_str() {
+                "up" | "down" => {
+                    self.history_list
+                        .move_selection(if key.key == "up" { -1 } else { 1 })
+                }
+                "enter" => match self.history_list.selected_index() {
+                    Some(index) => {
+                        let entry = self.model.read(cx).history.entries.get(index).cloned();
+                        if let Some(entry) = entry {
+                            self.history_list.clear_selection();
+                            self.model.update(cx, |m, _| {
+                                m.load_history_entry(entry);
+                                m.wake.send();
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         let combo = combo_text(key);
         let focused_composer = self
@@ -438,10 +592,22 @@ impl Panel {
                 m.submit();
             } else if key.key == "tab"
                 && m.mode == Mode::Minimal
-                && m.replacing()
                 && key.modifiers == Modifiers::default()
             {
                 m.toggle_replacement_target();
+            } else if m.mode == Mode::Bubble
+                && focused_composer
+                && key.key.eq_ignore_ascii_case("v")
+                && key.modifiers.control
+                && !key.modifiers.alt
+                && !key.modifiers.shift
+                && !key.modifiers.platform
+            {
+                // Clipboard images cannot be pasted by the text editor itself.
+                if clipboard_has_text() {
+                    return false;
+                }
+                m.paste_and_translate();
             } else if key.key == "enter" && m.mode == Mode::Minimal {
                 if m.replacing() {
                     if key.modifiers == Modifiers::default() {
@@ -452,56 +618,35 @@ impl Panel {
                 } else {
                     m.expand_minimal_to_bubble();
                 }
-            } else if let Some(combo) = combo {
-                let hk = &m.settings.hotkeys;
-                let same =
-                    |s: Option<&str>| s.is_some_and(|s| crate::app::same_shortcut(s, &combo));
-                if same(hk.active_combo(config::HK_APP_PIN)) {
-                    if m.mode == Mode::Minimal {
-                        m.minimal.pinned = !m.minimal.pinned;
-                    } else {
-                        m.bubble.pinned = !m.bubble.pinned;
-                    }
-                } else if same(hk.active_combo(config::HK_APP_HISTORY)) {
-                    if m.mode == Mode::Minimal {
-                        m.expand_minimal_to_bubble();
-                    }
-                    m.bubble.show_history = !m.bubble.show_history;
-                } else {
-                    let mut cards = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
-                    let primary = same(hk.active_combo(config::HK_APP_COPY_PRIMARY));
-                    if primary && m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
-                        m.copy_ocr_text();
-                        m.wake.send();
-                        return true;
-                    }
-                    let text = if primary {
-                        m.primary_text()
-                    } else if let Some(n) = (1..=9).find(|n| same(hk.numbered_copy(*n).as_deref()))
-                    {
-                        cards.nth(n - 1).filter(|c| c.complete()).and_then(|c| {
-                            if m.replacing() {
-                                m.replacement_candidate_text(c.service)
-                            } else {
-                                Some(c.text.as_str())
-                            }
-                        })
-                    } else {
-                        return false;
-                    };
-                    if let Some(text) = text {
-                        let text = if m.replacing() {
-                            text.to_owned()
-                        } else {
-                            plain_text(text)
-                        };
-                        m.copy_text(&text, "译文已复制");
-                    } else {
-                        m.notify(m.unavailable_result().into(), false);
-                    }
+            } else if let Some(handled) = combo.as_deref().and_then(|c| user_hotkey(m, c)) {
+                if !handled {
+                    return false;
                 }
             } else {
-                return false;
+                let alt_only = key.modifiers.alt
+                    && !key.modifiers.control
+                    && !key.modifiers.shift
+                    && !key.modifiers.platform;
+                let ctrl_only = key.modifiers.control
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
+                    && !key.modifiers.platform;
+                let key_is = |name: &str| key.key.eq_ignore_ascii_case(name);
+                if m.mode == Mode::Bubble
+                    && alt_only
+                    && let Some(combo) = combo.as_deref()
+                    && let Some(profile) = alt_style_profile(&m.settings.hotkeys, combo)
+                {
+                    m.set_temp_llm_profile(profile);
+                } else if alt_only && key_is("s") {
+                    speak_primary(m);
+                } else if ctrl_only && key_is("d") {
+                    m.toggle_current_star();
+                } else if m.mode == Mode::Bubble && ctrl_only && key_is("l") {
+                    m.bubble.focus_composer = true;
+                } else {
+                    return false;
+                }
             }
             m.wake.send();
             true
@@ -511,6 +656,128 @@ impl Panel {
             cx.stop_propagation();
         }
     }
+}
+
+fn clipboard_has_text() -> bool {
+    arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut clipboard| clipboard.get_text().ok())
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Alt+1..Alt+5 pick a temporary translation style unless the combo belongs
+/// to the user's numbered copy shortcuts; explicit configuration wins.
+fn alt_style_profile(hotkeys: &config::HotkeySettings, combo: &str) -> Option<&'static str> {
+    let number: usize = combo.strip_prefix("Alt+")?.parse().ok()?;
+    let profiles = crate::translate::LlmProfile::all();
+    if !(1..=profiles.len()).contains(&number) {
+        return None;
+    }
+    let claimed = (1..=9).any(|n| {
+        hotkeys
+            .numbered_copy(n)
+            .is_some_and(|configured| crate::app::same_shortcut(&configured, combo))
+    });
+    (!claimed).then(|| profiles[number - 1].code())
+}
+
+fn speak_primary(m: &mut GlosynApp) {
+    let (id, text) = match m.mode {
+        Mode::Minimal if !m.minimal_text().trim().is_empty() => {
+            ("minimal".to_owned(), m.minimal_text().to_owned())
+        }
+        Mode::Bubble => match m.primary_card().filter(|card| card.complete()) {
+            Some(card) if !card.text.trim().is_empty() => {
+                (format!("speak-{}", card.service.name()), card.text.clone())
+            }
+            _ => ("source".to_owned(), m.bubble.source.clone()),
+        },
+        _ => ("source".to_owned(), m.bubble.source.clone()),
+    };
+    let text = plain_text(&text);
+    if text.trim().is_empty() {
+        m.notify(m.unavailable_result().into(), false);
+        return;
+    }
+    crate::audio::toggle_speak(
+        &id,
+        text,
+        crate::audio::VoiceAccent::Auto,
+        m.settings.online_pronunciation,
+        m.wake.clone(),
+    );
+}
+
+/// Configured shortcuts take priority over built-in panel shortcuts.
+/// Returns `None` when the combo is not bound, so callers can fall back.
+fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
+    let hk = &m.settings.hotkeys;
+    let same = |s: Option<&str>| s.is_some_and(|s| crate::app::same_shortcut(s, combo));
+    let pin = same(hk.active_combo(config::HK_APP_PIN));
+    let history = same(hk.active_combo(config::HK_APP_HISTORY));
+    let primary = same(hk.active_combo(config::HK_APP_COPY_PRIMARY));
+    let numbered = (1..=9).find(|n| same(hk.numbered_copy(*n).as_deref()));
+    if pin {
+        if m.mode == Mode::Minimal {
+            m.minimal.pinned = !m.minimal.pinned;
+        } else {
+            m.bubble.pinned = !m.bubble.pinned;
+        }
+        return Some(true);
+    }
+    if history {
+        if m.mode == Mode::Minimal {
+            m.expand_minimal_to_bubble();
+        }
+        m.bubble.show_history = !m.bubble.show_history;
+        return Some(true);
+    }
+
+    if primary {
+        if m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
+            m.copy_ocr_text();
+            return Some(true);
+        }
+        let Some(text) = m.primary_text().map(str::to_owned) else {
+            m.notify(m.unavailable_result().into(), false);
+            return Some(true);
+        };
+        let text = if m.replacing() {
+            text
+        } else {
+            plain_text(&text)
+        };
+        m.copy_text(&text, "译文已复制");
+        return Some(true);
+    }
+    if let Some(n) = numbered {
+        let card = m
+            .bubble
+            .cards
+            .iter()
+            .filter(|c| !c.is_suppressed())
+            .nth(n - 1)
+            .filter(|c| c.complete());
+        let text = card.and_then(|c| {
+            if m.replacing() {
+                m.replacement_candidate_text(c.service).map(str::to_owned)
+            } else {
+                Some(c.text.clone())
+            }
+        });
+        if let Some(text) = text {
+            let text = if m.replacing() {
+                text
+            } else {
+                plain_text(&text)
+            };
+            m.copy_text(&text, "译文已复制");
+        } else {
+            m.notify(m.unavailable_result().into(), false);
+        }
+        return Some(true);
+    }
+    None
 }
 
 fn combo_text(key: &Keystroke) -> Option<String> {
@@ -720,7 +987,7 @@ impl Render for Panel {
             Mode::Snip => self.snip(window, cx).into_any_element(),
             Mode::Hidden => div().into_any_element(),
         };
-        v_flex()
+        let mut root = v_flex()
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
@@ -733,6 +1000,77 @@ impl Render for Panel {
             .text_color(cx.theme().foreground)
             .bg(cx.theme().background)
             .when(mode == Mode::Badge, |d| d.items_center().justify_center())
-            .child(inner)
+            .child(inner);
+        if mode == Mode::Bubble {
+            let edge = |side: ResizeSide| {
+                let (id, edge) = match side {
+                    ResizeSide::Left => ("bubble-resize-left", div().left_0()),
+                    ResizeSide::Right => ("bubble-resize-right", div().right_0()),
+                };
+                edge.id(id)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(5.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.begin_resize(side, cx)
+                        }),
+                    )
+            };
+            let panel = cx.weak_entity();
+            root = root
+                .relative()
+                .child(edge(ResizeSide::Left))
+                .child(edge(ResizeSide::Right))
+                .child(div().absolute().top_0().left_0().size(px(1.)).child(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _cx| {
+                        let panel_move = panel.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ =
+                                    panel_move.update(cx, |panel, cx| panel.resize_move(event, cx));
+                            }
+                        });
+                        let panel_up = panel.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                                let _ = panel_up.update(cx, |panel, cx| panel.finish_resize(cx));
+                            }
+                        });
+                    },
+                )));
+        }
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alt_style_profile;
+    use crate::config;
+
+    #[test]
+    fn alt_number_styles_use_temporary_profiles_and_yield_to_user_copy_shortcuts() {
+        let mut hk = config::HotkeySettings::default();
+        assert_eq!(alt_style_profile(&hk, "Alt+1"), Some("standard"));
+        assert_eq!(alt_style_profile(&hk, "Alt+2"), Some("technical"));
+        assert_eq!(alt_style_profile(&hk, "Alt+3"), Some("academic"));
+        assert_eq!(alt_style_profile(&hk, "Alt+4"), Some("natural"));
+        assert_eq!(alt_style_profile(&hk, "Alt+5"), Some("explain"));
+        assert_eq!(alt_style_profile(&hk, "Alt+6"), None);
+        assert_eq!(alt_style_profile(&hk, "Ctrl+1"), None);
+
+        hk.app.copy_numbered = "Alt+1".into();
+        assert_eq!(hk.numbered_copy(1).as_deref(), Some("Alt+1"));
+        // Numbered copy claims the whole Alt+N family, so every style shortcut yields.
+        assert_eq!(alt_style_profile(&hk, "Alt+1"), None);
+        assert_eq!(alt_style_profile(&hk, "Alt+2"), None);
+
+        hk.set_enabled(config::HK_APP_COPY_NUMBERED, false);
+        assert_eq!(alt_style_profile(&hk, "Alt+1"), Some("standard"));
     }
 }

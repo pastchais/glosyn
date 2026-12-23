@@ -234,6 +234,13 @@ pub fn is_convertible_source(text: &str) -> bool {
     is_identifier_like(text)
 }
 
+/// Whether `text` deserves the naming strip in the full composer: code tokens and
+/// multi-word phrases qualify, while a single plain English word (e.g. `ephemeral`)
+/// stays clean.
+pub fn is_convertible_source_strict(text: &str) -> bool {
+    is_code_identifier(text) || (is_convertible_source(text) && split_words(text).len() >= 2)
+}
+
 /// Only show naming shortcuts in the compact panel for tokens with a visible code boundary.
 pub fn is_code_identifier(text: &str) -> bool {
     let token = text.trim().trim_matches('`');
@@ -371,6 +378,36 @@ mod tests {
         ] {
             assert!(!is_code_identifier(text), "{text}");
         }
+    }
+
+    #[test]
+    fn strict_source_requires_code_token_or_multi_word_phrase() {
+        for text in [
+            "ephemeral",
+            "hello",
+            "configuration",
+            "Hello.",
+            "HTTP",
+            "  hello  ",
+        ] {
+            assert!(!is_convertible_source_strict(text), "{text}");
+        }
+        for text in [
+            "getUserProfile",
+            "user.profile.name",
+            "user_id",
+            "std::sync::Mutex",
+            "`getValue`",
+            "hello world",
+            "Get user info",
+            "To get the user's configuration.",
+        ] {
+            assert!(is_convertible_source_strict(text), "{text}");
+        }
+        // Strict only narrows the single-word case, never widens the existing gate.
+        assert!(is_convertible_source("configuration"));
+        assert!(!is_convertible_source_strict("configuration"));
+        assert!(!is_convertible_source_strict("first line\nsecond line"));
     }
 
     #[test]

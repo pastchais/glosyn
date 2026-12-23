@@ -562,10 +562,13 @@ pub struct GlosynApp {
     pub probe_status: Option<String>,
     pub bubble_height: f32,
     pub minimal_height: f32,
+    pub bubble_resizing: bool,
     suppress_focus_restore_once: bool,
     last_focused: bool,
     last_focused_at: Option<Instant>,
     pub previous_foreground: isize,
+    /// Runtime do-not-disturb toggle; intentionally not persisted across restarts.
+    pub selection_paused: bool,
 }
 
 impl Drop for GlosynApp {
@@ -638,6 +641,8 @@ impl GlosynApp {
             hotkeys.as_ref(),
             &hotkey_errors,
             &crate::updater::UpdateState::Idle,
+            settings.minimal_translation,
+            false,
         )));
         let tray_popup_hwnd = platform::create_tray_popup_host();
         {
@@ -764,10 +769,12 @@ impl GlosynApp {
             probe_status: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
+            bubble_resizing: false,
             suppress_focus_restore_once: false,
             last_focused: false,
             last_focused_at: None,
             previous_foreground: 0,
+            selection_paused: false,
         };
         app.bubble.target_lang = app.settings.reading_language().into();
         app.bubble.focus_composer = !hidden && !start_settings;
@@ -870,10 +877,12 @@ impl GlosynApp {
             probe_status: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
+            bubble_resizing: false,
             suppress_focus_restore_once: false,
             last_focused: true,
             last_focused_at: Some(Instant::now()),
             previous_foreground: 0,
+            selection_paused: false,
         };
         app.bubble.target_lang = app.settings.reading_language().into();
         app
@@ -888,7 +897,144 @@ impl GlosynApp {
     }
 
     pub fn bubble_width(&self) -> f32 {
-        (480.0 * self.active_ui_scale()).round()
+        (config::clamp_bubble_width(self.settings.bubble_width) * self.active_ui_scale()).round()
+    }
+
+    /// Update the bubble width without leaving a stale width in an open settings
+    /// draft. Non-persisted updates are used for live drag resizing.
+    pub fn set_bubble_width(&mut self, logical_width: f32, persist: bool) {
+        let width = config::clamp_bubble_width(logical_width);
+        if persist {
+            self.apply_instant_setting(|settings| settings.bubble_width = width);
+            // The desktop loop reconciles the native window with the persisted
+            // width and keeps the current position after a drag.
+            self.window_revision = self.window_revision.wrapping_add(1);
+            self.wake.send();
+        } else {
+            self.settings.bubble_width = width;
+            if let Some(ui) = &mut self.settings_ui {
+                ui.draft.bubble_width = width;
+                ui.original_draft.bubble_width = width;
+            }
+        }
+    }
+
+    pub fn reset_bubble_width(&mut self) {
+        // Keep the current top-left corner and height when restoring the default
+        // width, otherwise the desktop loop would reposition from stale geometry.
+        let hwnd = platform::main_window();
+        if let Some((left, top, right, bottom)) = platform::window_rect(hwnd)
+            && let Some(mon) = screen::monitor_at_point((left + right) / 2, top)
+        {
+            self.window_position = Some((left, top));
+            self.bubble_height = ((bottom - top) as f32 / mon.scale.max(0.1)).max(1.0);
+        }
+        self.set_bubble_width(config::DEFAULT_BUBBLE_WIDTH, true);
+    }
+
+    /// Flip runtime selection do-not-disturb without persisting it, so a restart
+    /// always restores automatic selection translation.
+    pub fn toggle_pause_selection(&mut self) {
+        self.selection_paused = !self.selection_paused;
+        if let Some(trig) = &self.trigger_handle {
+            trig.update_config(self.trigger_config());
+        }
+        self.refresh_tray_state();
+        let status = if self.selection_paused {
+            "自动划词已暂停（免打扰）"
+        } else {
+            "自动划词已恢复"
+        };
+        self.notify(status.into(), false);
+        self.wake.send();
+    }
+
+    /// Persist and apply a setting immediately while preserving every unsaved
+    /// draft edit (credentials, URLs, paths, hotkeys, glossary) in the settings UI.
+    pub fn apply_instant_setting(&mut self, change: impl Fn(&mut Settings)) {
+        let mut next = self.settings.clone();
+        change(&mut next);
+        next.normalize();
+        if let Some(pair) = &next.language_pair
+            && let Err(error) = pair.validate()
+        {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some(error);
+            }
+            return;
+        }
+        if let Err((service, err)) = next.services.validate_models() {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some(format!("{} · {err}", service.label(&next.services)));
+            }
+            return;
+        }
+        if let Err(err) = config::save(&next) {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some(err.clone());
+            }
+            self.notify(err, true);
+            return;
+        }
+        if let Some(ui) = &mut self.settings_ui {
+            change(&mut ui.draft);
+            ui.draft.normalize();
+            change(&mut ui.original_draft);
+            ui.original_draft.normalize();
+            ui.error = None;
+            ui.saved_at = Some(Instant::now());
+        }
+        let previous = std::mem::replace(&mut self.settings, next);
+        self.apply_instant_side_effects(&previous);
+        self.wake.send();
+    }
+
+    fn apply_instant_side_effects(&mut self, previous: &Settings) {
+        diagnostics::set_file_logging(self.settings.diagnostics_logging);
+        if self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile) {
+            self.bubble.llm_profile_override = None;
+        }
+        if self.settings.ui_scale != previous.ui_scale {
+            self.window_revision = self.window_revision.wrapping_add(1);
+        }
+        if translation_settings_changed(previous, &self.settings) {
+            self.invalidate_cached_results();
+        }
+        if self.settings.service_enabled("dictionary") {
+            translate::dictionary::warm_up({
+                let wake = self.wake.clone();
+                move || wake.send()
+            });
+        }
+        if self.settings.update.auto_check && !previous.update.auto_check {
+            self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if self.settings.update.auto_update && !previous.update.auto_update {
+            if let crate::updater::UpdateState::Available(info) = self.update_state.clone()
+                && info.asset_url.is_some()
+            {
+                self.start_update_download(info, false);
+            } else if !self.update_state.is_busy() {
+                self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
+        if self.bubble.source.trim().is_empty() && !self.bubble.target_lang_manual {
+            self.bubble.target_lang = self.settings.reading_language().into();
+        }
+        self.dark = self
+            .settings
+            .dark_mode
+            .unwrap_or_else(platform::is_dark_mode);
+        if let Some(trig) = &self.trigger_handle {
+            trig.update_config(self.trigger_config());
+        }
+        self.refresh_tray_state();
+    }
+
+    fn trigger_config(&self) -> TriggerConfig {
+        let mut cfg = build_trigger_config(&self.settings);
+        cfg.paused = self.selection_paused;
+        cfg
     }
 
     pub fn minimal_width(&self) -> f32 {
@@ -1465,6 +1611,7 @@ impl GlosynApp {
             self.last_focused = false;
         }
         self.mode = mode;
+        self.bubble_resizing = false;
         self.window_revision = self.window_revision.wrapping_add(1);
         if let Some(trigger) = &self.trigger_handle {
             trigger.set_badge_visible(mode == Mode::Badge);
@@ -2094,15 +2241,20 @@ impl GlosynApp {
     fn save_quick_setting(&mut self, change: impl Fn(&mut Settings)) -> bool {
         let mut next = self.settings.clone();
         change(&mut next);
+        next.normalize();
         if let Err(err) = config::save(&next) {
             self.notify(err, true);
             return false;
         }
         if let Some(ui) = &mut self.settings_ui {
             change(&mut ui.draft);
-            ui.original_draft = next.clone();
+            change(&mut ui.original_draft);
+            ui.draft.normalize();
+            ui.original_draft.normalize();
+            ui.saved_at = Some(Instant::now());
         }
-        self.settings = next;
+        let previous = std::mem::replace(&mut self.settings, next);
+        self.apply_instant_side_effects(&previous);
         true
     }
 
@@ -3245,8 +3397,9 @@ impl GlosynApp {
     }
 
     fn capture_selection_from(&mut self, source_hwnd: isize) {
-        let cfg = build_trigger_config(&self.settings);
-        if !cfg.double_ctrl
+        let cfg = self.trigger_config();
+        if cfg.paused
+            || !cfg.double_ctrl
             || platform::foreground_window() != source_hwnd
             || !trigger::window_allowed(&cfg, source_hwnd)
         {
@@ -4010,7 +4163,7 @@ impl GlosynApp {
             .unwrap_or_else(platform::is_dark_mode);
         self.rebuild_hotkeys();
         if let Some(trig) = &self.trigger_handle {
-            trig.update_config(build_trigger_config(&self.settings));
+            trig.update_config(self.trigger_config());
         }
 
         if let Some(warning) = self.hotkey_errors.first() {
@@ -4039,6 +4192,8 @@ impl GlosynApp {
                 self.hotkeys.as_ref(),
                 &self.hotkey_errors,
                 &self.update_state,
+                self.settings.minimal_translation,
+                self.selection_paused,
             );
         }
         if let Some(tray) = &self._tray {
@@ -4046,6 +4201,9 @@ impl GlosynApp {
             let mut tooltip = format!("Glosyn v{ver} — 桌面翻译");
             if let Some(info) = self.update_state.available_info() {
                 tooltip.push_str(&format!("\n发现新版本 {}", info.tag));
+            }
+            if self.selection_paused {
+                tooltip.push_str("\n自动划词已暂停");
             }
             if let Some(error) = self.hotkey_errors.first() {
                 tooltip.push_str(&format!("\n{error}"));
@@ -4190,6 +4348,18 @@ impl GlosynApp {
                         self.show_bubble(None);
                     }
                     self.wake.send();
+                }
+                platform::TrayMenuAction::TranslateClipboard => {
+                    self.show_bubble(None);
+                    self.paste_and_translate();
+                    self.wake.send();
+                }
+                platform::TrayMenuAction::ToggleMinimal => {
+                    self.toggle_minimal();
+                    self.wake.send();
+                }
+                platform::TrayMenuAction::TogglePauseSelection => {
+                    self.toggle_pause_selection();
                 }
                 platform::TrayMenuAction::Selection => {
                     self.capture_selection();
@@ -4705,6 +4875,18 @@ fn letter_code(name: &str) -> Option<Code> {
     })
 }
 
+/// Settings that change what a translation request returns. UI-only settings
+/// (theme, scale, width, logging, ...) must not flush cached results.
+fn translation_settings_changed(previous: &Settings, next: &Settings) -> bool {
+    previous.services != next.services
+        || previous.target_language != next.target_language
+        || previous.language_pair != next.language_pair
+        || previous.identifier != next.identifier
+        || previous.llm_profile != next.llm_profile
+        || previous.glossary != next.glossary
+        || previous.direct_replacement != next.direct_replacement
+}
+
 fn build_trigger_config(settings: &Settings) -> TriggerConfig {
     TriggerConfig {
         double_ctrl: settings.hotkeys.double_ctrl,
@@ -4712,6 +4894,7 @@ fn build_trigger_config(settings: &Settings) -> TriggerConfig {
         selection_badge_ibeam: settings.hotkeys.selection_badge_ibeam,
         fullscreen_dnd: settings.fullscreen_dnd,
         excluded_apps: settings.hotkeys.excluded_apps.clone(),
+        paused: false,
     }
 }
 
@@ -4719,6 +4902,8 @@ fn build_tray_menu_state(
     hotkeys: Option<&Hotkeys>,
     errors: &[String],
     update_state: &crate::updater::UpdateState,
+    minimal_default: bool,
+    selection_paused: bool,
 ) -> platform::TrayMenuState {
     let eff = hotkeys.map(|h| &h.effective);
     let resolve = |action| {
@@ -4751,6 +4936,9 @@ fn build_tray_menu_state(
         panel_hotkey: resolve(HotkeyAction::Panel),
         selection_hotkey: resolve(HotkeyAction::Selection),
         ocr_hotkey: resolve(HotkeyAction::Ocr),
+        minimal_hotkey: resolve(HotkeyAction::Minimal),
+        minimal_default,
+        selection_paused,
         update_label,
         warning: errors.first().cloned(),
     }
@@ -5197,5 +5385,166 @@ mod tests {
         app.request_hide();
         assert_eq!(app.active_llm_profile(), "standard");
         assert!(app.bubble.llm_profile_override.is_none());
+    }
+
+    #[test]
+    fn instant_setting_persists_without_dropping_unsaved_drafts() {
+        let mut app = GlosynApp::for_test();
+        let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+        ui.draft
+            .services
+            .add_custom_preset("草稿服务", "https://draft.example/v1", "draft-model");
+        ui.creds.insert("openai".into(), "sk-unsaved-secret".into());
+        ui.storage_draft.data_dir = "D:\\GlosynDraftData".into();
+        ui.storage_draft.dictionary_dir = "D:\\GlosynDraftDict".into();
+        ui.draft.hotkeys.panel = "Alt+F13".into();
+        ui.draft.glossary = "draft = 草稿".into();
+        app.settings_ui = Some(ui);
+
+        app.apply_instant_setting(|s| {
+            s.ui_scale = 1.10;
+            s.dark_mode = Some(false);
+        });
+
+        assert_eq!(app.settings.ui_scale, 1.10);
+        assert_eq!(app.settings.dark_mode, Some(false));
+        assert_eq!(config::load().unwrap().ui_scale, 1.10);
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.ui_scale, 1.10);
+        assert_eq!(ui.original_draft.ui_scale, 1.10);
+        assert_eq!(ui.draft.services.custom.len(), 1);
+        assert_eq!(ui.draft.services.custom[0].name, "草稿服务");
+        assert_eq!(
+            ui.draft.services.custom[0].api.base_url,
+            "https://draft.example/v1"
+        );
+        assert_eq!(ui.draft.services.custom[0].api.model, "draft-model");
+        assert_eq!(
+            ui.creds.get("openai").map(String::as_str),
+            Some("sk-unsaved-secret")
+        );
+        assert_eq!(ui.storage_draft.data_dir, "D:\\GlosynDraftData");
+        assert_eq!(ui.storage_draft.dictionary_dir, "D:\\GlosynDraftDict");
+        assert_eq!(ui.draft.hotkeys.panel, "Alt+F13");
+        assert_eq!(ui.draft.glossary, "draft = 草稿");
+        assert!(ui.has_unsaved_changes());
+        assert!(ui.saved_at.is_some());
+    }
+
+    #[test]
+    fn instant_setting_on_clean_draft_leaves_nothing_to_save() {
+        let mut app = GlosynApp::for_test();
+        app.settings_ui = Some(SettingsUi::new(
+            &app.settings,
+            &app.credentials,
+            Mode::Bubble,
+        ));
+        app.apply_instant_setting(|s| s.auto_translate_ms = 350);
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.auto_translate_ms, 350);
+        assert_eq!(ui.original_draft.auto_translate_ms, 350);
+        assert!(!ui.has_unsaved_changes());
+        assert!(ui.error.is_none());
+        assert!(ui.saved_at.is_some());
+    }
+
+    #[test]
+    fn instant_setting_rejects_invalid_language_pair_without_saving() {
+        let mut app = GlosynApp::for_test();
+        app.settings_ui = Some(SettingsUi::new(
+            &app.settings,
+            &app.credentials,
+            Mode::Bubble,
+        ));
+        app.apply_instant_setting(|s| {
+            s.language_pair = Some(languages::LanguagePair {
+                native: "zh-HANS".into(),
+                foreign: "zh-HANS".into(),
+            });
+            s.ui_scale = 1.10;
+        });
+        assert_eq!(app.settings.ui_scale, 1.0);
+        assert!(app.settings.language_pair.is_none());
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert!(ui.error.is_some());
+        assert_eq!(ui.draft.ui_scale, 1.0);
+        assert!(ui.saved_at.is_none());
+    }
+
+    #[test]
+    fn translation_settings_changed_ignores_ui_only_settings() {
+        let base = Settings::default();
+        let mut next = base.clone();
+        next.ui_scale = 1.22;
+        next.dark_mode = Some(false);
+        next.bubble_width = 600.0;
+        next.diagnostics_logging = true;
+        next.update.include_prerelease = true;
+        assert!(!translation_settings_changed(&base, &next));
+
+        let mut next = base.clone();
+        next.llm_profile = "academic".into();
+        assert!(translation_settings_changed(&base, &next));
+
+        let mut next = base.clone();
+        next.identifier.strip_markdown = !base.identifier.strip_markdown;
+        assert!(translation_settings_changed(&base, &next));
+
+        let mut next = base.clone();
+        next.services.enabled.clear();
+        assert!(translation_settings_changed(&base, &next));
+    }
+
+    #[test]
+    fn bubble_width_clamps_and_syncs_drafts_without_persisting_on_drag() {
+        let mut app = GlosynApp::for_test();
+        app.settings_ui = Some(SettingsUi::new(
+            &app.settings,
+            &app.credentials,
+            Mode::Bubble,
+        ));
+
+        app.set_bubble_width(9999.0, false);
+        assert_eq!(app.settings.bubble_width, 820.0);
+        app.set_bubble_width(300.0, false);
+        assert_eq!(app.settings.bubble_width, 400.0);
+        assert_eq!(app.bubble_width(), 400.0);
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.bubble_width, 400.0);
+        assert_eq!(ui.original_draft.bubble_width, 400.0);
+        assert!(!ui.has_unsaved_changes());
+
+        app.set_bubble_width(520.0, true);
+        assert_eq!(app.settings.bubble_width, 520.0);
+        assert_eq!(app.bubble_width(), 520.0);
+        assert_eq!(config::load().unwrap().bubble_width, 520.0);
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.bubble_width, 520.0);
+        assert_eq!(ui.original_draft.bubble_width, 520.0);
+        assert!(!ui.has_unsaved_changes());
+
+        app.reset_bubble_width();
+        assert_eq!(app.settings.bubble_width, config::DEFAULT_BUBBLE_WIDTH);
+        assert_eq!(
+            config::load().unwrap().bubble_width,
+            config::DEFAULT_BUBBLE_WIDTH
+        );
+    }
+
+    #[test]
+    fn pause_selection_is_runtime_only_and_updates_trigger_config() {
+        let mut app = GlosynApp::for_test();
+        let saved = app.settings.clone();
+        assert!(!app.selection_paused);
+        assert!(!app.trigger_config().paused);
+
+        app.toggle_pause_selection();
+        assert!(app.selection_paused);
+        assert!(app.trigger_config().paused);
+        assert_eq!(app.settings, saved);
+
+        app.toggle_pause_selection();
+        assert!(!app.selection_paused);
+        assert!(!app.trigger_config().paused);
     }
 }
