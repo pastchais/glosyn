@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     app::{ModelList, SettingsTab, SettingsUi, TestState},
-    config::{self, Settings},
+    config::{self, AppSceneRule, CustomLlmStyle, ReplacementPolicy, Settings},
     languages, naming, platform,
-    translate::{LlmProfile, Service},
+    translate::{self, Service},
     updater::{self, UpdateState},
 };
 use gpui_kit::component::{scroll::ScrollableElement, switch::Switch, tooltip::Tooltip};
@@ -749,12 +749,6 @@ impl Panel {
                 ),
                 instant_toggle(
                     &m,
-                    "按前景应用自动切换翻译场景",
-                    d.app_scene_presets,
-                    |s, v| s.app_scene_presets = v,
-                ),
-                instant_toggle(
-                    &m,
                     "失焦后自动收起浮窗",
                     d.bubble.auto_hide,
                     |s, v| s.bubble.auto_hide = v,
@@ -768,15 +762,35 @@ impl Panel {
             ],
             cx,
         );
+        let style_choices: Vec<(String, String)> = translate::all_style_codes(d)
+            .into_iter()
+            .map(|code| {
+                let label = translate::style_label(&code, d);
+                (code, label)
+            })
+            .collect();
         let profile = choice(
-            command("profile", LlmProfile::from_code(&d.llm_profile).label()),
-            LlmProfile::all()
-                .iter()
-                .map(|p| (p.code().into(), p.label().into()))
-                .collect(),
+            command("profile", translate::style_label(&d.llm_profile, d)),
+            style_choices.clone(),
             d.llm_profile.clone(),
             &m,
-            |m, v| m.apply_instant_setting(|s| s.llm_profile = v.into()),
+            |m, v| {
+                if m.settings_ui.as_ref().is_some_and(|ui| {
+                    ui.draft.custom_styles != m.settings.custom_styles
+                        || v.starts_with("custom:")
+                            && !m
+                                .settings
+                                .custom_styles
+                                .iter()
+                                .any(|style| style.code() == v)
+                }) {
+                    if let Some(ui) = &mut m.settings_ui {
+                        ui.draft.llm_profile = v.into();
+                    }
+                } else {
+                    m.apply_instant_setting(|s| s.llm_profile = v.into());
+                }
+            },
         );
         // Source-text preprocessors applied before sending requests to translators
         // (translation results automatically render Markdown in the UI):
@@ -836,10 +850,12 @@ impl Panel {
                 }
             },
         );
+        let custom_styles_section = self.custom_styles_editor(d, w, cx);
         let terms = group(
             "翻译风格与术语表",
             [
                 setting("默认翻译风格", profile),
+                custom_styles_section,
                 v_flex()
                     .py_2()
                     .gap_1()
@@ -854,6 +870,7 @@ impl Panel {
             ],
             cx,
         );
+        let scene_rules_section = self.scene_rules_group(d, &style_choices, w, cx);
         let history = &m.read(cx).history;
         let history_row = row()
             .min_h(px(48.))
@@ -900,7 +917,589 @@ impl Panel {
             .child(storage)
             .child(preprocess)
             .child(terms)
+            .child(scene_rules_section)
             .child(group("开发者标识符转换", [styles.py_2()], cx))
+    }
+
+    fn custom_styles_editor(
+        &mut self,
+        d: &Settings,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let m = self.model.clone();
+        let can_add = d.custom_styles.len() < config::MAX_CUSTOM_STYLES;
+        let mut section = v_flex().py_2().gap_2().child(
+            row()
+                .items_center()
+                .child(
+                    v_flex().flex_1().min_w_0().child("自定义快捷风格").child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("最多 4 个，保存后显示在浮窗风格栏并支持 Alt+6..9 快捷切换"),
+                    ),
+                )
+                .child(
+                    command("add-custom-style", "+ 添加风格")
+                        .disabled(!can_add)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let id = uuid::Uuid::new_v4();
+                            this.expanded_custom_style = Some(id);
+                            this.model.update(cx, |m, _| {
+                                if let Some(s) = &mut m.settings_ui
+                                    && s.draft.custom_styles.len() < config::MAX_CUSTOM_STYLES
+                                {
+                                    let idx = s.draft.custom_styles.len() + 1;
+                                    s.draft.custom_styles.push(CustomLlmStyle {
+                                        id,
+                                        name: format!("自定义风格 {idx}"),
+                                        short_label: format!("风格{idx}"),
+                                        prompt: String::new(),
+                                    });
+                                    m.wake.send();
+                                }
+                            });
+                            cx.notify();
+                        })),
+                ),
+        );
+        for style in &d.custom_styles {
+            let id = style.id;
+            let expanded = self.expanded_custom_style == Some(id);
+            let display_name = if style.name.trim().is_empty() {
+                "未命名风格".to_owned()
+            } else {
+                style.name.clone()
+            };
+            let badge = if style.short_label.trim().is_empty() {
+                display_name.chars().take(4).collect::<String>()
+            } else {
+                style.short_label.clone()
+            };
+            let mut card = v_flex()
+                .gap_2()
+                .p_2()
+                .rounded(px(8.))
+                .bg(cx.theme().muted)
+                .child(
+                    row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().child(display_name))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(cx.theme().secondary)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(badge),
+                        )
+                        .child(
+                            command(
+                                format!("toggle-custom-style-{id}"),
+                                if expanded { "收起" } else { "编辑" },
+                            )
+                            .ghost()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.expanded_custom_style = (!expanded).then_some(id);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            tool(format!("del-custom-style-{id}"), "x", "删除风格").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.expanded_custom_style == Some(id) {
+                                        this.expanded_custom_style = None;
+                                    }
+                                    this.model.update(cx, |m, _| {
+                                        if let Some(s) = &mut m.settings_ui {
+                                            let code = format!("custom:{id}");
+                                            s.draft.custom_styles.retain(|item| item.id != id);
+                                            if s.draft.llm_profile == code {
+                                                s.draft.llm_profile = "standard".into();
+                                            }
+                                            for rule in &mut s.draft.app_scene_rules {
+                                                if rule.llm_profile == code {
+                                                    rule.llm_profile.clear();
+                                                }
+                                            }
+                                            m.wake.send();
+                                        }
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+            if expanded {
+                let name_input = self.field(
+                    format!("custom-style-name-{id}"),
+                    style.name.clone(),
+                    FieldKind::Text("如：Commit 规范英文 / 高情商回复"),
+                    w,
+                    cx,
+                    move |m, v| {
+                        if let Some(s) = &mut m.settings_ui
+                            && let Some(item) =
+                                s.draft.custom_styles.iter_mut().find(|item| item.id == id)
+                        {
+                            item.name = v;
+                        }
+                    },
+                );
+                let short_input = self.field(
+                    format!("custom-style-short-{id}"),
+                    style.short_label.clone(),
+                    FieldKind::Text("浮窗按钮简称（最多 4 字，如 Commit）"),
+                    w,
+                    cx,
+                    move |m, v| {
+                        if let Some(s) = &mut m.settings_ui
+                            && let Some(item) =
+                                s.draft.custom_styles.iter_mut().find(|item| item.id == id)
+                        {
+                            item.short_label = v;
+                        }
+                    },
+                );
+                let prompt_input = self.field(
+                    format!("custom-style-prompt-{id}"),
+                    style.prompt.clone(),
+                    FieldKind::Multiline(
+                        "附加给大模型的风格指令，例如：改写为简洁规范的 Conventional Commit 英文消息，只输出一行结果。",
+                    ),
+                    w,
+                    cx,
+                    move |m, v| {
+                        if let Some(s) = &mut m.settings_ui
+                            && let Some(item) =
+                                s.draft.custom_styles.iter_mut().find(|item| item.id == id)
+                        {
+                            item.prompt = v;
+                        }
+                    },
+                );
+                card = card
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(v_flex().flex_1().gap_1().child("名称").child(name_input))
+                            .child(
+                                v_flex()
+                                    .w(px(150.))
+                                    .gap_1()
+                                    .child("简称")
+                                    .child(short_input),
+                            ),
+                    )
+                    .child(v_flex().gap_1().child("提示词指令").child(prompt_input));
+            }
+            section = section.child(card);
+        }
+        let _ = m;
+        section
+    }
+
+    fn scene_rules_group(
+        &mut self,
+        d: &Settings,
+        style_choices: &[(String, String)],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let m = self.model.clone();
+        let mut rows = vec![instant_toggle(
+            &m,
+            "按前景应用自动切换翻译场景",
+            d.app_scene_presets,
+            |s, v| s.app_scene_presets = v,
+        )];
+        if d.app_scene_presets {
+            let last_app = m.read(cx).last_external_app_name();
+            let mut body = v_flex().py_2().gap_2().child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "内置：IDE/终端（技术+去注释）· PDF/浏览器PDF（学术+合并断行）· 聊天软件（地道）。自定义规则优先匹配。",
+                            ),
+                    )
+                    .child(
+                        command("add-scene-rule", "+ 添加规则").on_click(cx.listener({
+                            let last_app = last_app.clone();
+                            move |this, _, _, cx| {
+                                let id = uuid::Uuid::new_v4();
+                                this.expanded_scene_rule = Some(id);
+                                let default_app = last_app.clone().unwrap_or_default();
+                                this.model.update(cx, |m, _| {
+                                    if let Some(s) = &mut m.settings_ui {
+                                        s.draft.app_scene_rules.push(AppSceneRule {
+                                            id,
+                                            app_pattern: default_app,
+                                            label: "自定义场景".into(),
+                                            llm_profile: String::new(),
+                                            target_language: String::new(),
+                                            strip_code_comments: None,
+                                            flatten_newlines: None,
+                                            replacement_policy: ReplacementPolicy::Auto,
+                                            enabled: true,
+                                        });
+                                        m.wake.send();
+                                    }
+                                });
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+            let mut rule_style_opts = vec![(String::new(), "跟随默认风格".into())];
+            rule_style_opts.extend(style_choices.iter().cloned());
+            let mut lang_opts = vec![(String::new(), "按全局母语/外语自动".into())];
+            lang_opts.extend(
+                languages::list()
+                    .into_iter()
+                    .map(|code| (code.clone(), languages::name(&code).into())),
+            );
+            let policy_opts = vec![
+                ("auto".to_owned(), "自动（遵循全局设置）".to_owned()),
+                ("always_preview".to_owned(), "总是先预览再写回".to_owned()),
+                ("copy_only".to_owned(), "仅复制不写回".to_owned()),
+            ];
+            let tri_opts = vec![
+                ("inherit".to_owned(), "沿用全局".to_owned()),
+                ("on".to_owned(), "强制开启".to_owned()),
+                ("off".to_owned(), "强制关闭".to_owned()),
+            ];
+            let tri_code = |opt: Option<bool>| match opt {
+                None => "inherit",
+                Some(true) => "on",
+                Some(false) => "off",
+            };
+            let tri_label = |opt: Option<bool>| match opt {
+                None => "沿用全局",
+                Some(true) => "强制开启",
+                Some(false) => "强制关闭",
+            };
+            let policy_code = |p: ReplacementPolicy| match p {
+                ReplacementPolicy::Auto => "auto",
+                ReplacementPolicy::AlwaysPreview => "always_preview",
+                ReplacementPolicy::CopyOnly => "copy_only",
+            };
+            let policy_label = |p: ReplacementPolicy| match p {
+                ReplacementPolicy::Auto => "自动",
+                ReplacementPolicy::AlwaysPreview => "总是预览",
+                ReplacementPolicy::CopyOnly => "仅复制",
+            };
+
+            for rule in &d.app_scene_rules {
+                let id = rule.id;
+                let expanded = self.expanded_scene_rule == Some(id);
+                let title_text = if rule.label.trim().is_empty() {
+                    "未命名规则".to_owned()
+                } else {
+                    rule.label.clone()
+                };
+                let app_summary = if rule.app_pattern.trim().is_empty() {
+                    "未填进程名".to_owned()
+                } else {
+                    rule.app_pattern.clone()
+                };
+                let mut card = v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(8.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .child(switch(
+                                &m,
+                                format!("scene-enabled-{id}"),
+                                "启用应用规则",
+                                rule.enabled,
+                                move |settings, v| {
+                                    if let Some(item) = settings
+                                        .app_scene_rules
+                                        .iter_mut()
+                                        .find(|item| item.id == id)
+                                    {
+                                        item.enabled = v;
+                                    }
+                                },
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().truncate().child(title_text))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(app_summary),
+                                    ),
+                            )
+                            .child(
+                                command(
+                                    format!("toggle-scene-rule-{id}"),
+                                    if expanded { "收起" } else { "编辑" },
+                                )
+                                .ghost()
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.expanded_scene_rule = (!expanded).then_some(id);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                tool(format!("del-scene-rule-{id}"), "x", "删除规则").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this.expanded_scene_rule == Some(id) {
+                                            this.expanded_scene_rule = None;
+                                        }
+                                        this.model.update(cx, |m, _| {
+                                            if let Some(s) = &mut m.settings_ui {
+                                                s.draft
+                                                    .app_scene_rules
+                                                    .retain(|item| item.id != id);
+                                                m.wake.send();
+                                            }
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+                if expanded {
+                    let app_input = self.field(
+                        format!("scene-app-{id}"),
+                        rule.app_pattern.clone(),
+                        FieldKind::Text("如：code.exe, cursor.exe（逗号分隔）"),
+                        w,
+                        cx,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.app_pattern = v;
+                            }
+                        },
+                    );
+                    let label_input = self.field(
+                        format!("scene-label-{id}"),
+                        rule.label.clone(),
+                        FieldKind::Text("如：代码评审 / 英文邮件"),
+                        w,
+                        cx,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.label = v;
+                            }
+                        },
+                    );
+                    let style_label = if rule.llm_profile.is_empty() {
+                        "跟随默认风格".to_owned()
+                    } else {
+                        translate::style_label(&rule.llm_profile, d)
+                    };
+                    let lang_label = if rule.target_language.is_empty() {
+                        "按全局语言对自动".to_owned()
+                    } else {
+                        languages::name(&rule.target_language).to_owned()
+                    };
+                    let style_picker = choice(
+                        command(format!("scene-style-{id}"), style_label),
+                        rule_style_opts.clone(),
+                        rule.llm_profile.clone(),
+                        &m,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.llm_profile = v.into();
+                            }
+                        },
+                    );
+                    let lang_picker = choice(
+                        command(format!("scene-lang-{id}"), lang_label),
+                        lang_opts.clone(),
+                        rule.target_language.clone(),
+                        &m,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.target_language = v.into();
+                            }
+                        },
+                    );
+                    let policy_picker = choice(
+                        command(
+                            format!("scene-policy-{id}"),
+                            policy_label(rule.replacement_policy),
+                        ),
+                        policy_opts.clone(),
+                        policy_code(rule.replacement_policy).to_owned(),
+                        &m,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.replacement_policy = match v {
+                                    "always_preview" => ReplacementPolicy::AlwaysPreview,
+                                    "copy_only" => ReplacementPolicy::CopyOnly,
+                                    _ => ReplacementPolicy::Auto,
+                                };
+                            }
+                        },
+                    );
+                    let comments_picker = choice(
+                        command(
+                            format!("scene-comments-{id}"),
+                            tri_label(rule.strip_code_comments),
+                        ),
+                        tri_opts.clone(),
+                        tri_code(rule.strip_code_comments).to_owned(),
+                        &m,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.strip_code_comments = match v {
+                                    "on" => Some(true),
+                                    "off" => Some(false),
+                                    _ => None,
+                                };
+                            }
+                        },
+                    );
+                    let newlines_picker = choice(
+                        command(
+                            format!("scene-newlines-{id}"),
+                            tri_label(rule.flatten_newlines),
+                        ),
+                        tri_opts.clone(),
+                        tri_code(rule.flatten_newlines).to_owned(),
+                        &m,
+                        move |m, v| {
+                            if let Some(s) = &mut m.settings_ui
+                                && let Some(item) = s
+                                    .draft
+                                    .app_scene_rules
+                                    .iter_mut()
+                                    .find(|item| item.id == id)
+                            {
+                                item.flatten_newlines = match v {
+                                    "on" => Some(true),
+                                    "off" => Some(false),
+                                    _ => None,
+                                };
+                            }
+                        },
+                    );
+                    card = card
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(row().items_center().child("应用进程名").when_some(
+                                            last_app.clone(),
+                                            |r, exe| {
+                                                r.child(div().flex_1()).child(
+                                                    command(
+                                                        format!("scene-fill-last-{id}"),
+                                                        format!("填入 {exe}"),
+                                                    )
+                                                    .ghost()
+                                                    .on_click(action(&m, move |m| {
+                                                        if let Some(s) = &mut m.settings_ui
+                                                            && let Some(item) = s
+                                                                .draft
+                                                                .app_scene_rules
+                                                                .iter_mut()
+                                                                .find(|item| item.id == id)
+                                                        {
+                                                            item.app_pattern.clone_from(&exe);
+                                                        }
+                                                    })),
+                                                )
+                                            },
+                                        ))
+                                        .child(app_input),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(150.))
+                                        .gap_1()
+                                        .child("场景标签")
+                                        .child(label_input),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(row().gap_1().child("风格").child(style_picker))
+                                .child(row().gap_1().child("目标语").child(lang_picker))
+                                .child(row().gap_1().child("替换策略").child(policy_picker)),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(row().gap_1().child("去注释").child(comments_picker))
+                                .child(row().gap_1().child("合断行").child(newlines_picker)),
+                        );
+                }
+                body = body.child(card);
+            }
+            rows.push(body);
+        }
+        group("应用场景与偏好", rows, cx)
     }
 
     fn storage_row(&self, s: &SettingsUi, dictionary: bool, cx: &App) -> Div {

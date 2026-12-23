@@ -120,7 +120,7 @@ pub fn detect_scene(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn detect_for_executable(exe_name: &str) -> Option<AppScene> {
     detect_scene(exe_name, None, &[])
 }

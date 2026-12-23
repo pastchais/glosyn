@@ -1505,12 +1505,10 @@ impl GlosynApp {
         });
     }
 
-    #[allow(dead_code)]
     pub fn flashcard_deck(&self, limit: usize) -> Vec<crate::history::HistoryEntry> {
         self.history.flashcard_deck(limit)
     }
 
-    #[allow(dead_code)]
     pub fn record_flashcard_review(&mut self, source: &str, target_lang: &str, known: bool) {
         if let Some(writer) = &self.history_writer {
             if let Err(error) = writer.save_review(source, target_lang, known) {
@@ -2093,19 +2091,28 @@ impl GlosynApp {
         }
     }
 
+    pub fn last_external_app_name(&self) -> Option<String> {
+        (self.previous_foreground != 0)
+            .then(|| platform::process_executable_name(self.previous_foreground))
+            .flatten()
+    }
+
     pub fn start_whats_new(&mut self) {
         let dialog_return = self
             .whats_new
             .as_ref()
             .filter(|state| state.show_dialog)
             .map(|state| state.return_mode);
-        if self.mode == Mode::Settings
-            && let Some(return_mode) = dialog_return
-        {
+        if self.mode == Mode::Settings && dialog_return.is_some() {
             self.mark_release_seen(true);
             self.whats_new = None;
-            if return_mode == Mode::Bubble {
-                self.close_settings();
+            if self
+                .settings_ui
+                .as_ref()
+                .is_none_or(|ui| !ui.has_unsaved_changes())
+            {
+                self.settings_ui = None;
+                self.show_bubble(None);
             }
             return;
         }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     audio::VoiceAccent,
     history, languages, naming,
-    translate::{DictionaryEntry, LlmProfile, Service},
+    translate::{DictionaryEntry, Service},
 };
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -94,7 +94,6 @@ impl HistoryList {
 const FLASHCARD_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Kept for future persistent review scheduling.
 pub(super) struct FlashcardRating {
     pub source: String,
     pub target_lang: String,
@@ -1265,13 +1264,17 @@ impl Panel {
                         .text_color(cx.theme().muted_foreground)
                         .child("翻译风格"),
                 );
-                for p in LlmProfile::all() {
+                for code in crate::translate::all_style_codes(&m.settings) {
+                    let short = crate::translate::style_short_label(&code, &m.settings);
+                    let desc = crate::translate::style_description(&code, &m.settings);
+                    let active = m.active_llm_profile() == code;
+                    let click_code = code.clone();
                     profiles = profiles.child(
-                        command(p.code(), p.short_label())
+                        command(format!("style-{code}"), short)
                             .h(px(28.))
-                            .selected(m.active_llm_profile() == p.code())
-                            .tooltip(p.description())
-                            .on_click(action(&model, move |m| m.set_temp_llm_profile(p.code()))),
+                            .selected(active)
+                            .tooltip(desc)
+                            .on_click(action(&model, move |m| m.set_temp_llm_profile(&click_code))),
                     );
                 }
                 if m.bubble.llm_profile_override.is_some() {
@@ -2107,15 +2110,7 @@ impl Panel {
                         .ghost()
                         .tooltip("30秒闪卡抽查")
                         .on_click(cx.listener(|this, _, w, cx| {
-                            let deck: Vec<history::HistoryEntry> = {
-                                let m = this.model.read(cx);
-                                m.history
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| entry.starred)
-                                    .cloned()
-                                    .collect()
-                            };
+                            let deck = this.model.read(cx).flashcard_deck(10);
                             if !deck.is_empty() {
                                 this.start_flashcard(deck, w, cx);
                             }
@@ -2307,18 +2302,12 @@ fn flashcard_view(
                         command("flashcard-again", "再练 (1)")
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(session) = this.flashcard.as_mut() {
-                                    session.rate(false, Instant::now());
-                                }
-                                cx.notify();
+                                this.rate_flashcard(false, cx);
                             })),
                     )
                     .child(command("flashcard-known", "记住了 (2)").primary().on_click(
                         cx.listener(|this, _, _, cx| {
-                            if let Some(session) = this.flashcard.as_mut() {
-                                session.rate(true, Instant::now());
-                            }
-                            cx.notify();
+                            this.rate_flashcard(true, cx);
                         }),
                     )),
             );
@@ -2501,6 +2490,15 @@ fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> O
         return None;
     }
     let scene = m.bubble.active_scene.as_ref()?;
+    let mut parts = vec![scene.label.clone(), scene.app_name.clone()];
+    if let Some(target) = scene.target_language.as_deref() {
+        parts.push(format!("→ {}", languages::short_name(target)));
+    }
+    match scene.replacement_policy {
+        config::ReplacementPolicy::Auto => {}
+        config::ReplacementPolicy::AlwaysPreview => parts.push("仅预览".into()),
+        config::ReplacementPolicy::CopyOnly => parts.push("仅复制".into()),
+    }
     Some(
         row()
             .gap_1()
@@ -2512,7 +2510,7 @@ fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> O
                     .rounded(px(6.))
                     .bg(cx.theme().accent)
                     .text_color(cx.theme().accent_foreground)
-                    .child(format!("{} · {}", scene.label, scene.app_name)),
+                    .child(parts.join(" · ")),
             )
             .child(
                 tool(format!("clear-scene-{id}"), "x", "关闭当前应用场景")

@@ -42,6 +42,8 @@ pub struct Panel {
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
     expanded_release_notes: bool,
+    expanded_custom_style: Option<uuid::Uuid>,
+    expanded_scene_rule: Option<uuid::Uuid>,
     history_list: bubble::HistoryList,
     resize_drag: Option<ResizeDrag>,
     result_text: markdown::ResultTextCache,
@@ -255,6 +257,8 @@ impl Panel {
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
             expanded_release_notes: false,
+            expanded_custom_style: None,
+            expanded_scene_rule: None,
             history_list: bubble::HistoryList::default(),
             resize_drag: None,
             result_text: markdown::ResultTextCache::default(),
@@ -338,12 +342,33 @@ impl Panel {
     }
 
     fn restart_flashcard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh_deck = self.model.read(cx).flashcard_deck(10);
+        if !fresh_deck.is_empty() {
+            self.start_flashcard(fresh_deck, window, cx);
+            return;
+        }
         let Some(session) = self.flashcard.as_mut() else {
             return;
         };
         session.restart(Instant::now());
         self.history_list.clear_selection();
         self.spawn_flashcard_timer(window, cx);
+        cx.notify();
+    }
+
+    fn rate_flashcard(&mut self, known: bool, cx: &mut Context<Self>) {
+        let rating = self.flashcard.as_mut().and_then(|session| {
+            session
+                .rate(known, Instant::now())
+                .then(|| session.last_ratings.last().cloned())
+                .flatten()
+        });
+        if let Some(rating) = rating {
+            self.model.update(cx, |m, _| {
+                m.record_flashcard_review(&rating.source, &rating.target_lang, rating.known);
+                m.wake.send();
+            });
+        }
         cx.notify();
     }
 
@@ -686,14 +711,10 @@ impl Panel {
                 }
                 handled = true;
             } else if plain && matches!(key.key.as_str(), "1" | "left") {
-                if let Some(session) = self.flashcard.as_mut() {
-                    session.rate(false, now);
-                }
+                self.rate_flashcard(false, cx);
                 handled = true;
             } else if plain && matches!(key.key.as_str(), "2" | "right") {
-                if let Some(session) = self.flashcard.as_mut() {
-                    session.rate(true, now);
-                }
+                self.rate_flashcard(true, cx);
                 handled = true;
             } else if alt_only && key.key.eq_ignore_ascii_case("s") {
                 speak = self
@@ -884,9 +905,9 @@ impl Panel {
                     && alt_only
                     && llm_style_available(m)
                     && let Some(combo) = combo.as_deref()
-                    && let Some(profile) = alt_style_profile(&m.settings.hotkeys, combo)
+                    && let Some(profile) = alt_style_profile(&m.settings, combo)
                 {
-                    m.set_temp_llm_profile(profile);
+                    m.set_temp_llm_profile(&profile);
                 } else if alt_only && key_is("s") {
                     speak_primary(m);
                 } else if ctrl_only && key_is("d") {
@@ -914,20 +935,22 @@ fn clipboard_has_text() -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
-/// Alt+1..Alt+5 pick a temporary translation style unless the combo belongs
-/// to the user's numbered copy shortcuts; explicit configuration wins.
-fn alt_style_profile(hotkeys: &config::HotkeySettings, combo: &str) -> Option<&'static str> {
+/// Alt+1..Alt+9 pick a temporary translation style (built-in + custom styles)
+/// unless the combo belongs to the user's numbered copy shortcuts; explicit
+/// configuration wins.
+fn alt_style_profile(settings: &config::Settings, combo: &str) -> Option<String> {
     let number: usize = combo.strip_prefix("Alt+")?.parse().ok()?;
-    let profiles = crate::translate::LlmProfile::all();
-    if !(1..=profiles.len()).contains(&number) {
+    let profiles = crate::translate::all_style_codes(settings);
+    if !(1..=profiles.len().min(9)).contains(&number) {
         return None;
     }
     let claimed = (1..=9).any(|n| {
-        hotkeys
+        settings
+            .hotkeys
             .numbered_copy(n)
             .is_some_and(|configured| crate::app::same_shortcut(&configured, combo))
     });
-    (!claimed).then(|| profiles[number - 1].code())
+    (!claimed).then(|| profiles[number - 1].clone())
 }
 
 fn llm_style_available(m: &GlosynApp) -> bool {
@@ -1445,22 +1468,60 @@ mod tests {
 
     #[test]
     fn alt_number_styles_use_temporary_profiles_and_yield_to_user_copy_shortcuts() {
-        let mut hk = config::HotkeySettings::default();
-        assert_eq!(alt_style_profile(&hk, "Alt+1"), Some("standard"));
-        assert_eq!(alt_style_profile(&hk, "Alt+2"), Some("technical"));
-        assert_eq!(alt_style_profile(&hk, "Alt+3"), Some("academic"));
-        assert_eq!(alt_style_profile(&hk, "Alt+4"), Some("natural"));
-        assert_eq!(alt_style_profile(&hk, "Alt+5"), Some("explain"));
-        assert_eq!(alt_style_profile(&hk, "Alt+6"), None);
-        assert_eq!(alt_style_profile(&hk, "Ctrl+1"), None);
+        let mut settings = config::Settings::default();
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+1").as_deref(),
+            Some("standard")
+        );
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+2").as_deref(),
+            Some("technical")
+        );
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+3").as_deref(),
+            Some("academic")
+        );
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+4").as_deref(),
+            Some("natural")
+        );
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+5").as_deref(),
+            Some("explain")
+        );
+        assert_eq!(alt_style_profile(&settings, "Alt+6"), None);
+        assert_eq!(alt_style_profile(&settings, "Ctrl+1"), None);
 
-        hk.app.copy_numbered = "Alt+1".into();
-        assert_eq!(hk.numbered_copy(1).as_deref(), Some("Alt+1"));
+        let custom = config::CustomLlmStyle {
+            id: uuid::Uuid::new_v4(),
+            name: "Commit 规范".into(),
+            short_label: "Commit".into(),
+            prompt: "Rewrite into a Conventional Commit message.".into(),
+        };
+        let custom_code = custom.code();
+        settings.custom_styles.push(custom);
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+6").as_deref(),
+            Some(custom_code.as_str())
+        );
+
+        settings.hotkeys.app.copy_numbered = "Alt+1".into();
+        assert_eq!(settings.hotkeys.numbered_copy(1).as_deref(), Some("Alt+1"));
         // Numbered copy claims the whole Alt+N family, so every style shortcut yields.
-        assert_eq!(alt_style_profile(&hk, "Alt+1"), None);
-        assert_eq!(alt_style_profile(&hk, "Alt+2"), None);
+        assert_eq!(alt_style_profile(&settings, "Alt+1"), None);
+        assert_eq!(alt_style_profile(&settings, "Alt+2"), None);
+        assert_eq!(alt_style_profile(&settings, "Alt+6"), None);
 
-        hk.set_enabled(config::HK_APP_COPY_NUMBERED, false);
-        assert_eq!(alt_style_profile(&hk, "Alt+1"), Some("standard"));
+        settings
+            .hotkeys
+            .set_enabled(config::HK_APP_COPY_NUMBERED, false);
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+1").as_deref(),
+            Some("standard")
+        );
+        assert_eq!(
+            alt_style_profile(&settings, "Alt+6").as_deref(),
+            Some(custom_code.as_str())
+        );
     }
 }

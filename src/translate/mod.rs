@@ -733,14 +733,12 @@ pub fn style_instruction<'a>(code: &str, cfg: &'a Settings, zh: bool) -> Cow<'a,
     })
 }
 
-#[allow(dead_code)]
 pub fn style_label(code: &str, cfg: &Settings) -> String {
     custom_style(code, cfg)
         .map(|style| style.name.clone())
         .unwrap_or_else(|| LlmProfile::from_code(code).label().to_owned())
 }
 
-#[allow(dead_code)]
 pub fn style_short_label(code: &str, cfg: &Settings) -> String {
     custom_style(code, cfg)
         .map(|style| {
@@ -753,14 +751,12 @@ pub fn style_short_label(code: &str, cfg: &Settings) -> String {
         .unwrap_or_else(|| LlmProfile::from_code(code).short_label().to_owned())
 }
 
-#[allow(dead_code)]
 pub fn style_description(code: &str, cfg: &Settings) -> String {
     custom_style(code, cfg)
         .map(|style| style.prompt.clone())
         .unwrap_or_else(|| LlmProfile::from_code(code).description().to_owned())
 }
 
-#[allow(dead_code)]
 pub fn all_style_codes(cfg: &Settings) -> Vec<String> {
     let mut codes: Vec<_> = LlmProfile::all()
         .iter()

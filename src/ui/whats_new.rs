@@ -151,7 +151,10 @@ impl Panel {
                             let model = model.clone();
                             move |_, w, cx| {
                                 w.close_dialog(cx);
-                                model.update(cx, |m, _| m.start_whats_new());
+                                model.update(cx, |m, _| {
+                                    m.start_whats_new();
+                                    m.wake.send();
+                                });
                             }
                         }),
                 )
@@ -163,7 +166,10 @@ impl Panel {
                             let model = model.clone();
                             move |_, w, cx| {
                                 w.close_dialog(cx);
-                                model.update(cx, |m, _| m.dismiss_whats_new());
+                                model.update(cx, |m, _| {
+                                    m.dismiss_whats_new();
+                                    m.wake.send();
+                                });
                             }
                         }),
                 );
