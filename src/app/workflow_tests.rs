@@ -77,7 +77,7 @@ fn minimal_cache_hit_defers_uncached_services_until_the_panel_expands() {
         text: "hello".into(),
         source_lang: "auto".into(),
         target_lang: "zh-HANS".into(),
-        translation_only: true,
+        translation_only: false,
         polish: false,
     };
     let key = QueryKey::new(&request, Service::YoudaoWeb, &app.settings);

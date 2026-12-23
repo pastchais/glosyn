@@ -45,7 +45,8 @@ impl HistoryList {
                 let matches = (!starred_only || entry.starred)
                     && (q.is_empty()
                         || entry.source.to_lowercase().contains(&q)
-                        || entry.translation.to_lowercase().contains(&q));
+                        || entry.translation.to_lowercase().contains(&q)
+                        || entry.source_app.to_lowercase().contains(&q));
                 matches.then_some(i)
             })
             .collect();
@@ -87,6 +88,124 @@ impl HistoryList {
         let store = self.snapshot.upgrade()?;
         let index = self.selected_index()?;
         store.entries.get(index).cloned()
+    }
+}
+
+const FLASHCARD_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Kept for future persistent review scheduling.
+pub(super) struct FlashcardRating {
+    pub source: String,
+    pub target_lang: String,
+    pub known: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct FlashcardSession {
+    pub deck: Vec<history::HistoryEntry>,
+    pub index: usize,
+    pub revealed: bool,
+    pub known: usize,
+    pub again: usize,
+    pub started_at: Instant,
+    pub duration: Duration,
+    pub finished: bool,
+    pub last_ratings: Vec<FlashcardRating>,
+}
+
+impl FlashcardSession {
+    pub(super) fn start(deck: Vec<history::HistoryEntry>, now: Instant) -> Self {
+        Self {
+            finished: deck.is_empty(),
+            deck,
+            index: 0,
+            revealed: false,
+            known: 0,
+            again: 0,
+            started_at: now,
+            duration: FLASHCARD_DURATION,
+            last_ratings: Vec::new(),
+        }
+    }
+
+    pub(super) fn current(&self) -> Option<&history::HistoryEntry> {
+        (!self.finished)
+            .then(|| self.deck.get(self.index))
+            .flatten()
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.started_at + self.duration
+    }
+
+    pub(super) fn remaining(&self, now: Instant) -> Duration {
+        self.deadline().saturating_duration_since(now)
+    }
+
+    pub(super) fn remaining_secs(&self, now: Instant) -> u64 {
+        if self.finished {
+            return 0;
+        }
+        let millis = self.remaining(now).as_millis() as u64;
+        millis.div_ceil(1000)
+    }
+
+    pub(super) fn refresh_timeout(&mut self, now: Instant) {
+        if !self.finished && now >= self.deadline() {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+        self.revealed = false;
+    }
+
+    pub(super) fn reveal(&mut self, now: Instant) -> bool {
+        self.refresh_timeout(now);
+        if self.finished || self.revealed || self.index >= self.deck.len() {
+            return false;
+        }
+        self.revealed = true;
+        true
+    }
+
+    pub(super) fn restart(&mut self, now: Instant) {
+        self.index = 0;
+        self.revealed = false;
+        self.known = 0;
+        self.again = 0;
+        self.started_at = now;
+        self.finished = self.deck.is_empty();
+        self.last_ratings.clear();
+    }
+
+    pub(super) fn rate(&mut self, known: bool, now: Instant) -> bool {
+        self.refresh_timeout(now);
+        if self.finished || !self.revealed {
+            return false;
+        }
+        let Some(entry) = self.deck.get(self.index) else {
+            self.finish();
+            return false;
+        };
+        self.last_ratings.push(FlashcardRating {
+            source: entry.source.clone(),
+            target_lang: entry.target_lang.clone(),
+            known,
+        });
+        if known {
+            self.known += 1;
+        } else {
+            self.again += 1;
+        }
+        self.index += 1;
+        self.revealed = false;
+        if self.index >= self.deck.len() {
+            self.finish();
+        }
+        true
     }
 }
 
@@ -173,8 +292,24 @@ fn history_row(
                 ),
         )
         .child(
-            div()
+            row()
+                .gap_1()
+                .flex_shrink_0()
                 .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .when(entry.lookup_count >= 2, |r| {
+                    r.child(format!("×{}", entry.lookup_count))
+                })
+                .when(!entry.source_app.is_empty(), |r| {
+                    let label = source_app_label(&entry.source_app);
+                    r.child(
+                        div()
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(cx.theme().secondary)
+                            .child(label),
+                    )
+                })
                 .child(history::format_relative_time(entry.timestamp)),
         )
         .child(
@@ -196,13 +331,35 @@ fn history_row(
         )
 }
 
+fn source_app_label(source_app: &str) -> String {
+    let name = source_app
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(source_app)
+        .trim();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    stem.to_lowercase().chars().take(14).collect()
+}
+
+fn frequent_key(source: &str, target_lang: &str) -> String {
+    format!("{}\u{1f}{}", source.trim().to_lowercase(), target_lang)
+}
+
 fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
 }
 
-fn result_copy_button(model: &Entity<GlosynApp>, id: &str, value: markdown::ResultText) -> Div {
-    let mut buttons = row().gap_0();
-    if value.is_markdown() {
+fn result_copy_button(
+    model: &Entity<GlosynApp>,
+    id: &str,
+    value: markdown::ResultText,
+    show_markdown: bool,
+) -> Div {
+    let mut buttons = row().gap_0().flex_shrink_0();
+    if show_markdown && value.is_markdown() {
         let raw = value.raw;
         buttons = buttons.child(
             command(format!("{id}-markdown"), "MD")
@@ -291,17 +448,30 @@ impl Panel {
             return None;
         }
         let run = primary.run_id;
+        let extra = alternatives.len() + m.deferred_service_count();
         let label = if expanded {
-            "收起对照"
-        } else if m.replacing() {
-            "换个译法"
+            "收起对照".to_owned()
         } else {
-            "对照译文"
+            let base = if m.replacing() {
+                "换个译法"
+            } else {
+                "对照译文"
+            };
+            if extra > 0 {
+                format!("{base} ({extra})")
+            } else {
+                base.to_owned()
+            }
         };
         let trigger = command("compare", label)
             .ghost()
             .selected(expanded)
+            .flex_shrink_0()
+            .tooltip("展开对比其他已启用翻译引擎的结果，点击任意译文可设为首选")
             .on_click(cx.listener(move |this, _, _, cx| {
+                if expanded {
+                    this.pending_compare_scroll = false;
+                }
                 this.compare_run = (!expanded).then_some(run);
                 if !expanded {
                     this.pending_compare_scroll = true;
@@ -322,7 +492,7 @@ impl Panel {
                     if card.text.trim().is_empty() {
                         "正在翻译…".to_owned()
                     } else {
-                        card.text.clone()
+                        plain_text(&card.text)
                     }
                 } else if card.complete() {
                     if let Some(edited) = m.replacement_candidate_text(service) {
@@ -511,6 +681,12 @@ impl Panel {
                 .pb(px(12.))
                 .gap_2()
                 .text_size(rems(15. / 14.));
+            if !m.replacing()
+                && m.minimal.ocr_text.is_none()
+                && let Some(chip) = scene_chip(&model, m, "mini", cx)
+            {
+                content = content.child(chip);
+            }
             if comparing
                 && self.replacement_editor.is_none()
                 && !m.replacement_writing()
@@ -695,10 +871,14 @@ impl Panel {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
             if !m.replacing() && m.minimal.ocr_text.is_none() {
-                if let Some(strip) = spelling_suggestions_bar(&model, m, "mini", true, cx) {
+                let suggestions = self.cached_suggestions(m, &m.bubble.source);
+                if let Some(strip) = spelling_suggestions_bar(&model, m, "mini", &suggestions.1, cx)
+                {
                     content = content.child(strip);
                 }
-                if let Some(reminder) = frequent_lookup_banner(&model, m, "mini", cx) {
+                if let Some(reminder) =
+                    frequent_lookup_banner(&model, m, "mini", &self.dismissed_frequent, cx)
+                {
                     content = content.child(reminder);
                 }
             }
@@ -734,8 +914,10 @@ impl Panel {
                         )),
                 );
             }
-            let mut dock = row()
-                .px(px(13.))
+            let mut dock = h_flex()
+                .gap(px(2.))
+                .items_center()
+                .px(px(6.))
                 .h(rems(3.))
                 .bg(cx.theme().sidebar)
                 .border_t_1()
@@ -827,6 +1009,7 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::copy_ocr_text)),
                         );
                 } else {
+                    let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some();
                     dock = dock
                         .when_some(inline_notice.filter(|_| !compare_open), |r, n| {
                             r.child(notice(n, cx))
@@ -840,28 +1023,47 @@ impl Panel {
                         ))
                         .child(star(&model, m, cx))
                         .when(m.primary_card().is_some(), |r| {
-                            r.child(result_copy_button(&model, "minimal-copy", derived))
+                            r.child(result_copy_button(&model, "minimal-copy", derived, !crowd))
                         })
                         .child(
                             tool("expand", "maximize-2", "展开完整面板")
+                                .flex_shrink_0()
                                 .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
                         );
                 }
+                let repeat_tip = if m
+                    .last_snip_region
+                    .as_ref()
+                    .is_some_and(|region| region.text_only)
+                {
+                    "重新提取上次截图区域"
+                } else {
+                    "重译上次截图区域"
+                };
                 bottom = bottom.child(
                     dock.when(m.minimal.pinned, |r| {
-                        r.child(follow_button(&model, m.settings.pin_follow_selection))
+                        r.child(follow_button(
+                            &model,
+                            m.settings.pin_follow_selection,
+                            m.selection_paused,
+                            cx,
+                        ))
                     })
                     .when(m.last_snip_region.is_some(), |r| {
                         r.child(
-                            tool("repeat-snip-mini", "crop", "重译上次截图区域")
+                            tool("repeat-snip-mini", "crop", repeat_tip)
+                                .flex_shrink_0()
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     })
                     .child(
-                        pin(m.minimal.pinned, cx).on_click(action(&model, GlosynApp::toggle_pin)),
+                        pin(m.minimal.pinned, cx)
+                            .flex_shrink_0()
+                            .on_click(action(&model, GlosynApp::toggle_pin)),
                     )
                     .child(
                         tool("close", "x", "关闭")
+                            .flex_shrink_0()
                             .on_click(action(&model, GlosynApp::request_hide)),
                     ),
                 );
@@ -871,7 +1073,7 @@ impl Panel {
                 .px(px(14.))
                 .pt(px(12.))
                 .pb(px(12.))
-                .gap(px(16.))
+                .gap_2()
                 .child(self.bubble_header(cx));
             if m.bubble.show_services {
                 let mut services = row().p_2().rounded(px(8.)).bg(cx.theme().muted).flex_wrap();
@@ -953,9 +1155,17 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::paste_and_translate)),
                     )
                     .when(m.last_snip_region.is_some(), |r| {
+                        let tip = if m
+                            .last_snip_region
+                            .as_ref()
+                            .is_some_and(|region| region.text_only)
+                        {
+                            "重新提取上次截图区域"
+                        } else {
+                            "重译上次截图区域"
+                        };
                         r.child(
-                            command("repeat-snip", "重译上次区域")
-                                .ghost()
+                            tool("repeat-snip-empty", "crop", tip)
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     });
@@ -985,6 +1195,7 @@ impl Panel {
                         .disabled(!has_text)
                         .on_click(action(&model, GlosynApp::submit)),
                 );
+            let suggestions = self.cached_suggestions(m, &m.bubble.source);
             if let Some(input) = &self.composer {
                 let well = v_flex()
                     .gap_1()
@@ -1013,13 +1224,14 @@ impl Panel {
                             ))
                         },
                     );
-                top = top.child(well);
-            }
-            if m.bubble.dirty
-                && has_text
-                && let Some(completions) = prefix_completions_bar(&model, &m.bubble.source, cx)
-            {
-                top = top.child(completions);
+                let completions = (m.bubble.dirty && has_text)
+                    .then(|| prefix_completions_bar(&model, &suggestions.0, cx))
+                    .flatten();
+                let composer = v_flex()
+                    .gap_1()
+                    .child(well)
+                    .when_some(completions, |c, bar| c.child(bar));
+                top = top.child(composer);
             }
             if let Some(note) = m.whats_new.as_ref().filter(|note| note.deferred_banner) {
                 let version = note.version.clone();
@@ -1043,17 +1255,11 @@ impl Panel {
                         ),
                 );
             }
-            if m.settings.services.active().any(|s| {
-                matches!(
-                    s,
-                    Service::IndexTranslate
-                        | Service::OpenAI
-                        | Service::Custom(_)
-                        | Service::SiliconFlow
-                        | Service::Zhipu
-                )
-            }) {
-                let mut profiles = row().flex_wrap().child(
+            let mut secondary = v_flex().gap_1();
+            let mut secondary_used = false;
+            if super::llm_style_available(m) {
+                secondary_used = true;
+                let mut profiles = row().flex_wrap().gap_1().child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
@@ -1075,35 +1281,21 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::reset_temp_llm_profile)),
                     );
                 }
-                top = top.child(profiles);
+                secondary = secondary.child(profiles);
             }
-            if m.settings.app_scene_presets
-                && let Some(scene) = &m.bubble.active_scene
-            {
-                top = top.child(
-                    row()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(cx.theme().accent_foreground)
-                        .child(
-                            row()
-                                .gap_0()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(cx.theme().accent)
-                                .child(format!("场景：{} ({})", scene.label, scene.app_name))
-                                .child(
-                                    tool("clear-scene", "x", "关闭当前应用场景")
-                                        .on_click(action(&model, GlosynApp::clear_active_scene)),
-                                ),
-                        ),
-                );
+            if let Some(chip) = scene_chip(&model, m, "bubble", cx) {
+                secondary_used = true;
+                secondary = secondary.child(chip);
             }
-            if let Some(strip) = spelling_suggestions_bar(&model, m, "bubble", false, cx) {
+            if secondary_used {
+                top = top.child(secondary);
+            }
+            if let Some(strip) = spelling_suggestions_bar(&model, m, "bubble", &suggestions.1, cx) {
                 top = top.child(strip);
             }
-            if let Some(reminder) = frequent_lookup_banner(&model, m, "bubble", cx) {
+            if let Some(reminder) =
+                frequent_lookup_banner(&model, m, "bubble", &self.dismissed_frequent, cx)
+            {
                 top = top.child(reminder);
             }
             let visible = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
@@ -1188,27 +1380,46 @@ impl Panel {
             )
             .child({
                 let scroll = self.translation_scroll.clone();
-                let pending = std::rc::Rc::new(std::cell::Cell::new(self.pending_compare_scroll));
-                self.pending_compare_scroll = false;
-                let pending_paint = pending.clone();
+                if self.compare_run.is_none() {
+                    self.pending_compare_scroll = false;
+                }
+                let pending = self.pending_compare_scroll;
+                let panel = cx.weak_entity();
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .child(
                         div()
-                            .on_children_prepainted(measure(1))
                             .id("translation-scroll")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            .child(content.flex_shrink_0()),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .on_children_prepainted(measure(1))
+                                    .child(content.flex_shrink_0()),
+                            ),
                     )
                     .vertical_scrollbar(&scroll)
-                    .on_children_prepainted(move |_, _, _| {
-                        if pending_paint.replace(false) {
-                            let max = scroll.max_offset().y;
+                    .on_children_prepainted(move |_, _, cx| {
+                        if !pending {
+                            return;
+                        }
+                        let Some(panel) = panel.upgrade() else {
+                            return;
+                        };
+                        let waiting = panel
+                            .read_with(cx, |this, cx| this.model.read(cx).has_deferred_services());
+                        if waiting {
+                            return;
+                        }
+                        let max = scroll.max_offset().y;
+                        if max > px(0.) {
                             scroll.set_offset(point(px(0.), -max));
+                            panel.update(cx, |this, _| this.pending_compare_scroll = false);
                         }
                     })
             })
@@ -1349,7 +1560,28 @@ impl Panel {
                 },
             )
             .when(m.bubble.pinned, |r| {
-                r.child(follow_button(model, m.settings.pin_follow_selection))
+                r.child(follow_button(
+                    model,
+                    m.settings.pin_follow_selection,
+                    m.selection_paused,
+                    cx,
+                ))
+            })
+            .when(m.last_snip_region.is_some(), |r| {
+                let tip = if m
+                    .last_snip_region
+                    .as_ref()
+                    .is_some_and(|region| region.text_only)
+                {
+                    "重新提取上次截图区域"
+                } else {
+                    "重译上次截图区域"
+                };
+                r.child(
+                    tool("repeat-snip", "crop", tip)
+                        .flex_shrink_0()
+                        .on_click(action(model, GlosynApp::repeat_last_snip)),
+                )
             })
             .child(pin(m.bubble.pinned, cx).on_click(action(model, GlosynApp::toggle_pin)))
             .child(
@@ -1539,6 +1771,7 @@ impl Panel {
                         &model,
                         &format!("copy-{id}"),
                         derived.clone(),
+                        true,
                     ))
                 });
             if card.streaming || !card.finished {
@@ -1805,7 +2038,7 @@ impl Panel {
                     .child(
                         command(format!("{prefix}-word-{i}"), word.clone())
                             .on_click(action(&self.model, move |m| {
-                                m.open_with_text(word.clone(), m.mode == Mode::Minimal)
+                                m.translate_in_place(word.clone())
                             })),
                     )
                     .child(
@@ -1833,6 +2066,10 @@ impl Panel {
             )
         };
         self.history_list.filter(&store, &query, starred);
+        let now = Instant::now();
+        if let Some(session) = self.flashcard.as_mut() {
+            session.refresh_timeout(now);
+        }
         let search = self.field(
             "history-filter".into(),
             query,
@@ -1841,49 +2078,71 @@ impl Panel {
             cx,
             |m, v| m.bubble.history_query = v,
         );
-        let out = v_flex()
+        let header = row()
+            .flex_wrap()
+            .items_center()
             .gap_1()
             .child(
-                row()
-                    .child(
-                        command("recent", format!("历史 {}", store.entries.len()))
-                            .selected(!starred)
-                            .on_click(action(&model, |m| m.bubble.history_starred_only = false)),
-                    )
-                    .child(
-                        command(
-                            "stars",
-                            format!("生词本 {}", self.history_list.starred_count),
-                        )
-                        .icon(Icon::empty().path(if starred {
-                            "icons/star-filled.svg"
-                        } else {
-                            "icons/star.svg"
-                        }))
-                        .selected(starred)
-                        .on_click(action(&model, |m| m.bubble.history_starred_only = true)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        tool("export", "download", "导出生词本 (Markdown)")
-                            .on_click(action(&model, GlosynApp::export_vocabulary)),
-                    )
-                    .child(
-                        command("export-anki", "Anki")
-                            .ghost()
-                            .tooltip("导出 Anki TSV 词表")
-                            .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
-                    )
-                    .child(
-                        tool("clear-history", "list-x", "清空未收藏历史").on_click(action(
-                            &model,
-                            |m| {
-                                m.clear_unstarred_history();
-                            },
-                        )),
-                    ),
+                command("recent", format!("历史 {}", store.entries.len()))
+                    .selected(!starred)
+                    .on_click(action(&model, |m| m.bubble.history_starred_only = false)),
             )
-            .child(search);
+            .child(
+                command(
+                    "stars",
+                    format!("生词本 {}", self.history_list.starred_count),
+                )
+                .icon(Icon::empty().path(if starred {
+                    "icons/star-filled.svg"
+                } else {
+                    "icons/star.svg"
+                }))
+                .selected(starred)
+                .on_click(action(&model, |m| m.bubble.history_starred_only = true)),
+            )
+            .when(self.history_list.starred_count > 0, |r| {
+                r.child(
+                    command("flashcard-start", "闪卡")
+                        .icon(Icon::empty().path("icons/book-open.svg"))
+                        .ghost()
+                        .tooltip("30秒闪卡抽查")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            let deck: Vec<history::HistoryEntry> = {
+                                let m = this.model.read(cx);
+                                m.history
+                                    .entries
+                                    .iter()
+                                    .filter(|entry| entry.starred)
+                                    .cloned()
+                                    .collect()
+                            };
+                            if !deck.is_empty() {
+                                this.start_flashcard(deck, w, cx);
+                            }
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                tool("export", "download", "导出生词本 (Markdown)")
+                    .on_click(action(&model, GlosynApp::export_vocabulary)),
+            )
+            .child(
+                command("export-anki", "Anki")
+                    .ghost()
+                    .tooltip("导出 Anki TSV 词表")
+                    .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
+            )
+            .child(
+                tool("clear-history", "list-x", "清空未收藏历史").on_click(action(&model, |m| {
+                    m.clear_unstarred_history();
+                })),
+            );
+        let out = v_flex().gap_1().child(header);
+        if let Some(session) = self.flashcard.as_ref() {
+            return out.child(flashcard_view(model.read(cx), session, now, cx));
+        }
+        let out = out.child(search);
         let indices = Rc::clone(&self.history_list.indices);
         let selected = self.history_list.selected_position();
         let count = indices.len();
@@ -1926,29 +2185,197 @@ impl Panel {
     }
 }
 
-fn follow_button(model: &Entity<GlosynApp>, on: bool) -> Button {
-    command("pin-follow", "跟随")
-        .ghost()
-        .selected(on)
-        .tooltip("固定窗口时自动跟随划词")
-        .on_click(action(model, |m| {
-            let next = !m.settings.pin_follow_selection;
-            m.apply_instant_setting(|settings| settings.pin_follow_selection = next);
-        }))
+fn flashcard_view(
+    m: &GlosynApp,
+    session: &FlashcardSession,
+    now: Instant,
+    cx: &Context<Panel>,
+) -> Div {
+    let total = session.deck.len();
+    let header = row()
+        .gap_1()
+        .items_center()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .when(!session.finished, |r| {
+            r.child(format!(
+                "{}/{}",
+                (session.index + 1).min(total.max(1)),
+                total
+            ))
+        })
+        .when(session.finished, |r| r.child("闪卡完成"))
+        .child(
+            row()
+                .gap_1()
+                .child(style::dot(cx.theme().accent_foreground))
+                .child(format!("{}s", session.remaining_secs(now))),
+        )
+        .child(div().flex_1())
+        .child(
+            command("flashcard-back", "返回列表")
+                .ghost()
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _, _, cx| this.close_flashcard(cx))),
+        );
+    if session.finished {
+        let rated = session.known + session.again;
+        return v_flex().gap_1().child(header).child(
+            style::surface(cx)
+                .p_3()
+                .gap_2()
+                .flex()
+                .flex_col()
+                .child(format!(
+                    "本轮 30 秒闪卡完成 · 复习 {rated} 词（记住 {} · 再练 {}）",
+                    session.known, session.again
+                ))
+                .child(
+                    row().gap_2().justify_end().child(
+                        command("flashcard-restart", "再来一轮")
+                            .primary()
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.restart_flashcard(w, cx);
+                            })),
+                    ),
+                ),
+        );
+    }
+    let Some(entry) = session.current() else {
+        return v_flex().gap_1().child(header);
+    };
+    let mut meta = row()
+        .gap_1()
+        .items_center()
+        .flex_shrink_0()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground);
+    if entry.lookup_count >= 2 {
+        meta = meta.child(format!("×{}", entry.lookup_count));
+    }
+    if !entry.source_app.is_empty() {
+        meta = meta.child(
+            div()
+                .px_1()
+                .rounded(px(4.))
+                .bg(cx.theme().secondary)
+                .child(source_app_label(&entry.source_app)),
+        );
+    }
+    let head = row()
+        .gap_1()
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(title(entry.source.clone()).text_size(rems(1.25)))
+                .when(!entry.phonetic.trim().is_empty(), |v| {
+                    v.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(entry.phonetic.clone()),
+                    )
+                }),
+        )
+        .child(speak_button(
+            "flashcard".into(),
+            plain_text(&entry.source),
+            VoiceAccent::Auto,
+            m,
+        ))
+        .child(meta);
+    let mut card = style::surface(cx)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(head);
+    if session.revealed {
+        card = card
+            .child(
+                div()
+                    .text_size(rems(15. / 14.))
+                    .child(plain_text(&entry.translation)),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        command("flashcard-again", "再练 (1)")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(session) = this.flashcard.as_mut() {
+                                    session.rate(false, Instant::now());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(command("flashcard-known", "记住了 (2)").primary().on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(session) = this.flashcard.as_mut() {
+                                session.rate(true, Instant::now());
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            );
+    } else {
+        card = card.child(
+            command("flashcard-reveal", "点击或按空格显示释义")
+                .ghost()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(session) = this.flashcard.as_mut() {
+                        session.reveal(Instant::now());
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    v_flex().gap_1().child(header).child(card)
 }
 
-fn prefix_completions_bar(model: &Entity<GlosynApp>, source: &str, cx: &App) -> Option<Div> {
-    let trimmed = source.trim();
-    let matches = crate::translate::dictionary::prefix_completions(trimmed, 4);
-    let items: Vec<_> = matches
-        .into_iter()
-        .filter(|(word, _)| !word.eq_ignore_ascii_case(trimmed))
-        .collect();
-    if items.is_empty() {
+fn follow_button(model: &Entity<GlosynApp>, enabled: bool, paused: bool, cx: &App) -> Button {
+    let toggle_setting = action(model, |m| {
+        let next = !m.settings.pin_follow_selection;
+        m.apply_instant_setting(|settings| settings.pin_follow_selection = next);
+    });
+    if enabled && paused {
+        command("pin-follow", "跟随(停)")
+            .ghost()
+            .flex_shrink_0()
+            .bg(cx.theme().secondary)
+            .text_color(cx.theme().muted_foreground)
+            .tooltip("自动划词已被托盘免打扰暂停，点击立即恢复划词")
+            .on_click(action(model, GlosynApp::toggle_pause_selection))
+    } else if enabled {
+        command("pin-follow", "跟随")
+            .flex_shrink_0()
+            .bg(cx.theme().accent)
+            .text_color(cx.theme().accent_foreground)
+            .tooltip("固定窗口时自动跟随划词（已开启，点击关闭）")
+            .on_click(toggle_setting)
+    } else {
+        command("pin-follow", "跟随")
+            .ghost()
+            .flex_shrink_0()
+            .tooltip("开启固定窗口时自动跟随划词")
+            .on_click(toggle_setting)
+    }
+}
+
+fn prefix_completions_bar(
+    model: &Entity<GlosynApp>,
+    matches: &[(String, String)],
+    cx: &App,
+) -> Option<Div> {
+    if matches.is_empty() {
         return None;
     }
     let mut bar = row().flex_wrap().gap_1();
-    for (idx, (word, meaning)) in items.into_iter().enumerate() {
+    for (idx, (word, meaning)) in matches.iter().take(4).enumerate() {
         let short_meaning: String = meaning.chars().take(18).collect();
         let label = if short_meaning.is_empty() {
             word.clone()
@@ -1957,12 +2384,14 @@ fn prefix_completions_bar(model: &Entity<GlosynApp>, source: &str, cx: &App) -> 
         };
         let pick = word.clone();
         bar = bar.child(
-            command(format!("prefix-{idx}"), label)
-                .ghost()
-                .tooltip(format!("点击查词 {word}"))
-                .on_click(action(model, move |m| {
-                    m.open_with_text(pick.clone(), false);
-                })),
+            div().max_w(px(190.)).child(
+                command(format!("prefix-{idx}"), label)
+                    .ghost()
+                    .tooltip(format!("点击查词 {word}"))
+                    .on_click(action(model, move |m| {
+                        m.translate_in_place(pick.clone());
+                    })),
+            ),
         );
     }
     Some(
@@ -1977,7 +2406,7 @@ fn spelling_suggestions_bar(
     model: &Entity<GlosynApp>,
     m: &GlosynApp,
     prefix: &str,
-    minimal: bool,
+    raw_suggestions: &[String],
     cx: &App,
 ) -> Option<Div> {
     if m.bubble.dirty
@@ -1993,7 +2422,6 @@ fn spelling_suggestions_bar(
     if !crate::translate::dictionary::is_english_word_query(cleaned) {
         return None;
     }
-    let raw_suggestions = crate::translate::dictionary::suggest_corrections(cleaned, 4);
     // Exact dictionary match (edit distance 0) means the word is spelled correctly.
     if raw_suggestions
         .first()
@@ -2002,9 +2430,10 @@ fn spelling_suggestions_bar(
         return None;
     }
     let suggestions: Vec<_> = raw_suggestions
-        .into_iter()
+        .iter()
         .filter(|word| !word.eq_ignore_ascii_case(cleaned))
         .take(3)
+        .cloned()
         .collect();
     if suggestions.is_empty() {
         return None;
@@ -2019,7 +2448,7 @@ fn spelling_suggestions_bar(
         let pick = word.clone();
         bar = bar.child(
             command(format!("{prefix}-spell-{idx}"), word).on_click(action(model, move |app| {
-                app.open_with_text(pick.clone(), minimal);
+                app.translate_in_place(pick.clone());
             })),
         );
     }
@@ -2030,9 +2459,14 @@ fn frequent_lookup_banner(
     model: &Entity<GlosynApp>,
     m: &GlosynApp,
     prefix: &str,
-    cx: &App,
+    dismissed: &HashSet<String>,
+    cx: &Context<Panel>,
 ) -> Option<Div> {
     if m.bubble.dirty || m.bubble.local_ocr || m.bubble.source.trim().is_empty() {
+        return None;
+    }
+    let key = frequent_key(&m.bubble.source, &m.bubble.target_lang);
+    if dismissed.contains(&key) {
         return None;
     }
     let entry = m.history.lookup(&m.bubble.source, &m.bubble.target_lang)?;
@@ -2050,6 +2484,39 @@ fn frequent_lookup_banner(
                 command(format!("{prefix}-star-frequent"), "加入生词本")
                     .ghost()
                     .on_click(action(model, GlosynApp::toggle_current_star)),
+            )
+            .child(
+                tool(format!("{prefix}-dismiss-frequent"), "x", "关闭提示").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.dismissed_frequent.insert(key.clone());
+                        cx.notify();
+                    },
+                )),
+            ),
+    )
+}
+
+fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> Option<Div> {
+    if !m.settings.app_scene_presets {
+        return None;
+    }
+    let scene = m.bubble.active_scene.as_ref()?;
+    Some(
+        row()
+            .gap_1()
+            .text_xs()
+            .child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(cx.theme().accent)
+                    .text_color(cx.theme().accent_foreground)
+                    .child(format!("{} · {}", scene.label, scene.app_name)),
+            )
+            .child(
+                tool(format!("clear-scene-{id}"), "x", "关闭当前应用场景")
+                    .on_click(action(model, GlosynApp::clear_active_scene)),
             ),
     )
 }
@@ -2080,10 +2547,14 @@ fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles:
 
 #[cfg(test)]
 mod tests {
-    use super::{AltFlags, HistoryList, alternative_card_included, show_compare_trigger};
+    use super::{
+        AltFlags, FlashcardSession, HistoryList, alternative_card_included, frequent_key,
+        show_compare_trigger, source_app_label,
+    };
     use crate::history;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn entry(source: &str, translation: &str, starred: bool) -> history::HistoryEntry {
         history::HistoryEntry {
@@ -2185,5 +2656,97 @@ mod tests {
         list.move_selection(1);
         list.filter(&store, "", true);
         assert_eq!(list.selected_index(), Some(1));
+    }
+
+    #[test]
+    fn history_filter_matches_source_app_case_insensitively() {
+        let mut store = history::HistoryStore::default();
+        let mut chrome = entry("alpha", "阿尔法", false);
+        chrome.source_app = "C:\\Program Files\\Chrome\\chrome.exe".into();
+        let mut code = entry("beta", "贝塔", true);
+        code.source_app = "Code.exe".into();
+        store.entries.push(chrome);
+        store.entries.push(code);
+        let store = Arc::new(store);
+        let mut list = HistoryList::default();
+        list.filter(&store, "chrome", false);
+        assert_eq!(list.indices.iter().copied().collect::<Vec<_>>(), vec![0]);
+        list.filter(&store, "CODE", false);
+        assert_eq!(list.indices.iter().copied().collect::<Vec<_>>(), vec![1]);
+        list.filter(&store, "chrome", true);
+        assert!(list.indices.is_empty());
+    }
+
+    #[test]
+    fn source_app_label_strips_path_executable_and_truncates() {
+        assert_eq!(
+            source_app_label("C:\\Program Files\\Google\\Chrome.EXE"),
+            "chrome"
+        );
+        assert_eq!(
+            source_app_label("C:/Apps/abcdefghijklmnop.exe"),
+            "abcdefghijklmn"
+        );
+        assert_eq!(source_app_label("Code.exe"), "code");
+        assert_eq!(frequent_key("  Hello ", "zh-Hans"), "hello\u{1f}zh-Hans");
+    }
+
+    #[test]
+    fn flashcard_session_reveals_rates_finishes_and_restarts() {
+        let start = Instant::now();
+        let mut first = entry("apple", "苹果", true);
+        first.target_lang = "zh-Hant".into();
+        let mut session = FlashcardSession::start(vec![first, entry("beta", "贝塔", true)], start);
+        assert_eq!(session.remaining_secs(start), 30);
+        assert_eq!(session.current().map(|e| e.source.as_str()), Some("apple"));
+        assert!(!session.rate(true, start));
+        assert!(session.reveal(start));
+        assert!(!session.reveal(start));
+        assert!(session.rate(false, start + Duration::from_secs(1)));
+        assert_eq!(session.known, 0);
+        assert_eq!(session.again, 1);
+        assert_eq!(session.index, 1);
+        assert!(!session.revealed);
+        assert_eq!(session.last_ratings.len(), 1);
+        assert_eq!(session.last_ratings[0].source, "apple");
+        assert_eq!(session.last_ratings[0].target_lang, "zh-Hant");
+        assert!(!session.last_ratings[0].known);
+        assert_eq!(session.remaining_secs(start + Duration::from_secs(1)), 29);
+        assert!(session.reveal(start + Duration::from_secs(2)));
+        assert!(session.rate(true, start + Duration::from_secs(3)));
+        assert!(session.finished);
+        assert_eq!(session.known, 1);
+        assert_eq!(session.again, 1);
+        assert!(session.current().is_none());
+        assert_eq!(session.remaining_secs(start + Duration::from_secs(3)), 0);
+        assert!(!session.rate(true, start + Duration::from_secs(3)));
+        let restart = start + Duration::from_secs(10);
+        session.restart(restart);
+        assert!(!session.finished);
+        assert_eq!(session.index, 0);
+        assert_eq!(session.known, 0);
+        assert_eq!(session.again, 0);
+        assert!(!session.revealed);
+        assert!(session.last_ratings.is_empty());
+        assert_eq!(session.remaining_secs(restart), 30);
+        assert_eq!(session.current().map(|e| e.source.as_str()), Some("apple"));
+    }
+
+    #[test]
+    fn flashcard_session_times_out_and_rejects_late_ratings() {
+        let start = Instant::now();
+        let mut session = FlashcardSession::start(vec![entry("a", "甲", true)], start);
+        assert!(session.reveal(start));
+        let deadline = start + Duration::from_secs(30);
+        assert_eq!(
+            session.remaining_secs(deadline - Duration::from_millis(1)),
+            1
+        );
+        session.refresh_timeout(deadline);
+        assert!(session.finished);
+        assert!(!session.revealed);
+        assert_eq!(session.known + session.again, 0);
+        assert!(!session.rate(true, deadline));
+        assert_eq!(session.remaining_secs(deadline), 0);
     }
 }

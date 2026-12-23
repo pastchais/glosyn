@@ -44,19 +44,19 @@ impl GlosynApp {
     }
 
     pub(super) fn preview_replacement(&mut self, captured: Captured) {
+        if captured.text.trim().is_empty() {
+            return;
+        }
         let suggested_pair = (self.settings.language_pair.is_none() && self.settings_ui.is_none())
             .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
         let first_run = self.next_run_id;
-        self.open_with_text(captured.text, true);
-        // Cache hits can finish and start another run before open_with_text returns.
-        let Some(run) = self.active_run.as_ref().filter(|run| run.id >= first_run) else {
-            return;
-        };
         let issue = (captured.target.is_none() && captured.warning.is_none())
             .then_some("选区只读或无法验证，请复制译文。");
         let warning = captured.warning;
-        self.replacement = Some(Replacement {
-            run_id: run.id,
+        // Replacement previews require translation-only queries; keep the marker
+        // in place so the initial query and any cached reroute see it.
+        let previous = self.replacement.replace(Replacement {
+            run_id: first_run,
             target: captured.target,
             suggested_pair,
             source_expanded: false,
@@ -66,6 +66,20 @@ impl GlosynApp {
             issue,
             polish: false,
         });
+        self.open_with_text(captured.text, true);
+        // Cache hits can finish and start another run before open_with_text returns.
+        let Some(run_id) = self
+            .active_run
+            .as_ref()
+            .filter(|run| run.id >= first_run)
+            .map(|run| run.id)
+        else {
+            self.replacement = previous;
+            return;
+        };
+        if let Some(replacement) = &mut self.replacement {
+            replacement.run_id = run_id;
+        }
         // A provider may normalize the source even when it detects the same language.
         if !self.maybe_reroute_same_language() {
             self.sync_replacement_texts();
