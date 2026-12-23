@@ -3,8 +3,13 @@ mod markdown;
 mod settings;
 mod snip;
 pub(crate) mod style;
+pub(crate) mod whats_new;
 
 pub(crate) use markdown::plain_text;
+
+pub(crate) fn settings_proxy_status() -> String {
+    settings::proxy_status_label()
+}
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +46,9 @@ pub struct Panel {
     result_text: markdown::ResultTextCache,
     screenshot: Option<Arc<RenderImage>>,
     settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
+    translation_scroll: ScrollHandle,
+    whats_new_scroll: ScrollHandle,
+    pending_compare_scroll: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -153,13 +161,16 @@ impl Panel {
                 cx.notify();
             }),
             cx.observe_window_activation(window, {
-                let model = model.clone();
-                move |_, win, cx| {
-                    model.update(cx, |m, _| {
+                move |this, win, cx| {
+                    let active = win.is_window_active();
+                    if !active && this.resize_drag.is_some() {
+                        this.finish_resize(cx);
+                    }
+                    this.model.update(cx, |m, _| {
                         if m.mode == mode {
-                            m.activation_changed(win.is_window_active());
+                            m.activation_changed(active);
                         }
-                    })
+                    });
                 }
             }),
         ];
@@ -232,6 +243,9 @@ impl Panel {
             result_text: markdown::ResultTextCache::default(),
             screenshot,
             settings_scroll: HashMap::new(),
+            translation_scroll: ScrollHandle::new(),
+            whats_new_scroll: ScrollHandle::new(),
+            pending_compare_scroll: false,
             _subscriptions: subscriptions,
         }
     }
@@ -398,7 +412,6 @@ impl Panel {
             self.finish_resize(cx);
             return;
         }
-        let hwnd = platform::main_window();
         let Some((cursor_x, _)) = screen::cursor_position() else {
             return;
         };
@@ -424,7 +437,9 @@ impl Panel {
         let y = drag.start_top.round() as i32;
         let w = (width * drag.unit).round().max(1.) as i32;
         let h = drag.height.round().max(1.) as i32;
-        platform::place_window(hwnd, x, y, w, h);
+        let revision = self.model.read(cx).window_revision;
+        // SetWindowPos re-enters WM_SIZE. Defer it until GPUI releases Window/App.
+        crate::desktop::resize_bubble_window(&self.model, revision, x, y, w, h, cx);
         if let Some(d) = &mut self.resize_drag {
             d.last_width = width;
         }
@@ -440,17 +455,22 @@ impl Panel {
             return;
         };
         let hwnd = platform::main_window();
+        let persist = (drag.last_width - drag.start_width).abs() > 0.5;
         if let Some((left, top, _, bottom)) = platform::window_rect(hwnd) {
             self.model.update(cx, |m, _| {
                 m.window_position = Some((left, top));
                 m.bubble_height = ((bottom - top) as f32 / drag.mon_scale).max(1.);
                 m.bubble_resizing = false;
-                m.set_bubble_width(drag.last_width, true);
+                if persist {
+                    m.set_bubble_width(drag.last_width, true);
+                }
             });
         } else {
             self.model.update(cx, |m, _| {
                 m.bubble_resizing = false;
-                m.set_bubble_width(drag.last_width, true);
+                if persist {
+                    m.set_bubble_width(drag.last_width, true);
+                }
             });
         }
         cx.notify();
@@ -505,8 +525,13 @@ impl Panel {
             cx.stop_propagation();
             return;
         }
+        let focused_composer = self
+            .composer
+            .as_ref()
+            .is_some_and(|i| i.focus_handle(cx).is_focused(window));
         if self.mode == Mode::Bubble
             && self.model.read(cx).bubble.show_history
+            && !focused_composer
             && key.modifiers == Modifiers::default()
             && matches!(key.key.as_str(), "up" | "down" | "enter")
         {
@@ -515,22 +540,18 @@ impl Panel {
                     self.history_list
                         .move_selection(if key.key == "up" { -1 } else { 1 })
                 }
-                "enter" => match self.history_list.selected_index() {
-                    Some(index) => {
-                        let entry = self.model.read(cx).history.entries.get(index).cloned();
-                        if let Some(entry) = entry {
-                            self.history_list.clear_selection();
-                            self.model.update(cx, |m, _| {
-                                m.load_history_entry(entry);
-                                m.wake.send();
-                            });
-                            true
-                        } else {
-                            false
-                        }
+                "enter" => {
+                    if let Some(entry) = self.history_list.selected_entry() {
+                        self.history_list.clear_selection();
+                        self.model.update(cx, |m, _| {
+                            m.load_history_entry(entry);
+                            m.wake.send();
+                        });
+                        true
+                    } else {
+                        false
                     }
-                    None => false,
-                },
+                }
                 _ => false,
             };
             if handled {
@@ -541,10 +562,6 @@ impl Panel {
             }
         }
         let combo = combo_text(key);
-        let focused_composer = self
-            .composer
-            .as_ref()
-            .is_some_and(|i| i.focus_handle(cx).is_focused(window));
         let handled = self.model.update(cx, |m, _| {
             if let Some(s) = &mut m.settings_ui
                 && let Some(id) = s.recording.clone()
@@ -561,17 +578,33 @@ impl Panel {
                     if let Some(v) = s.draft.hotkeys.raw_combo_mut(&id) {
                         *v = combo;
                     }
+                    s.draft.hotkeys.set_enabled(&id, true);
                     s.recording = None;
+                    s.hold_hotkeys = false;
                 }
                 m.wake.send();
                 return true;
             }
-            if key.key == "escape" {
+            if m.mode == Mode::WhatsNew
+                && (key.key == "escape"
+                    || (key.key == "enter" && key.modifiers == Modifiers::default()))
+            {
+                m.dismiss_whats_new();
+            } else if key.key == "escape" {
                 if m.mode == Mode::Bubble && (m.bubble.show_history || m.bubble.show_services) {
                     m.bubble.show_history = false;
                     m.bubble.show_services = false;
                 } else {
                     m.close_panel();
+                }
+            } else if m.mode == Mode::Snip
+                && key.key.eq_ignore_ascii_case("r")
+                && key.modifiers == Modifiers::default()
+            {
+                if m.last_snip_region.is_some() {
+                    m.repeat_last_snip();
+                } else {
+                    return false;
                 }
             } else if m.mode == Mode::Snip
                 && key.key == "tab"
@@ -595,15 +628,22 @@ impl Panel {
                 && !key.modifiers.platform
                 && (key.modifiers.control || !m.settings.hotkeys.app.submit_with_ctrl_enter)
             {
-                m.submit();
+                if !m.bubble.source.trim().is_empty() {
+                    m.submit();
+                }
             } else if key.key == "tab"
                 && m.mode == Mode::Minimal
                 && m.minimal.ocr_text.is_none()
                 && key.modifiers == Modifiers::default()
             {
-                m.toggle_replacement_target();
+                if m.replacing() {
+                    m.toggle_replacement_target();
+                } else if !m.minimal.loading && !m.minimal.recognizing {
+                    m.expand_minimal_to_bubble();
+                } else {
+                    return false;
+                }
             } else if m.mode == Mode::Bubble
-                && focused_composer
                 && key.key.eq_ignore_ascii_case("v")
                 && key.modifiers.control
                 && !key.modifiers.alt
@@ -615,11 +655,12 @@ impl Panel {
                     return false;
                 }
                 m.paste_and_translate();
-            } else if key.key == "enter" && m.mode == Mode::Minimal {
+            } else if key.key == "enter"
+                && m.mode == Mode::Minimal
+                && key.modifiers == Modifiers::default()
+            {
                 if m.replacing() {
-                    if key.modifiers == Modifiers::default() {
-                        m.accept_replacement();
-                    }
+                    m.accept_replacement();
                 } else if m.minimal.ocr_text.is_some() {
                     m.copy_ocr_text();
                 } else {
@@ -641,6 +682,7 @@ impl Panel {
                 let key_is = |name: &str| key.key.eq_ignore_ascii_case(name);
                 if m.mode == Mode::Bubble
                     && alt_only
+                    && llm_style_available(m)
                     && let Some(combo) = combo.as_deref()
                     && let Some(profile) = alt_style_profile(&m.settings.hotkeys, combo)
                 {
@@ -688,14 +730,61 @@ fn alt_style_profile(hotkeys: &config::HotkeySettings, combo: &str) -> Option<&'
     (!claimed).then(|| profiles[number - 1].code())
 }
 
+fn llm_style_available(m: &GlosynApp) -> bool {
+    m.settings
+        .services
+        .active()
+        .any(|service| service.supports_polish())
+}
+
+fn spoken_card_text(card: &crate::app::CardState) -> String {
+    if card.service == crate::translate::Service::Dictionary {
+        card.dictionary
+            .as_ref()
+            .map(|entry| entry.headword.clone())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| card.text.clone())
+    } else {
+        card.text.clone()
+    }
+}
+
 fn speak_primary(m: &mut GlosynApp) {
     let (id, text) = match m.mode {
-        Mode::Minimal if !m.minimal_text().trim().is_empty() => {
-            ("minimal".to_owned(), m.minimal_text().to_owned())
+        Mode::Minimal if m.replacing() => match m.replacement_text() {
+            Some(text) if !text.trim().is_empty() => ("replacement".to_owned(), text.to_owned()),
+            _ => {
+                m.notify(m.unavailable_result().into(), false);
+                return;
+            }
+        },
+        Mode::Minimal
+            if m.minimal
+                .ocr_text
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty()) =>
+        {
+            (
+                "ocr".to_owned(),
+                m.minimal.ocr_text.clone().unwrap_or_default(),
+            )
         }
+        Mode::Minimal => match m.primary_card().filter(|card| card.complete()) {
+            Some(card) => ("minimal".to_owned(), spoken_card_text(card)),
+            None => {
+                m.notify(m.unavailable_result().into(), false);
+                return;
+            }
+        },
         Mode::Bubble => match m.primary_card().filter(|card| card.complete()) {
-            Some(card) if !card.text.trim().is_empty() => {
-                (format!("speak-{}", card.service.name()), card.text.clone())
+            Some(card)
+                if card.service == crate::translate::Service::Dictionary
+                    || !card.text.trim().is_empty() =>
+            {
+                (
+                    format!("speak-{}", card.service.name()),
+                    spoken_card_text(card),
+                )
             }
             _ => ("source".to_owned(), m.bubble.source.clone()),
         },
@@ -733,6 +822,10 @@ fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
         return Some(true);
     }
     if history {
+        if m.replacement_writing() {
+            return Some(false);
+        }
+        m.bubble.show_services = false;
         if m.mode == Mode::Minimal {
             m.expand_minimal_to_bubble();
         }
@@ -804,9 +897,41 @@ fn combo_text(key: &Keystroke) -> Option<String> {
     if parts.is_empty() || key.key.is_empty() {
         return None;
     }
-    let last = key.key.to_ascii_uppercase();
+    let unshifted = unshift_key(&key.key);
+    if unshifted != key.key && !parts.contains(&"Shift") {
+        parts.push("Shift");
+    }
+    let last = unshifted.to_ascii_uppercase();
     parts.push(&last);
     Some(parts.join("+"))
+}
+
+/// Windows reports Shift+digit and Shift+symbol as the shifted glyph. Record the base key.
+fn unshift_key(key: &str) -> &str {
+    match key {
+        "!" => "1",
+        "@" => "2",
+        "#" => "3",
+        "$" => "4",
+        "%" => "5",
+        "^" => "6",
+        "&" => "7",
+        "*" => "8",
+        "(" => "9",
+        ")" => "0",
+        "_" => "-",
+        "+" => "=",
+        "{" => "[",
+        "}" => "]",
+        "|" => "\\",
+        ":" => ";",
+        "\"" => "'",
+        "<" => ",",
+        ">" => ".",
+        "?" => "/",
+        "~" => "`",
+        other => other,
+    }
 }
 
 fn action(
@@ -913,7 +1038,7 @@ fn notice(n: &crate::app::Notice, cx: &App) -> AnyElement {
         .text_sm()
         .text_color(color)
         .child(style::dot(color))
-        .child(div().min_w_0().child(n.text.clone()));
+        .child(div().min_w_0().truncate().child(n.text.clone()));
     if cx.reduce_motion() {
         return item.into_any_element();
     }
@@ -978,6 +1103,25 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let scale = self.model.read(cx).active_ui_scale();
+        if mode == Mode::Settings {
+            let typing = self
+                .fields
+                .values()
+                .any(|(editor, _, _)| editor.focus_handle(cx).is_focused(window))
+                || self
+                    .textareas
+                    .values()
+                    .any(|(editor, _)| editor.focus_handle(cx).is_focused(window));
+            if typing {
+                self.model.update(cx, |m, _| {
+                    if let Some(ui) = &mut m.settings_ui
+                        && ui.recording.take().is_some()
+                    {
+                        m.wake.send();
+                    }
+                });
+            }
+        }
         let inner = match mode {
             Mode::Badge => div()
                 .id("badge")
@@ -992,6 +1136,7 @@ impl Render for Panel {
             Mode::Settings => self.settings(window, cx).into_any_element(),
             Mode::Bubble | Mode::Minimal => self.translation(window, cx).into_any_element(),
             Mode::Snip => self.snip(window, cx).into_any_element(),
+            Mode::WhatsNew => self.whats_new_view(cx).into_any_element(),
             Mode::Hidden => div().into_any_element(),
         };
         let mut root = v_flex()
@@ -1008,6 +1153,20 @@ impl Render for Panel {
             .bg(cx.theme().background)
             .when(mode == Mode::Badge, |d| d.items_center().justify_center())
             .child(inner);
+        if mode == Mode::Snip {
+            root = root.on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _, cx| {
+                    if event.modifiers.control {
+                        this.model.update(cx, |m, _| {
+                            if m.mode == Mode::Snip {
+                                m.snip.text_only = true;
+                            }
+                        });
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         if mode == Mode::Bubble {
             let edge = |side: ResizeSide| {
                 let (id, edge) = match side {
@@ -1059,6 +1218,27 @@ impl Render for Panel {
 mod tests {
     use super::alt_style_profile;
     use crate::config;
+
+    #[test]
+    fn shifted_symbols_record_as_shift_plus_base_key() {
+        use gpui_kit::{Keystroke, Modifiers as GpuiModifiers};
+        let mut key = Keystroke::parse("ctrl-shift-1").unwrap();
+        key.key = "!".into();
+        key.modifiers.shift = true;
+        key.modifiers.control = true;
+        assert_eq!(super::combo_text(&key).as_deref(), Some("Ctrl+Shift+1"));
+        key.key = "?".into();
+        key.modifiers.control = true;
+        assert_eq!(super::combo_text(&key).as_deref(), Some("Ctrl+Shift+/"));
+        key.key = "_".into();
+        assert_eq!(super::combo_text(&key).as_deref(), Some("Ctrl+Shift+-"));
+        let plain = Keystroke {
+            modifiers: GpuiModifiers::default(),
+            key: "a".into(),
+            ..key
+        };
+        assert_eq!(super::combo_text(&plain), None);
+    }
 
     #[test]
     fn alt_number_styles_use_temporary_profiles_and_yield_to_user_copy_shortcuts() {

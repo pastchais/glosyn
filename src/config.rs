@@ -115,6 +115,36 @@ fn default_update_mirror() -> String {
     UPDATE_MIRROR_AUTO.to_owned()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Preset OCR language tags. Empty code means the Windows user-profile language.
+/// Track A can replace the list body with `ocr::available_languages()`.
+pub const OCR_LANGUAGE_PRESETS: &[(&str, &str)] = &[
+    ("", "自动"),
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁体中文"),
+    ("en-US", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+];
+
+pub fn ocr_language_label(code: &str) -> String {
+    let code = code.trim();
+    OCR_LANGUAGE_PRESETS
+        .iter()
+        .find(|(preset, _)| *preset == code)
+        .map(|(_, label)| (*label).to_owned())
+        .unwrap_or_else(|| {
+            if code.is_empty() {
+                "自动".to_owned()
+            } else {
+                code.to_owned()
+            }
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpdateSettings {
@@ -125,6 +155,9 @@ pub struct UpdateSettings {
     pub mirror: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub skipped_version: String,
+    /// Last release notes the user dismissed. Empty on configs written before v0.4.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_seen_version: String,
 }
 
 impl Default for UpdateSettings {
@@ -135,6 +168,7 @@ impl Default for UpdateSettings {
             include_prerelease: false,
             mirror: default_update_mirror(),
             skipped_version: String::new(),
+            last_seen_version: String::new(),
         }
     }
 }
@@ -210,6 +244,15 @@ pub struct Settings {
     /// Default number of senses displayed per POS before collapsing (`0` = all).
     #[serde(default = "default_dict_sense_limit")]
     pub dict_sense_limit: usize,
+    /// Windows OCR language tag. Empty means automatic (user profile).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ocr_language: String,
+    /// While the bubble or minimal window is pinned, new selections translate in place.
+    #[serde(default)]
+    pub pin_follow_selection: bool,
+    /// Reserved for per-foreground-app translation presets. On by default.
+    #[serde(default = "default_true")]
+    pub app_scene_presets: bool,
 }
 
 impl Default for ServiceSettings {
@@ -522,6 +565,9 @@ impl Default for Settings {
             ui_scale: 1.0,
             bubble_width: default_bubble_width(),
             dict_sense_limit: DEFAULT_DICT_SENSE_LIMIT,
+            ocr_language: String::new(),
+            pin_follow_selection: false,
+            app_scene_presets: true,
         }
     }
 }
@@ -809,11 +855,19 @@ fn persist_migration(
     Ok(migrated)
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // Startup uses load_with_existed to detect a fresh install.
 pub fn load() -> Result<Settings, String> {
+    Ok(load_with_existed()?.0)
+}
+
+/// Load settings and report whether `settings.json` already existed.
+/// The flag is captured before a missing default file is created.
+pub fn load_with_existed() -> Result<(Settings, bool), String> {
     let paths = read_optional_json::<StoragePaths>(&bootstrap_path())?
         .unwrap_or_default()
         .normalized();
     let path = paths.effective_data_dir().join("settings.json");
+    let existed = path.is_file();
     let settings = match load_from(&path)? {
         Some(settings) => settings,
         None if paths.data_dir.is_empty() => {
@@ -834,7 +888,7 @@ pub fn load() -> Result<Settings, String> {
     *active_paths_slot()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = paths;
-    Ok(settings)
+    Ok((settings, existed))
 }
 
 pub fn load_from(path: &Path) -> Result<Option<Settings>, String> {
@@ -972,6 +1026,8 @@ impl Settings {
         dedupe(&mut self.hotkeys.disabled);
         self.hotkeys.excluded_apps = self.hotkeys.excluded_apps.trim().to_string();
         self.update.skipped_version = self.update.skipped_version.trim().to_string();
+        self.update.last_seen_version = self.update.last_seen_version.trim().to_string();
+        self.ocr_language = self.ocr_language.trim().to_string();
 
         let valid_profiles = ["standard", "technical", "academic", "natural", "explain"];
         if !valid_profiles.contains(&self.llm_profile.as_str()) {

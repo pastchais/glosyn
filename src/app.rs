@@ -38,6 +38,78 @@ pub enum Mode {
     Settings,
     Snip,
     Minimal,
+    WhatsNew,
+}
+
+#[derive(Clone, Debug)]
+pub struct WhatsNewState {
+    pub from_version: Option<String>,
+    pub version: String,
+    pub notes: String,
+    pub return_mode: Mode,
+    pub deferred_banner: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LastSnipRegion {
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
+    pub crop: (u32, u32, u32, u32),
+    pub anchor_logical: Point<f32>,
+    pub text_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseStartup {
+    FreshInstall,
+    ShowNotes,
+    DeferNotes,
+    Current,
+}
+
+pub(crate) fn release_startup(
+    existed: bool,
+    updated_from: Option<&str>,
+    last_seen: &str,
+    current: &str,
+    hidden: bool,
+    start_settings: bool,
+) -> ReleaseStartup {
+    let from_differs = updated_from.is_some_and(|old| !same_version(old, current));
+    let seen_differs = existed && !same_version(last_seen, current);
+    if !existed && updated_from.is_none() {
+        return ReleaseStartup::FreshInstall;
+    }
+    if !from_differs && !seen_differs {
+        return ReleaseStartup::Current;
+    }
+    if hidden || start_settings {
+        ReleaseStartup::DeferNotes
+    } else {
+        ReleaseStartup::ShowNotes
+    }
+}
+
+fn same_version(left: &str, right: &str) -> bool {
+    left.trim().trim_start_matches(['v', 'V']) == right.trim().trim_start_matches(['v', 'V'])
+}
+
+fn updated_from_arg() -> Option<String> {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--updated-from=") {
+            let value = value.trim();
+            return (!value.is_empty()).then(|| value.to_owned());
+        }
+        if arg == "--updated-from" {
+            let value = args.next()?;
+            let value = value.trim();
+            return (!value.is_empty()).then(|| value.to_owned());
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -214,6 +286,7 @@ enum MinimalRetry {
     Reselect,
     Recovery,
     Snip,
+    ClipboardImage,
 }
 
 #[derive(Default)]
@@ -262,6 +335,10 @@ pub struct SettingsUi {
     pub recording: Option<String>,
     pub configured: HashSet<String>,
     pub saved_at: Option<Instant>,
+    /// `true` after an explicit Save, `false` after an instant toggle.
+    pub manual_save: bool,
+    pub hold_hotkeys: bool,
+    pub proxy_status: String,
     pub confirm_discard: bool,
     pub visible_secrets: HashSet<String>,
 }
@@ -292,6 +369,9 @@ impl SettingsUi {
             recording: None,
             configured: credentials.configured(),
             saved_at: None,
+            manual_save: false,
+            hold_hotkeys: false,
+            proxy_status: crate::ui::settings_proxy_status(),
             confirm_discard: false,
             visible_secrets: HashSet::new(),
         }
@@ -467,6 +547,8 @@ pub enum AppEvent {
 
 enum TrayEvent {
     Action(platform::TrayMenuAction),
+    /// Left-click the tray icon. The menu item "打开翻译面板" stays `Action(Open)`.
+    TogglePanel,
 }
 
 struct TranslationRun {
@@ -569,6 +651,10 @@ pub struct GlosynApp {
     pub previous_foreground: isize,
     /// Runtime do-not-disturb toggle; intentionally not persisted across restarts.
     pub selection_paused: bool,
+    pub whats_new: Option<WhatsNewState>,
+    pub last_snip_region: Option<LastSnipRegion>,
+    ocr_prefer_minimal: Option<bool>,
+    ocr_from_clipboard: bool,
 }
 
 impl Drop for GlosynApp {
@@ -585,7 +671,7 @@ impl Drop for GlosynApp {
 }
 
 impl GlosynApp {
-    pub fn new(wake: Wake, settings: Settings) -> Self {
+    pub fn new(wake: Wake, settings: Settings, settings_existed: bool) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
         diagnostics::set_file_logging(settings.diagnostics_logging);
         diagnostics::info(
@@ -657,7 +743,7 @@ impl GlosynApp {
                         button_state: tray_icon::MouseButtonState::Up,
                         ..
                     } => {
-                        let _ = tray_tx.send(TrayEvent::Action(platform::TrayMenuAction::Open));
+                        let _ = tray_tx.send(TrayEvent::TogglePanel);
                         icon_ctx.send();
                     }
                     tray_icon::TrayIconEvent::Click {
@@ -775,9 +861,14 @@ impl GlosynApp {
             last_focused_at: None,
             previous_foreground: 0,
             selection_paused: false,
+            whats_new: None,
+            last_snip_region: None,
+            ocr_prefer_minimal: None,
+            ocr_from_clipboard: false,
         };
         app.bubble.target_lang = app.settings.reading_language().into();
         app.bubble.focus_composer = !hidden && !start_settings;
+        app.bootstrap_release_notes(settings_existed, hidden, start_settings);
         if app.settings.service_enabled("dictionary") {
             translate::dictionary::warm_up({
                 let wake = app.wake.clone();
@@ -790,11 +881,6 @@ impl GlosynApp {
             app.notify(error.clone(), true);
         } else if let Some(warning) = app.hotkey_errors.first() {
             app.notify(warning.clone(), true);
-        } else if !hidden && std::env::args().any(|arg| arg == "--updated-from") {
-            app.notify(
-                format!("已自动更新至 v{}", env!("CARGO_PKG_VERSION")),
-                false,
-            );
         }
         if start_settings {
             let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Hidden);
@@ -883,6 +969,10 @@ impl GlosynApp {
             last_focused_at: Some(Instant::now()),
             previous_foreground: 0,
             selection_paused: false,
+            whats_new: None,
+            last_snip_region: None,
+            ocr_prefer_minimal: None,
+            ocr_from_clipboard: false,
         };
         app.bubble.target_lang = app.settings.reading_language().into();
         app
@@ -936,6 +1026,9 @@ impl GlosynApp {
     /// always restores automatic selection translation.
     pub fn toggle_pause_selection(&mut self) {
         self.selection_paused = !self.selection_paused;
+        if self.mode == Mode::Badge {
+            self.request_hide();
+        }
         if let Some(trig) = &self.trigger_handle {
             trig.update_config(self.trigger_config());
         }
@@ -951,7 +1044,19 @@ impl GlosynApp {
 
     /// Persist and apply a setting immediately while preserving every unsaved
     /// draft edit (credentials, URLs, paths, hotkeys, glossary) in the settings UI.
+    fn instant_setting_blocked(&mut self) -> bool {
+        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
+            self.notify("正在保存历史或安装更新，请稍候。".into(), true);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn apply_instant_setting(&mut self, change: impl Fn(&mut Settings)) {
+        if self.instant_setting_blocked() {
+            return;
+        }
         let mut next = self.settings.clone();
         change(&mut next);
         next.normalize();
@@ -978,11 +1083,9 @@ impl GlosynApp {
         }
         if let Some(ui) = &mut self.settings_ui {
             change(&mut ui.draft);
-            ui.draft.normalize();
             change(&mut ui.original_draft);
-            ui.original_draft.normalize();
-            ui.error = None;
             ui.saved_at = Some(Instant::now());
+            ui.manual_save = false;
         }
         let previous = std::mem::replace(&mut self.settings, next);
         self.apply_instant_side_effects(&previous);
@@ -1058,9 +1161,12 @@ impl GlosynApp {
     }
 
     pub fn max_bubble_height(&self) -> f32 {
-        active_monitor_work_height()
-            .map(|h| (h - 28.0).clamp(260.0, 760.0))
-            .unwrap_or(760.0)
+        let scale = self.active_ui_scale();
+        let cap = 760.0 * scale;
+        let available = active_monitor_work_height()
+            .map(|h| (h - 28.0).max(120.0))
+            .unwrap_or(cap);
+        available.min(cap)
     }
 
     pub fn max_minimal_height(&self) -> f32 {
@@ -1081,6 +1187,7 @@ impl GlosynApp {
             && let Some(ui) = &mut self.settings_ui
         {
             ui.recording = None;
+            ui.hold_hotkeys = false;
             ui.confirm_discard = false;
             if !ui.has_unsaved_changes() {
                 self.settings_ui = None;
@@ -1260,6 +1367,18 @@ impl GlosynApp {
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     ) {
+        let pinned = (self.mode == Mode::Bubble && self.bubble.pinned)
+            || (self.mode == Mode::Minimal && self.minimal.pinned);
+        if pinned
+            && self.settings.pin_follow_selection
+            && !deferred_capture
+            && !text.trim().is_empty()
+            && self.replacement.is_none()
+        {
+            let minimal = self.mode == Mode::Minimal;
+            self.open_with_text(text, minimal);
+            return;
+        }
         if self.replacement.is_some() || !matches!(self.mode, Mode::Hidden | Mode::Badge) {
             return;
         }
@@ -1405,6 +1524,11 @@ impl GlosynApp {
             if hidden {
                 self.open_with_text(pasted, self.settings.minimal_translation);
             } else {
+                if self.mode == Mode::Minimal {
+                    self.bubble.source_lang = "auto".into();
+                    self.bubble.target_lang_manual = false;
+                    self.bubble.target_lang = String::new();
+                }
                 self.paste_and_translate();
             }
             return;
@@ -1507,6 +1631,8 @@ impl GlosynApp {
         monitor: &screen::MonitorInfo,
     ) {
         let use_minimal = self.snip.text_only || self.settings.screenshot_minimal();
+        self.ocr_from_clipboard = false;
+        self.ocr_prefer_minimal = Some(use_minimal);
         if !self.try_clear_bubble() {
             self.show_bubble(None);
             return;
@@ -1561,6 +1687,8 @@ impl GlosynApp {
     }
 
     pub fn start_ocr_from_image(&mut self, image: image::RgbaImage) {
+        self.ocr_from_clipboard = true;
+        self.ocr_prefer_minimal = None;
         let use_minimal = match self.mode {
             Mode::Minimal => true,
             Mode::Bubble => false,
@@ -1609,6 +1737,174 @@ impl GlosynApp {
         });
     }
 
+    pub fn remember_last_snip(
+        &mut self,
+        monitor: &screen::MonitorInfo,
+        crop: (u32, u32, u32, u32),
+        anchor_logical: Point<f32>,
+    ) {
+        self.last_snip_region = Some(LastSnipRegion {
+            monitor_x: monitor.x,
+            monitor_y: monitor.y,
+            monitor_w: monitor.width,
+            monitor_h: monitor.height,
+            crop,
+            anchor_logical,
+            text_only: self.snip.text_only,
+        });
+    }
+
+    pub fn repeat_last_snip(&mut self) {
+        let Some(region) = self.last_snip_region.clone() else {
+            self.notify("还没有可重译的截图区域。".into(), true);
+            return;
+        };
+        if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
+            self.notify("正在处理其他任务，请稍后再重译上次区域。".into(), true);
+            return;
+        }
+        let use_minimal = match self.mode {
+            Mode::Bubble => false,
+            Mode::Minimal => true,
+            _ => region.text_only || self.settings.screenshot_minimal(),
+        };
+        if !self.try_clear_bubble() {
+            return;
+        }
+        self.ocr_from_clipboard = false;
+        self.ocr_prefer_minimal = Some(use_minimal);
+        self.snip.text_only = region.text_only;
+        let was_visible = self.mode != Mode::Hidden;
+        self.hide_for_snip();
+        let seq = self.capture_seq;
+        self.snip.busy = true;
+        let tx = self.event_sender();
+        let wake_ctx = self.wake.clone();
+        std::thread::spawn(move || {
+            if was_visible {
+                let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+            }
+            let _ = tx.send(AppEvent::Ocr {
+                seq,
+                result: recapture_snip_region(&region),
+            });
+            wake_ctx.send();
+        });
+    }
+
+    fn bootstrap_release_notes(&mut self, existed: bool, hidden: bool, start_settings: bool) {
+        let current = crate::updater::current_version();
+        let updated_from = updated_from_arg();
+        let decision = release_startup(
+            existed,
+            updated_from.as_deref(),
+            &self.settings.update.last_seen_version,
+            current,
+            hidden,
+            start_settings,
+        );
+        match decision {
+            ReleaseStartup::FreshInstall => self.mark_release_seen(false),
+            ReleaseStartup::Current => {}
+            ReleaseStartup::ShowNotes | ReleaseStartup::DeferNotes => {
+                let from = release_from_version(
+                    updated_from.as_deref(),
+                    &self.settings.update.last_seen_version,
+                    current,
+                );
+                let notes = crate::ui::whats_new::changelog_since(from.as_deref(), current);
+                let return_mode = if start_settings {
+                    Mode::Settings
+                } else if hidden {
+                    Mode::Hidden
+                } else {
+                    Mode::Bubble
+                };
+                self.whats_new = Some(WhatsNewState {
+                    from_version: from,
+                    version: current.trim_start_matches(['v', 'V']).to_owned(),
+                    notes,
+                    return_mode,
+                    deferred_banner: decision == ReleaseStartup::DeferNotes,
+                });
+                if decision == ReleaseStartup::ShowNotes {
+                    self.mode = Mode::WhatsNew;
+                    self.bubble.focus_composer = false;
+                }
+            }
+        }
+    }
+
+    pub fn open_whats_new(&mut self) {
+        let current = crate::updater::current_version();
+        let version = current.trim_start_matches(['v', 'V']).to_owned();
+        let (from, notes) = match self.whats_new.clone() {
+            Some(state) if same_version(&state.version, current) => {
+                (state.from_version, state.notes)
+            }
+            _ => {
+                let from =
+                    release_from_version(None, &self.settings.update.last_seen_version, current);
+                let notes = crate::ui::whats_new::changelog_since(from.as_deref(), current);
+                (from, notes)
+            }
+        };
+        let return_mode = match self.mode {
+            Mode::WhatsNew => self
+                .whats_new
+                .as_ref()
+                .map(|state| state.return_mode)
+                .unwrap_or(Mode::Bubble),
+            Mode::Hidden | Mode::Badge | Mode::Snip => Mode::Bubble,
+            other => other,
+        };
+        self.whats_new = Some(WhatsNewState {
+            from_version: from,
+            version,
+            notes,
+            return_mode,
+            deferred_banner: false,
+        });
+        self.set_mode(Mode::WhatsNew);
+    }
+
+    pub fn dismiss_whats_new(&mut self) {
+        self.mark_release_seen(true);
+        let return_mode = self
+            .whats_new
+            .take()
+            .map(|state| state.return_mode)
+            .unwrap_or(Mode::Bubble);
+        match return_mode {
+            Mode::Hidden => self.request_hide(),
+            Mode::Snip | Mode::Badge | Mode::WhatsNew => self.show_bubble(None),
+            other => self.set_mode(other),
+        }
+    }
+
+    pub fn dismiss_whats_new_banner(&mut self) {
+        if let Some(state) = &mut self.whats_new {
+            state.deferred_banner = false;
+        }
+    }
+
+    fn mark_release_seen(&mut self, notify_on_error: bool) {
+        let current = crate::updater::current_version().to_owned();
+        if same_version(&self.settings.update.last_seen_version, &current) {
+            return;
+        }
+        self.settings.update.last_seen_version = current.clone();
+        if let Some(ui) = &mut self.settings_ui {
+            ui.draft.update.last_seen_version.clone_from(&current);
+            ui.original_draft.update.last_seen_version = current;
+        }
+        if let Err(err) = config::save(&self.settings)
+            && notify_on_error
+        {
+            self.notify(err, true);
+        }
+    }
+
     pub fn copy_ocr_text(&mut self) {
         if let Some(text) = self.minimal.ocr_text.clone() {
             self.copy_text(&text, "已复制原文");
@@ -1638,6 +1934,33 @@ impl GlosynApp {
             trigger.set_badge_visible(mode == Mode::Badge);
         }
         self.wake.send();
+    }
+
+    /// Hide the panel for a screenshot without installing a staged update or
+    /// dropping the temporary translation style.
+    fn place_near_last_snip(&self, width: f32, height: f32) -> Option<(i32, i32)> {
+        let region = self.last_snip_region.as_ref()?;
+        let monitor = screen::monitor_at_point(
+            region.monitor_x.saturating_add(region.monitor_w as i32 / 2),
+            region.monitor_y.saturating_add(region.monitor_h as i32 / 2),
+        )?;
+        Some(position_in_monitor(
+            &monitor,
+            region.anchor_logical.x,
+            region.anchor_logical.y,
+            width,
+            height,
+        ))
+    }
+
+    pub(crate) fn hide_for_snip(&mut self) {
+        if self.mode == Mode::Hidden {
+            return;
+        }
+        audio::stop(None);
+        self.restore_focus = false;
+        self.suppress_focus_restore_once = false;
+        self.set_mode(Mode::Hidden);
     }
 
     pub(crate) fn request_hide(&mut self) {
@@ -2278,6 +2601,10 @@ impl GlosynApp {
     }
 
     fn save_quick_setting(&mut self, change: impl Fn(&mut Settings)) -> bool {
+        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
+            self.notify("正在保存历史或安装更新，请稍候。".into(), true);
+            return false;
+        }
         let mut next = self.settings.clone();
         change(&mut next);
         next.normalize();
@@ -2288,9 +2615,8 @@ impl GlosynApp {
         if let Some(ui) = &mut self.settings_ui {
             change(&mut ui.draft);
             change(&mut ui.original_draft);
-            ui.draft.normalize();
-            ui.original_draft.normalize();
             ui.saved_at = Some(Instant::now());
+            ui.manual_save = false;
         }
         let previous = std::mem::replace(&mut self.settings, next);
         self.apply_instant_side_effects(&previous);
@@ -3098,6 +3424,7 @@ impl GlosynApp {
                         self.update_state = crate::updater::UpdateState::UpToDate {
                             checked_at: Instant::now(),
                         };
+                        self.refresh_tray_state();
                     } else {
                         let effective_auto_update = self
                             .visible_settings()
@@ -3191,7 +3518,19 @@ impl GlosynApp {
                         self.refresh_tray_state();
                         // If user clicked "Download & Update" manually, or if `auto_update` is ON
                         // while Glosyn is quietly parked in the tray (`Mode::Hidden`), apply immediately!
-                        if manual
+                        let manual_blocked = manual
+                            && (self
+                                .settings_ui
+                                .as_ref()
+                                .is_some_and(|ui| ui.has_unsaved_changes())
+                                || self.history_busy);
+                        if manual_blocked {
+                            self.notify(
+                                "更新已下载就绪。请先保存设置或等待历史写入完成，再重启更新。"
+                                    .into(),
+                                true,
+                            );
+                        } else if manual
                             || (self.settings.update.auto_update
                                 && self.mode == Mode::Hidden
                                 && !needs_elevation)
@@ -3290,24 +3629,64 @@ impl GlosynApp {
                         Ok(text)
                     }
                 });
+                let prefer_minimal = self.ocr_prefer_minimal.take();
+                let from_clipboard = self.ocr_from_clipboard;
+                // A window the user already opened wins over the mode captured at snip time.
+                let minimal = match self.mode {
+                    Mode::Bubble => false,
+                    Mode::Minimal => true,
+                    _ => prefer_minimal.unwrap_or_else(|| self.settings.screenshot_minimal()),
+                };
                 match result {
                     Ok(text) if self.snip.text_only => {
                         self.snip.anchor_in_place = false;
                         self.minimal.loading = false;
-                        if self.mode == Mode::Minimal {
+                        if minimal {
+                            if self.mode != Mode::Minimal {
+                                self.minimal_height = 108.0;
+                                let min_w = self.minimal_width();
+                                self.window_position = self
+                                    .place_near_last_snip(min_w, self.minimal_height)
+                                    .or_else(|| position_bubble(min_w, self.minimal_height));
+                                self.set_mode(Mode::Minimal);
+                            }
                             self.minimal.ocr_text = Some(text);
+                            self.minimal.loading = false;
                         } else {
                             self.bubble.source = text;
                             self.bubble.local_ocr = true;
+                            if self.mode != Mode::Bubble {
+                                self.show_bubble(None);
+                                if let Some(pos) = self
+                                    .place_near_last_snip(self.bubble_width(), self.bubble_height)
+                                {
+                                    self.window_position = Some(pos);
+                                }
+                            }
                         }
                     }
-                    Ok(text) => self.open_with_text(text, self.settings.screenshot_minimal()),
+                    Ok(text) => self.open_with_text(text, minimal),
                     Err(err) => {
                         self.snip.anchor_in_place = false;
-                        if self.mode == Mode::Minimal {
+                        if minimal {
                             self.minimal.loading = false;
                             self.minimal.error = Some(err);
-                            self.minimal.retry = MinimalRetry::Snip;
+                            self.minimal.retry = if from_clipboard {
+                                MinimalRetry::ClipboardImage
+                            } else {
+                                MinimalRetry::Snip
+                            };
+                            if self.mode != Mode::Minimal {
+                                self.minimal_height = 96.0;
+                                let min_w = self.minimal_width();
+                                self.window_position = self
+                                    .place_near_last_snip(min_w, self.minimal_height)
+                                    .or_else(|| position_bubble(min_w, self.minimal_height));
+                                self.set_mode(Mode::Minimal);
+                            }
+                        } else if self.mode == Mode::Hidden && !minimal {
+                            self.show_bubble(Some(String::new()));
+                            self.notify(err, true);
                         } else {
                             self.notify(err, true);
                         }
@@ -3449,7 +3828,7 @@ impl GlosynApp {
             // Hide our own overlay without reordering other app windows so the
             // screenshot shows exactly what was behind Glosyn.
             self.suppress_focus_restore_once = true;
-            self.request_hide();
+            self.hide_for_snip();
         }
         let seq = self.next_capture_seq();
         self.snip.pending_capture = Some((seq, was_visible));
@@ -3591,6 +3970,7 @@ impl GlosynApp {
                 }
             }
             Mode::Settings => self.close_settings(),
+            Mode::WhatsNew => self.dismiss_whats_new(),
             _ => self.request_hide(),
         }
     }
@@ -3622,7 +4002,7 @@ impl GlosynApp {
         match self.minimal.retry {
             MinimalRetry::Recovery | MinimalRetry::Reselect => false,
             MinimalRetry::Selection => !selection::has_backup(),
-            MinimalRetry::Snip | MinimalRetry::Translate => true,
+            MinimalRetry::Snip | MinimalRetry::Translate | MinimalRetry::ClipboardImage => true,
         }
     }
 
@@ -3634,6 +4014,11 @@ impl GlosynApp {
             MinimalRetry::Selection => self.capture_selection(),
             MinimalRetry::Snip => self.begin_snip_with_mode(self.snip.text_only),
             MinimalRetry::Translate => self.submit(),
+            MinimalRetry::ClipboardImage => match selection::read_clipboard_image() {
+                Ok(Some(image)) => self.start_ocr_from_image(image),
+                Ok(None) => self.notify("剪贴板中已经没有图片。".into(), true),
+                Err(err) => self.notify(err, true),
+            },
             MinimalRetry::Recovery | MinimalRetry::Reselect => (),
         }
     }
@@ -3728,6 +4113,18 @@ impl GlosynApp {
             .map_or("", |c| c.text.as_str())
     }
 
+    pub fn reset_storage_dir_to_default(&mut self) {
+        let Some(ui) = &mut self.settings_ui else {
+            return;
+        };
+        ui.storage_draft.data_dir.clear();
+        ui.draft = ui.original_draft.clone();
+        self.dark = self
+            .settings
+            .dark_mode
+            .unwrap_or_else(platform::is_dark_mode);
+    }
+
     pub fn open_settings(&mut self) {
         self.invalidate_capture();
         if self.mode == Mode::Settings && self.settings_ui.is_some() {
@@ -3748,6 +4145,7 @@ impl GlosynApp {
         let ui = self
             .settings_ui
             .get_or_insert_with(|| SettingsUi::new(&self.settings, &self.credentials, return_mode));
+        ui.proxy_status = crate::ui::settings_proxy_status();
         ui.return_mode = return_mode;
         if ui.error.is_none() {
             ui.error = self.autostart_error.clone();
@@ -4140,6 +4538,8 @@ impl GlosynApp {
         }
         if let Err(err) = validate_hotkeys(&draft) {
             ui.error = Some(err);
+            ui.tab = SettingsTab::Hotkeys;
+            ui.hold_hotkeys = true;
             ui.saved_at = None;
             return;
         }
@@ -4164,6 +4564,9 @@ impl GlosynApp {
             keys.configure(&draft, true);
             if !keys.errors.is_empty() {
                 ui.error = Some(keys.errors.join(" / "));
+                ui.tab = SettingsTab::Hotkeys;
+                ui.hold_hotkeys = true;
+                keys.suspend();
                 ui.saved_at = None;
                 return;
             }
@@ -4199,6 +4602,8 @@ impl GlosynApp {
         }
         ui.error = None;
         ui.recording = None;
+        ui.hold_hotkeys = false;
+        ui.manual_save = true;
         ui.confirm_discard = false;
         ui.cleared.clear();
         self.credentials = Credentials::load(&draft.services);
@@ -4422,9 +4827,9 @@ impl GlosynApp {
     }
 
     fn poll_tray(&mut self) {
-        while let Ok(TrayEvent::Action(action)) = self.tray_rx.try_recv() {
-            match action {
-                platform::TrayMenuAction::Open => {
+        while let Ok(event) = self.tray_rx.try_recv() {
+            let action = match event {
+                TrayEvent::TogglePanel => {
                     let recently_focused = self.last_focused
                         || self
                             .last_focused_at
@@ -4443,6 +4848,14 @@ impl GlosynApp {
                     } else {
                         self.show_bubble(None);
                     }
+                    self.wake.send();
+                    continue;
+                }
+                TrayEvent::Action(action) => action,
+            };
+            match action {
+                platform::TrayMenuAction::Open => {
+                    self.show_bubble(None);
                     self.wake.send();
                 }
                 platform::TrayMenuAction::TranslateClipboard => {
@@ -4520,7 +4933,7 @@ impl GlosynApp {
         let recording = self
             .settings_ui
             .as_ref()
-            .is_some_and(|ui| ui.recording.is_some());
+            .is_some_and(|ui| ui.recording.is_some() || ui.hold_hotkeys);
         if recording != self.hotkey_recording {
             self.hotkey_recording = recording;
             if let Some(hotkeys) = &mut self.hotkeys {
@@ -4545,6 +4958,7 @@ impl GlosynApp {
                 TriggerEvent::DoubleCtrl { source_hwnd } => {
                     self.capture_selection_from(source_hwnd)
                 }
+                TriggerEvent::HoverSelection { .. } if self.selection_paused => {}
                 TriggerEvent::HoverSelection {
                     text,
                     cursor_phys,
@@ -4696,6 +5110,11 @@ impl GlosynApp {
     }
 
     pub fn activation_changed(&mut self, focused: bool) {
+        if !focused && self.mode == Mode::Snip {
+            self.cancel_snip();
+            self.last_focused = false;
+            return;
+        }
         if !focused && self.last_focused && self.mode == Mode::Minimal && self.replacement.is_some()
         {
             self.blur_replacement();
@@ -4723,6 +5142,53 @@ impl GlosynApp {
         }
         self.last_focused = focused;
     }
+}
+
+fn release_from_version(
+    updated_from: Option<&str>,
+    last_seen: &str,
+    current: &str,
+) -> Option<String> {
+    if let Some(from) = updated_from.filter(|old| !same_version(old, current)) {
+        return Some(from.to_owned());
+    }
+    let seen = last_seen.trim();
+    (!seen.is_empty() && !same_version(seen, current)).then(|| seen.to_owned())
+}
+
+fn recapture_snip_region(region: &LastSnipRegion) -> Result<String, String> {
+    let monitors = xcap::Monitor::all().map_err(|err| format!("无法枚举显示器：{err}"))?;
+    let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
+    let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
+    let monitor = monitors
+        .iter()
+        .find(|monitor| {
+            monitor.x().unwrap_or(i32::MIN) == region.monitor_x
+                && monitor.y().unwrap_or(i32::MIN) == region.monitor_y
+        })
+        .or_else(|| {
+            monitors.iter().find(|monitor| {
+                let x = monitor.x().unwrap_or(0);
+                let y = monitor.y().unwrap_or(0);
+                let width = monitor.width().unwrap_or(0) as i32;
+                let height = monitor.height().unwrap_or(0) as i32;
+                center_x >= x && center_y >= y && center_x < x + width && center_y < y + height
+            })
+        })
+        .ok_or_else(|| "找不到上次截图所在的显示器".to_owned())?;
+    let image = monitor
+        .capture_image()
+        .map_err(|err| format!("截图失败：{err}"))?;
+    let (x, y, width, height) = region.crop;
+    if width == 0
+        || height == 0
+        || x.saturating_add(width) > image.width()
+        || y.saturating_add(height) > image.height()
+    {
+        return Err("上次选区已超出当前屏幕范围。".into());
+    }
+    let crop = image::imageops::crop_imm(&image, x, y, width, height).to_image();
+    crate::ocr::recognize(&crop)
 }
 
 fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
@@ -5196,6 +5662,34 @@ mod tests {
         settings.hotkeys.ocr = ocr.to_owned();
         settings.hotkeys.minimal_translation = minimal.to_owned();
         settings
+    }
+
+    #[test]
+    fn release_notes_follow_install_upgrade_and_hidden_startup() {
+        assert_eq!(
+            release_startup(false, None, "", "0.4.0", false, false),
+            ReleaseStartup::FreshInstall
+        );
+        assert_eq!(
+            release_startup(true, Some("0.3.0"), "0.3.0", "0.4.0", false, false),
+            ReleaseStartup::ShowNotes
+        );
+        assert_eq!(
+            release_startup(true, Some("v0.3.0"), "0.3.0", "0.4.0", true, false),
+            ReleaseStartup::DeferNotes
+        );
+        assert_eq!(
+            release_startup(true, None, "0.3.0", "0.4.0", false, true),
+            ReleaseStartup::DeferNotes
+        );
+        assert_eq!(
+            release_startup(true, None, "v0.4.0", "0.4.0", false, false),
+            ReleaseStartup::Current
+        );
+        assert_eq!(
+            release_startup(true, Some("0.4.0"), "0.3.0", "0.4.0", false, false),
+            ReleaseStartup::ShowNotes
+        );
     }
 
     #[test]

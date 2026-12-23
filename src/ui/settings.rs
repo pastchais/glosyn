@@ -19,6 +19,34 @@ fn edit(
     })
 }
 
+pub(super) fn proxy_status_label() -> String {
+    if let Some(url) = platform::system_proxy_url() {
+        format!("网络：系统代理 ({})", redact_proxy(&url))
+    } else if platform::has_env_proxy() {
+        "网络：环境变量代理".into()
+    } else {
+        "网络：直连模式".into()
+    }
+}
+
+fn redact_proxy(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    match rest.split_once('@') {
+        Some((creds, host)) if creds.contains(':') => format!("{scheme}://{host}"),
+        _ => url.to_owned(),
+    }
+}
+
+fn service_reorder_stays_on_draft(m: &GlosynApp, service: Option<&str>) -> bool {
+    let draft_diverged = m.settings_ui.as_ref().is_some_and(|ui| {
+        ui.draft.services.custom != m.settings.services.custom
+            || ui.draft.services.order != m.settings.services.order
+    });
+    draft_diverged || service.is_some_and(|name| m.settings.services.resolve(name).is_none())
+}
+
 fn connection_status(test: &TestState, cx: &App) -> (&'static str, Hsla) {
     if test.running {
         ("正在测试", cx.theme().accent_foreground)
@@ -226,11 +254,7 @@ fn service_drop_targets(model: &Entity<GlosynApp>, index: usize) -> Div {
             })
             .on_drop(move |drag: &ServiceDrag, _, cx| {
                 model.update(cx, |m, _| {
-                    let has_unsaved_custom = m
-                        .settings_ui
-                        .as_ref()
-                        .is_some_and(|s| s.draft.services.custom != m.settings.services.custom);
-                    if has_unsaved_custom || m.settings.services.resolve(&drag.service).is_none() {
+                    if service_reorder_stays_on_draft(m, Some(&drag.service)) {
                         if let Some(s) = &mut m.settings_ui {
                             s.draft
                                 .services
@@ -451,6 +475,11 @@ impl Panel {
             div().text_color(cx.theme().danger).child(error.clone())
         } else if let Some(n) = &model.read(cx).notice {
             div().child(notice(n, cx))
+        } else if changed {
+            row()
+                .gap_2()
+                .child(style::dot(rgb(0xf59e0b).into()))
+                .child("有未保存的修改")
         } else if s.tab == SettingsTab::Services
             && let Some((service, test)) = latest_test
         {
@@ -462,20 +491,15 @@ impl Panel {
                     .child(format!("{label} · {}", service.label(&s.draft.services))),
             )
         } else {
-            row()
-                .gap_2()
-                .child(style::dot(if changed {
-                    rgb(0xf59e0b).into()
-                } else {
-                    cx.theme().success
-                }))
-                .child(if changed {
-                    "有未保存的修改"
+            row().gap_2().child(style::dot(cx.theme().success)).child(
+                if s.saved_at.is_some() && s.manual_save {
+                    "已保存"
                 } else if s.saved_at.is_some() {
                     "已自动保存"
                 } else {
                     "已同步"
-                })
+                },
+            )
         };
         let footer_button = |id, label| command(id, label).flex_shrink_0().h(rems(2.15)).px_3();
         let actions = row()
@@ -703,6 +727,35 @@ impl Panel {
                     d.screenshot_minimal(),
                     |s, v| s.ocr_minimal = Some(v),
                 ),
+                setting(
+                    "截图识别语言",
+                    div()
+                        .w(px(156.))
+                        .bg(cx.theme().secondary)
+                        .rounded(px(7.))
+                        .child(choice(
+                            command("ocr-lang", config::ocr_language_label(&d.ocr_language)),
+                            config::OCR_LANGUAGE_PRESETS
+                                .iter()
+                                .map(|(code, label)| ((*code).to_owned(), (*label).to_owned()))
+                                .collect(),
+                            d.ocr_language.clone(),
+                            &m,
+                            |m, value| m.apply_instant_setting(|s| s.ocr_language = value.into()),
+                        )),
+                ),
+                instant_toggle(
+                    &m,
+                    "固定窗口时自动跟随划词",
+                    d.pin_follow_selection,
+                    |s, v| s.pin_follow_selection = v,
+                ),
+                instant_toggle(
+                    &m,
+                    "按前景应用自动切换翻译场景",
+                    d.app_scene_presets,
+                    |s, v| s.app_scene_presets = v,
+                ),
                 instant_toggle(
                     &m,
                     "失焦后自动收起浮窗",
@@ -884,12 +937,14 @@ impl Panel {
                         format!("reset-{label}"),
                         if dictionary { "跟随配置" } else { "默认" },
                     )
-                    .on_click(edit(&self.model, move |s| {
+                    .on_click(action(&self.model, move |m| {
                         if dictionary {
-                            s.storage_draft.dictionary_dir.clear();
-                        } else {
-                            s.storage_draft.data_dir.clear();
+                            if let Some(s) = &mut m.settings_ui {
+                                s.storage_draft.dictionary_dir.clear();
+                            }
+                            return;
                         }
+                        m.reset_storage_dir_to_default();
                     })),
                 )
             })
@@ -968,13 +1023,7 @@ impl Panel {
             }
         }
         let scroll = scroll.clone();
-        let network = if let Some(url) = platform::system_proxy_url() {
-            format!("网络：系统代理 ({url})")
-        } else if platform::has_env_proxy() {
-            "网络：环境变量代理".into()
-        } else {
-            "网络：直连模式".into()
-        };
+        let network = s.proxy_status.clone();
         let menu_model = model.clone();
         let mut body = page()
             .gap_2()
@@ -1025,10 +1074,7 @@ impl Panel {
                         tool("reset-order", "list-restart", "恢复默认顺序").on_click(action(
                             &model,
                             |m| {
-                                let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
-                                    s.draft.services.custom != m.settings.services.custom
-                                });
-                                if has_unsaved_custom {
+                                if service_reorder_stays_on_draft(m, None) {
                                     if let Some(s) = &mut m.settings_ui {
                                         s.draft.services.order = config::DEFAULT_ORDER
                                             .iter()
@@ -1166,7 +1212,9 @@ impl Panel {
                         .px_1()
                         .rounded(px(4.))
                         .bg(cx.theme().secondary)
-                        .text_color(if configured {
+                        .text_color(if status == "待配置" {
+                            rgb(0xc98719).into()
+                        } else if configured {
                             cx.theme().success
                         } else {
                             cx.theme().muted_foreground
@@ -1178,11 +1226,7 @@ impl Panel {
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
                         .on_click(action(&model, move |m| {
-                            let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
-                                s.draft.services.custom != m.settings.services.custom
-                            });
-                            if has_unsaved_custom || m.settings.services.resolve(&key_up).is_none()
-                            {
+                            if service_reorder_stays_on_draft(m, Some(&key_up)) {
                                 if let Some(s) = &mut m.settings_ui {
                                     s.draft
                                         .services
@@ -1199,12 +1243,7 @@ impl Panel {
                     tool(format!("down-{id}"), "arrow-down", "下移")
                         .disabled(index + 1 == list.order.len())
                         .on_click(action(&model, move |m| {
-                            let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
-                                s.draft.services.custom != m.settings.services.custom
-                            });
-                            if has_unsaved_custom
-                                || m.settings.services.resolve(&key_down).is_none()
-                            {
+                            if service_reorder_stays_on_draft(m, Some(&key_down)) {
                                 if let Some(s) = &mut m.settings_ui {
                                     s.draft.services.move_service(&key_down, index + 2);
                                 }
@@ -1575,11 +1614,11 @@ impl Panel {
         page().child(global).child(panel).child(group(
             "输入与划词",
             [
-                toggle(
+                instant_toggle(
                     &m,
                     "使用 Ctrl+Enter 提交翻译",
                     hk.app.submit_with_ctrl_enter,
-                    |d, v| d.hotkeys.app.submit_with_ctrl_enter = v,
+                    |s, v| s.hotkeys.app.submit_with_ctrl_enter = v,
                 ),
                 v_flex()
                     .child(instant_toggle(
@@ -1667,7 +1706,13 @@ impl Panel {
                     "自定义镜像地址".into(),
                 )))
                 .collect(),
-            u.mirror.clone(),
+            if preset.is_some() {
+                preset
+                    .map(|(value, _)| (*value).to_owned())
+                    .unwrap_or_else(|| u.mirror.clone())
+            } else {
+                "https://".into()
+            },
             &m,
             |m, v| {
                 if config::UPDATE_MIRROR_PRESETS
@@ -2050,6 +2095,10 @@ impl Panel {
 
         page()
             .child(brand)
+            .child(
+                command("whats-new", "查看本版更新内容")
+                    .on_click(action(&m, GlosynApp::open_whats_new)),
+            )
             .child(group("版本更新", rows, cx))
             .child(diag_group)
             .child(
