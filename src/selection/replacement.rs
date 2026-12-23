@@ -247,11 +247,34 @@ fn browser_document(
     }
 }
 
+enum DocumentProbe {
+    Document(Document),
+    ReadOnly,
+    Fallback,
+}
+
+impl DocumentProbe {
+    fn into_document(self) -> Option<Document> {
+        match self {
+            Self::Document(doc) => Some(doc),
+            Self::ReadOnly | Self::Fallback => None,
+        }
+    }
+}
+
 fn document(
     root: isize,
     control: isize,
     cancelled: &CaptureCancellation,
 ) -> Result<Option<Document>, &'static str> {
+    probe_document(root, control, cancelled).map(DocumentProbe::into_document)
+}
+
+fn probe_document(
+    root: isize,
+    control: isize,
+    cancelled: &CaptureCancellation,
+) -> Result<DocumentProbe, &'static str> {
     let mut name = [0u16; 128];
     let len = unsafe { GetClassNameW(HWND(control as *mut _), &mut name) };
     let class = String::from_utf16_lossy(&name[..len as usize]).to_ascii_lowercase();
@@ -266,7 +289,9 @@ fn document(
         {
             return Err(PASSWORD);
         }
-        return Ok(native_document(control, rich));
+        return Ok(
+            native_document(control, rich).map_or(DocumentProbe::Fallback, DocumentProbe::Document)
+        );
     }
     let browser = platform::process_executable_name(root).is_some_and(|name| {
         matches!(
@@ -284,9 +309,18 @@ fn document(
                 return Some(Err(PASSWORD));
             }
             if browser && let Some((doc, _)) = browser_document(root, &uia, &element) {
-                return Some(Ok(Some(doc)));
+                return Some(Ok(DocumentProbe::Document(doc)));
             }
-            Some(Ok(None))
+            if let Ok(value) =
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                && value
+                    .CurrentIsReadOnly()
+                    .ok()
+                    .is_some_and(|flag| flag.as_bool())
+            {
+                return Some(Ok(DocumentProbe::ReadOnly));
+            }
+            Some(Ok(DocumentProbe::Fallback))
         })
         .ok_or("无法核对输入框，请重新选中后再试。")?
 }
@@ -306,7 +340,8 @@ pub(crate) fn capture(
         return Err(CaptureError::Cancelled);
     }
     let control = focused_control(root).ok_or(CHANGED)?;
-    if let Some(doc) = document(root, control, cancelled)? {
+    let probe = probe_document(root, control, cancelled)?;
+    if let DocumentProbe::Document(doc) = probe {
         if root != platform::foreground_window()
             || focused_control(root) != Some(control)
             || cancelled.is_cancelled()
@@ -337,15 +372,9 @@ pub(crate) fn capture(
                 target: Some(target),
             });
         }
-        if matches!(doc.editor, Editor::Browser(_))
-            && doc.writable
-            && let Some(target) =
-                paste_fallback_target(root, owner, pid, control, epoch, &text, cancelled)?
-        {
-            return Ok(Captured {
-                text,
-                target: Some(target),
-            });
+        if matches!(doc.editor, Editor::Browser(_)) && doc.writable {
+            let target = paste_fallback_target(root, owner, pid, control, epoch, &text);
+            return Ok(Captured { text, target });
         }
         return Ok(Captured { text, target: None });
     }
@@ -359,9 +388,14 @@ pub(crate) fn capture(
         serde_json::json!({
             "exe": platform::process_executable_name(root),
             "control_class": platform::window_class_name(control),
+            "readonly": matches!(probe, DocumentProbe::ReadOnly),
         }),
     );
-    let target = paste_fallback_target(root, owner, pid, control, epoch, &text, cancelled)?;
+    let target = if matches!(probe, DocumentProbe::ReadOnly) {
+        None
+    } else {
+        paste_fallback_target(root, owner, pid, control, epoch, &text)
+    };
     Ok(Captured { text, target })
 }
 
@@ -372,18 +406,14 @@ fn paste_fallback_target(
     control: isize,
     epoch: Option<u64>,
     text: &str,
-    cancelled: &CaptureCancellation,
-) -> Result<Option<Target>, &'static str> {
+) -> Option<Target> {
     if owner == 0 || text.trim().is_empty() {
-        return Ok(None);
+        return None;
     }
     if platform::window_integrity_relation(root) == platform::IntegrityRelation::ElevatedTarget {
-        return Ok(None);
+        return None;
     }
-    if focused_value_readonly(cancelled)? {
-        return Ok(None);
-    }
-    Ok(Some(Target {
+    Some(Target {
         epoch,
         root,
         pid,
@@ -394,32 +424,7 @@ fn paste_fallback_target(
         },
         range: 0..0,
         digest: [0; 32],
-    }))
-}
-
-fn focused_value_readonly(cancelled: &CaptureCancellation) -> Result<bool, &'static str> {
-    match uia_gate().query(cancelled, Duration::from_millis(400), || unsafe {
-        let _com = ComGuard::init_mta()?;
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let element = uia.GetFocusedElement().ok()?;
-        if element.CurrentIsPassword().ok()?.as_bool() {
-            return Some(Err(PASSWORD));
-        }
-        if let Ok(value) =
-            element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            && value
-                .CurrentIsReadOnly()
-                .ok()
-                .is_some_and(|flag| flag.as_bool())
-        {
-            return Some(Ok(true));
-        }
-        Some(Ok(false))
-    }) {
-        Some(result) => result,
-        None => Ok(false),
-    }
+    })
 }
 
 fn window_alive(hwnd: isize) -> bool {

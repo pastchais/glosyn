@@ -237,6 +237,7 @@ impl Panel {
                     this.model.update(cx, |app, _| {
                         if app.has_deferred_services() {
                             app.dispatch_deferred_services();
+                            app.wake.send();
                         }
                     });
                 }
@@ -434,17 +435,15 @@ impl Panel {
             }
             if m.replacing() {
                 let locked = m.replacement_writing() || self.replacement_editor.is_some();
-                let source = if m.bubble.source_mixed {
+                let polishing = m.replacement_polishing();
+                let source = if polishing {
+                    "润色"
+                } else if m.bubble.source_mixed {
                     "混合文本"
                 } else if m.bubble.detected.is_empty() {
                     "待确认"
                 } else {
                     languages::short_name(&m.bubble.detected)
-                };
-                let source = if m.replacement_polishing() {
-                    format!("润色 · {}", languages::short_name(&m.bubble.target_lang))
-                } else {
-                    source.to_owned()
                 };
                 let alt_target = m.alternate_replacement_target();
                 let route = row()
@@ -452,7 +451,7 @@ impl Panel {
                     .pb_2()
                     .text_sm()
                     .child(source)
-                    .child("→")
+                    .child(if polishing { "·" } else { "→" })
                     .child(choice(
                         command(
                             "replace-language",

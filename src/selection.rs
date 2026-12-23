@@ -1322,6 +1322,15 @@ pub(crate) fn verify_clipboard_copy(expected: String) -> impl FnOnce() {
 const MAX_DIB_EDGE: u32 = 16_384;
 const MAX_DIB_BYTES: u64 = 64 * 1024 * 1024;
 
+pub fn clipboard_has_image() -> bool {
+    unsafe {
+        let png = RegisterClipboardFormatW(windows::core::w!("PNG"));
+        (png != 0 && IsClipboardFormatAvailable(png).is_ok())
+            || IsClipboardFormatAvailable(17).is_ok()
+            || IsClipboardFormatAvailable(8).is_ok()
+    }
+}
+
 pub fn read_clipboard_image() -> Result<Option<image::RgbaImage>, String> {
     unsafe {
         let open_deadline = Instant::now() + Duration::from_millis(200);
@@ -1333,24 +1342,27 @@ pub fn read_clipboard_image() -> Result<Option<image::RgbaImage>, String> {
         }
         let _open = OpenClipboardGuard;
         let png = RegisterClipboardFormatW(windows::core::w!("PNG"));
-        let mut png_error = None;
+        let mut last_error = None;
         if png != 0
             && IsClipboardFormatAvailable(png).is_ok()
             && let Some(bytes) = clipboard_bytes(png)?
         {
             match image::load_from_memory(&bytes) {
                 Ok(image) => return Ok(Some(image.to_rgba8())),
-                Err(err) => png_error = Some(format!("无法解码剪贴板 PNG：{err}")),
+                Err(err) => last_error = Some(format!("无法解码剪贴板 PNG：{err}")),
             }
         }
         for format in [17u32, 8] {
             if IsClipboardFormatAvailable(format).is_ok()
                 && let Some(bytes) = clipboard_bytes(format)?
             {
-                return decode_dib_to_rgba(&bytes).map(Some);
+                match decode_dib_to_rgba(&bytes) {
+                    Ok(image) => return Ok(Some(image)),
+                    Err(err) => last_error = Some(err),
+                }
             }
         }
-        if let Some(err) = png_error {
+        if let Some(err) = last_error {
             return Err(err);
         }
         Ok(None)
@@ -1399,7 +1411,10 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
     if !(1..=MAX_DIB_EDGE).contains(&width) || !(1..=MAX_DIB_EDGE).contains(&height) {
         return Err("DIB 尺寸超出限制。".into());
     }
-    if !matches!(bit_count, 24 | 32) || !matches!(compression, 0 | 3) {
+    if !matches!(bit_count, 24 | 32)
+        || !matches!(compression, 0 | 3)
+        || (compression == 3 && bit_count != 32)
+    {
         return Err("仅支持 24/32 位未压缩 DIB。".into());
     }
     let pixels = (width as u64)
@@ -1425,9 +1440,19 @@ pub(crate) fn decode_dib_to_rgba(bytes: &[u8]) -> Result<image::RgbaImage, Strin
     }
     let (red, green, blue, alpha, mask_bytes) =
         dib_masks(bytes, header_size, compression, bit_count)?;
+    let palette_bytes = if header_size == 40 && compression == 0 {
+        let clr_used = read_u32(bytes, 32)? as usize;
+        if clr_used > 65_536 {
+            return Err("DIB 调色板超出限制。".into());
+        }
+        clr_used.checked_mul(4).ok_or("DIB 调色板溢出。")?
+    } else {
+        0
+    };
     let masks = (red, green, blue, alpha);
     let pixel_offset = header_size
         .checked_add(mask_bytes)
+        .and_then(|offset| offset.checked_add(palette_bytes))
         .ok_or("DIB 偏移溢出。")?;
     let end = (pixel_offset as u64)
         .checked_add(pixel_bytes)
@@ -1518,12 +1543,16 @@ fn mask_channel(pixel: u32, mask: u32) -> u8 {
         return 0;
     }
     let shift = mask.trailing_zeros();
+    let shifted = (mask >> shift) as u64;
+    if shifted == 0 || (shifted & (shifted + 1)) != 0 {
+        return 0;
+    }
     let bits = mask.count_ones();
-    let value = (pixel & mask) >> shift;
+    let value = ((pixel & mask) >> shift) as u64;
     if bits >= 8 {
         (value >> (bits - 8)) as u8
     } else {
-        let max = (1u32 << bits) - 1;
+        let max = (1u64 << bits) - 1;
         ((value * 255) / max) as u8
     }
 }
@@ -1886,5 +1915,13 @@ mod tests {
         assert!(decode_dib_to_rgba(&info_header(i32::MAX, i32::MAX, 32, 0)).is_err());
         assert!(decode_dib_to_rgba(&info_header(2, 2, 8, 0)).is_err());
         assert!(decode_dib_to_rgba(&dib(&info_header(8, 8, 32, 0), &[0, 1, 2, 3])).is_err());
+        assert!(decode_dib_to_rgba(&dib(&info_header(1, -1, 24, 3), &[0; 16])).is_err());
+        assert_eq!(mask_channel(0xFFFF_FFFF, 0x00FF_0001), 0);
+
+        let mut with_palette = info_header(1, -1, 24, 0);
+        with_palette[32..36].copy_from_slice(&1u32.to_le_bytes());
+        let paletted =
+            decode_dib_to_rgba(&dib(&with_palette, &[0, 0, 0, 0, 10, 20, 30, 0])).unwrap();
+        assert_eq!(paletted.get_pixel(0, 0).0, [30, 20, 10, 255]);
     }
 }

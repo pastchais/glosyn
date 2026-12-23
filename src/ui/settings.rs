@@ -226,10 +226,23 @@ fn service_drop_targets(model: &Entity<GlosynApp>, index: usize) -> Div {
             })
             .on_drop(move |drag: &ServiceDrag, _, cx| {
                 model.update(cx, |m, _| {
-                    m.apply_instant_setting(|s| {
-                        s.services
-                            .move_service(&drag.service, index + usize::from(after));
-                    });
+                    let has_unsaved_custom = m
+                        .settings_ui
+                        .as_ref()
+                        .is_some_and(|s| s.draft.services.custom != m.settings.services.custom);
+                    if has_unsaved_custom || m.settings.services.resolve(&drag.service).is_none() {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.draft
+                                .services
+                                .move_service(&drag.service, index + usize::from(after));
+                            m.wake.send();
+                        }
+                    } else {
+                        m.apply_instant_setting(|s| {
+                            s.services
+                                .move_service(&drag.service, index + usize::from(after));
+                        });
+                    }
                 });
             })
     };
@@ -1012,12 +1025,25 @@ impl Panel {
                         tool("reset-order", "list-restart", "恢复默认顺序").on_click(action(
                             &model,
                             |m| {
-                                m.apply_instant_setting(|s| {
-                                    s.services.order = config::DEFAULT_ORDER
-                                        .iter()
-                                        .map(|s| s.to_string())
-                                        .collect();
+                                let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
+                                    s.draft.services.custom != m.settings.services.custom
                                 });
+                                if has_unsaved_custom {
+                                    if let Some(s) = &mut m.settings_ui {
+                                        s.draft.services.order = config::DEFAULT_ORDER
+                                            .iter()
+                                            .map(|s| s.to_string())
+                                            .collect();
+                                        s.draft.normalize();
+                                    }
+                                } else {
+                                    m.apply_instant_setting(|s| {
+                                        s.services.order = config::DEFAULT_ORDER
+                                            .iter()
+                                            .map(|s| s.to_string())
+                                            .collect();
+                                    });
+                                }
                             },
                         )),
                     ),
@@ -1111,9 +1137,14 @@ impl Panel {
                             let model = model.clone();
                             move |_, _, cx| {
                                 model.update(cx, |m, _| {
-                                    m.apply_instant_setting(|s| {
-                                        toggle_name(&mut s.services.enabled, &key)
-                                    });
+                                    if m.settings.services.resolve(&key).is_some() {
+                                        m.apply_instant_setting(|s| {
+                                            toggle_name(&mut s.services.enabled, &key)
+                                        });
+                                    } else if let Some(s) = &mut m.settings_ui {
+                                        toggle_name(&mut s.draft.services.enabled, &key);
+                                        m.wake.send();
+                                    }
                                 });
                             }
                         }),
@@ -1147,18 +1178,41 @@ impl Panel {
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
                         .on_click(action(&model, move |m| {
-                            m.apply_instant_setting(|s| {
-                                s.services.move_service(&key_up, index.saturating_sub(1))
+                            let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
+                                s.draft.services.custom != m.settings.services.custom
                             });
+                            if has_unsaved_custom || m.settings.services.resolve(&key_up).is_none()
+                            {
+                                if let Some(s) = &mut m.settings_ui {
+                                    s.draft
+                                        .services
+                                        .move_service(&key_up, index.saturating_sub(1));
+                                }
+                            } else {
+                                m.apply_instant_setting(|s| {
+                                    s.services.move_service(&key_up, index.saturating_sub(1))
+                                });
+                            }
                         })),
                 )
                 .child(
                     tool(format!("down-{id}"), "arrow-down", "下移")
                         .disabled(index + 1 == list.order.len())
                         .on_click(action(&model, move |m| {
-                            m.apply_instant_setting(|s| {
-                                s.services.move_service(&key_down, index + 2)
+                            let has_unsaved_custom = m.settings_ui.as_ref().is_some_and(|s| {
+                                s.draft.services.custom != m.settings.services.custom
                             });
+                            if has_unsaved_custom
+                                || m.settings.services.resolve(&key_down).is_none()
+                            {
+                                if let Some(s) = &mut m.settings_ui {
+                                    s.draft.services.move_service(&key_down, index + 2);
+                                }
+                            } else {
+                                m.apply_instant_setting(|s| {
+                                    s.services.move_service(&key_down, index + 2)
+                                });
+                            }
                         })),
                 )
                 .child(
@@ -1615,7 +1669,16 @@ impl Panel {
                 .collect(),
             u.mirror.clone(),
             &m,
-            |m, v| m.apply_instant_setting(|s| s.update.mirror = v.into()),
+            |m, v| {
+                if config::UPDATE_MIRROR_PRESETS
+                    .iter()
+                    .any(|(preset, _)| preset.eq_ignore_ascii_case(v))
+                {
+                    m.apply_instant_setting(|s| s.update.mirror = v.into());
+                } else if let Some(s) = &mut m.settings_ui {
+                    s.draft.update.mirror = v.into();
+                }
+            },
         );
         let mut rows = vec![
             instant_toggle(

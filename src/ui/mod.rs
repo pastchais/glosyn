@@ -56,7 +56,9 @@ struct ResizeDrag {
     /// Physical pixels per base (ui_scale = 1) width unit.
     unit: f32,
     mon_scale: f32,
+    start_cursor_x: f32,
     start_left: f32,
+    start_right: f32,
     start_top: f32,
     height: f32,
     start_width: f32,
@@ -362,6 +364,9 @@ impl Panel {
         let Some(mon) = screen::monitor_at_point((left + right) / 2, top) else {
             return;
         };
+        let Some((cursor_x, _)) = screen::cursor_position() else {
+            return;
+        };
         let ui_scale = self.model.read(cx).active_ui_scale();
         let unit = (mon.scale * ui_scale).max(0.1);
         let start_width = ((right - left) as f32 / unit)
@@ -370,7 +375,9 @@ impl Panel {
             side,
             unit,
             mon_scale: mon.scale.max(0.1),
+            start_cursor_x: cursor_x as f32,
             start_left: left as f32,
+            start_right: right as f32,
             start_top: top as f32,
             height: (bottom - top).max(1) as f32,
             start_width,
@@ -392,25 +399,24 @@ impl Panel {
             return;
         }
         let hwnd = platform::main_window();
-        let Some((cur_left, _, _, _)) = platform::window_rect(hwnd) else {
+        let Some((cursor_x, _)) = screen::cursor_position() else {
             return;
         };
-        let pointer = cur_left as f32 + f32::from(event.position.x) * drag.mon_scale;
+        let delta = cursor_x as f32 - drag.start_cursor_x;
         let (new_left, width) = match drag.side {
             ResizeSide::Right => {
                 let max_width = ((drag.work_right - drag.start_left) / drag.unit)
                     .clamp(config::MIN_BUBBLE_WIDTH, config::MAX_BUBBLE_WIDTH);
-                let width = ((pointer - drag.start_left) / drag.unit)
+                let width = (drag.start_width + delta / drag.unit)
                     .clamp(config::MIN_BUBBLE_WIDTH, max_width);
                 (drag.start_left, width)
             }
             ResizeSide::Left => {
-                let right_edge = drag.start_left + drag.start_width * drag.unit;
-                let max_width = ((right_edge - drag.work_left) / drag.unit)
+                let max_width = ((drag.start_right - drag.work_left) / drag.unit)
                     .clamp(config::MIN_BUBBLE_WIDTH, config::MAX_BUBBLE_WIDTH);
-                let width =
-                    ((right_edge - pointer) / drag.unit).clamp(config::MIN_BUBBLE_WIDTH, max_width);
-                let left = (right_edge - width * drag.unit).max(drag.work_left);
+                let width = (drag.start_width - delta / drag.unit)
+                    .clamp(config::MIN_BUBBLE_WIDTH, max_width);
+                let left = (drag.start_right - width * drag.unit).max(drag.work_left);
                 (left, width)
             }
         };
@@ -592,6 +598,7 @@ impl Panel {
                 m.submit();
             } else if key.key == "tab"
                 && m.mode == Mode::Minimal
+                && m.minimal.ocr_text.is_none()
                 && key.modifiers == Modifiers::default()
             {
                 m.toggle_replacement_target();
@@ -604,7 +611,7 @@ impl Panel {
                 && !key.modifiers.platform
             {
                 // Clipboard images cannot be pasted by the text editor itself.
-                if clipboard_has_text() {
+                if clipboard_has_text() || !crate::selection::clipboard_has_image() {
                     return false;
                 }
                 m.paste_and_translate();

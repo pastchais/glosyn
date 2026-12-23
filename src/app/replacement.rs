@@ -292,7 +292,12 @@ impl GlosynApp {
         if self.replacement_polishing() {
             self.replacement.as_mut().unwrap().polish = false;
             self.bubble.target_lang_manual = false;
-            self.bubble.target_lang = self.settings.reading_language().into();
+            let direction = if self.bubble.detected.is_empty() {
+                self.bubble.source_lang.as_str()
+            } else {
+                self.bubble.detected.as_str()
+            };
+            self.bubble.target_lang = self.settings.translation_target(direction, "");
             self.submit();
             return;
         }
@@ -711,6 +716,34 @@ mod tests {
         assert!(!app.replacement_polishing());
         assert_eq!(app.bubble.target_lang, "zh-HANS");
         assert!(!app.active_run.as_ref().unwrap().request.polish);
+    }
+
+    #[test]
+    fn exiting_polish_for_native_source_returns_to_configured_foreign_language() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "ja".into(),
+            foreign: "fr".into(),
+        });
+        app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+        app.preview_replacement(Captured {
+            text: "こんにちは".into(),
+            target: Some(Target::paste_fallback_for_test()),
+        });
+        assert_eq!(app.bubble.target_lang, "fr");
+        assert!(app.replacement_uses_paste_fallback());
+        app.toggle_replacement_polish();
+        assert!(app.replacement_polishing());
+        assert_eq!(app.bubble.target_lang, "ja");
+        app.toggle_replacement_polish();
+        assert!(!app.replacement_polishing());
+        assert_eq!(app.bubble.target_lang, "fr");
     }
 
     #[test]

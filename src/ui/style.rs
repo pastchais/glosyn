@@ -36,7 +36,8 @@ gpui_kit::assets::icon_assets!(
         Settings,
         Clock,
         BookOpen,
-        Clipboard
+        Clipboard,
+        Crop
     ]
 );
 

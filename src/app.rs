@@ -1377,7 +1377,6 @@ impl GlosynApp {
         self.wake.send();
     }
 
-    #[allow(dead_code)]
     pub fn translate_clipboard(&mut self) {
         let hidden = !matches!(self.mode, Mode::Bubble | Mode::Minimal);
         if hidden {
@@ -1400,8 +1399,18 @@ impl GlosynApp {
         }
         match selection::read_clipboard_image() {
             Ok(Some(image)) => self.start_ocr_from_image(image),
-            Ok(None) => self.notify("剪贴板中没有可用的文本或图片内容。".into(), true),
-            Err(err) => self.notify(err, true),
+            Ok(None) => {
+                if hidden {
+                    self.show_bubble(None);
+                }
+                self.notify("剪贴板中没有可用的文本或图片内容。".into(), true);
+            }
+            Err(err) => {
+                if hidden {
+                    self.show_bubble(None);
+                }
+                self.notify(err, true);
+            }
         }
     }
 
@@ -1678,10 +1687,15 @@ impl GlosynApp {
     }
 
     pub fn expand_minimal_to_bubble(&mut self) {
-        self.dispatch_deferred_services();
         if self.replacement.is_some() {
             self.invalidate_capture();
         }
+        let active_profile = self.active_llm_profile().to_owned();
+        if let Some(run) = &mut self.active_run {
+            run.request.translation_only = false;
+            run.settings.llm_profile = active_profile;
+        }
+        self.dispatch_deferred_services();
         if let Some(text) = self.minimal.ocr_text.take() {
             self.bubble.source = text;
             self.bubble.local_ocr = true;
@@ -2535,7 +2549,16 @@ impl GlosynApp {
             card.streaming = true;
             card.started_at = Some(Instant::now());
             card.query = Some(QueryKey::new(&req, *service, &settings));
-            self.bubble.cards.push(card);
+            let insert_at = self
+                .bubble
+                .cards
+                .iter()
+                .position(|existing| {
+                    service_rank(&self.settings, existing.service)
+                        > service_rank(&self.settings, *service)
+                })
+                .unwrap_or(self.bubble.cards.len());
+            self.bubble.cards.insert(insert_at, card);
         }
         let Some(runtime) = self
             .runtime
@@ -4350,8 +4373,7 @@ impl GlosynApp {
                     self.wake.send();
                 }
                 platform::TrayMenuAction::TranslateClipboard => {
-                    self.show_bubble(None);
-                    self.paste_and_translate();
+                    self.translate_clipboard();
                     self.wake.send();
                 }
                 platform::TrayMenuAction::ToggleMinimal => {
