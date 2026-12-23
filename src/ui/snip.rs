@@ -112,14 +112,21 @@ impl Panel {
                         .border_2()
                         .border_color(accent),
                 )
-                .child(
+                .child({
+                    let raw_top = top - px(25.);
+                    // Keep the size badge clear of the centered OCR language pill at the top.
+                    let hud_top = if raw_top < px(48.) {
+                        top + px(6.)
+                    } else {
+                        raw_top
+                    };
                     hud()
                         .absolute()
                         .left(px(a.x.min(b.x).clamp(0., (width - 110.).max(0.))))
-                        .top((top - px(25.)).max(px(0.)))
+                        .top(hud_top)
                         .px_2()
-                        .child(caption.clone()),
-                );
+                        .child(caption.clone())
+                });
         } else {
             surface = surface.child(div().absolute().inset_0().bg(rgba(0x080a0e76)));
         }

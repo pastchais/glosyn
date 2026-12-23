@@ -96,6 +96,103 @@ fn version_key(version: &str) -> String {
 }
 
 impl Panel {
+    pub(super) fn open_whats_new_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let model = self.model.clone();
+        let scroll = self.whats_new_scroll.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let m = model.read(cx);
+            let Some(state) = m.whats_new.clone() else {
+                return dialog;
+            };
+            let version = state.version.clone();
+            let from = state.from_version.clone();
+            let notes = state.notes.clone();
+            let scroll = scroll.clone();
+            let title_row = row()
+                .min_w_0()
+                .gap_2()
+                .child(style::logo(m.dark, 24.))
+                .child(
+                    title(format!("Glosyn 已更新至 v{version}"))
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when_some(from, |r, from| {
+                    r.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().secondary)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("从 v{from} 升级")),
+                    )
+                });
+            let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .gap_2()
+                .child(
+                    command("whats-new-dialog-github", "GitHub 发布记录")
+                        .ghost()
+                        .flex_shrink_0()
+                        .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
+                )
+                .child(
+                    command("whats-new-dialog-start", "开始使用")
+                        .flex_shrink_0()
+                        .on_click({
+                            let model = model.clone();
+                            move |_, w, cx| {
+                                w.close_dialog(cx);
+                                model.update(cx, |m, _| m.start_whats_new());
+                            }
+                        }),
+                )
+                .child(
+                    command("whats-new-dialog-ok", "知道了")
+                        .primary()
+                        .flex_shrink_0()
+                        .on_click({
+                            let model = model.clone();
+                            move |_, w, cx| {
+                                w.close_dialog(cx);
+                                model.update(cx, |m, _| m.dismiss_whats_new());
+                            }
+                        }),
+                );
+            dialog
+                .centered()
+                .w(px(520.))
+                .close_button(true)
+                .overlay_closable(false)
+                .title(title_row)
+                .content(move |content, _, cx| {
+                    content.child(
+                        div()
+                            .id("whats-new-dialog-scroll")
+                            .w_full()
+                            .max_h(px(340.))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(markdown::render_markdown_document(
+                                "whats-new-dialog-notes",
+                                &notes,
+                                cx,
+                            )),
+                    )
+                })
+                .footer(footer)
+                .on_close(action(&model, GlosynApp::dismiss_whats_new))
+        });
+    }
+
     pub(super) fn whats_new_view(&mut self, cx: &mut Context<Self>) -> Div {
         let model = self.model.clone();
         let m = model.read(cx);
@@ -116,28 +213,37 @@ impl Panel {
                     .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .window_control_area(WindowControlArea::Drag)
                     .child(style::logo(m.dark, 28.))
                     .child(
-                        v_flex().min_w_0().child(
-                            title(format!("Glosyn 已更新至 v{version}")).text_size(rems(1.15)),
-                        ),
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap_2()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                title(format!("Glosyn 已更新至 v{version}"))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(rems(1.15)),
+                            )
+                            .when_some(from, |r, from| {
+                                r.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("从 v{from} 升级")),
+                                )
+                            }),
                     )
-                    .when_some(from, |r, from| {
-                        r.child(
-                            div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(cx.theme().secondary)
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("从 v{from} 升级")),
-                        )
-                    })
-                    .child(div().flex_1())
                     .child(
                         tool("whats-new-close", "x", "关闭")
+                            .flex_shrink_0()
                             .on_click(action(&model, GlosynApp::dismiss_whats_new)),
                     ),
             )

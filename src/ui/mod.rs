@@ -13,10 +13,11 @@ pub(crate) fn settings_proxy_status() -> String {
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::{
     app::{GlosynApp, Mode},
-    config, platform, screen,
+    config, history, platform, screen,
 };
 use gpui_kit::{
     component::{
@@ -49,7 +50,19 @@ pub struct Panel {
     translation_scroll: ScrollHandle,
     whats_new_scroll: ScrollHandle,
     pending_compare_scroll: bool,
+    suggestion_cache: Option<SuggestionCache>,
+    dictionary_ready: bool,
+    dismissed_frequent: HashSet<String>,
+    flashcard: Option<bubble::FlashcardSession>,
+    flashcard_run: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+struct SuggestionCache {
+    key: String,
+    dictionary_loaded: bool,
+    completions: Vec<(String, String)>,
+    suggestions: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +156,10 @@ impl Panel {
                     && m.settings_ui.as_ref().is_some_and(|s| s.confirm_discard)
                 {
                     this.confirm_settings_close(win, cx);
+                } else if this.mode == Mode::Settings
+                    && m.whats_new.as_ref().is_some_and(|w| w.show_dialog)
+                {
+                    this.open_whats_new_dialog(win, cx);
                 }
                 if let Some(editor) = &this.composer {
                     if editor.read(cx).value().as_ref()
@@ -226,7 +243,7 @@ impl Panel {
         } else {
             None
         };
-        Self {
+        let panel = Self {
             model,
             mode,
             mini_drag_from_bar: false,
@@ -246,7 +263,125 @@ impl Panel {
             translation_scroll: ScrollHandle::new(),
             whats_new_scroll: ScrollHandle::new(),
             pending_compare_scroll: false,
+            suggestion_cache: None,
+            dictionary_ready: false,
+            dismissed_frequent: HashSet::new(),
+            flashcard: None,
+            flashcard_run: 0,
             _subscriptions: subscriptions,
+        };
+        if mode == Mode::Settings
+            && panel
+                .model
+                .read(cx)
+                .whats_new
+                .as_ref()
+                .is_some_and(|w| w.show_dialog)
+        {
+            panel.open_whats_new_dialog(window, cx);
+        }
+        panel
+    }
+
+    fn cached_suggestions(
+        &mut self,
+        m: &GlosynApp,
+        source: &str,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let trimmed = source.trim();
+        let loaded = self.dictionary_ready
+            || m.minimal.dictionary.is_some()
+            || m.bubble.cards.iter().any(|card| card.dictionary.is_some());
+        if loaded {
+            self.dictionary_ready = true;
+        }
+        let key = trimmed.to_lowercase();
+        if let Some(cached) = &self.suggestion_cache
+            && cached.key == key
+            && cached.dictionary_loaded == loaded
+        {
+            return (cached.completions.clone(), cached.suggestions.clone());
+        }
+        let completions: Vec<(String, String)> =
+            crate::translate::dictionary::prefix_completions(trimmed, 8)
+                .into_iter()
+                .filter(|(word, _)| !word.eq_ignore_ascii_case(trimmed))
+                .collect();
+        let cleaned = crate::translate::dictionary::clean_lookup_word(trimmed);
+        let suggestions = if crate::translate::dictionary::is_english_word_query(cleaned) {
+            crate::translate::dictionary::suggest_corrections(cleaned, 4)
+        } else {
+            Vec::new()
+        };
+        let loaded_now = loaded || !completions.is_empty() || !suggestions.is_empty();
+        self.dictionary_ready = loaded_now;
+        self.suggestion_cache = Some(SuggestionCache {
+            key,
+            dictionary_loaded: loaded_now,
+            completions: completions.clone(),
+            suggestions: suggestions.clone(),
+        });
+        (completions, suggestions)
+    }
+
+    fn start_flashcard(
+        &mut self,
+        deck: Vec<history::HistoryEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        self.flashcard = Some(bubble::FlashcardSession::start(deck, now));
+        self.history_list.clear_selection();
+        self.spawn_flashcard_timer(window, cx);
+        cx.notify();
+    }
+
+    fn restart_flashcard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.flashcard.as_mut() else {
+            return;
+        };
+        session.restart(Instant::now());
+        self.history_list.clear_selection();
+        self.spawn_flashcard_timer(window, cx);
+        cx.notify();
+    }
+
+    fn spawn_flashcard_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flashcard_run = self.flashcard_run.wrapping_add(1);
+        let run = self.flashcard_run;
+        let panel = cx.weak_entity();
+        cx.spawn_in(window, async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = panel
+                    .update(cx, |panel, cx| {
+                        if panel.flashcard_run != run {
+                            return false;
+                        }
+                        let now = Instant::now();
+                        let Some(session) = panel.flashcard.as_mut() else {
+                            return false;
+                        };
+                        session.refresh_timeout(now);
+                        cx.notify();
+                        !session.finished
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn close_flashcard(&mut self, cx: &mut Context<Self>) {
+        if self.flashcard.take().is_some() {
+            self.flashcard_run = self.flashcard_run.wrapping_add(1);
+            cx.notify();
         }
     }
 
@@ -530,6 +665,63 @@ impl Panel {
             .as_ref()
             .is_some_and(|i| i.focus_handle(cx).is_focused(window));
         if self.mode == Mode::Bubble
+            && self.flashcard.is_some()
+            && self.model.read(cx).bubble.show_history
+            && !focused_composer
+        {
+            let now = Instant::now();
+            let plain = key.modifiers == Modifiers::default();
+            let alt_only = key.modifiers.alt
+                && !key.modifiers.control
+                && !key.modifiers.shift
+                && !key.modifiers.platform;
+            let mut handled = false;
+            let mut speak: Option<String> = None;
+            if key.key == "escape" {
+                self.close_flashcard(cx);
+                handled = true;
+            } else if plain && matches!(key.key.as_str(), "space" | "enter") {
+                if let Some(session) = self.flashcard.as_mut() {
+                    session.reveal(now);
+                }
+                handled = true;
+            } else if plain && matches!(key.key.as_str(), "1" | "left") {
+                if let Some(session) = self.flashcard.as_mut() {
+                    session.rate(false, now);
+                }
+                handled = true;
+            } else if plain && matches!(key.key.as_str(), "2" | "right") {
+                if let Some(session) = self.flashcard.as_mut() {
+                    session.rate(true, now);
+                }
+                handled = true;
+            } else if alt_only && key.key.eq_ignore_ascii_case("s") {
+                speak = self
+                    .flashcard
+                    .as_ref()
+                    .and_then(|session| session.current())
+                    .map(|entry| entry.source.clone());
+                handled = true;
+            }
+            if let Some(text) = speak {
+                let m = self.model.read(cx);
+                crate::audio::toggle_speak(
+                    "flashcard",
+                    plain_text(&text),
+                    crate::audio::VoiceAccent::Auto,
+                    m.settings.online_pronunciation,
+                    m.wake.clone(),
+                );
+            }
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if self.mode == Mode::Bubble
+            && self.flashcard.is_none()
             && self.model.read(cx).bubble.show_history
             && !focused_composer
             && key.modifiers == Modifiers::default()
@@ -600,9 +792,12 @@ impl Panel {
             } else if m.mode == Mode::Snip
                 && key.key.eq_ignore_ascii_case("r")
                 && key.modifiers == Modifiers::default()
+                && m.snip.start.is_none()
             {
                 if m.last_snip_region.is_some() {
+                    let text_only = m.snip.text_only;
                     m.repeat_last_snip();
+                    m.snip.text_only = text_only;
                 } else {
                     return false;
                 }
@@ -1104,6 +1299,13 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let scale = self.model.read(cx).active_ui_scale();
+        if mode == Mode::Bubble
+            && !self.model.read(cx).bubble.show_history
+            && self.flashcard.is_some()
+        {
+            self.flashcard = None;
+            self.flashcard_run = self.flashcard_run.wrapping_add(1);
+        }
         if mode == Mode::Settings {
             let typing = self
                 .fields

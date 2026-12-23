@@ -1177,9 +1177,39 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         m.minimal.service = Some(Service::Google);
         m.wake.send();
     });
-    check_window(model, Mode::Minimal, "translation-choice", cx).await;
+    let scale = {
+        let (left, top, _, _) = platform::window_rect(platform::main_window()).unwrap();
+        crate::screen::monitor_at_point(left, top).unwrap().scale
+    };
+    model.update(cx, |m, _| {
+        m.notice = Some(crate::app::Notice {
+            text: "译文已复制".into(),
+            error: false,
+            expires: Instant::now() + Duration::from_secs(30),
+        });
+        m.wake.send();
+    });
+    let noticed = check_window(model, Mode::Minimal, "translation-notice", cx).await;
+    assert!(
+        noticed.height() as f32 > 92. * scale,
+        "minimal notice clipped below floor: {}px at {scale}x",
+        noticed.height()
+    );
+    model.update(cx, |m, _| {
+        m.notice = None;
+        m.wake.send();
+    });
+    let before_compare = check_window(model, Mode::Minimal, "translation-choice", cx)
+        .await
+        .dimensions();
     click_dock(43.);
-    check_window(model, Mode::Minimal, "translation-compare", cx).await;
+    let after_compare = check_window(model, Mode::Minimal, "translation-compare", cx)
+        .await
+        .dimensions();
+    assert!(
+        after_compare.1 > before_compare.1,
+        "opening compare did not grow minimal height: {before_compare:?} -> {after_compare:?}"
+    );
     click(80., 103.);
     wait_for(cx, "select alternative translation", |cx| {
         model.read(cx).minimal.service == Some(Service::DeepL)
@@ -1275,7 +1305,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     });
     check_window(model, Mode::Bubble, "conversion-panel", cx).await;
     let verify = crate::selection::verify_clipboard_copy("retryIntervalMs".into());
-    click(98., 158.);
+    click(98., 173.);
     wait_for(cx, "copy camel case in the full panel", |cx| {
         model
             .read(cx)
