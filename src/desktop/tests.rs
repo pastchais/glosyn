@@ -24,6 +24,26 @@ use windows::Win32::{
 // Native tests share the process-wide main window and desktop focus.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
+#[test]
+fn warm_window_grace_expires_at_the_configured_boundary() {
+    let hidden_since = Instant::now();
+    assert!(!super::warm_window_expired(
+        hidden_since,
+        hidden_since + Duration::from_secs(59),
+        Duration::from_secs(60),
+    ));
+    assert!(super::warm_window_expired(
+        hidden_since,
+        hidden_since + Duration::from_secs(60),
+        Duration::from_secs(60),
+    ));
+    assert!(super::warm_window_expired(
+        hidden_since,
+        hidden_since,
+        Duration::ZERO,
+    ));
+}
+
 fn mouse_message(msg: u32, buttons: usize, x: i32, y: i32) {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -1786,17 +1806,138 @@ fn native_panels_and_tray_lifecycle() {
             check_window(&model, Mode::Minimal, "return-to-mini", cx).await;
             assert_eq!(hwnd, platform::main_window());
             assert!(model.read_with(cx, |m, _| m.settings_ui.is_none()));
+            super::set_warm_window_grace_for_tests(Duration::from_secs(60));
+            let warm_hwnd = platform::main_window();
+            model.update(cx, |m, _| m.request_hide());
+            wait_for(cx, "warm window remains hidden", |cx| {
+                model.read(cx).mode == Mode::Hidden
+                    && cx.windows().len() == 1
+                    && platform::main_window() == warm_hwnd
+                    && unsafe {
+                        !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(
+                            warm_hwnd as *mut _,
+                        ))
+                        .as_bool()
+                    }
+            })
+            .await;
+            let warm_badge_hwnd = platform::main_window();
+            let badge_pos = crate::screen::cursor_position().unwrap();
+            let badge_previous = platform::foreground_window();
+            model.update(cx, |m, _| {
+                m.show_selection_badge("warm badge".into(), badge_pos, badge_previous);
+            });
+            wait_for(cx, "warm window survives native badge", |cx| {
+                model.read(cx).mode == Mode::Badge
+                    && cx.windows().len() == 1
+                    && cx.graphical_environment().is_some()
+                    && platform::main_window() != warm_badge_hwnd
+                    && unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(
+                            HWND(warm_badge_hwnd as *mut _),
+                        ))
+                        .as_bool()
+                            && !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                                HWND(warm_badge_hwnd as *mut _),
+                            )
+                            .as_bool()
+                    }
+            })
+            .await;
+            let native_badge_hwnd = platform::main_window();
+            mouse_message(
+                windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+                1,
+                15,
+                15,
+            );
+            mouse_message(
+                windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP,
+                0,
+                15,
+                15,
+            );
+            wait_for(cx, "warm badge click reuses panel", |cx| {
+                matches!(model.read(cx).mode, Mode::Bubble | Mode::Minimal)
+                    && cx.windows().len() == 1
+                    && platform::main_window() == warm_badge_hwnd
+                    && platform::main_window() != native_badge_hwnd
+            })
+            .await;
+            check_window(
+                &model,
+                model.read_with(cx, |m, _| m.mode),
+                "warm-badge-reopened",
+                cx,
+            )
+            .await;
+            model.update(cx, |m, _| m.show_bubble(None));
+            check_window(&model, Mode::Bubble, "warm-window-reused", cx).await;
+            assert_eq!(platform::main_window(), warm_hwnd);
+            super::set_warm_window_grace_for_tests(Duration::ZERO);
             model.update(cx, |m, _| m.request_hide());
             wait_for(cx, "close and release DirectX", |cx| {
                 cx.windows().is_empty() && cx.graphical_environment().is_none()
             })
             .await;
+            super::set_warm_window_grace_for_tests(Duration::from_secs(60));
             let pos = crate::screen::cursor_position().unwrap();
             let previous = platform::foreground_window();
             model.update(cx, |m, _| {
                 m.show_selection_badge("hello".into(), pos, previous)
             });
-            check_window(&model, Mode::Badge, "badge", cx).await;
+            wait_for(cx, "native badge without GPUI", |cx| {
+                model.read(cx).mode == Mode::Badge
+                    && cx.windows().is_empty()
+                    && cx.graphical_environment().is_none()
+                    && platform::main_window() != 0
+                    && unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(HWND(
+                            platform::main_window() as *mut _,
+                        ))
+                        .as_bool()
+                    }
+            })
+            .await;
+            let (badge_left, badge_top, badge_right, badge_bottom) =
+                platform::window_rect(platform::main_window()).unwrap();
+            let badge_monitor = xcap::Monitor::from_point(badge_left, badge_top).unwrap();
+            let badge_image = badge_monitor
+                .capture_region(
+                    (badge_left - badge_monitor.x().unwrap()) as u32,
+                    (badge_top - badge_monitor.y().unwrap()) as u32,
+                    (badge_right - badge_left) as u32,
+                    (badge_bottom - badge_top) as u32,
+                )
+                .unwrap();
+            let expected_badge = if model.read_with(cx, |m, _| m.dark) {
+                [39u8, 42, 48]
+            } else {
+                [248u8, 249, 251]
+            };
+            assert!(
+                (0..3).all(|channel| {
+                    badge_image
+                        .get_pixel(badge_image.width() / 2, 1)[channel]
+                        .abs_diff(expected_badge[channel])
+                        <= 20
+                }),
+                "native badge rounded-card background was not captured"
+            );
+            assert!(
+                badge_image
+                    .pixels()
+                    .map(|pixel| (pixel[0], pixel[1], pixel[2]))
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 8,
+                "native badge icon did not render"
+            );
+            if let Some(path) = std::env::var_os("GLOSYN_TEST_SCREENSHOTS") {
+                badge_image
+                    .save(std::path::Path::new(&path).join("badge.png"))
+                    .unwrap();
+            }
             assert_ne!(platform::main_window(), platform::foreground_window());
             model.update(cx, |m, _| {
                 let revision = m.window_revision;

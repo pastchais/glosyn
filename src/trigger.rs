@@ -1,19 +1,20 @@
 //! Lightweight selection triggers: Double-Ctrl detector, passive UIA mouse
 //! selection badge watcher, and per-application exclusion matching.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::{diagnostics, platform, screen, selection};
@@ -25,6 +26,7 @@ const VK_LCONTROL: u32 = 0xA2;
 const VK_RCONTROL: u32 = 0xA3;
 const LLKHF_INJECTED: u32 = 0x10;
 const LLMHF_INJECTED: u32 = 0x01;
+const HOOK_RECONCILE_MESSAGE: u32 = WM_APP + 0x31;
 
 const MAX_TAP_HOLD: Duration = Duration::from_millis(260);
 const MAX_DOUBLE_GAP: Duration = Duration::from_millis(340);
@@ -331,6 +333,53 @@ struct MouseDownState {
 static HOOK_KEY_TX: OnceLock<Sender<GestureEvent>> = OnceLock::new();
 static HOOK_MOUSE_TX: OnceLock<Sender<MouseEvent>> = OnceLock::new();
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOKS_NEEDED: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+fn request_hook_reconcile(needed: bool) {
+    HOOKS_NEEDED.store(needed, Ordering::Release);
+    if !needed {
+        HOOK_ACTIVE.store(false, Ordering::Release);
+    }
+
+    let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if thread_id != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, HOOK_RECONCILE_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn reconcile_low_level_hooks(
+    keyboard_hook: &mut Option<HHOOK>,
+    mouse_hook: &mut Option<HHOOK>,
+) {
+    if HOOKS_NEEDED.load(Ordering::Acquire) {
+        if keyboard_hook.is_none() {
+            *keyboard_hook = unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+            }
+            .ok();
+        }
+        if mouse_hook.is_none() {
+            *mouse_hook =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) }.ok();
+        }
+        HOOK_ACTIVE.store(
+            keyboard_hook.is_some() || mouse_hook.is_some(),
+            Ordering::Release,
+        );
+        return;
+    }
+
+    HOOK_ACTIVE.store(false, Ordering::Release);
+    if let Some(hook) = keyboard_hook.take() {
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+    }
+    if let Some(hook) = mouse_hook.take() {
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+    }
+}
 
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -410,23 +459,25 @@ pub struct TriggerHandle {
 impl TriggerHandle {
     pub fn update_config(&self, cfg: TriggerConfig) {
         let visible = self.badge_visible.load(Ordering::Relaxed);
-        HOOK_ACTIVE.store(hooks_needed(&cfg, visible), Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.lock() {
             if cfg.paused && !guard.paused {
                 let _ = self.key_tx.send(GestureEvent::Reset);
                 let _ = self.mouse_tx.send(MouseEvent::Reset);
             }
-            *guard = cfg;
+            *guard = cfg.clone();
         }
+        request_hook_reconcile(hooks_needed(&cfg, visible));
     }
 
     pub fn set_badge_visible(&self, visible: bool) {
         self.badge_visible.store(visible, Ordering::Relaxed);
-        if visible {
-            HOOK_ACTIVE.store(true, Ordering::Relaxed);
-        } else if let Ok(guard) = self.shared.lock() {
-            HOOK_ACTIVE.store(hooks_needed(&guard, false), Ordering::Relaxed);
-        }
+        let cfg = self
+            .shared
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        request_hook_reconcile(hooks_needed(&cfg, visible));
     }
 
     pub fn set_suspended(&self, suspended: bool) {
@@ -443,7 +494,8 @@ pub fn spawn(
     let (mouse_tx, mouse_rx) = unbounded::<MouseEvent>();
     let _ = HOOK_KEY_TX.set(key_tx.clone());
     let _ = HOOK_MOUSE_TX.set(mouse_tx.clone());
-    HOOK_ACTIVE.store(hooks_needed(&initial, false), Ordering::Relaxed);
+    HOOKS_NEEDED.store(hooks_needed(&initial, false), Ordering::Release);
+    HOOK_ACTIVE.store(false, Ordering::Release);
 
     let shared = Arc::new(Mutex::new(initial));
     let badge_visible = Arc::new(AtomicBool::new(false));
@@ -451,18 +503,37 @@ pub fn spawn(
 
     // 1. Dedicated Win32 message-pump thread for WH_KEYBOARD_LL + WH_MOUSE_LL (zero polling).
     std::thread::spawn(|| unsafe {
-        let kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0);
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0);
-        let foreground = watch_foreground();
-        diagnostics::record_hook_status(kbd.is_ok(), mouse.is_ok(), !foreground.is_invalid());
-        if kbd.is_err() && mouse.is_err() && foreground.is_invalid() {
-            return;
-        }
+        let thread_id = GetCurrentThreadId();
         let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        HOOK_THREAD_ID.store(thread_id, Ordering::Release);
+
+        let mut kbd = None;
+        let mut mouse = None;
+        reconcile_low_level_hooks(&mut kbd, &mut mouse);
+        let foreground = watch_foreground();
+        diagnostics::record_hook_status(kbd.is_some(), mouse.is_some(), !foreground.is_invalid());
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == HOOK_RECONCILE_MESSAGE {
+                reconcile_low_level_hooks(&mut kbd, &mut mouse);
+                diagnostics::record_hook_status(
+                    kbd.is_some(),
+                    mouse.is_some(),
+                    !foreground.is_invalid(),
+                );
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        HOOK_ACTIVE.store(false, Ordering::Release);
+        if let Some(hook) = kbd {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        if let Some(hook) = mouse {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        HOOK_THREAD_ID.store(0, Ordering::Release);
     });
 
     // 2. Key state-machine processor thread (completely decoupled from OS hook callback).
@@ -854,6 +925,23 @@ mod tests {
             ..idle
         };
         assert!(hooks_needed(&idle_with_badge, true));
+    }
+
+    #[test]
+    fn low_level_hook_demand_tracks_config_and_badge_transitions() {
+        let enabled = TriggerConfig {
+            double_ctrl: true,
+            ..TriggerConfig::default()
+        };
+        assert!(hooks_needed(&enabled, false));
+
+        let paused = TriggerConfig {
+            paused: true,
+            ..enabled.clone()
+        };
+        assert!(!hooks_needed(&paused, false));
+        assert!(hooks_needed(&paused, true));
+        assert!(!hooks_needed(&paused, false));
     }
 
     #[test]

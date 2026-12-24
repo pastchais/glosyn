@@ -165,8 +165,8 @@ impl Panel {
                 .justify_center()
                 .child(hud().px_3().py_1().child(top_badge)),
         );
-        if let Some(photo) = &self.screenshot {
-            surface = surface.child(magnifier(
+        if let Some(photo) = &self.screenshot
+            && let Some(magnifier) = magnifier(
                 photo,
                 pointer,
                 width,
@@ -174,7 +174,9 @@ impl Panel {
                 caption,
                 accent,
                 m.snip.text_only,
-            ));
+            )
+        {
+            surface = surface.child(magnifier);
         }
         surface = surface.child(
             div()
@@ -284,7 +286,7 @@ fn magnifier(
     caption: String,
     accent: Rgba,
     text_only: bool,
-) -> Div {
+) -> Option<Div> {
     let (w, h, zoom) = (124., 82., 3.5);
     let x = if pointer.x + 22. + w + 12. <= width {
         pointer.x + 22.
@@ -296,11 +298,35 @@ fn magnifier(
     } else {
         (pointer.y - 22. - h - 20.).max(0.)
     };
-    let offset = |cursor: f32, lens: f32, screen: f32| {
-        (cursor * zoom - lens / 2.).clamp(0., (screen * zoom - lens).max(0.))
-    };
-    let cross_x = (pointer.x * zoom - offset(pointer.x, w, width)).clamp(0., w);
-    let cross_y = (pointer.y * zoom - offset(pointer.y, h, height)).clamp(0., h);
+    let image_size = photo.size(0);
+    let image_width = image_size.width.0.max(0) as u32;
+    let image_height = image_size.height.0.max(0) as u32;
+    if image_width == 0 || image_height == 0 || width <= 0. || height <= 0. {
+        return None;
+    }
+    let scale_x = image_width as f32 / width;
+    let scale_y = image_height as f32 / height;
+    let crop_width = ((w / zoom) * scale_x).round().max(1.) as u32;
+    let crop_height = ((h / zoom) * scale_y).round().max(1.) as u32;
+    let crop_width = crop_width.min(image_width);
+    let crop_height = crop_height.min(image_height);
+    let center_x = (pointer.x * scale_x).round() as i32;
+    let center_y = (pointer.y * scale_y).round() as i32;
+    let crop_left = (center_x - crop_width as i32 / 2)
+        .clamp(0, image_width.saturating_sub(crop_width) as i32) as u32;
+    let crop_top = (center_y - crop_height as i32 / 2)
+        .clamp(0, image_height.saturating_sub(crop_height) as i32) as u32;
+    let source = photo.as_bytes(0)?;
+    let row_bytes = crop_width as usize * 4;
+    let mut pixels = Vec::with_capacity(row_bytes * crop_height as usize);
+    for row in crop_top..crop_top + crop_height {
+        let start = (row as usize * image_width as usize + crop_left as usize) * 4;
+        pixels.extend_from_slice(source.get(start..start + row_bytes)?);
+    }
+    let crop = image::RgbaImage::from_raw(crop_width, crop_height, pixels)?;
+    let photo = Arc::new(RenderImage::new([image::Frame::new(crop)]));
+    let cross_x = ((center_x - crop_left as i32) as f32 / crop_width as f32 * w).clamp(0., w);
+    let cross_y = ((center_y - crop_top as i32) as f32 / crop_height as f32 * h).clamp(0., h);
     let cross_color = if text_only {
         accent.opacity(0.75)
     } else {
@@ -313,12 +339,12 @@ fn magnifier(
         .h(px(h))
         .overflow_hidden()
         .child(
-            img(photo.clone())
+            img(photo)
                 .absolute()
-                .left(px(-offset(pointer.x, w, width)))
-                .top(px(-offset(pointer.y, h, height)))
-                .w(px(width * zoom))
-                .h(px(height * zoom))
+                .left_0()
+                .top_0()
+                .w_full()
+                .h_full()
                 .object_fit(ObjectFit::Fill),
         )
         .child(cross().top(px(cross_y)).left_0().w_full().h(px(1.)))
@@ -332,19 +358,21 @@ fn magnifier(
                 .border_1()
                 .border_color(cross_color),
         );
-    hud()
-        .absolute()
-        .overflow_hidden()
-        .left(px(x))
-        .top(px(y))
-        .child(lens)
-        .child(
-            div()
-                .h(px(20.))
-                .px_2()
-                .font_family("Consolas")
-                .child(caption),
-        )
+    Some(
+        hud()
+            .absolute()
+            .overflow_hidden()
+            .left(px(x))
+            .top(px(y))
+            .child(lens)
+            .child(
+                div()
+                    .h(px(20.))
+                    .px_2()
+                    .font_family("Consolas")
+                    .child(caption),
+            ),
+    )
 }
 
 #[cfg(test)]

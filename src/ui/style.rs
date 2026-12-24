@@ -4,6 +4,7 @@ use gpui_kit::{
     *,
 };
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 gpui_kit::assets::icon_assets!(
     PanelIcons,
@@ -79,7 +80,13 @@ impl AssetSource for Assets {
 
 pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
     cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
-    let fonts = cx.text_system().all_font_names();
+    static HAS_VARIABLE_TEXT: OnceLock<bool> = OnceLock::new();
+    let has_variable_text = *HAS_VARIABLE_TEXT.get_or_init(|| {
+        cx.text_system()
+            .all_font_names()
+            .iter()
+            .any(|f| f == "Segoe UI Variable Text")
+    });
     Theme::change(
         if dark {
             ThemeMode::Dark
@@ -92,7 +99,7 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
     Theme::update(cx, |t| {
         let color = |d, l| Hsla::from(rgb(if dark { d } else { l }));
         let overlay = |d, l| Hsla::from(rgba(if dark { d } else { l }));
-        t.font_family = if fonts.iter().any(|f| f == "Segoe UI Variable Text") {
+        t.font_family = if has_variable_text {
             "Segoe UI Variable Text"
         } else {
             "Segoe UI"

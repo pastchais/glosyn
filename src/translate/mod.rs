@@ -4,7 +4,11 @@ pub mod providers;
 pub mod scene;
 pub mod source;
 
-use std::{borrow::Cow, fmt};
+use std::{
+    borrow::Cow,
+    fmt,
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
@@ -545,6 +549,92 @@ pub enum RunEvent {
         message: String,
         partial: String,
     },
+}
+
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(28);
+const MAX_STREAM_FRAME_BYTES: usize = 8 * 1024;
+
+#[derive(Default)]
+struct StreamCoalescer {
+    pending: Option<(usize, String)>,
+    last_flush_at: Option<Instant>,
+}
+
+impl StreamCoalescer {
+    fn push(&mut self, offset: usize, text: String, mut send: impl FnMut(usize, String)) {
+        self.push_at(offset, text, Instant::now(), &mut send);
+    }
+
+    fn push_at(
+        &mut self,
+        offset: usize,
+        text: String,
+        now: Instant,
+        mut send: impl FnMut(usize, String),
+    ) {
+        let has_line_break = text.contains('\n') || text.contains('\r');
+        if self.last_flush_at.is_none() {
+            self.last_flush_at = Some(now);
+            send(offset, text);
+            return;
+        }
+        if let Some((pending_offset, pending_text)) = self.pending.as_ref() {
+            let expected_offset = pending_offset.saturating_add(pending_text.len());
+            if expected_offset == offset {
+                let (_, pending_text) = self.pending.as_mut().expect("pending frame exists");
+                pending_text.push_str(&text);
+                if has_line_break
+                    || pending_text.len() >= MAX_STREAM_FRAME_BYTES
+                    || self.interval_elapsed(now)
+                {
+                    self.flush_at(now, &mut send);
+                }
+                return;
+            }
+            self.flush_at(now, &mut send);
+        }
+
+        if has_line_break || text.len() >= MAX_STREAM_FRAME_BYTES || self.interval_elapsed(now) {
+            self.last_flush_at = Some(now);
+            send(offset, text);
+        } else {
+            self.pending = Some((offset, text));
+        }
+    }
+
+    fn flush(&mut self, send: impl FnMut(usize, String)) {
+        self.flush_at(Instant::now(), send);
+    }
+
+    fn flush_at(&mut self, now: Instant, mut send: impl FnMut(usize, String)) {
+        if let Some((offset, text)) = self.pending.take() {
+            self.last_flush_at = Some(now);
+            send(offset, text);
+        }
+    }
+
+    fn interval_elapsed(&self, now: Instant) -> bool {
+        self.last_flush_at.is_none_or(|last_flush_at| {
+            now.saturating_duration_since(last_flush_at) >= STREAM_FRAME_INTERVAL
+        })
+    }
+}
+
+fn send_streaming_event(
+    tx: &UnboundedSender<RunEvent>,
+    wake: &std::sync::Arc<dyn Fn() + Send + Sync>,
+    run_id: u64,
+    service: Service,
+    offset: usize,
+    text: String,
+) {
+    let _ = tx.send(RunEvent::Streaming {
+        run_id,
+        service,
+        offset,
+        text,
+    });
+    wake();
 }
 
 pub fn validate_input(text: &str) -> Result<(), TranslateError> {
@@ -1223,6 +1313,7 @@ pub fn run(
                     };
                     let start = completed.len();
                     let separator = if start == 0 { "" } else { before.as_str() };
+                    let coalescer = std::sync::Mutex::new(StreamCoalescer::default());
                     let emit = |offset: usize, mut text: String| {
                         if text.is_empty() {
                             return;
@@ -1238,16 +1329,22 @@ pub fn run(
                         }
                         let len = truncate_utf8(&text, MAX_RESULT_BYTES - offset).len();
                         text.truncate(len);
-                        let _ = tx.send(RunEvent::Streaming {
-                            run_id,
-                            service,
-                            offset,
-                            text,
-                        });
-                        wake();
+                        coalescer
+                            .lock()
+                            .expect("stream coalescer mutex poisoned")
+                            .push(offset, text, |offset, text| {
+                                send_streaming_event(&tx, &wake, run_id, service, offset, text);
+                            });
                     };
-                    match providers::translate(service, &chunk_req, &settings, &creds, &emit).await
-                    {
+                    let result =
+                        providers::translate(service, &chunk_req, &settings, &creds, &emit).await;
+                    coalescer
+                        .lock()
+                        .expect("stream coalescer mutex poisoned")
+                        .flush(|offset, text| {
+                            send_streaming_event(&tx, &wake, run_id, service, offset, text);
+                        });
+                    match result {
                         Ok(result) => {
                             if !result.detected_lang.is_empty() {
                                 detected = result.detected_lang;
@@ -1271,7 +1368,13 @@ pub fn run(
                             }
                             if chunks.peek().is_some() {
                                 // The final chunk text can differ from its preview (e.g. trimmed quotes).
-                                emit(0, result.text);
+                                let mut text = result.text;
+                                text.insert_str(0, separator);
+                                if start < MAX_RESULT_BYTES {
+                                    let len = truncate_utf8(&text, MAX_RESULT_BYTES - start).len();
+                                    text.truncate(len);
+                                    send_streaming_event(&tx, &wake, run_id, service, start, text);
+                                }
                             }
                         }
                         Err(err) if err.is_skip() => {
@@ -1326,6 +1429,121 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_coalescer_sends_first_delta_and_merges_following_utf8_deltas() {
+        let start = Instant::now();
+        let mut coalescer = StreamCoalescer::default();
+        let mut sent = Vec::new();
+
+        coalescer.push_at(0, "A".into(), start, |offset, text| {
+            sent.push((offset, text));
+        });
+        coalescer.push_at(
+            1,
+            "你好".into(),
+            start + Duration::from_millis(5),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.push_at(
+            7,
+            "世界".into(),
+            start + Duration::from_millis(12),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.push_at(
+            13,
+            "尾巴".into(),
+            start + STREAM_FRAME_INTERVAL,
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+
+        assert_eq!(sent, vec![(0, "A".into()), (1, "你好世界尾巴".into())]);
+    }
+
+    #[test]
+    fn stream_coalescer_flushes_newlines_and_terminal_buffers() {
+        let start = Instant::now();
+        let mut coalescer = StreamCoalescer::default();
+        let mut sent = Vec::new();
+
+        coalescer.push_at(0, "aa".into(), start, |offset, text| {
+            sent.push((offset, text));
+        });
+        coalescer.push_at(
+            2,
+            "bb".into(),
+            start + Duration::from_millis(4),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.push_at(
+            4,
+            "c\n".into(),
+            start + Duration::from_millis(8),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.push_at(
+            6,
+            "尾声".into(),
+            start + Duration::from_millis(10),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.flush_at(start + Duration::from_millis(11), |offset, text| {
+            sent.push((offset, text));
+        });
+
+        assert_eq!(
+            sent,
+            vec![(0, "aa".into()), (2, "bbc\n".into()), (6, "尾声".into())]
+        );
+    }
+
+    #[test]
+    fn stream_coalescer_keeps_noncontiguous_offsets_separate() {
+        let start = Instant::now();
+        let mut coalescer = StreamCoalescer::default();
+        let mut sent = Vec::new();
+
+        coalescer.push_at(0, "aa".into(), start, |offset, text| {
+            sent.push((offset, text));
+        });
+        coalescer.push_at(
+            2,
+            "bb".into(),
+            start + Duration::from_millis(4),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.push_at(
+            7,
+            "cc".into(),
+            start + Duration::from_millis(8),
+            |offset, text| {
+                sent.push((offset, text));
+            },
+        );
+        coalescer.flush_at(start + Duration::from_millis(9), |offset, text| {
+            sent.push((offset, text));
+        });
+
+        assert_eq!(
+            sent,
+            vec![(0, "aa".into()), (2, "bb".into()), (7, "cc".into())]
+        );
+    }
 
     #[test]
     fn splits_long_text_into_chunks() {
