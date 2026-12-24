@@ -950,6 +950,81 @@ impl Panel {
                 return;
             }
         }
+        if self.mode == Mode::Bubble
+            && self.flashcard.is_none()
+            && !focused_composer
+            && !self
+                .fields
+                .values()
+                .any(|(e, _, _)| e.focus_handle(cx).is_focused(window))
+            && !self
+                .textareas
+                .values()
+                .any(|(e, _)| e.focus_handle(cx).is_focused(window))
+            && key.modifiers == Modifiers::default()
+            && matches!(key.key.as_str(), "up" | "down" | "enter" | "escape")
+            && !event.context_stack.iter().any(|context| {
+                context.contains("Input")
+                    || context.contains("PopupMenu")
+                    || context.contains("Dropdown")
+            })
+        {
+            let (show_history, show_services) = {
+                let m = self.model.read(cx);
+                (m.bubble.show_history, m.bubble.show_services)
+            };
+            if !show_history && !show_services {
+                match key.key.as_str() {
+                    "up" | "down" => {
+                        let len = bubble::visible_card_services(self.model.read(cx)).len();
+                        let delta = if key.key == "up" { -1 } else { 1 };
+                        if len == 0 {
+                            self.selected_card = None;
+                            return;
+                        }
+                        self.selected_card = move_card_selection(self.selected_card, delta, len);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        if let Some(service) = self.selected_card_service(self.model.read(cx)) {
+                            let text = {
+                                let m = self.model.read(cx);
+                                selected_card_copy_text(
+                                    &m.bubble.cards,
+                                    m.settings.merge_dictionary_cards,
+                                    service,
+                                )
+                            };
+                            if let Some(text) = text {
+                                self.selected_card = None;
+                                let text = plain_text(&text);
+                                self.model.update(cx, |m, _| {
+                                    m.copy_text(&text, "译文已复制");
+                                    if !m.bubble.pinned {
+                                        m.request_hide();
+                                    }
+                                    m.wake.send();
+                                });
+                            }
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    "escape" if self.selected_card.take().is_some() => {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let combo = combo_text(key);
         let handled = self.model.update(cx, |m, _| {
             if let Some(s) = &mut m.settings_ui
@@ -1077,8 +1152,12 @@ impl Panel {
                     && !key.modifiers.shift
                     && !key.modifiers.platform;
                 let key_is = |name: &str| key.key.eq_ignore_ascii_case(name);
-                if m.mode == Mode::Bubble
-                    && alt_only
+                if alt_only
+                    && allows_alt_style_shortcut(
+                        m.mode,
+                        m.replacing(),
+                        m.minimal.ocr_text.is_some(),
+                    )
                     && llm_style_available(m)
                     && let Some(combo) = combo.as_deref()
                     && let Some(profile) = alt_style_profile(&m.settings, combo)
@@ -1183,6 +1262,108 @@ fn alt_style_profile(settings: &config::Settings, combo: &str) -> Option<String>
             .is_some_and(|configured| crate::app::same_shortcut(&configured, combo))
     });
     (!claimed).then(|| profiles[number - 1].clone())
+}
+
+fn allows_alt_style_shortcut(mode: Mode, replacing: bool, minimal_ocr: bool) -> bool {
+    match mode {
+        Mode::Bubble => true,
+        Mode::Minimal => !replacing && !minimal_ocr,
+        _ => false,
+    }
+}
+
+fn move_card_selection(current: Option<usize>, delta: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    match current {
+        None if delta >= 0 => Some(0),
+        None => Some(last),
+        Some(index) => {
+            let index = index.min(last) as isize;
+            Some((index + delta).clamp(0, last as isize) as usize)
+        }
+    }
+}
+
+fn selected_card_copy_text(
+    cards: &[crate::app::CardState],
+    merge_dictionary: bool,
+    service: crate::translate::Service,
+) -> Option<String> {
+    use crate::translate::Service;
+
+    if merge_dictionary && matches!(service, Service::Dictionary | Service::YoudaoWeb) {
+        let offline = cards
+            .iter()
+            .find(|card| card.service == Service::Dictionary);
+        let online = cards.iter().find(|card| card.service == Service::YoudaoWeb);
+        if let (Some(offline), Some(online)) = (offline, online) {
+            let anchor = cards
+                .iter()
+                .find(|card| {
+                    !card.is_suppressed()
+                        && matches!(card.service, Service::Dictionary | Service::YoudaoWeb)
+                })
+                .map(|card| card.service);
+            let headwords_match = match (&offline.dictionary, &online.dictionary) {
+                (Some(local), Some(web)) => web
+                    .headword
+                    .trim()
+                    .eq_ignore_ascii_case(local.headword.trim()),
+                _ => true,
+            };
+            if anchor == Some(service) && headwords_match {
+                let display = if online.complete() { online } else { offline };
+                if display.complete() {
+                    let mut entry = match (&offline.dictionary, &online.dictionary) {
+                        (_, Some(web)) => Some(web.clone()),
+                        (Some(local), None) => Some(local.clone()),
+                        (None, None) => None,
+                    };
+                    if let Some(entry) = &mut entry {
+                        if entry.base_lemma.is_none() {
+                            entry.base_lemma = offline
+                                .dictionary
+                                .as_ref()
+                                .and_then(|local| local.base_lemma.clone());
+                        }
+                        if entry.phonetic.is_empty()
+                            && let Some(local) = &offline.dictionary
+                        {
+                            entry.phonetic.clone_from(&local.phonetic);
+                        }
+                        if entry.pos_items.is_empty()
+                            && entry.meanings.trim().is_empty()
+                            && let Some(local) = &offline.dictionary
+                        {
+                            entry.pos_items.clone_from(&local.pos_items);
+                            entry.meanings.clone_from(&local.meanings);
+                        }
+                        let text = entry.display_text();
+                        if !text.trim().is_empty() {
+                            return Some(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let card = cards.iter().find(|card| card.service == service)?;
+    if !card.complete() {
+        return None;
+    }
+    if matches!(service, Service::Dictionary | Service::YoudaoWeb)
+        && let Some(entry) = &card.dictionary
+    {
+        let text = entry.display_text();
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    (!card.text.trim().is_empty()).then(|| card.text.clone())
 }
 
 fn llm_style_available(m: &GlosynApp) -> bool {
@@ -1663,8 +1844,11 @@ impl Render for Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::alt_style_profile;
+    use super::{
+        allows_alt_style_shortcut, alt_style_profile, move_card_selection, selected_card_copy_text,
+    };
     use crate::config;
+    use crate::translate::{DictionaryEntry, Service};
 
     #[test]
     fn copy_feedback_expires_per_button_without_clearing_repeat_clicks() {
@@ -1786,5 +1970,161 @@ mod tests {
             alt_style_profile(&settings, "Alt+6").as_deref(),
             Some(custom_code.as_str())
         );
+    }
+
+    fn card_with_text(service: Service, text: &str) -> crate::app::CardState {
+        let mut card = crate::app::CardState::new(service);
+        card.text = text.to_owned();
+        card.finished = true;
+        card
+    }
+
+    #[test]
+    fn card_selection_moves_from_edges_and_clamps_inside_the_list() {
+        assert_eq!(move_card_selection(None, 1, 0), None);
+        assert_eq!(move_card_selection(Some(0), -1, 0), None);
+        assert_eq!(move_card_selection(None, 1, 2), Some(0));
+        assert_eq!(move_card_selection(None, -1, 2), Some(1));
+        assert_eq!(move_card_selection(Some(0), 1, 3), Some(1));
+        assert_eq!(move_card_selection(Some(1), 1, 3), Some(2));
+        assert_eq!(move_card_selection(Some(2), 1, 3), Some(2));
+        assert_eq!(move_card_selection(Some(0), -1, 3), Some(0));
+        assert_eq!(move_card_selection(Some(2), -1, 3), Some(1));
+        assert_eq!(move_card_selection(Some(99), 1, 3), Some(2));
+        assert_eq!(move_card_selection(Some(99), -1, 3), Some(1));
+    }
+
+    #[test]
+    fn selected_card_copy_text_returns_completed_translation_or_dictionary_definition() {
+        let mut cards = vec![
+            card_with_text(Service::OpenAI, "**Hello** world"),
+            card_with_text(Service::Dictionary, "/həˈləʊ/\n你好"),
+        ];
+        assert_eq!(
+            selected_card_copy_text(&cards, true, Service::OpenAI).as_deref(),
+            Some("**Hello** world")
+        );
+        assert_eq!(
+            selected_card_copy_text(&cards, true, Service::Dictionary).as_deref(),
+            Some("/həˈləʊ/\n你好")
+        );
+        cards[0].streaming = true;
+        assert_eq!(selected_card_copy_text(&cards, true, Service::OpenAI), None);
+        cards[0].streaming = false;
+        cards[0].text.clear();
+        assert_eq!(selected_card_copy_text(&cards, true, Service::OpenAI), None);
+        assert_eq!(selected_card_copy_text(&cards, true, Service::Google), None);
+
+        let mut dictionary_card = card_with_text(Service::Dictionary, "stale");
+        dictionary_card.dictionary = Some(DictionaryEntry {
+            headword: "run".into(),
+            meanings: "跑".into(),
+            phonetic: "rʌn".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            selected_card_copy_text(&[dictionary_card], true, Service::Dictionary).as_deref(),
+            Some("/rʌn/\n跑")
+        );
+    }
+
+    fn dictionary_card(
+        service: Service,
+        text: &str,
+        entry: DictionaryEntry,
+    ) -> crate::app::CardState {
+        let mut card = card_with_text(service, text);
+        card.dictionary = Some(entry);
+        card
+    }
+
+    #[test]
+    fn selected_card_copy_text_uses_merged_dictionary_definition_when_valid() {
+        let offline_entry = || DictionaryEntry {
+            headword: "run".into(),
+            meanings: "跑".into(),
+            phonetic: "rʌn".into(),
+            ..Default::default()
+        };
+        let online_entry = || DictionaryEntry {
+            headword: "run".into(),
+            meanings: "奔跑".into(),
+            ..Default::default()
+        };
+        let offline = dictionary_card(Service::Dictionary, "/rʌn/\n跑", offline_entry());
+        let online = dictionary_card(Service::YoudaoWeb, "奔跑", online_entry());
+        let cards = vec![offline, online];
+
+        // The online entry supplies senses while the offline entry fills the missing phonetic.
+        assert_eq!(
+            selected_card_copy_text(&cards, true, Service::Dictionary).as_deref(),
+            Some("/rʌn/\n奔跑")
+        );
+        // Disabling the merge keeps each card's own definition.
+        assert_eq!(
+            selected_card_copy_text(&cards, false, Service::Dictionary).as_deref(),
+            Some("/rʌn/\n跑")
+        );
+        assert_eq!(
+            selected_card_copy_text(&cards, false, Service::YoudaoWeb).as_deref(),
+            Some("奔跑")
+        );
+
+        // If the online entry has no senses or meanings, the offline definition is the valid fallback.
+        let online_empty = dictionary_card(
+            Service::YoudaoWeb,
+            "run",
+            DictionaryEntry {
+                headword: "run".into(),
+                phonetic: "wɜːd".into(),
+                ..Default::default()
+            },
+        );
+        let offline_senses = dictionary_card(
+            Service::Dictionary,
+            "/wɜːd/\n词；单词",
+            DictionaryEntry {
+                headword: "run".into(),
+                meanings: "词；单词".into(),
+                ..Default::default()
+            },
+        );
+        let merged_fallback = vec![offline_senses, online_empty];
+        assert_eq!(
+            selected_card_copy_text(&merged_fallback, true, Service::Dictionary).as_deref(),
+            Some("/wɜːd/\n词；单词")
+        );
+
+        // Mismatched headwords do not merge; copying falls back to the selected card itself.
+        let mismatched = dictionary_card(
+            Service::Dictionary,
+            "/wɔːk/\n走",
+            DictionaryEntry {
+                headword: "walk".into(),
+                meanings: "走".into(),
+                phonetic: "wɔːk".into(),
+                ..Default::default()
+            },
+        );
+        let other_online = dictionary_card(Service::YoudaoWeb, "跑", online_entry());
+        let mismatched_cards = vec![mismatched, other_online];
+        assert_eq!(
+            selected_card_copy_text(&mismatched_cards, true, Service::Dictionary).as_deref(),
+            Some("/wɔːk/\n走")
+        );
+    }
+
+    #[test]
+    fn alt_style_shortcuts_apply_to_bubble_and_plain_minimal_only() {
+        use super::Mode;
+        assert!(allows_alt_style_shortcut(Mode::Bubble, false, false));
+        assert!(allows_alt_style_shortcut(Mode::Bubble, true, true));
+        assert!(allows_alt_style_shortcut(Mode::Minimal, false, false));
+        assert!(!allows_alt_style_shortcut(Mode::Minimal, true, false));
+        assert!(!allows_alt_style_shortcut(Mode::Minimal, false, true));
+        assert!(!allows_alt_style_shortcut(Mode::Minimal, true, true));
+        assert!(!allows_alt_style_shortcut(Mode::Settings, false, false));
+        assert!(!allows_alt_style_shortcut(Mode::Snip, false, false));
+        assert!(!allows_alt_style_shortcut(Mode::Hidden, false, false));
     }
 }

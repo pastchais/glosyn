@@ -213,6 +213,158 @@ pub fn split_words(text: &str) -> Vec<String> {
     words
 }
 
+fn sentence_word_score(words: &[&str]) -> f32 {
+    let mut score = 0.0;
+    for (index, word) in words.iter().enumerate() {
+        let lower = word.to_ascii_lowercase();
+        if index == 0 && lower == "to" {
+            continue;
+        }
+        if matches!(lower.as_str(), "a" | "an" | "the") {
+            score += 0.5;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "i" | "me"
+                | "my"
+                | "mine"
+                | "we"
+                | "us"
+                | "our"
+                | "ours"
+                | "you"
+                | "your"
+                | "yours"
+                | "he"
+                | "him"
+                | "his"
+                | "she"
+                | "her"
+                | "hers"
+                | "it"
+                | "its"
+                | "they"
+                | "them"
+                | "their"
+                | "theirs"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "who"
+                | "whom"
+                | "whose"
+                | "which"
+                | "what"
+                | "someone"
+                | "something"
+                | "anyone"
+                | "anything"
+                | "everyone"
+                | "everything"
+                | "nobody"
+                | "nothing"
+                | "there"
+                | "here"
+                | "please"
+                | "not"
+                | "no"
+                | "am"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "being"
+                | "have"
+                | "has"
+                | "had"
+                | "having"
+                | "do"
+                | "does"
+                | "did"
+                | "will"
+                | "would"
+                | "shall"
+                | "should"
+                | "can"
+                | "could"
+                | "may"
+                | "might"
+                | "must"
+                | "ought"
+                | "when"
+                | "while"
+                | "because"
+                | "if"
+                | "unless"
+                | "although"
+                | "though"
+                | "since"
+                | "until"
+                | "whether"
+                | "where"
+                | "why"
+                | "how"
+                | "but"
+                | "and"
+                | "or"
+                | "so"
+                | "than"
+                | "as"
+                | "then"
+        ) {
+            score += 1.0;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "on" | "in"
+                | "at"
+                | "for"
+                | "with"
+                | "without"
+                | "from"
+                | "into"
+                | "onto"
+                | "of"
+                | "by"
+                | "about"
+                | "after"
+                | "before"
+                | "during"
+                | "between"
+                | "among"
+                | "through"
+                | "over"
+                | "under"
+                | "against"
+                | "upon"
+                | "to"
+        ) {
+            score += 0.5;
+        }
+    }
+    score
+}
+
+fn looks_like_english_sentence(raw: &str, cleaned: &str) -> bool {
+    if !cleaned.contains(' ')
+        || raw.contains('\n')
+        || cleaned.contains(['_', '-', '/', '\\', ':', '.'])
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let score = sentence_word_score(&tokens);
+    let ends_sentence = raw.trim_end().ends_with('.') || raw.contains(". ");
+    score >= 2.0
+        || (ends_sentence && tokens.len() >= 3 && score >= 1.0)
+        || (tokens.len() >= 4 && score >= 1.5)
+}
+
 /// Whether `text` (a translation output or phrase) is suitable for showing the
 /// developer identifier naming strip.
 pub fn is_identifier_like(text: &str) -> bool {
@@ -220,7 +372,10 @@ pub fn is_identifier_like(text: &str) -> bool {
         return false;
     };
     let words = split_words(&cleaned);
-    (1..=8).contains(&words.len())
+    if !(1..=8).contains(&words.len()) {
+        return false;
+    }
+    !looks_like_english_sentence(text, &cleaned)
 }
 
 /// Whether `source` typed/selected by the user is an English word, phrase, or
@@ -408,6 +563,54 @@ mod tests {
         assert!(is_convertible_source("configuration"));
         assert!(!is_convertible_source_strict("configuration"));
         assert!(!is_convertible_source_strict("first line\nsecond line"));
+    }
+
+    #[test]
+    fn english_sentences_are_rejected_while_identifiers_and_short_phrases_convert() {
+        for sentence in [
+            "We will ship the update on Friday.",
+            "This function returns an error when the file is missing",
+            "This function returns an error when the file is missing.",
+            "Please configure the proxy",
+            "There is a bug in the parser",
+            "The service is unavailable",
+            "They test code.",
+        ] {
+            assert!(!is_identifier_like(sentence), "{sentence}");
+            assert!(!is_convertible_source(sentence), "{sentence}");
+            assert!(!is_convertible_source_strict(sentence), "{sentence}");
+        }
+        for identifier in [
+            "retry_interval_ms",
+            "userId",
+            "HTTPServer",
+            "kebab-case",
+            "dot.case",
+            "std::io::Error",
+            "getUserProfile",
+            "user_id",
+            "`getValue`",
+        ] {
+            assert!(is_identifier_like(identifier), "{identifier}");
+            assert!(is_convertible_source(identifier), "{identifier}");
+            assert!(is_convertible_source_strict(identifier), "{identifier}");
+        }
+        for phrase in [
+            "get user config",
+            "max retry count",
+            "create order request",
+            "To get the user config",
+            "Get user config",
+            "hello world",
+            "Get user info",
+            "User's profile",
+            "Get user configuration.",
+            "To get the user's configuration.",
+        ] {
+            assert!(is_identifier_like(phrase), "{phrase}");
+            assert!(is_convertible_source(phrase), "{phrase}");
+            assert!(is_convertible_source_strict(phrase), "{phrase}");
+        }
     }
 
     #[test]
