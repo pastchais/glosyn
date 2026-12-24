@@ -4,13 +4,14 @@ use std::sync::{LazyLock, OnceLock};
 use crate::markdown_fence::Fence;
 use crate::translate::Service;
 use gpui_kit::{
-    AnyElement, App, HighlightStyle, IntoElement, Overflow, SharedString, StyleRefinement, Styled,
+    AnyElement, App, HighlightStyle, IntoElement, Overflow, ParentElement, SharedString,
+    StyleRefinement, Styled,
     base::SelectableText,
     component::{
         ActiveTheme,
         text::{MarkdownExtensions, SelectionFormat, TextView, TextViewStyle},
     },
-    px, rems,
+    div, px, relative, rems,
 };
 use regex::Regex;
 
@@ -489,9 +490,13 @@ pub(super) fn preview_text(raw: &str) -> String {
 fn result_text_view_style(cx: &App) -> TextViewStyle {
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
+    table = table
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(px(6.));
 
     let mut style = TextViewStyle::default()
-        .paragraph_gap(rems(0.45))
+        .paragraph_gap(rems(0.5))
         .heading_font_size(|level, base| match level {
             1 => base * 1.22,
             2 => base * 1.14,
@@ -505,7 +510,13 @@ fn result_text_view_style(cx: &App) -> TextViewStyle {
         .code_block(
             StyleRefinement::default()
                 .font_family("Consolas")
-                .text_size(rems(13. / 14.)),
+                .text_size(rems(13. / 14.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary),
         )
         .table(table);
     style.heading_base_font_size = cx.theme().font_size * (15. / 14.);
@@ -516,7 +527,10 @@ fn result_text_view_style(cx: &App) -> TextViewStyle {
 fn inline_code_style(cx: &App) -> StyleRefinement {
     StyleRefinement::default()
         .font_family("Consolas")
+        .text_size(rems(13. / 14.))
+        .text_color(cx.theme().foreground)
         .px(px(4.))
+        .py(px(1.))
         .rounded(px(4.))
         .bg(cx.theme().secondary)
 }
@@ -525,26 +539,53 @@ fn inline_code_style(cx: &App) -> StyleRefinement {
 /// or plain `SelectableText` otherwise.
 pub(super) fn render_result(id_prefix: &str, text: &ResultText, cx: &App) -> AnyElement {
     let Some(rendered) = &text.rendered else {
-        return SelectableText::new(SharedString::from(id_prefix.to_owned()), text.raw.clone())
+        return div()
+            .w_full()
+            .min_w_0()
+            .line_height(relative(1.6))
+            .child(SelectableText::new(
+                SharedString::from(id_prefix.to_owned()),
+                text.raw.clone(),
+            ))
             .into_any_element();
     };
-    TextView::markdown(
-        SharedString::from(format!("{id_prefix}-md")),
+    markdown_view(
+        format!("{id_prefix}-md"),
         rendered.clone(),
+        result_text_view_style(cx),
+        cx,
     )
-    .w_full()
-    .min_w_0()
-    .selectable(true)
-    .selection_format(SelectionFormat::Plain)
-    .markdown_extensions(safe_markdown_extensions())
-    .style(result_text_view_style(cx))
-    .inline_code_style(inline_code_style(cx))
-    .on_link_click(|url, _, _, cx| {
-        if url.starts_with("https://") || url.starts_with("http://") {
-            cx.open_url(url);
-        }
-    })
-    .into_any_element()
+}
+
+fn markdown_view(id: String, text: SharedString, style: TextViewStyle, cx: &App) -> AnyElement {
+    TextView::markdown(SharedString::from(id), text)
+        .w_full()
+        .min_w_0()
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+        .markdown_extensions(safe_markdown_extensions())
+        .style(style)
+        .line_height(relative(1.6))
+        .list_style(
+            StyleRefinement::default()
+                .text_color(cx.theme().muted_foreground)
+                .pr(rems(0.55)),
+        )
+        .blockquote_style(
+            StyleRefinement::default()
+                .border_l_2()
+                .border_color(cx.theme().accent_foreground)
+                .pl(rems(0.75))
+                .py(rems(0.2))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .inline_code_style(inline_code_style(cx))
+        .on_link_click(|url, _, _, cx| {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
 }
 
 /// Render a standalone Markdown document (such as GitHub Release notes) using
@@ -553,20 +594,7 @@ pub(super) fn render_markdown_document(id: &str, raw: &str, cx: &App) -> AnyElem
     let prepared: SharedString = prepare_for_render(raw).into();
     let mut style = result_text_view_style(cx);
     style.heading_base_font_size = cx.theme().font_size;
-    TextView::markdown(SharedString::from(id.to_owned()), prepared)
-        .w_full()
-        .min_w_0()
-        .selectable(true)
-        .selection_format(SelectionFormat::Plain)
-        .markdown_extensions(safe_markdown_extensions())
-        .style(style)
-        .inline_code_style(inline_code_style(cx))
-        .on_link_click(|url, _, _, cx| {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                cx.open_url(url);
-            }
-        })
-        .into_any_element()
+    markdown_view(id.to_owned(), prepared, style, cx)
 }
 
 #[cfg(test)]

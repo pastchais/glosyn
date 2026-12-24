@@ -10,7 +10,7 @@ mod tests;
 
 use crate::{
     app::{GlosynApp, Mode, position_bubble},
-    config::Settings,
+    config::{BackdropStyle, Settings},
     platform, screen,
     ui::Panel,
 };
@@ -66,6 +66,22 @@ fn application() -> Application {
         .with_windowing(WindowingRequest::Headless)
 }
 
+fn panel_backdrop(mode: Mode, requested: BackdropStyle) -> BackdropStyle {
+    if mode == Mode::Snip || !platform::supports_system_backdrop() {
+        return BackdropStyle::Solid;
+    }
+    requested
+}
+
+fn apply_panel_frame(window: &Window, mode: Mode, dark: bool, backdrop: BackdropStyle) {
+    let background = match backdrop {
+        BackdropStyle::Solid => WindowBackgroundAppearance::Opaque,
+        BackdropStyle::Mica | BackdropStyle::Acrylic => WindowBackgroundAppearance::MicaBackdrop,
+    };
+    window.set_background_appearance(background);
+    platform::apply_dwm_panel_frame(platform::main_window(), mode != Mode::Snip, dark, backdrop);
+}
+
 pub fn run(settings: Settings, settings_existed: bool) {
     application().run(move |cx| {
         gpui_kit::init(cx);
@@ -86,7 +102,13 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
                     m.drain_events();
                     c.notify();
-                    (m.mode, m.window_revision, m.quitting, m.next_deadline(), (m.dark, m.active_ui_scale()))
+                    (
+                        m.mode,
+                        m.window_revision,
+                        m.quitting,
+                        m.next_deadline(),
+                        (m.dark, m.active_ui_scale(), panel_backdrop(m.mode, m.settings.backdrop_style)),
+                    )
                 });
                 if quit {
                     if !model.update(cx, |m, _| m.finish_history_on_exit()) { continue; }
@@ -218,10 +240,12 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         }
                     }
                     if theme != Some(appearance) {
-                        let (dark, scale) = appearance;
-                        cx.update(|cx| crate::ui::style::install(dark, scale, cx));
-                        if active.is_some() {
-                            platform::apply_dwm_panel_frame(platform::main_window(), mode != Mode::Snip, dark);
+                        let (dark, scale, backdrop_style) = appearance;
+                        cx.update(|cx| crate::ui::style::install(dark, scale, backdrop_style, cx));
+                        if let Some((_, handle)) = active {
+                            let _ = handle.update(cx, |_, window, _| {
+                                apply_panel_frame(window, mode, dark, backdrop_style);
+                            });
                         }
                         theme = Some(appearance);
                     }
@@ -470,9 +494,13 @@ pub(crate) fn open_panel(
         {
             platform::set_main_window(win.hwnd.get());
         }
-        let hwnd = platform::main_window();
         let m = state.read(cx);
-        platform::apply_dwm_panel_frame(hwnd, m.mode != Mode::Snip, m.dark);
+        apply_panel_frame(
+            window,
+            m.mode,
+            m.dark,
+            panel_backdrop(m.mode, m.settings.backdrop_style),
+        );
         let close_model = state.clone();
         window.on_window_should_close(cx, move |_, cx| {
             close_model.update(cx, |m, _| {

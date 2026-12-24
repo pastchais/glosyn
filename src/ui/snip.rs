@@ -27,15 +27,278 @@ fn crop_bounds(
     (w > 2 && h > 2).then_some((x, y, w, h))
 }
 
+const MIN_SIDE: f32 = 6.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Start,
+    Middle,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grip(Edge, Edge);
+
+impl Grip {
+    fn hit(start: Point<f32>, end: Point<f32>, pointer: Point<f32>) -> Option<Self> {
+        fn axis(low: f32, high: f32, coord: f32) -> Option<Edge> {
+            const RADIUS: f32 = 6.;
+            if coord < low - RADIUS || coord > high + RADIUS {
+                return None;
+            }
+            let margin = RADIUS.min((high - low) / 3.);
+            Some(if coord <= low + margin {
+                Edge::Start
+            } else if coord >= high - margin {
+                Edge::End
+            } else {
+                Edge::Middle
+            })
+        }
+        Some(Self(
+            axis(start.x, end.x, pointer.x)?,
+            axis(start.y, end.y, pointer.y)?,
+        ))
+    }
+
+    fn cursor(self, dragging: bool) -> CursorStyle {
+        use Edge::*;
+        match self {
+            Self(Middle, Middle) if dragging => CursorStyle::ClosedHand,
+            Self(Middle, Middle) => CursorStyle::OpenHand,
+            Self(Middle, _) => CursorStyle::ResizeUpDown,
+            Self(_, Middle) => CursorStyle::ResizeLeftRight,
+            Self(Start, Start) | Self(End, End) => CursorStyle::ResizeUpLeftDownRight,
+            _ => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SnipDrag {
+    grip: Grip,
+    origin: Point<f32>,
+    start: Point<f32>,
+    end: Point<f32>,
+}
+
+impl SnipDrag {
+    fn bounds(self, pointer: Point<f32>, viewport: (f32, f32)) -> (Point<f32>, Point<f32>) {
+        let moving = self.grip == Grip(Edge::Middle, Edge::Middle);
+        let adjust = |edge: Edge, low: f32, high: f32, delta: f32, limit: f32| match edge {
+            Edge::Middle if moving => {
+                let offset = delta.clamp(-low, (limit - high).max(-low));
+                (low + offset, high + offset)
+            }
+            Edge::Middle => (low, high),
+            Edge::Start => ((low + delta).clamp(0., (high - MIN_SIDE).max(0.)), high),
+            Edge::End => (
+                low,
+                (high + delta).clamp((low + MIN_SIDE).min(limit), limit),
+            ),
+        };
+        let (left, right) = adjust(
+            self.grip.0,
+            self.start.x,
+            self.end.x,
+            pointer.x - self.origin.x,
+            viewport.0,
+        );
+        let (top, bottom) = adjust(
+            self.grip.1,
+            self.start.y,
+            self.end.y,
+            pointer.y - self.origin.y,
+            viewport.1,
+        );
+        (point(left, top), point(right, bottom))
+    }
+}
+
+#[derive(Default)]
+pub(super) enum SnipEdit {
+    #[default]
+    Selecting,
+    Adjusting,
+    Dragging(SnipDrag),
+}
+
+impl SnipEdit {
+    pub(super) fn is_adjusting(&self) -> bool {
+        !matches!(self, Self::Selecting)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Clear,
+    Adjust,
+    Submit,
+}
+
+fn release_action(start: Point<f32>, end: Point<f32>, shift: bool, adjusting: bool) -> Release {
+    if adjusting {
+        Release::Adjust
+    } else if (start.x - end.x).abs() <= MIN_SIDE || (start.y - end.y).abs() <= MIN_SIDE {
+        Release::Clear
+    } else if shift {
+        Release::Adjust
+    } else {
+        Release::Submit
+    }
+}
+
+fn viewport_size(window: &Window) -> (f32, f32) {
+    let viewport = window.viewport_size();
+    (viewport.width.into(), viewport.height.into())
+}
+
+fn pointer_position(position: Point<Pixels>, viewport: (f32, f32)) -> Point<f32> {
+    point(
+        f32::from(position.x).clamp(0., viewport.0),
+        f32::from(position.y).clamp(0., viewport.1),
+    )
+}
+
 impl Panel {
+    pub(super) fn reset_snip(&mut self, cx: &mut Context<Self>) {
+        self.snip_edit = SnipEdit::Selecting;
+        self.model.update(cx, |model, _| {
+            model.snip.start = None;
+            model.snip.current = None;
+        });
+        cx.notify();
+    }
+
+    pub(super) fn confirm_snip(&mut self, window: &Window, control: bool, cx: &mut Context<Self>) {
+        self.snip_edit = SnipEdit::Selecting;
+        self.model.update(cx, |model, _| {
+            if model.mode != Mode::Snip {
+                return;
+            }
+            let (Some(start), Some(end), Some(shot)) = (
+                model.snip.start.take(),
+                model.snip.current.take(),
+                &model.snip.screenshot,
+            ) else {
+                return;
+            };
+            let Some(region) =
+                crop_bounds(start, end, viewport_size(window), shot.image.dimensions())
+            else {
+                return;
+            };
+            let (left, top, width, height) = region;
+            let crop = image::imageops::crop_imm(&shot.image, left, top, width, height).to_image();
+            let monitor = shot.monitor.clone();
+            let anchor = point(
+                monitor.logical_x() + start.x.min(end.x) + 8.,
+                monitor.logical_y() + start.y.max(end.y) + 8.,
+            );
+            model.snip.text_only |= control;
+            model.remember_last_snip(&monitor, region, anchor);
+            model.start_ocr_from_snip(crop, anchor, &monitor);
+            model.wake.send();
+        });
+        cx.notify();
+    }
+
+    fn begin_snip_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = pointer_position(event.position, viewport_size(window));
+        if self.snip_edit.is_adjusting() {
+            let snip = &self.model.read(cx).snip;
+            let Some((start, end)) = snip.start.zip(snip.current) else {
+                return;
+            };
+            let Some(grip) = Grip::hit(start, end, origin) else {
+                return;
+            };
+            if event.click_count >= 2 {
+                self.confirm_snip(window, event.modifiers.control, cx);
+                return;
+            }
+            self.snip_edit = SnipEdit::Dragging(SnipDrag {
+                grip,
+                origin,
+                start,
+                end,
+            });
+        }
+        self.model.update(cx, |model, _| {
+            model.snip.text_only |= event.modifiers.control;
+            if !self.snip_edit.is_adjusting() {
+                model.snip.start = Some(origin);
+                model.snip.current = Some(origin);
+            }
+        });
+        cx.notify();
+    }
+
+    fn update_snip_drag(
+        &mut self,
+        position: Point<Pixels>,
+        control: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = viewport_size(window);
+        let pointer = pointer_position(position, viewport);
+        if !matches!(self.snip_edit, SnipEdit::Adjusting) {
+            self.model.update(cx, |model, _| {
+                if model.snip.start.is_some() {
+                    model.snip.text_only |= control;
+                }
+                if let SnipEdit::Dragging(drag) = self.snip_edit {
+                    let (start, end) = drag.bounds(pointer, viewport);
+                    model.snip.start = Some(start);
+                    model.snip.current = Some(end);
+                } else {
+                    model.snip.current = Some(pointer);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn release_snip(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).snip.start.is_none() || matches!(self.snip_edit, SnipEdit::Adjusting)
+        {
+            return;
+        }
+        self.update_snip_drag(event.position, event.modifiers.control, window, cx);
+        let snip = &self.model.read(cx).snip;
+        let Some((start, end)) = snip.start.zip(snip.current) else {
+            return;
+        };
+        match release_action(
+            start,
+            end,
+            event.modifiers.shift,
+            self.snip_edit.is_adjusting(),
+        ) {
+            Release::Clear => self.reset_snip(cx),
+            Release::Submit => self.confirm_snip(window, event.modifiers.control, cx),
+            Release::Adjust => {
+                self.snip_edit = SnipEdit::Adjusting;
+                self.model.update(cx, |model, _| {
+                    model.snip.start = Some(point(start.x.min(end.x), start.y.min(end.y)));
+                    model.snip.current = Some(point(start.x.max(end.x), start.y.max(end.y)));
+                });
+            }
+        }
+    }
+
     pub(super) fn snip(&self, window: &Window, cx: &Context<Self>) -> Div {
         let m = self.model.read(cx);
-        let viewport = window.viewport_size();
-        let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
-        let pointer = m.snip.current.unwrap_or_else(|| {
-            let p = window.mouse_position();
-            point(p.x.into(), p.y.into())
-        });
+        let (width, height) = viewport_size(window);
+        let pointer = pointer_position(window.mouse_position(), (width, height));
+        let adjusting = self.snip_edit.is_adjusting();
+        let dragging = matches!(self.snip_edit, SnipEdit::Dragging(_));
         let scale = m.snip.screenshot.as_ref().map_or(1., |s| s.monitor.scale);
         let accent = if m.snip.text_only {
             rgb(0x34d399)
@@ -55,9 +318,9 @@ impl Panel {
         let mut hint = format!(
             "{}{repeat}",
             if m.snip.text_only {
-                "仅提取文字  ·  拖动框选  ·  Tab 切换模式  ·  右键或 Esc 取消"
+                "仅提取文字  ·  拖动框选  ·  Shift 松开微调  ·  Tab 切换模式  ·  右键或 Esc 取消"
             } else {
-                "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Tab 切换模式  ·  右键或 Esc 取消"
+                "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Shift 松开微调  ·  Tab 切换模式  ·  右键或 Esc 取消"
             }
         );
         let mut surface = div()
@@ -82,21 +345,28 @@ impl Panel {
             let shade = || div().absolute().bg(rgba(0x080a0e98));
             let w = (a.x - b.x).abs();
             let h = (a.y - b.y).abs();
-            caption = format!(
-                "{} × {} px",
-                (w * scale).round() as u32,
-                (h * scale).round() as u32
-            );
-            hint = format!(
-                "{}{repeat}",
-                if w <= 6. || h <= 6. {
-                    "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-                } else if m.snip.text_only {
-                    "松开仅提取文字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+            let dimensions = m
+                .snip
+                .screenshot
+                .as_ref()
+                .and_then(|shot| crop_bounds(a, b, (width, height), shot.image.dimensions()));
+            let (pixel_width, pixel_height) = dimensions
+                .map(|(_, _, width, height)| (width, height))
+                .unwrap_or_else(|| ((w * scale).round() as u32, (h * scale).round() as u32));
+            caption = format!("{pixel_width} × {pixel_height} px");
+            hint = if adjusting {
+                if m.snip.text_only {
+                    "拖动边角微调或内部平移  ·  Enter / 双击提字  ·  Tab 切换模式  ·  右键或 Esc 重选"
                 } else {
-                    "松开翻译  ·  按住 Ctrl 仅取字  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+                    "拖动边角微调或内部平移  ·  Enter / 双击翻译  ·  Ctrl 仅取字  ·  右键或 Esc 重选"
                 }
-            );
+            } else if w <= MIN_SIDE || h <= MIN_SIDE {
+                "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+            } else if m.snip.text_only {
+                "松开仅提取文字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+            } else {
+                "松开翻译  ·  Ctrl 仅取字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+            }.into();
             surface = surface
                 .child(shade().top_0().left_0().right_0().h(top))
                 .child(shade().left_0().right_0().top(bottom).bottom_0())
@@ -127,28 +397,63 @@ impl Panel {
                         .px_2()
                         .child(caption.clone())
                 });
+            if adjusting {
+                let grip = match self.snip_edit {
+                    SnipEdit::Dragging(drag) => Some(drag.grip),
+                    _ => Grip::hit(a, b, pointer),
+                };
+                if let Some(grip) = grip {
+                    surface = surface.cursor(grip.cursor(dragging));
+                }
+                let center_x = (a.x + b.x) / 2.;
+                let center_y = (a.y + b.y) / 2.;
+                for (handle_x, handle_y) in [
+                    (a.x, a.y),
+                    (center_x, a.y),
+                    (b.x, a.y),
+                    (a.x, center_y),
+                    (b.x, center_y),
+                    (a.x, b.y),
+                    (center_x, b.y),
+                    (b.x, b.y),
+                ] {
+                    surface = surface.child(
+                        div()
+                            .absolute()
+                            .left(px(handle_x - 4.))
+                            .top(px(handle_y - 4.))
+                            .size(px(8.))
+                            .rounded(px(2.))
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(accent),
+                    );
+                }
+            }
         } else {
             surface = surface.child(div().absolute().inset_0().bg(rgba(0x080a0e76)));
         }
-        surface = surface
-            .child(
-                div()
-                    .absolute()
-                    .left(px(pointer.x))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.))
-                    .bg(accent.opacity(0.3)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(pointer.y))
-                    .left_0()
-                    .right_0()
-                    .h(px(1.))
-                    .bg(accent.opacity(0.3)),
-            );
+        if !adjusting || dragging {
+            surface = surface
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pointer.x))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(1.))
+                        .bg(accent.opacity(0.3)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(pointer.y))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(accent.opacity(0.3)),
+                );
+        }
         let ocr_label = m.ocr_language_display();
         let top_badge = if m.snip.text_only {
             format!("仅本机提字（不联网）  ·  OCR: {ocr_label}（L 切换）")
@@ -165,7 +470,8 @@ impl Panel {
                 .justify_center()
                 .child(hud().px_3().py_1().child(top_badge)),
         );
-        if let Some(photo) = &self.screenshot
+        if (!adjusting || dragging)
+            && let Some(photo) = &self.screenshot
             && let Some(magnifier) = magnifier(
                 photo,
                 pointer,
@@ -189,82 +495,33 @@ impl Panel {
                 .child(hud().px_3().py_1().child(hint)),
         );
         surface
-            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
-                if e.modifiers.control && this.model.read(cx).snip.start.is_some() {
-                    this.model.update(cx, |m, _| m.snip.text_only = true);
+            .on_modifiers_changed(cx.listener(|panel, event: &ModifiersChangedEvent, _, cx| {
+                if event.modifiers.control && !panel.model.read(cx).snip.text_only {
+                    panel
+                        .model
+                        .update(cx, |model, _| model.snip.text_only = true);
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.model.update(cx, |m, _| {
-                        if m.snip.start.take().is_none() {
-                            m.cancel_snip();
-                        }
-                    });
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    this.model.update(cx, |m, _| {
-                        let p = point(f32::from(e.position.x), f32::from(e.position.y));
-                        // Releasing Ctrl before the mouse must never send a local capture online.
-                        m.snip.text_only |= e.modifiers.control;
-                        m.snip.start = Some(p);
-                        m.snip.current = Some(p);
-                    });
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                this.model.update(cx, |m, _| {
-                    if m.snip.start.is_some() {
-                        m.snip.text_only |= e.modifiers.control;
+                cx.listener(|panel, _, _, cx| {
+                    if panel.model.read(cx).snip.start.is_some() {
+                        panel.reset_snip(cx);
+                    } else {
+                        panel.model.update(cx, |model, _| {
+                            model.cancel_snip();
+                            model.wake.send();
+                        });
                     }
-                    m.snip.current = Some(point(e.position.x.into(), e.position.y.into()));
-                });
-                cx.notify();
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, e: &MouseUpEvent, w, cx| {
-                    this.model.update(cx, |m, _| {
-                        let Some(a) = m.snip.start.take() else {
-                            return;
-                        };
-                        m.snip.current = None;
-                        let Some(shot) = &m.snip.screenshot else {
-                            return;
-                        };
-                        let b = point(f32::from(e.position.x), f32::from(e.position.y));
-                        if (b.x - a.x).abs() <= 6. || (b.y - a.y).abs() <= 6. {
-                            return;
-                        }
-                        let vp = w.viewport_size();
-                        if let Some((x, y, width, height)) = crop_bounds(
-                            a,
-                            b,
-                            (vp.width.into(), vp.height.into()),
-                            shot.image.dimensions(),
-                        ) {
-                            let crop = image::imageops::crop_imm(&shot.image, x, y, width, height)
-                                .to_image();
-                            let mon = shot.monitor.clone();
-                            let anchor = point(
-                                mon.logical_x() + a.x.min(b.x) + 8.,
-                                mon.logical_y() + a.y.max(b.y) + 8.,
-                            );
-                            m.snip.text_only |= e.modifiers.control;
-                            m.remember_last_snip(&mon, (x, y, width, height), anchor);
-                            m.start_ocr_from_snip(crop, anchor, &mon);
-                        }
-                    });
-                    cx.notify();
                 }),
             )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_snip_drag))
+            .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, window, cx| {
+                panel.update_snip_drag(event.position, event.modifiers.control, window, cx);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release_snip))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_snip))
     }
 }
 
@@ -377,7 +634,103 @@ fn magnifier(
 
 #[cfg(test)]
 mod tests {
-    use super::{crop_bounds, point};
+    use super::{Edge::*, Grip, Release, SnipDrag, crop_bounds, point, release_action};
+
+    #[test]
+    fn release_keeps_fast_path_and_holds_adjustments_until_confirmed() {
+        let start = point(70., 45.);
+        let end = point(20., 12.);
+        assert_eq!(release_action(start, end, false, false), Release::Submit);
+        assert_eq!(release_action(start, end, true, false), Release::Adjust);
+        assert_eq!(release_action(start, end, false, true), Release::Adjust);
+        assert_eq!(
+            release_action(start, point(64., 12.), true, false),
+            Release::Clear
+        );
+    }
+
+    #[test]
+    fn handles_cover_all_edges_and_leave_a_movable_interior() {
+        let start = point(10., 20.);
+        let end = point(90., 80.);
+        for (horizontal, coord_x) in [(Start, 8.), (Middle, 50.), (End, 93.)] {
+            for (vertical, coord_y) in [(Start, 23.), (Middle, 50.), (End, 82.)] {
+                let origin = point(coord_x, coord_y);
+                let grip = Grip(horizontal, vertical);
+                assert_eq!(Grip::hit(start, end, origin), Some(grip));
+                let drag = SnipDrag {
+                    grip,
+                    origin,
+                    start,
+                    end,
+                };
+                let (low, high) = drag.bounds(point(coord_x + 1., coord_y - 2.), (100., 100.));
+                let moving = horizontal == Middle && vertical == Middle;
+                assert_eq!(
+                    low.x,
+                    if moving || horizontal == Start {
+                        11.
+                    } else {
+                        10.
+                    }
+                );
+                assert_eq!(
+                    high.x,
+                    if moving || horizontal == End {
+                        91.
+                    } else {
+                        90.
+                    }
+                );
+                assert_eq!(
+                    low.y,
+                    if moving || vertical == Start {
+                        18.
+                    } else {
+                        20.
+                    }
+                );
+                assert_eq!(high.y, if moving || vertical == End { 78. } else { 80. });
+            }
+        }
+        assert_eq!(
+            Grip::hit(start, end, point(11., 33.)),
+            Some(Grip(Start, Middle))
+        );
+        assert_eq!(Grip::hit(start, end, point(3., 33.)), None);
+        assert_eq!(
+            Grip::hit(start, point(18., 28.), point(14., 24.)),
+            Some(Grip(Middle, Middle))
+        );
+    }
+
+    #[test]
+    fn adjustment_clamps_to_viewport_and_preserves_opposite_edges() {
+        let pan = SnipDrag {
+            grip: Grip(Middle, Middle),
+            origin: point(40., 45.),
+            start: point(10., 20.),
+            end: point(70., 75.),
+        };
+        assert_eq!(
+            pan.bounds(point(-90., 180.), (100., 100.)),
+            (point(0., 45.), point(60., 100.))
+        );
+        let resize = SnipDrag {
+            grip: Grip(Start, End),
+            origin: point(10., 75.),
+            ..pan
+        };
+        assert_eq!(
+            resize.bounds(point(90., 2.), (100., 100.)),
+            (point(64., 20.), point(70., 26.))
+        );
+        assert_eq!(
+            resize.bounds(point(-1., 105.), (100., 100.)),
+            (point(0., 20.), point(70., 100.))
+        );
+    }
+
     #[test]
     fn reversed_selection_clips_to_physical_pixels_at_fractional_dpi() {
         assert_eq!(

@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
+    app::CardState,
     audio::VoiceAccent,
     history, languages, naming,
     translate::{DictionaryEntry, Service},
 };
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::scroll::ScrollableElement;
-use std::{rc::Rc, sync::Weak};
+use std::{borrow::Cow, rc::Rc, sync::Weak};
 
 #[derive(Default)]
 pub(super) struct HistoryList {
@@ -249,7 +250,120 @@ fn show_compare_trigger(
         || (deferred && primary_ready)
 }
 
+struct DictionaryPair<'a> {
+    anchor: Service,
+    offline: &'a CardState,
+    online: &'a CardState,
+    entry: Cow<'a, DictionaryEntry>,
+}
+
+impl DictionaryPair<'_> {
+    fn covers_translation(&self, text: &str) -> bool {
+        let text = text.trim();
+        self.online.dictionary.is_some()
+            || text.eq_ignore_ascii_case(self.entry.headword.trim())
+            || text == self.entry.meanings.trim()
+            || self.entry.pos_items.iter().any(|item| {
+                text == item.meaning.trim()
+                    || item.senses.iter().any(|sense| text == sense.meaning.trim())
+            })
+    }
+}
+
+fn dictionary_pair(cards: &[CardState], enabled: bool) -> Option<DictionaryPair<'_>> {
+    if !enabled {
+        return None;
+    }
+    let offline = cards
+        .iter()
+        .find(|card| card.service == Service::Dictionary)?;
+    let online = cards
+        .iter()
+        .find(|card| card.service == Service::YoudaoWeb)?;
+    let anchor = cards
+        .iter()
+        .find(|card| {
+            !card.is_suppressed()
+                && matches!(card.service, Service::Dictionary | Service::YoudaoWeb)
+        })?
+        .service;
+    let entry = match (&offline.dictionary, &online.dictionary) {
+        (None, None) => return None,
+        (Some(entry), None) | (None, Some(entry)) => Cow::Borrowed(entry),
+        (Some(local), Some(web)) => {
+            if !web
+                .headword
+                .trim()
+                .eq_ignore_ascii_case(local.headword.trim())
+            {
+                return None;
+            }
+            let mut entry = Cow::Borrowed(web);
+            if web.base_lemma.is_none() && local.base_lemma.is_some() {
+                entry.to_mut().base_lemma.clone_from(&local.base_lemma);
+            }
+            if web.phonetic.is_empty() && !local.phonetic.is_empty() {
+                entry.to_mut().phonetic.clone_from(&local.phonetic);
+            }
+            if web.pos_items.is_empty() && web.meanings.trim().is_empty() {
+                entry.to_mut().pos_items.clone_from(&local.pos_items);
+                entry.to_mut().meanings.clone_from(&local.meanings);
+            }
+            for form in &local.word_forms {
+                if !entry
+                    .word_forms
+                    .iter()
+                    .any(|(_, word)| word.eq_ignore_ascii_case(&form.1))
+                {
+                    entry.to_mut().word_forms.push(form.clone());
+                }
+            }
+            for derivative in &local.derivatives {
+                let word = derivative.1.split_whitespace().next();
+                if !entry
+                    .derivatives
+                    .iter()
+                    .any(|(_, desc)| desc.split_whitespace().next() == word)
+                {
+                    entry.to_mut().derivatives.push(derivative.clone());
+                }
+            }
+            entry
+        }
+    };
+    Some(DictionaryPair {
+        anchor,
+        offline,
+        online,
+        entry,
+    })
+}
+
+fn compact_style_query(source: &str, overridden: bool) -> bool {
+    use crate::translate::dictionary::{
+        clean_lookup_word, is_english_word_query, is_short_cjk_word_query,
+    };
+    if overridden || source.contains(['\n', '\r']) {
+        return false;
+    }
+    let word = clean_lookup_word(source);
+    (is_english_word_query(word) && !word.contains(char::is_whitespace))
+        || is_short_cjk_word_query(word)
+}
+
+fn loading_lines(cx: &App) -> AnyElement {
+    let lines = v_flex()
+        .w_full()
+        .py_1()
+        .gap(px(8.))
+        .child(style::skeleton(420., 9., cx).max_w(relative(0.94)))
+        .child(style::skeleton(340., 9., cx).max_w(relative(0.79)))
+        .child(style::skeleton(188., 9., cx).max_w(relative(0.52)));
+    style::soft_transition(lines, "translation-loading", cx)
+}
+
 fn history_row(
+    panel: &WeakEntity<Panel>,
     model: &Entity<GlosynApp>,
     store: &Arc<history::HistoryStore>,
     index: usize,
@@ -258,6 +372,10 @@ fn history_row(
     cx: &App,
 ) -> Div {
     let entry = &store.entries[index];
+    let copy_id = format!("history-copy-{index}-{}", entry.timestamp);
+    let copied = panel
+        .read_with(cx, |panel, _| panel.copy_feedback_active(&copy_id))
+        .unwrap_or(false);
     // Resolve actions against the row the user saw even if a newer snapshot reorders the list.
     let on_entry = |f: fn(&mut GlosynApp, &history::HistoryEntry)| {
         let store = Arc::clone(store);
@@ -312,9 +430,17 @@ fn history_row(
                 .child(history::format_relative_time(entry.timestamp)),
         )
         .child(
-            tool(("copy-entry", index), "copy", "复制译文").on_click(on_entry(|m, e| {
-                m.copy_text(&plain_text(&e.translation), "译文已复制");
-            })),
+            tool(("copy-entry", index), "copy", "复制译文")
+                .when(copied, |button| {
+                    button.icon(copy_check(cx)).accessibility_label("已复制")
+                })
+                .on_click(copy_action(
+                    panel.clone(),
+                    copy_id,
+                    on_entry(|model, entry| {
+                        model.copy_text(&plain_text(&entry.translation), "译文已复制");
+                    }),
+                )),
         )
         .child(
             favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
@@ -351,27 +477,50 @@ fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
 }
 
-fn result_copy_button(
-    model: &Entity<GlosynApp>,
-    id: &str,
-    value: markdown::ResultText,
-    show_markdown: bool,
-) -> Div {
-    let mut buttons = row().gap_0().flex_shrink_0();
-    if show_markdown && value.is_markdown() {
-        let raw = value.raw;
-        buttons = buttons.child(
-            command(format!("{id}-markdown"), "MD")
+impl Panel {
+    fn result_copy_button(
+        &self,
+        id: &str,
+        value: markdown::ResultText,
+        show_markdown: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut buttons = row().gap_0().flex_shrink_0();
+        if show_markdown && value.is_markdown() {
+            let raw = value.raw;
+            let markdown_id = format!("{id}-markdown");
+            buttons = buttons.child(
+                self.copy_label_button(
+                    markdown_id,
+                    "MD",
+                    action(&self.model, move |app| {
+                        app.copy_text(&raw, "已复制 Markdown")
+                    }),
+                    cx,
+                )
                 .ghost()
-                .tooltip("复制为 Markdown")
-                .on_click(action(model, move |m| m.copy_text(&raw, "已复制 Markdown"))),
-        );
+                .w(rems(2.5))
+                .px_0()
+                .tooltip("复制为 Markdown"),
+            );
+        }
+        let plain = value.plain;
+        buttons.child(self.copy_feedback_button(
+            id,
+            tool(id.to_owned(), "copy", "复制纯文本"),
+            action(&self.model, move |app| app.copy_text(&plain, "译文已复制")),
+            cx,
+        ))
     }
-    let plain = value.plain;
-    buttons.child(
-        tool(id.to_owned(), "copy", "复制纯文本")
-            .on_click(action(model, move |m| m.copy_text(&plain, "译文已复制"))),
-    )
+
+    fn copy_button(&self, id: &'static str, text: String, cx: &Context<Self>) -> Button {
+        self.copy_feedback_button(
+            id,
+            tool(id, "copy", "复制").disabled(text.is_empty()),
+            action(&self.model, move |app| app.copy_text(&text, "已复制")),
+            cx,
+        )
+    }
 }
 
 fn pos_badge(pos: &str, cx: &App) -> Div {
@@ -380,7 +529,12 @@ fn pos_badge(pos: &str, cx: &App) -> Div {
     } else if pos.starts_with('n') || pos == "pl." {
         cx.theme().accent_foreground
     } else if pos.starts_with('a') {
-        rgb(0xc98719).into()
+        rgb(if cx.theme().is_dark() {
+            0xffce75
+        } else {
+            0x854809
+        })
+        .into()
     } else {
         cx.theme().muted_foreground
     };
@@ -489,7 +643,7 @@ impl Panel {
                 let service = card.service;
                 let preview: String = if !card.is_terminal() {
                     if card.text.trim().is_empty() {
-                        "正在翻译…".to_owned()
+                        String::new()
                     } else {
                         plain_text(&card.text)
                     }
@@ -535,7 +689,11 @@ impl Panel {
                                 .on_click(action(&self.model, move |app| app.retry_card(service)))
                         });
                 } else {
-                    item = item.child(div().text_sm().child(preview));
+                    item = if preview.is_empty() && !card.is_terminal() {
+                        item.child(loading_lines(cx))
+                    } else {
+                        item.child(div().text_sm().line_height(relative(1.6)).child(preview))
+                    };
                 }
                 if card.complete() {
                     item = item
@@ -572,7 +730,7 @@ impl Panel {
         if let Some(value) = m.replacement_text()
             && !copy_only
         {
-            dock = dock.child(copy_button(&self.model, "replace-copy", value.to_owned()));
+            dock = dock.child(self.copy_button("replace-copy", value.to_owned(), cx));
         }
         if m.replacement_key().is_some() && !m.replacement_writing() {
             dock = dock.child(
@@ -581,27 +739,26 @@ impl Panel {
                     .on_click(cx.listener(|this, _, w, cx| this.start_editing_replacement(w, cx))),
             );
         }
+        let accept = action(&self.model, GlosynApp::accept_replacement);
+        let confirm = if copy_only {
+            self.copy_label_button("confirm-replace".into(), "复制译文  Enter", accept, cx)
+        } else {
+            let label = if m.replacement_uses_paste_fallback() {
+                "粘贴替换  Enter"
+            } else {
+                "替换  Enter"
+            };
+            command("confirm-replace", label)
+                .disabled(!m.can_replace())
+                .on_click(accept)
+        };
         dock.child(drag_gap())
             .child(
                 command("cancel-replace", "取消  Esc")
                     .ghost()
                     .on_click(action(&self.model, GlosynApp::request_hide)),
             )
-            .child(
-                command(
-                    "confirm-replace",
-                    if copy_only {
-                        "复制译文  Enter"
-                    } else if m.replacement_uses_paste_fallback() {
-                        "粘贴替换  Enter"
-                    } else {
-                        "替换  Enter"
-                    },
-                )
-                .primary()
-                .disabled(!copy_only && !m.can_replace())
-                .on_click(action(&self.model, GlosynApp::accept_replacement)),
-            )
+            .child(confirm.primary())
     }
 
     pub(super) fn translation(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -636,6 +793,20 @@ impl Panel {
         let revision = m.window_revision;
         if compact {
             let result = m.minimal_text();
+            let pair = dictionary_pair(
+                &m.bubble.cards,
+                m.settings.merge_dictionary_cards
+                    && !m.replacing()
+                    && m.minimal.ocr_text.is_none()
+                    && matches!(
+                        m.minimal.service,
+                        None | Some(Service::Dictionary | Service::YoudaoWeb)
+                    ),
+            );
+            let dictionary = pair
+                .as_ref()
+                .map(|pair| pair.entry.as_ref())
+                .or(m.minimal.dictionary.as_ref());
             let derived = m
                 .minimal
                 .service
@@ -835,11 +1006,11 @@ impl Panel {
                     );
                 }
             } else if m.minimal.loading || m.minimal.recognizing {
-                content = content.child(if m.minimal.recognizing {
-                    "正在识别截图文字…"
-                } else {
-                    "正在翻译…"
-                });
+                if m.minimal.recognizing {
+                    content = content.child("正在识别截图文字…");
+                } else if dictionary.is_none() || m.replacing() {
+                    content = content.child(loading_lines(cx));
+                }
             } else if let Some(editor) = &self.replacement_editor {
                 content = content.child(
                     Textarea::new(&editor.input)
@@ -848,22 +1019,25 @@ impl Panel {
                 );
             } else if m.replacing() {
                 if let Some(value) = m.replacement_text() {
-                    content = content.child(text("replace-preview", value.to_owned()));
+                    content = content.child(
+                        div()
+                            .line_height(relative(1.6))
+                            .child(text("replace-preview", value.to_owned())),
+                    );
                 } else {
-                    content = content.child("正在翻译…");
+                    content = content.child(loading_lines(cx));
                 }
             } else if !result.is_empty()
-                && !m
-                    .minimal
-                    .dictionary
-                    .as_ref()
+                && !dictionary
                     .is_some_and(|entry| result.trim().eq_ignore_ascii_case(entry.headword.trim()))
-                && (m.minimal.service != Some(crate::translate::Service::Dictionary)
-                    || m.minimal.dictionary.is_none())
+                && !pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.covers_translation(result))
+                && (m.minimal.service != Some(Service::Dictionary) || dictionary.is_none())
             {
                 content = content.child(markdown::render_result("minimal-result", &derived, cx));
             }
-            if let Some(d) = &m.minimal.dictionary
+            if let Some(d) = dictionary
                 && !m.replacing()
                 && m.minimal.ocr_text.is_none()
             {
@@ -905,17 +1079,13 @@ impl Panel {
                         .border_color(cx.theme().border)
                         .pt(px(8.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(naming_buttons(
-                            &model,
-                            prefix,
-                            &source,
-                            &m.settings.copy_formats,
-                        )),
+                        .child(self.naming_buttons(prefix, &source, &m.settings.copy_formats, cx)),
                 );
             }
             let mut dock = h_flex()
                 .gap(px(2.))
                 .items_center()
+                .child(self.cheatsheet_button(cx))
                 .px(px(6.))
                 .h(rems(3.))
                 .bg(cx.theme().sidebar)
@@ -1003,9 +1173,13 @@ impl Panel {
                         )
                         .child(gap)
                         .child(
-                            command("ocr-copy", "复制原文  Enter")
-                                .primary()
-                                .on_click(action(&model, GlosynApp::copy_ocr_text)),
+                            self.copy_label_button(
+                                "ocr-copy".into(),
+                                "复制原文  Enter",
+                                action(&model, GlosynApp::copy_ocr_text),
+                                cx,
+                            )
+                            .primary(),
                         );
                 } else {
                     let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some();
@@ -1022,7 +1196,7 @@ impl Panel {
                         ))
                         .child(star(&model, m, cx))
                         .when(m.primary_card().is_some(), |r| {
-                            r.child(result_copy_button(&model, "minimal-copy", derived, !crowd))
+                            r.child(self.result_copy_button("minimal-copy", derived, !crowd, cx))
                         })
                         .child(
                             tool("expand", "maximize-2", "展开完整面板")
@@ -1109,6 +1283,9 @@ impl Panel {
                 self.history_list.clear_selection();
             }
             let has_text = !m.bubble.source.trim().is_empty();
+            let has_profiles = super::llm_style_available(m);
+            let compact_profiles = has_profiles
+                && compact_style_query(&m.bubble.source, m.bubble.llm_profile_override.is_some());
             let mut actions = row()
                 .flex_wrap()
                 .pt_1()
@@ -1131,7 +1308,7 @@ impl Panel {
                     ));
                 }
                 actions = actions
-                    .child(copy_button(&model, "source-copy", m.bubble.source.clone()))
+                    .child(self.copy_button("source-copy", m.bubble.source.clone(), cx))
                     .when(!m.bubble.local_ocr, |r| r.child(star(&model, m, cx)))
                     .child(
                         div()
@@ -1168,6 +1345,24 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     });
+            }
+            if compact_profiles {
+                let active =
+                    crate::translate::style_short_label(m.active_llm_profile(), &m.settings);
+                actions = actions.child(
+                    command("style-toggle", format!("风格 · {active}"))
+                        .ghost()
+                        .px_1()
+                        .h(rems(1.7))
+                        .text_color(cx.theme().muted_foreground)
+                        .selected(self.style_bar_expanded)
+                        .aria_expanded(self.style_bar_expanded)
+                        .tooltip("展开或收起翻译风格  Alt+1~9")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.style_bar_expanded = !panel.style_bar_expanded;
+                            cx.notify();
+                        })),
+                );
             }
             let submit_key = if m.settings.hotkeys.app.submit_with_ctrl_enter {
                 "Ctrl+Enter"
@@ -1215,11 +1410,11 @@ impl Panel {
                         !m.settings.copy_formats.is_empty()
                             && naming::is_convertible_source_strict(&m.bubble.source),
                         |well| {
-                            well.child(naming_buttons(
-                                &model,
+                            well.child(self.naming_buttons(
                                 "source",
                                 &m.bubble.source,
                                 &m.settings.copy_formats,
+                                cx,
                             ))
                         },
                     );
@@ -1231,6 +1426,14 @@ impl Panel {
                     .child(well)
                     .when_some(completions, |c, bar| c.child(bar));
                 top = top.child(composer);
+            }
+            if !has_text
+                && m.bubble.cards.is_empty()
+                && !m.bubble.show_history
+                && !m.bubble.show_services
+                && let Some(guide) = super::onboarding::empty_state_guide(&model, m, cx)
+            {
+                content = content.child(div().px(px(14.)).pb_2().child(guide));
             }
             if let Some(note) = m.whats_new.as_ref().filter(|note| note.deferred_banner) {
                 let version = note.version.clone();
@@ -1256,7 +1459,7 @@ impl Panel {
             }
             let mut secondary = v_flex().gap_1();
             let mut secondary_used = false;
-            if super::llm_style_available(m) {
+            if has_profiles && (!compact_profiles || self.style_bar_expanded) {
                 secondary_used = true;
                 let mut profiles = row().flex_wrap().gap_1().child(
                     div()
@@ -1271,7 +1474,9 @@ impl Panel {
                     let click_code = code.clone();
                     profiles = profiles.child(
                         command(format!("style-{code}"), short)
-                            .h(px(28.))
+                            .ghost()
+                            .h(rems(1.8))
+                            .px_2()
                             .selected(active)
                             .tooltip(desc)
                             .on_click(action(&model, move |m| m.set_temp_llm_profile(&click_code))),
@@ -1324,7 +1529,7 @@ impl Panel {
             } else if !m.bubble.dirty && !m.bubble.cards.is_empty() {
                 content = content.child(div().px_3().py_2().child(crate::app::NO_TRANSLATION));
             }
-            if count > 0 || m.notice.is_some() {
+            if count > 0 || m.notice.is_some() || (has_text && m.last_snip_region.is_some()) {
                 let hk = m
                     .settings
                     .hotkeys
@@ -1340,23 +1545,39 @@ impl Panel {
                 if let Some(n) = &m.notice {
                     status = status.child(notice(n, cx));
                 } else if let Some(hk) = hk {
-                    status = status
-                        .child(
-                            div()
-                                .bg(cx.theme().secondary)
-                                .rounded(px(4.))
-                                .px_1()
-                                .font_family("Consolas")
-                                .child(hk),
-                        )
-                        .child("复制首选");
+                    status = status.child(style::kbd(hk, cx)).child("复制首选");
                 }
-                bottom = bottom.child(status.when(count > 0, |r| {
-                    r.child(div().flex_1())
-                        .child(format!("完成 {completed}/{count}"))
-                        .when(pending > 0, |r| r.child(format!("处理中 {pending}")))
-                        .when(failed > 0, |r| r.child(format!("失败 {failed}")))
-                }));
+                status = status
+                    .flex_wrap()
+                    .child(div().flex_1())
+                    .when(count > 0, |status| {
+                        status
+                            .child(format!("完成 {completed}/{count}"))
+                            .when(pending > 0, |status| {
+                                status.child(format!("处理中 {pending}"))
+                            })
+                            .when(failed > 0, |status| status.child(format!("失败 {failed}")))
+                    });
+                if m.bubble.pinned && count > 0 {
+                    status = status.child(follow_button(
+                        &model,
+                        m.settings.pin_follow_selection,
+                        m.selection_paused,
+                        cx,
+                    ));
+                }
+                if has_text && let Some(region) = &m.last_snip_region {
+                    let tip = if region.text_only {
+                        "重新提取上次截图区域"
+                    } else {
+                        "重译上次截图区域"
+                    };
+                    status = status.child(
+                        tool("repeat-snip", "crop", tip)
+                            .on_click(action(&model, GlosynApp::repeat_last_snip)),
+                    );
+                }
+                bottom = bottom.child(status);
             }
             bottom = bottom.child(self.update_status(cx));
         }
@@ -1493,18 +1714,17 @@ impl Panel {
         } else {
             languages::short_name(&m.bubble.source_lang).to_owned()
         };
-        let route = row()
+        let route = style::pill(cx)
+            .flex()
+            .flex_row()
             .gap_0()
-            .h(rems(2.1))
+            .h(rems(2.3))
             .flex_shrink_0()
             .items_center()
             .px_1()
-            .rounded(px(8.))
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
+            .py_0()
             .child(choice(
-                command("source-language", source).min_w(rems(5.7)).px_2(),
+                command("source-language", source).min_w(rems(4.8)).px_1(),
                 opts(true),
                 m.bubble.source_lang.clone(),
                 model,
@@ -1520,8 +1740,8 @@ impl Panel {
                     "target-language",
                     languages::short_name(&m.bubble.target_lang),
                 )
-                .min_w(rems(5.4))
-                .px_2(),
+                .min_w(rems(3.6))
+                .px_1(),
                 opts(false),
                 m.bubble.target_lang.clone(),
                 model,
@@ -1529,11 +1749,11 @@ impl Panel {
             ));
         let toolbar = row()
             .flex_shrink_0()
-            .gap(px(3.))
+            .gap(px(4.))
             .ml_auto()
             .child(
-                command("services", m.settings.services.enabled.len().to_string())
-                    .icon(Icon::empty().path("icons/sliders-horizontal.svg"))
+                tool("services", "sliders-horizontal", "选择翻译服务")
+                    .size_6()
                     .selected(m.bubble.show_services)
                     .on_click(action(model, |m| {
                         m.bubble.show_services = !m.bubble.show_services;
@@ -1562,30 +1782,19 @@ impl Panel {
                     )
                 },
             )
-            .when(m.bubble.pinned, |r| {
-                r.child(follow_button(
-                    model,
-                    m.settings.pin_follow_selection,
-                    m.selection_paused,
-                    cx,
-                ))
-            })
-            .when(m.last_snip_region.is_some(), |r| {
-                let tip = if m
-                    .last_snip_region
-                    .as_ref()
-                    .is_some_and(|region| region.text_only)
-                {
-                    "重新提取上次截图区域"
-                } else {
-                    "重译上次截图区域"
-                };
-                r.child(
-                    tool("repeat-snip", "crop", tip)
-                        .flex_shrink_0()
-                        .on_click(action(model, GlosynApp::repeat_last_snip)),
-                )
-            })
+            .when(
+                m.bubble.pinned && m.bubble.cards.iter().all(CardState::is_suppressed),
+                |bar| {
+                    bar.child(follow_button(
+                        model,
+                        m.settings.pin_follow_selection,
+                        m.selection_paused,
+                        cx,
+                    ))
+                },
+            )
+            .child(self.cheatsheet_button(cx))
+            .child(div().h(rems(1.)).w(px(1.)).mx_1().bg(cx.theme().border))
             .child(pin(m.bubble.pinned, cx).on_click(action(model, GlosynApp::toggle_pin)))
             .child(
                 tool("settings", "settings", "偏好设置")
@@ -1696,6 +1905,7 @@ impl Panel {
         let m = model.read(cx);
         let mut content = v_flex().gap_2();
         let primary = m.primary_card().map(|c| c.service);
+        let pair = dictionary_pair(&m.bubble.cards, m.settings.merge_dictionary_cards);
         let multiple = m
             .bubble
             .cards
@@ -1703,130 +1913,197 @@ impl Panel {
             .filter(|c| !c.is_suppressed() && c.service != crate::translate::Service::Dictionary)
             .count()
             > 1;
-        for card in m.bubble.cards.iter().filter(|c| !c.is_suppressed()) {
+        for anchor in m.bubble.cards.iter().filter(|card| !card.is_suppressed()) {
+            let merged = pair
+                .as_ref()
+                .filter(|_| matches!(anchor.service, Service::Dictionary | Service::YoudaoWeb));
+            if merged.is_some_and(|pair| pair.anchor != anchor.service) {
+                continue;
+            }
+            let card = merged.map_or(anchor, |pair| pair.online);
+            let source = merged
+                .filter(|_| !card.complete())
+                .map_or(card, |pair| pair.offline);
+            let dictionary = merged
+                .map(|pair| pair.entry.as_ref())
+                .or(card.dictionary.as_ref());
             let svc = card.service;
-            let derived = self.result_text.get(svc).expect("current card text");
-            let id = svc.name();
-            let mut head = row()
-                .flex_wrap()
-                .child(style::dot(style::service_color(svc)))
-                .child(
-                    tool(
-                        format!("fold-{id}"),
-                        if card.collapsed {
-                            "chevron-right"
-                        } else {
-                            "chevron-down"
-                        },
-                        "展开或折叠",
-                    )
-                    .on_click(action(&model, move |m| {
-                        if let Some(c) = m.bubble.cards.iter_mut().find(|c| c.service == svc) {
-                            c.collapsed = !c.collapsed;
-                        }
-                    })),
-                )
-                .child(
-                    title(svc.label(&m.settings.services).to_owned())
-                        .max_w(rems(9.))
-                        .truncate(),
-                )
-                .when(
-                    multiple && card.complete() && svc != crate::translate::Service::Dictionary,
-                    |r| {
-                        let selected = primary == Some(svc);
-                        if selected {
-                            r.child(
-                                div()
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .text_xs()
-                                    .bg(cx.theme().muted)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("首选"),
-                            )
-                        } else {
-                            r.child(
-                                command(format!("primary-{id}"), "设为首选")
-                                    .ghost()
-                                    .on_click(action(&model, move |m| m.choose_primary(svc))),
-                            )
-                        }
-                    },
-                )
-                .child(div().flex_1())
-                .when_some(card.elapsed, |r, t| {
-                    r.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} ms", t.as_millis())),
+            let derived = self.result_text.get(source.service);
+            let id = anchor.service.name();
+            let label = match merged {
+                Some(pair)
+                    if pair.online.dictionary.is_some() && pair.offline.dictionary.is_some() =>
+                {
+                    "词典 · 离线 + 有道"
+                }
+                Some(pair) if pair.offline.dictionary.is_some() => "词典 · 离线",
+                Some(_) => "词典 · 有道",
+                None => svc.label(&m.settings.services),
+            };
+            let fold_service = anchor.service;
+            let can_choose = multiple && card.complete() && svc != Service::Dictionary;
+            let selected = primary == Some(svc);
+            let speak_id = format!("speak-{}", source.service.name());
+            let playing = crate::audio::is_playing(&speak_id);
+            let mut secondary = row()
+                .gap(px(2.))
+                .when(!playing && card.error.is_none(), |tools| {
+                    tools
+                        .opacity(0.83)
+                        .group_hover("result-card", |style| style.opacity(1.))
+                })
+                .when(can_choose && !selected, |tools| {
+                    tools.child(
+                        command(format!("primary-{id}"), "设为首选")
+                            .ghost()
+                            .px_1()
+                            .on_click(action(&model, move |app| app.choose_primary(svc))),
                     )
                 })
-                .child(speak_button(
-                    format!("speak-{id}"),
-                    derived.plain.clone(),
-                    VoiceAccent::Auto,
-                    m,
-                ))
-                .when(card.complete(), |r| {
-                    r.child(result_copy_button(
-                        &model,
-                        &format!("copy-{id}"),
-                        derived.clone(),
-                        true,
-                    ))
+                .when_some(card.elapsed, |tools, elapsed| {
+                    tools.child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} ms", elapsed.as_millis())),
+                    )
                 });
+            if let Some(value) = derived
+                && !value.plain.is_empty()
+            {
+                let spoken = if let Some(pair) = merged {
+                    SharedString::from(pair.entry.headword.clone())
+                } else {
+                    value.plain.clone()
+                };
+                secondary = secondary.child(speak_button(speak_id, spoken, VoiceAccent::Auto, m));
+            }
             if card.streaming || !card.finished {
-                head = head.child(
+                secondary = secondary.child(
                     tool(format!("stop-{id}"), "square", "停止")
-                        .on_click(action(&model, move |m| m.stop_card(svc))),
+                        .on_click(action(&model, move |app| app.stop_card(svc))),
                 );
-            } else if svc != crate::translate::Service::SavedResult {
-                head = head.child(
-                    tool(format!("retry-{id}"), "rotate-cw", "重新翻译")
-                        .on_click(action(&model, move |m| m.retry_card(svc))),
+            } else if svc != Service::SavedResult {
+                let tip = if merged.is_some() {
+                    "重试有道网页"
+                } else {
+                    "重新翻译"
+                };
+                secondary = secondary.child(
+                    tool(format!("retry-{id}"), "rotate-cw", tip)
+                        .on_click(action(&model, move |app| app.retry_card(svc))),
                 );
             }
+            let mut head = row()
+                .flex_wrap()
+                .gap_1()
+                .child(style::dot(style::service_color(fold_service)))
+                .child(
+                    command(format!("fold-{id}"), label.to_owned())
+                        .ghost()
+                        .px_1()
+                        .max_w(rems(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .aria_expanded(!anchor.collapsed)
+                        .when(anchor.collapsed, |button| {
+                            button.icon(Icon::empty().path("icons/chevron-right.svg"))
+                        })
+                        .tooltip("展开或折叠")
+                        .on_click(action(&model, move |app| {
+                            if let Some(card) = app
+                                .bubble
+                                .cards
+                                .iter_mut()
+                                .find(|card| card.service == fold_service)
+                            {
+                                card.collapsed = !card.collapsed;
+                            }
+                        })),
+                )
+                .when(can_choose && selected, |head| {
+                    head.child(
+                        div()
+                            .px_1()
+                            .rounded(px(4.))
+                            .text_xs()
+                            .bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                            .child("首选"),
+                    )
+                })
+                .child(div().flex_1())
+                .child(secondary);
+            if source.complete()
+                && let Some(value) = derived
+            {
+                head = head.child(self.result_copy_button(
+                    &format!("copy-{id}"),
+                    value.clone(),
+                    true,
+                    cx,
+                ));
+            }
             let mut body = style::surface(cx)
+                .id(format!("result-card-{id}"))
+                .group("result-card")
                 .flex()
                 .flex_col()
                 .px(px(13.))
                 .gap_1()
                 .py_2()
                 .child(head);
-            if !card.collapsed {
+            if !anchor.collapsed {
+                if let Some(pair) = merged
+                    && let Some(error) = &pair.offline.error
+                {
+                    body = body.child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().danger)
+                                    .child(error.clone()),
+                            )
+                            .child(command("retry-local-dictionary", "重试离线词典").on_click(
+                                action(&model, |app| app.retry_card(Service::Dictionary)),
+                            )),
+                    );
+                }
                 if let Some(err) = &card.error {
                     body = body.child(div().text_color(cx.theme().danger).child(err.clone()));
                     if err.starts_with("未配置") || err.contains("凭据") {
-                        body =
-                            body.child(command(format!("configure-{id}"), "去配置").on_click(
-                                action(&model, move |m| m.open_settings_for_service(svc)),
-                            ));
+                        body = body.child(command(format!("configure-{id}"), "去配置").on_click(
+                            action(&model, move |app| app.open_settings_for_service(svc)),
+                        ));
                     } else if err != "已停止生成" {
                         body = body.child(
                             command(format!("retry-error-{id}"), "重试")
-                                .on_click(action(&model, move |m| m.retry_card(svc))),
+                                .on_click(action(&model, move |app| app.retry_card(svc))),
                         );
                     }
                 }
                 if !card.text.is_empty()
-                    && (svc != crate::translate::Service::Dictionary || card.dictionary.is_none())
+                    && (svc != Service::Dictionary || dictionary.is_none())
+                    && !merged.is_some_and(|pair| pair.covers_translation(&card.text))
+                    && let Some(value) = self.result_text.get(svc)
                 {
-                    body = body.child(div().w_full().min_w_0().text_size(rems(15. / 14.)).child(
-                        markdown::render_result(&format!("result-{id}"), derived, cx),
-                    ));
-                }
-                if let Some(d) = &card.dictionary {
-                    body = body.child(self.dictionary(&id, d, cx));
-                } else if card.text.is_empty() && !card.finished {
                     body = body.child(
                         div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("正在翻译…"),
+                            .w_full()
+                            .min_w_0()
+                            .text_size(rems(15. / 14.))
+                            .child(markdown::render_result(&format!("result-{id}"), value, cx)),
                     );
                 }
+                if let Some(entry) = dictionary {
+                    body = body.child(self.dictionary(&id, entry, cx));
+                } else if card.text.is_empty() && !card.finished {
+                    body = body.child(loading_lines(cx));
+                }
                 if card.complete()
+                    && let Some(derived) = derived
                     && !m.settings.copy_formats.is_empty()
                     && naming::is_identifier_like(&derived.plain)
                     && !naming::same_words(&m.bubble.source, &derived.plain)
@@ -1837,11 +2114,11 @@ impl Panel {
                             .border_color(cx.theme().border)
                             .pt_1()
                             .text_color(cx.theme().muted_foreground)
-                            .child(naming_buttons(
-                                &model,
+                            .child(self.naming_buttons(
                                 &id,
                                 &derived.plain,
                                 &m.settings.copy_formats,
+                                cx,
                             )),
                     );
                 }
@@ -2013,11 +2290,13 @@ impl Panel {
         for (i, (label, val)) in d.word_forms.iter().enumerate() {
             let val = val.clone();
             forms = forms.child(
-                command(format!("{prefix}-form-{i}"), format!("{label} · {val}"))
-                    .tooltip("复制词形")
-                    .on_click(action(&self.model, move |m| {
-                        m.copy_text(&val, "词形已复制")
-                    })),
+                self.copy_label_button(
+                    format!("{prefix}-form-{i}"),
+                    format!("{label} · {val}"),
+                    action(&self.model, move |app| app.copy_text(&val, "词形已复制")),
+                    cx,
+                )
+                .tooltip("复制词形"),
             );
         }
         if !d.word_forms.is_empty() {
@@ -2153,11 +2432,13 @@ impl Panel {
         let available = (max_height - 360. * ui_scale).max(row_height);
         let max_rows = (available / row_height).floor().max(1.) as usize;
         let rows = count.min(max_rows.clamp(1, 7));
+        let panel = cx.weak_entity();
         out.child(
             uniform_list("history-rows", count, move |range, _, cx| {
                 range
                     .map(|i| {
                         history_row(
+                            &panel,
                             &model,
                             &store,
                             indices[i],
@@ -2519,40 +2800,157 @@ fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> O
     )
 }
 
-fn naming_buttons(model: &Entity<GlosynApp>, prefix: &str, source: &str, styles: &[String]) -> Div {
-    let mut items = row().flex_wrap().child(div().text_xs().child("命名转换"));
-    for (style, value) in naming::format_candidates(source, styles) {
-        let preview = value.clone();
-        items = items.child(
-            div()
-                .id(format!("{prefix}-preview-{style}"))
-                .tooltip(move |w, cx| {
-                    let width = (w.viewport_size().width - px(24.)).clamp(px(1.), px(320.));
-                    gpui_kit::component::tooltip::Tooltip::new(preview.clone())
-                        .max_w(width)
-                        .whitespace_normal()
-                        .build(w, cx)
-                })
-                .child(
-                    command(format!("{prefix}-name-{style}"), naming::label(&style)).on_click(
-                        action(model, move |m| m.copy_text(&value, "已复制转换结果")),
-                    ),
-                ),
-        );
+impl Panel {
+    fn naming_buttons(
+        &self,
+        prefix: &str,
+        source: &str,
+        styles: &[String],
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut items = row().flex_wrap().child(div().text_xs().child("命名转换"));
+        for (style, value) in naming::format_candidates(source, styles) {
+            let preview = value.clone();
+            items = items.child(
+                div()
+                    .id(format!("{prefix}-preview-{style}"))
+                    .tooltip(move |window, cx| {
+                        let width =
+                            (window.viewport_size().width - px(24.)).clamp(px(1.), px(320.));
+                        gpui_kit::component::tooltip::Tooltip::new(preview.clone())
+                            .max_w(width)
+                            .whitespace_normal()
+                            .build(window, cx)
+                    })
+                    .child(self.copy_label_button(
+                        format!("{prefix}-name-{style}"),
+                        naming::label(&style),
+                        action(&self.model, move |app| {
+                            app.copy_text(&value, "已复制转换结果")
+                        }),
+                        cx,
+                    )),
+            );
+        }
+        items
     }
-    items
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AltFlags, FlashcardSession, HistoryList, alternative_card_included, frequent_key,
-        show_compare_trigger, source_app_label,
+        AltFlags, FlashcardSession, HistoryList, alternative_card_included, compact_style_query,
+        dictionary_pair, frequent_key, show_compare_trigger, source_app_label,
     };
-    use crate::history;
+    use crate::{
+        app::CardState,
+        history,
+        translate::{DictionaryEntry, PosItem, SenseItem, Service},
+    };
+
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn dictionary_pair_requires_both_services_an_entry_and_opt_in() {
+        let mut cards = [
+            CardState::new(Service::Dictionary),
+            CardState::new(Service::YoudaoWeb),
+        ];
+        assert!(dictionary_pair(&cards, true).is_none());
+        cards[0].dictionary = Some(DictionaryEntry {
+            headword: "run".into(),
+            meanings: "跑".into(),
+            ..Default::default()
+        });
+        assert!(dictionary_pair(&cards, false).is_none());
+        assert!(dictionary_pair(&cards[..1], true).is_none());
+        cards[1].run_id = 2;
+        cards[1].streaming = true;
+        let pair = dictionary_pair(&cards, true).unwrap();
+        assert_eq!(pair.entry.meanings, "跑");
+        assert!(pair.covers_translation(" RUN "));
+        assert!(pair.covers_translation("跑"));
+        assert!(!pair.covers_translation("另一条译文"));
+        assert_eq!(pair.anchor, Service::Dictionary);
+        cards[1].service = Service::Youdao;
+        assert!(dictionary_pair(&cards, true).is_none());
+    }
+
+    #[test]
+    fn dictionary_pair_keeps_online_senses_and_fills_missing_related_words_once() {
+        let mut local = CardState::new(Service::Dictionary);
+        local.dictionary = Some(DictionaryEntry {
+            headword: "run".into(),
+            meanings: "跑".into(),
+            word_forms: vec![
+                ("过去式".into(), "ran".into()),
+                ("进行时".into(), "running".into()),
+            ],
+            derivatives: vec![("n.".into(), "runner 跑者".into())],
+            ..Default::default()
+        });
+        let mut online = CardState::new(Service::YoudaoWeb);
+        online.dictionary = Some(DictionaryEntry {
+            headword: "run".into(),
+            meanings: "奔跑".into(),
+            us_phonetic: "rʌn".into(),
+            uk_phonetic: "rʌn".into(),
+            pos_items: vec![PosItem {
+                pos: "v.".into(),
+                senses: vec![SenseItem {
+                    meaning: "奔跑".into(),
+                    example_en: "I run.".into(),
+                    example_zh: "我跑步。".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            word_forms: vec![("过去式".into(), "ran".into())],
+            ..Default::default()
+        });
+        let cards = [online, local];
+        let pair = dictionary_pair(&cards, true).unwrap();
+        assert_eq!(pair.anchor, Service::YoudaoWeb);
+        assert_eq!(pair.entry.meanings, "奔跑");
+        assert_eq!(pair.entry.us_phonetic, "rʌn");
+        assert_eq!(pair.entry.uk_phonetic, "rʌn");
+        assert_eq!(pair.entry.pos_items[0].senses[0].example_zh, "我跑步。");
+        assert_eq!(pair.entry.word_forms.len(), 2);
+        assert_eq!(pair.entry.derivatives[0].1, "runner 跑者");
+        assert_eq!(cards[0].dictionary.as_ref().unwrap().word_forms.len(), 1);
+    }
+
+    #[test]
+    fn dictionary_pair_accepts_web_first_and_rejects_unrelated_headwords() {
+        let mut cards = [
+            CardState::new(Service::Dictionary),
+            CardState::new(Service::YoudaoWeb),
+        ];
+        cards[1].dictionary = Some(DictionaryEntry {
+            headword: "Run".into(),
+            ..Default::default()
+        });
+        assert_eq!(dictionary_pair(&cards, true).unwrap().entry.headword, "Run");
+        cards[0].dictionary = Some(DictionaryEntry {
+            headword: "run".into(),
+            ..Default::default()
+        });
+        assert!(dictionary_pair(&cards, true).is_some());
+        cards[0].dictionary.as_mut().unwrap().headword = "jump".into();
+        assert!(dictionary_pair(&cards, true).is_none());
+    }
+
+    #[test]
+    fn style_fold_is_limited_to_short_lookups_without_an_override() {
+        assert!(compact_style_query("configured,", false));
+        assert!(compact_style_query("记录", false));
+        assert!(!compact_style_query("hello", true));
+        assert!(!compact_style_query("How are you?", false));
+        assert!(!compact_style_query("line\nline", false));
+        assert!(!compact_style_query("", false));
+    }
 
     fn entry(source: &str, translation: &str, starred: bool) -> history::HistoryEntry {
         history::HistoryEntry {

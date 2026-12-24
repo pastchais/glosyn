@@ -35,6 +35,10 @@ pub struct Panel {
     model: Entity<GlosynApp>,
     mode: Mode,
     mini_drag_from_bar: bool,
+    show_cheatsheet: bool,
+    style_bar_expanded: bool,
+    copy_feedback_until: HashMap<String, Instant>,
+    snip_edit: snip::SnipEdit,
     focus: FocusHandle,
     composer: Option<Entity<TextareaState>>,
     replacement_editor: Option<ReplacementEditor>,
@@ -170,6 +174,8 @@ impl Panel {
                         && !composing(editor, win, cx)
                     {
                         let source = this.model.read(cx).bubble.source.clone();
+                        this.style_bar_expanded = false;
+                        this.copy_feedback_until.clear();
                         editor.update(cx, |input, c| input.set_value(source, win, c));
                     }
                     if this.model.read(cx).bubble.focus_composer {
@@ -223,6 +229,8 @@ impl Panel {
                         let value = input.read(cx).value().to_string();
                         this.model.update(cx, |m, _| {
                             if value != m.bubble.source {
+                                this.style_bar_expanded = false;
+                                this.copy_feedback_until.clear();
                                 m.on_source_edited(value);
                                 m.wake.send();
                             }
@@ -250,6 +258,10 @@ impl Panel {
             model,
             mode,
             mini_drag_from_bar: false,
+            show_cheatsheet: false,
+            style_bar_expanded: false,
+            copy_feedback_until: HashMap::new(),
+            snip_edit: snip::SnipEdit::default(),
             focus,
             composer,
             replacement_editor: None,
@@ -651,11 +663,137 @@ impl Panel {
         cx.notify();
     }
 
+    fn toggle_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_cheatsheet = !self.show_cheatsheet;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn cheatsheet_button(&self, cx: &Context<Self>) -> Button {
+        command("shortcut-cheatsheet", "?")
+            .ghost()
+            .size_6()
+            .px_0()
+            .accessibility_label("快捷键速查")
+            .tooltip("快捷键速查  Shift + /")
+            .aria_expanded(self.show_cheatsheet)
+            .on_click(cx.listener(|panel, _, window, cx| panel.toggle_cheatsheet(window, cx)))
+    }
+
+    fn mark_copy_feedback(&mut self, id: String, cx: &mut Context<Self>) {
+        let until = Instant::now() + COPY_FEEDBACK_DURATION;
+        self.copy_feedback_until.insert(id.clone(), until);
+        cx.notify();
+        cx.spawn(async move |panel, cx| {
+            cx.background_executor()
+                .timer(until.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                if clear_copy_feedback(&mut panel.copy_feedback_until, &id, until) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_feedback_active(&self, id: &str) -> bool {
+        self.copy_feedback_until
+            .get(id)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    fn copy_feedback_button(
+        &self,
+        id: &str,
+        button: Button,
+        callback: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        button
+            .when(self.copy_feedback_active(id), |button| {
+                button.icon(copy_check(cx)).accessibility_label("已复制")
+            })
+            .on_click(copy_action(cx.weak_entity(), id.to_owned(), callback))
+    }
+
+    fn copy_label_button(
+        &self,
+        id: String,
+        label: impl Into<SharedString>,
+        callback: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        let label = label.into();
+        let copied = self.copy_feedback_active(&id);
+        let content = div()
+            .relative()
+            .child(
+                div()
+                    .when(copied, |text| text.opacity(0.))
+                    .child(label.clone()),
+            )
+            .when(copied, |content| {
+                content.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(copy_check(cx)),
+                )
+            });
+        Button::new(id.clone())
+            .small()
+            .accessibility_label(if copied { "已复制".into() } else { label })
+            .when(copied, |button| button.bg(cx.theme().popover))
+            .child(content)
+            .on_click(copy_action(cx.weak_entity(), id, callback))
+    }
+
     fn key_down(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.input_preference == InputPreference::CharacterInput {
+        let key = &event.keystroke;
+        if self.show_cheatsheet && key.key == "escape" {
+            self.toggle_cheatsheet(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
-        let key = &event.keystroke;
+        if !window.has_active_dialog(cx)
+            && (key.key == "?" || key.key == "/" || key.key_char.as_deref() == Some("?"))
+        {
+            let typing = self
+                .composer
+                .iter()
+                .chain(self.replacement_editor.iter().map(|editor| &editor.input))
+                .chain(self.textareas.values().map(|(editor, _)| editor))
+                .any(|editor| editor.focus_handle(cx).is_focused(window))
+                || self
+                    .fields
+                    .values()
+                    .any(|(editor, _, _)| editor.focus_handle(cx).is_focused(window));
+            let input_or_menu = event
+                .context_stack
+                .iter()
+                .any(|context| context.contains("Input") || context.contains("PopupMenu"));
+            let recording = self.mode == Mode::Settings
+                && self
+                    .model
+                    .read(cx)
+                    .settings_ui
+                    .as_ref()
+                    .is_some_and(|ui| ui.recording.is_some());
+            if cheatsheet_shortcut(self.mode, key, typing || input_or_menu || recording) {
+                self.toggle_cheatsheet(window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if event.input_preference == InputPreference::CharacterInput || self.show_cheatsheet {
+            return;
+        }
         if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down")
             && (self
                 .composer
@@ -672,6 +810,20 @@ impl Panel {
             return;
         }
         if window.has_active_dialog(cx) {
+            return;
+        }
+
+        if self.mode == Mode::Snip
+            && self.snip_edit.is_adjusting()
+            && matches!(key.key.as_str(), "escape" | "enter")
+        {
+            if key.key == "escape" {
+                self.reset_snip(cx);
+            } else {
+                self.confirm_snip(window, key.modifiers.control, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if self.replacement_editor.is_some() {
@@ -941,6 +1093,62 @@ impl Panel {
             cx.stop_propagation();
         }
     }
+}
+
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1200);
+
+fn copy_check(cx: &App) -> Icon {
+    Icon::empty()
+        .path("icons/check.svg")
+        .text_color(cx.theme().success)
+}
+
+fn copy_action(
+    panel: WeakEntity<Panel>,
+    id: String,
+    copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, window, cx| {
+        let _ = panel.update(cx, |panel, cx| {
+            let previous = panel
+                .model
+                .read(cx)
+                .notice
+                .as_ref()
+                .map(|notice| notice.expires);
+            copy(event, window, cx);
+            if panel
+                .model
+                .read(cx)
+                .notice
+                .as_ref()
+                .is_some_and(|notice| !notice.error && previous != Some(notice.expires))
+            {
+                panel.mark_copy_feedback(id.clone(), cx);
+            } else if panel.copy_feedback_until.remove(&id).is_some() {
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn clear_copy_feedback(deadlines: &mut HashMap<String, Instant>, id: &str, until: Instant) -> bool {
+    if deadlines.get(id) != Some(&until) {
+        return false;
+    }
+    deadlines.remove(id);
+    true
+}
+
+fn cheatsheet_shortcut(mode: Mode, key: &Keystroke, editing: bool) -> bool {
+    matches!(mode, Mode::Bubble | Mode::Minimal | Mode::Settings)
+        && !editing
+        && !key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.platform
+        && (key.key == "?"
+            || key.key_char.as_deref() == Some("?")
+            || (key.modifiers.shift && key.key == "/"))
 }
 
 fn clipboard_has_text() -> bool {
@@ -1249,16 +1457,6 @@ fn star(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &App) -> Button {
 fn title(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
-fn copy_button(
-    model: &Entity<GlosynApp>,
-    id: impl Into<ElementId>,
-    text: impl Into<SharedString>,
-) -> Button {
-    let text = text.into();
-    tool(id, "copy", "复制")
-        .disabled(text.is_empty())
-        .on_click(action(model, move |m| m.copy_text(&text, "已复制")))
-}
 
 fn notice(n: &crate::app::Notice, cx: &App) -> AnyElement {
     let color = if n.error {
@@ -1292,15 +1490,15 @@ fn speak_button(
     let text = text.into();
     let wake = m.wake.clone();
     let online = m.settings.online_pronunciation;
+    let playing = crate::audio::is_playing(&id);
     tool(
         id.clone(),
-        if crate::audio::is_playing(&id) {
-            "square"
-        } else {
-            "volume-2"
-        },
-        "朗读或停止",
+        if playing { "square" } else { "volume-2" },
+        if playing { "停止朗读" } else { "朗读" },
     )
+    .toggled(playing)
+    .selected(playing)
+    .accessibility_label(if playing { "停止朗读" } else { "朗读" })
     .disabled(text.is_empty())
     .on_click(move |_, _, _| {
         crate::audio::toggle_speak(&id, text.to_string(), accent, online, wake.clone())
@@ -1381,6 +1579,7 @@ impl Render for Panel {
             Mode::Hidden => div().into_any_element(),
         };
         let mut root = v_flex()
+            .relative()
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
@@ -1391,22 +1590,16 @@ impl Render for Panel {
             .text_size(px(13.5 * scale))
             .line_height(relative(1.4))
             .text_color(cx.theme().foreground)
-            .bg(cx.theme().background)
             .when(mode == Mode::Badge, |d| d.items_center().justify_center())
             .child(inner);
-        if mode == Mode::Snip {
-            root = root.on_modifiers_changed(cx.listener(
-                |this, event: &ModifiersChangedEvent, _, cx| {
-                    if event.modifiers.control {
-                        this.model.update(cx, |m, _| {
-                            if m.mode == Mode::Snip {
-                                m.snip.text_only = true;
-                            }
-                        });
-                        cx.notify();
-                    }
-                },
-            ));
+        if mode == Mode::Settings {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(rems(0.95))
+                    .right(rems(4.75))
+                    .child(self.cheatsheet_button(cx)),
+            );
         }
         if mode == Mode::Bubble {
             let edge = |side: ResizeSide| {
@@ -1429,7 +1622,6 @@ impl Render for Panel {
             };
             let panel = cx.weak_entity();
             root = root
-                .relative()
                 .child(edge(ResizeSide::Left))
                 .child(edge(ResizeSide::Right))
                 .child(div().absolute().top_0().left_0().size(px(1.)).child(canvas(
@@ -1451,6 +1643,20 @@ impl Render for Panel {
                     },
                 )));
         }
+        if self.show_cheatsheet {
+            let close = cx
+                .listener(|panel, _: &ClickEvent, window, cx| panel.toggle_cheatsheet(window, cx));
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(onboarding::shortcut_cheatsheet(
+                        self.model.read(cx),
+                        close,
+                        cx,
+                    )),
+            );
+        }
         root
     }
 }
@@ -1459,6 +1665,48 @@ impl Render for Panel {
 mod tests {
     use super::alt_style_profile;
     use crate::config;
+
+    #[test]
+    fn copy_feedback_expires_per_button_without_clearing_repeat_clicks() {
+        use super::{COPY_FEEDBACK_DURATION, Duration, HashMap, Instant, clear_copy_feedback};
+        let now = Instant::now();
+        let first = now + COPY_FEEDBACK_DURATION;
+        assert_eq!(first - now, Duration::from_millis(1200));
+        let latest = first + Duration::from_millis(500);
+        let mut deadlines =
+            HashMap::from([("source".to_owned(), latest), ("card".to_owned(), first)]);
+        assert!(!clear_copy_feedback(&mut deadlines, "source", first));
+        assert!(clear_copy_feedback(&mut deadlines, "card", first));
+        assert_eq!(deadlines.get("source"), Some(&latest));
+        assert!(clear_copy_feedback(&mut deadlines, "source", latest));
+        assert!(deadlines.is_empty());
+    }
+
+    #[test]
+    fn question_mark_yields_to_text_input_and_modified_shortcuts() {
+        use super::{Keystroke, Mode, cheatsheet_shortcut};
+        for mode in [Mode::Bubble, Mode::Minimal, Mode::Settings] {
+            for raw in ["?", "shift-/", "shift-?"] {
+                let key = Keystroke::parse(raw).unwrap();
+                assert!(cheatsheet_shortcut(mode, &key, false));
+                assert!(!cheatsheet_shortcut(mode, &key, true));
+            }
+            for raw in ["/", "ctrl-shift-/", "alt-shift-/"] {
+                assert!(!cheatsheet_shortcut(
+                    mode,
+                    &Keystroke::parse(raw).unwrap(),
+                    false
+                ));
+            }
+        }
+        for mode in [Mode::Hidden, Mode::Badge, Mode::WhatsNew, Mode::Snip] {
+            assert!(!cheatsheet_shortcut(
+                mode,
+                &Keystroke::parse("?").unwrap(),
+                false
+            ));
+        }
+    }
 
     #[test]
     fn shifted_symbols_record_as_shift_plus_base_key() {

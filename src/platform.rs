@@ -1075,12 +1075,18 @@ pub fn show_panel(hwnd: isize, mode: crate::app::Mode, x: i32, y: i32, width: i3
 /// Apply Windows 11 DWM hardware-composited rounded corners and native flyout
 /// elevation shadow when `rounded` is true, or disable rounding/shadow when
 /// hidden or in fullscreen snip mode. Returns `true` if Win11 DWM rounding is active.
-pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
+pub fn apply_dwm_panel_frame(
+    hwnd: isize,
+    rounded: bool,
+    dark: bool,
+    backdrop_style: crate::config::BackdropStyle,
+) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR,
+        DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     if hwnd == 0 {
         return false;
@@ -1103,6 +1109,13 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
             &dark_flag as *const _ as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
+        let backdrop = dwm_backdrop_type(backdrop_style);
+        let _ = DwmSetWindowAttribute(
+            w,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const backdrop).cast(),
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
         let corner: DWM_WINDOW_CORNER_PREFERENCE = if rounded {
             DWMWCP_ROUND
         } else {
@@ -1123,6 +1136,36 @@ pub fn apply_dwm_panel_frame(hwnd: isize, rounded: bool, dark: bool) -> bool {
             std::mem::size_of::<u32>() as u32,
         );
         ok && rounded
+    }
+}
+
+pub fn supports_system_backdrop() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+        let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        else {
+            return false;
+        };
+        let build: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+        windows_build_supports_system_backdrop(&build)
+    })
+}
+
+fn windows_build_supports_system_backdrop(build: &str) -> bool {
+    build.parse::<u32>().is_ok_and(|build| build >= 22_621)
+}
+
+fn dwm_backdrop_type(
+    style: crate::config::BackdropStyle,
+) -> windows::Win32::Graphics::Dwm::DWM_SYSTEMBACKDROP_TYPE {
+    use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW};
+
+    match style {
+        crate::config::BackdropStyle::Solid => DWMSBT_NONE,
+        crate::config::BackdropStyle::Mica => DWMSBT_MAINWINDOW,
+        crate::config::BackdropStyle::Acrylic => DWMSBT_TRANSIENTWINDOW,
     }
 }
 
@@ -1776,6 +1819,25 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_configured_backdrops_to_dwm_values() {
+        assert_eq!(dwm_backdrop_type(crate::config::BackdropStyle::Solid).0, 1);
+        assert_eq!(dwm_backdrop_type(crate::config::BackdropStyle::Mica).0, 2);
+        assert_eq!(
+            dwm_backdrop_type(crate::config::BackdropStyle::Acrylic).0,
+            3
+        );
+    }
+
+    #[test]
+    fn enables_system_backdrop_only_on_supported_windows_builds() {
+        assert!(!windows_build_supports_system_backdrop("19045"));
+        assert!(!windows_build_supports_system_backdrop("22000"));
+        assert!(windows_build_supports_system_backdrop("22621"));
+        assert!(windows_build_supports_system_backdrop("26100"));
+        assert!(!windows_build_supports_system_backdrop("unknown"));
+    }
 
     #[test]
     fn system_state_cache_returns_updated_proxy_and_theme_values() {
