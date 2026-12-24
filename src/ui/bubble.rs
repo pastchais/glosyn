@@ -739,7 +739,11 @@ impl Panel {
             dock = dock.child(
                 command("edit-replacement", "编辑")
                     .ghost()
-                    .on_click(cx.listener(|this, _, w, cx| this.start_editing_replacement(w, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.model
+                            .update(cx, |app, _| app.clear_replacement_back_translation());
+                        this.start_editing_replacement(window, cx);
+                    })),
             );
         }
         let accept = action(&self.model, GlosynApp::accept_replacement);
@@ -953,6 +957,10 @@ impl Panel {
                     );
                 }
                 let expanded = m.replacement_source_expanded();
+                let can_check = !locked
+                    && m.replacement_text()
+                        .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
+                    && m.replacement_back_translation_target().is_some();
                 content = content.child(
                     row()
                         .text_sm()
@@ -975,6 +983,25 @@ impl Panel {
                                     .truncate()
                                     .child(m.bubble.source.clone()),
                             )
+                        })
+                        .when(can_check, |source| {
+                            let checking = m.replacement_back_translation().is_some();
+                            source
+                                .when(expanded, |row| row.child(div().flex_1()))
+                                .child(
+                                    command("check-back-translation", "回译核对")
+                                        .ghost()
+                                        .px_1()
+                                        .selected(checking)
+                                        .aria_expanded(checking)
+                                        .on_click(action(&model, |app| {
+                                            if app.replacement_back_translation().is_some() {
+                                                app.clear_replacement_back_translation();
+                                            } else {
+                                                app.request_replacement_back_translation();
+                                            }
+                                        })),
+                                )
                         }),
                 );
                 if expanded {
@@ -1027,6 +1054,55 @@ impl Panel {
                             .line_height(relative(1.6))
                             .child(text("replace-preview", value.to_owned())),
                     );
+                    if let Some(check) = m.replacement_back_translation() {
+                        let message = if check.loading {
+                            "回译中…".to_owned()
+                        } else {
+                            check.error.as_ref().unwrap_or(&check.text).clone()
+                        };
+                        let preview = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                        content = content.child(
+                            style::surface(cx)
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "回译（{}）",
+                                    languages::short_name(&check.target_lang)
+                                ))
+                                .child(
+                                    div()
+                                        .id("back-translation-text")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(check.error.is_some(), |label| {
+                                            label.text_color(cx.theme().danger)
+                                        })
+                                        .child(preview)
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                message.clone(),
+                                            )
+                                            .max_w(px(340.))
+                                            .whitespace_normal()
+                                            .build(window, cx)
+                                        }),
+                                )
+                                .child(
+                                    tool("close-back-translation", "x", "收起回译核对").on_click(
+                                        action(
+                                            &model,
+                                            GlosynApp::clear_replacement_back_translation,
+                                        ),
+                                    ),
+                                ),
+                        );
+                    }
                 } else {
                     content = content.child(loading_lines(cx));
                 }
@@ -1903,6 +1979,92 @@ impl Panel {
         }
     }
 
+    fn toggle_refine_input(
+        &mut self,
+        service: Service,
+        run_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("refine-{}-{run_id}", service.name());
+        if self.fields.remove(&key).is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.fields.retain(|name, _| !name.starts_with("refine-"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入微调指令，回车提交"));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) || composing(input, window, cx) {
+                    return;
+                }
+                let instruction = input.read(cx).value().to_string();
+                if instruction.trim().is_empty() {
+                    return;
+                }
+                this.model.update(cx, |app, _| {
+                    if app
+                        .bubble
+                        .cards
+                        .iter()
+                        .any(|card| card.service == service && card.run_id == run_id)
+                    {
+                        app.refine_card(service, instruction);
+                        app.wake.send();
+                    }
+                });
+                this.focus.focus(window, cx);
+                cx.notify();
+            },
+        );
+        input.focus_handle(cx).focus(window, cx);
+        self.fields.insert(key, (input, subscription, false));
+        cx.notify();
+    }
+
+    fn refine_actions(&self, card: &CardState, cx: &Context<Self>) -> Div {
+        let service = card.service;
+        let run_id = card.run_id;
+        let id = service.name();
+        let field = self.fields.get(&format!("refine-{id}-{run_id}"));
+        let mut actions = row().gap(px(4.)).flex_wrap();
+        for instruction in ["更简洁", "更正式", "更地道", "解释难点"] {
+            actions = actions.child(
+                command(format!("refine-{id}-{instruction}"), instruction)
+                    .ghost()
+                    .rounded_full()
+                    .bg(cx.theme().secondary)
+                    .text_xs()
+                    .h(rems(1.6))
+                    .px_2()
+                    .on_click(action(&self.model, move |app| {
+                        app.refine_card(service, instruction.to_owned())
+                    })),
+            );
+        }
+        actions = actions.child(
+            command(format!("refine-custom-{id}"), "自定义")
+                .ghost()
+                .text_xs()
+                .h(rems(1.6))
+                .px_1()
+                .selected(field.is_some())
+                .aria_expanded(field.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_refine_input(service, run_id, window, cx);
+                })),
+        );
+        v_flex()
+            .gap_1()
+            .child(actions)
+            .when_some(field, |body, (input, _, _)| {
+                body.child(Input::new(input).small().w_full())
+            })
+    }
+
     fn result_cards(&self, cx: &Context<Self>) -> Div {
         let model = self.model.clone();
         let m = model.read(cx);
@@ -1991,6 +2153,8 @@ impl Panel {
             } else if svc != Service::SavedResult {
                 let tip = if merged.is_some() {
                     "重试有道网页"
+                } else if card.has_refinement() {
+                    "重试微调"
                 } else {
                     "重新翻译"
                 };
@@ -2128,6 +2292,9 @@ impl Panel {
                                 cx,
                             )),
                     );
+                }
+                if card.complete() && svc.supports_polish() && !m.bubble.dirty {
+                    body = body.child(self.refine_actions(card, cx));
                 }
             }
             content = content.child(body);

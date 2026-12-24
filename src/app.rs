@@ -151,6 +151,7 @@ enum TranslationIntent {
 
 pub struct CardState {
     query: Option<QueryKey>,
+    refinement: Option<translate::RefineRequest>,
     reverse_lookup_pending: bool,
     pub service: Service,
     pub run_id: u64,
@@ -169,6 +170,7 @@ impl CardState {
     pub fn new(service: Service) -> Self {
         Self {
             query: None,
+            refinement: None,
             service,
             run_id: 0,
             text: String::new(),
@@ -186,6 +188,10 @@ impl CardState {
 
     pub fn complete(&self) -> bool {
         self.finished && !self.streaming && self.error.is_none() && !self.text.trim().is_empty()
+    }
+
+    pub fn has_refinement(&self) -> bool {
+        self.refinement.is_some()
     }
 
     fn primary(cards: &[Self], selected: Option<Service>) -> Option<&Self> {
@@ -514,6 +520,11 @@ pub enum AppEvent {
         seq: u64,
         result: Result<selection::replacement::WriteResult, &'static str>,
     },
+    BackTranslation {
+        seq: u64,
+        request_id: u64,
+        result: Result<String, String>,
+    },
     Ocr {
         seq: u64,
         result: Result<String, String>,
@@ -644,6 +655,7 @@ pub struct GlosynApp {
     capture_seq: u64,
     selection_cancel: Option<selection::CaptureCancellation>,
     replacement: Option<replacement::Replacement>,
+    back_translation_handle: Option<tokio::task::JoinHandle<()>>,
     active_run: Option<TranslationRun>,
     translation_cache: TranslationCache,
     pub quitting: bool,
@@ -673,6 +685,7 @@ pub struct GlosynApp {
 
 impl Drop for GlosynApp {
     fn drop(&mut self) {
+        self.clear_replacement_back_translation();
         if let Some(cancel) = self.selection_cancel.take() {
             cancel.cancel();
         }
@@ -870,6 +883,7 @@ impl GlosynApp {
             capture_seq: 0,
             selection_cancel: None,
             replacement: None,
+            back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
             quitting: false,
@@ -975,6 +989,7 @@ impl GlosynApp {
             capture_seq: 0,
             selection_cancel: None,
             replacement: None,
+            back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
             quitting: false,
@@ -1760,7 +1775,7 @@ impl GlosynApp {
     }
 
     fn next_capture_seq(&mut self) -> u64 {
-        self.replacement = None;
+        self.take_preview();
         if let Some(cancel) = self.selection_cancel.take() {
             cancel.cancel();
         }
@@ -2521,11 +2536,7 @@ impl GlosynApp {
         if !preview {
             // A replacement preview starts before its marker is finalized; keep it
             // across capture invalidation so cached reroutes stay translation-only.
-            let replacement = if replacing {
-                self.replacement.take()
-            } else {
-                None
-            };
+            let replacement = if replacing { self.take_preview() } else { None };
             self.invalidate_capture();
             if let Some(replacement) = replacement {
                 self.replacement = Some(replacement);
@@ -2847,7 +2858,109 @@ impl GlosynApp {
         }
     }
 
+    pub fn refine_card(&mut self, service: Service, instruction: String) {
+        let instruction = instruction.trim();
+        if instruction.is_empty()
+            || !service.supports_polish()
+            || self.replacing()
+            || self.bubble.dirty
+        {
+            return;
+        }
+        let Some(card) = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service && card.complete())
+        else {
+            return;
+        };
+        let source = self
+            .active_run
+            .as_ref()
+            .map_or(&self.bubble.source, |run| &run.request.text);
+        let source_lang = if self.bubble.source_lang == "auto" && !self.bubble.detected.is_empty() {
+            &self.bubble.detected
+        } else {
+            &self.bubble.source_lang
+        };
+        let request = translate::RefineRequest {
+            source: source.clone(),
+            current_translation: card.text.clone(),
+            source_lang: source_lang.clone(),
+            target_lang: self.bubble.target_lang.clone(),
+            instruction: instruction.to_owned(),
+        };
+        self.start_refinement(service, request);
+    }
+
+    fn start_refinement(&mut self, service: Service, request: translate::RefineRequest) {
+        if !self.translation_change_allowed() {
+            return;
+        }
+        if self.settings.services.resolve(&service.name()).is_none() {
+            self.notify("原翻译服务已移除，请重新翻译。".into(), true);
+            return;
+        }
+        let Some(runtime) = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            self.notify("异步运行时初始化失败，无法微调。".into(), true);
+            return;
+        };
+        if let Err(error) = self.enqueue_history() {
+            self.notify(error, true);
+            return;
+        }
+        let Some(card) = self
+            .bubble
+            .cards
+            .iter_mut()
+            .find(|card| card.service == service)
+        else {
+            return;
+        };
+        let run_id = self.next_run_id;
+        let wake = self.wake.clone();
+        let _guard = runtime.enter();
+        let Some(handle) = translate::run_refine(
+            run_id,
+            service,
+            request.clone(),
+            self.settings.clone(),
+            self.credentials.clone(),
+            self.run_tx.clone(),
+            move || wake.send(),
+        ) else {
+            self.notify("无法开始微调，请检查译文和指令。".into(), true);
+            return;
+        };
+        self.next_run_id += 1;
+        if let Some(previous) = self.translation_handles.insert(service, handle) {
+            previous.abort();
+        }
+        *card = CardState::new(service);
+        card.refinement = Some(request);
+        card.run_id = run_id;
+        card.streaming = true;
+        card.started_at = Some(Instant::now());
+        self.minimal.select_result(&self.bubble.cards);
+    }
+
     pub fn retry_card(&mut self, service: Service) {
+        if let Some(request) = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .and_then(|card| card.refinement.clone())
+        {
+            self.start_refinement(service, request);
+            return;
+        }
         if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
             return;
         }
@@ -2886,6 +2999,9 @@ impl GlosynApp {
         };
 
         let was_primary = self.primary_card().is_some_and(|c| c.service == service);
+        if was_primary {
+            self.clear_replacement_back_translation();
+        }
         let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) else {
             return;
         };
@@ -3022,6 +3138,7 @@ impl GlosynApp {
             self.notify(error, true);
             return false;
         }
+        self.clear_replacement_back_translation();
         self.active_run = None;
         for (_, handle) in self.translation_handles.drain() {
             handle.abort();
@@ -3074,7 +3191,12 @@ impl GlosynApp {
         else {
             return;
         };
-        if self.active_run.is_none() || card.is_terminal() {
+        let active = if card.has_refinement() {
+            self.translation_handles.contains_key(&service)
+        } else {
+            self.active_run.is_some()
+        };
+        if !active || card.is_terminal() {
             return;
         }
 
@@ -3103,6 +3225,10 @@ impl GlosynApp {
                 {
                     card.text.clear();
                     card.error = Some("翻译服务只返回了原文，请重试或切换目标语言。".into());
+                    return;
+                }
+                if card.has_refinement() {
+                    card.text = result.text;
                     return;
                 }
                 if self.settings.history_enabled
@@ -3376,7 +3502,7 @@ impl GlosynApp {
             }),
         );
         let replacing = self.replacing();
-        let preview = self.replacement.take();
+        let preview = self.take_preview();
         if preview.is_some() && self.mode == Mode::Hidden {
             self.set_mode(Mode::Minimal);
         }
@@ -3600,6 +3726,7 @@ impl GlosynApp {
     }
 
     fn invalidate_cached_results(&mut self) {
+        self.clear_replacement_back_translation();
         self.translation_cache = TranslationCache::default();
         for card in &mut self.bubble.cards {
             card.query = None;
@@ -3645,6 +3772,15 @@ impl GlosynApp {
 
     fn handle_app_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::BackTranslation {
+                seq,
+                request_id,
+                result,
+            } => {
+                if seq == self.capture_seq {
+                    self.finish_back_translation(request_id, result);
+                }
+            }
             AppEvent::ReplacementCaptured { seq, result } => match result {
                 Ok(captured) if seq == self.capture_seq => self.preview_replacement(captured),
                 Err(selection::CaptureError::Failed(error)) if seq == self.capture_seq => {
@@ -4438,7 +4574,7 @@ impl GlosynApp {
         }
         let polish = self.replacement_polishing();
         let replacing = self.replacing();
-        let preview = self.replacement.take();
+        let preview = self.take_preview();
         let intent = if !self.bubble.dirty && self.bubble.cards.iter().all(CardState::is_terminal) {
             TranslationIntent::Refresh
         } else {
@@ -4571,6 +4707,9 @@ impl GlosynApp {
             .iter()
             .any(|c| c.service == service && c.complete() && c.service != Service::Dictionary)
         {
+            if self.minimal.service != Some(service) {
+                self.clear_replacement_back_translation();
+            }
             self.minimal.service = Some(service);
             self.minimal.select_result(&self.bubble.cards);
             self.history_dirty |= !self.bubble.dirty && self.settings.history_enabled;
@@ -6193,6 +6332,163 @@ mod tests {
         settings.hotkeys.ocr = ocr.to_owned();
         settings.hotkeys.minimal_translation = minimal.to_owned();
         settings
+    }
+
+    fn refine_fixture() -> GlosynApp {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.services.enabled =
+            vec![Service::IndexTranslate.name(), Service::Google.name()];
+        app.start_translation("See you soon".into(), "en".into(), "ja".into());
+        for card in &mut app.bubble.cards {
+            card.streaming = false;
+            card.finished = true;
+            card.text = "また会いましょう。".into();
+        }
+        app
+    }
+
+    #[test]
+    fn refine_card_requires_a_complete_model_result_and_idle_app() {
+        let mut app = refine_fixture();
+        let service = Service::IndexTranslate;
+        let next = app.next_run_id;
+        app.refine_card(Service::Google, "更地道".into());
+        app.refine_card(Service::OpenAI, "更地道".into());
+        app.refine_card(service, "   ".into());
+        app.history_busy = true;
+        app.refine_card(service, "更地道".into());
+        app.history_busy = false;
+        app.update_state = crate::updater::UpdateState::Installing;
+        app.refine_card(service, "更地道".into());
+        app.update_state = crate::updater::UpdateState::Idle;
+        let card = app
+            .bubble
+            .cards
+            .iter_mut()
+            .find(|card| card.service == service)
+            .unwrap();
+        card.streaming = true;
+        app.refine_card(service, "更地道".into());
+        assert_eq!(app.next_run_id, next);
+        assert!(app.bubble.cards.iter().all(|card| !card.has_refinement()));
+    }
+
+    #[test]
+    fn refine_card_streams_in_isolation_and_preserves_translation_cache() {
+        let mut app = refine_fixture();
+        let service = Service::IndexTranslate;
+        let original = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        let key = original.query.unwrap();
+        let previous = original.run_id;
+        let text = original.text.clone();
+        app.settings.history_enabled = true;
+        app.translation_cache.insert(
+            key,
+            &translate::ProviderResult {
+                text: text.clone(),
+                ..Default::default()
+            },
+        );
+        app.refine_card(service, " 更简洁 ".into());
+        let card = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        let run_id = card.run_id;
+        assert_ne!(run_id, previous);
+        assert!(card.streaming && card.started_at.is_some() && card.query.is_none());
+        let request = card.refinement.as_ref().unwrap();
+        assert_eq!(request.source, "See you soon");
+        assert_eq!(request.current_translation, text);
+        assert_eq!(request.target_lang, "ja");
+        assert_eq!(request.instruction, "更简洁");
+        for (id, offset, delta) in [
+            (previous, 0, "stale"),
+            (run_id, 0, "また"),
+            (run_id, 6, "ね"),
+        ] {
+            app.handle_run_event(RunEvent::Streaming {
+                run_id: id,
+                service,
+                offset,
+                text: delta.into(),
+            });
+        }
+        let card = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        assert_eq!(card.text, "またね");
+        app.handle_run_event(RunEvent::Done {
+            run_id,
+            service,
+            result: Box::new(translate::ProviderResult {
+                text: "またね！".into(),
+                ..Default::default()
+            }),
+        });
+        let card = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        assert!(card.complete());
+        assert_eq!(card.text, "またね！");
+        assert_eq!(app.translation_cache.get(key).unwrap().text, text);
+        assert!(
+            app.bubble
+                .cards
+                .iter()
+                .any(|card| card.service == Service::Google
+                    && card.text == text
+                    && card.run_id == previous)
+        );
+    }
+
+    #[test]
+    fn stopped_refinement_retries_original_instruction_and_rejects_late_events() {
+        let mut app = refine_fixture();
+        let service = Service::IndexTranslate;
+        app.refine_card(service, "改为敬语".into());
+        let old = app.next_run_id - 1;
+        app.stop_card(service);
+        assert!(!app.translation_handles.contains_key(&service));
+        app.retry_card(service);
+        app.handle_run_event(RunEvent::Failed {
+            run_id: old,
+            service,
+            message: "stale".into(),
+            partial: String::new(),
+        });
+        let card = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap();
+        assert_ne!(card.run_id, old);
+        assert!(card.streaming && card.error.is_none());
+        assert_eq!(card.refinement.as_ref().unwrap().instruction, "改为敬语");
+        assert_eq!(
+            card.refinement.as_ref().unwrap().current_translation,
+            "また会いましょう。"
+        );
     }
 
     #[test]

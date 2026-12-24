@@ -1,10 +1,11 @@
 //! Non-invasive selected-text capture.
 //!
-//! Capture tries Windows UI Automation (`TextPattern` / `TextPattern2`) first so
-//! the clipboard is not touched and no synthetic keystrokes are sent. If the
-//! active app does not expose its selection over UIA, it falls back to
-//! simulating Ctrl+C and restoring the previous clipboard contents verbatim.
+//! Capture checks native edit controls first, then Windows UI Automation when
+//! the executable's recent probes warrant it. Explicit captures can fall back
+//! to simulating Ctrl+C and restoring the previous clipboard contents verbatim.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,9 @@ const VK_CONTROL: u16 = 0x11;
 const VK_C: u16 = 0x43;
 const CF_BITMAP: u32 = 2;
 const UIA_MAX_ANCESTORS: usize = 48;
+const UIA_TIMEOUT: Duration = Duration::from_millis(350);
+const STRATEGY_TTL: Duration = Duration::from_secs(10 * 60);
+const STRATEGY_CAPACITY: usize = 128;
 
 // Copy completion is asynchronous. After the text deadline, keep the capture
 // serialized for a bounded grace period to restore late copies without translating.
@@ -74,6 +78,12 @@ struct UiaGate {
     busy: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UiaQueryError {
+    Unavailable,
+    TimedOut,
+}
+
 impl UiaGate {
     fn query<T: Send + 'static>(
         self: &std::sync::Arc<Self>,
@@ -81,6 +91,17 @@ impl UiaGate {
         timeout: Duration,
         query: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> Option<T> {
+        self.query_until(cancelled, Instant::now() + timeout, query)
+            .ok()
+            .flatten()
+    }
+
+    fn query_until<T: Send + 'static>(
+        self: &std::sync::Arc<Self>,
+        cancelled: &CaptureCancellation,
+        deadline: Instant,
+        query: impl FnOnce() -> Option<T> + Send + 'static,
+    ) -> Result<Option<T>, UiaQueryError> {
         use std::sync::atomic::Ordering;
         if cancelled.is_cancelled()
             || self
@@ -88,9 +109,8 @@ impl UiaGate {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
-            return None;
+            return Err(UiaQueryError::Unavailable);
         }
-        let deadline = Instant::now() + timeout;
         let permit = UiaPermit(self.clone());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new()
@@ -100,20 +120,23 @@ impl UiaGate {
                 drop(permit);
                 let _ = tx.send(result);
             })
-            .ok()?;
+            .map_err(|_| UiaQueryError::Unavailable)?;
         loop {
-            if cancelled.is_cancelled() || Instant::now() >= deadline {
-                return None;
+            if cancelled.is_cancelled() {
+                return Err(UiaQueryError::Unavailable);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(UiaQueryError::TimedOut);
+            }
             match rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
-                Ok(result) => {
-                    return (!cancelled.is_cancelled() && Instant::now() < deadline)
-                        .then_some(result)
-                        .flatten();
-                }
+                Ok(_) if cancelled.is_cancelled() => return Err(UiaQueryError::Unavailable),
+                Ok(_) if Instant::now() >= deadline => return Err(UiaQueryError::TimedOut),
+                Ok(result) => return Ok(result),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(UiaQueryError::Unavailable);
+                }
             }
         }
     }
@@ -136,29 +159,123 @@ fn uia_gate() -> &'static std::sync::Arc<UiaGate> {
     GATE.get_or_init(Default::default)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStrategy {
+    NativeEdit,
+    Uia { missed_once: bool },
+    ClipboardFallback,
+}
+
+struct StrategyEntry {
+    exe: String,
+    observed_at: Instant,
+    strategy: CaptureStrategy,
+}
+
+#[derive(Default)]
+struct CaptureStrategies {
+    entries: Mutex<VecDeque<StrategyEntry>>,
+}
+
+impl CaptureStrategies {
+    fn lookup(&self, exe: &str, now: Instant) -> Option<CaptureStrategy> {
+        let mut entries = self.entries.lock().expect("selection strategy cache");
+        let index = entries.iter().rposition(|entry| entry.exe == exe)?;
+        let entry = entries.remove(index)?;
+        let strategy = if now.duration_since(entry.observed_at) < STRATEGY_TTL {
+            entry.strategy
+        } else if entry.strategy == CaptureStrategy::ClipboardFallback {
+            CaptureStrategy::Uia { missed_once: true }
+        } else {
+            return None;
+        };
+        entries.push_back(entry);
+        Some(strategy)
+    }
+
+    fn capture(
+        &self,
+        exe: Option<&str>,
+        now: Instant,
+        native: Option<String>,
+        probe: impl FnOnce() -> Result<Option<String>, UiaQueryError>,
+    ) -> Option<String> {
+        let Some(exe) = exe.map(str::to_lowercase) else {
+            return native.or_else(|| probe().ok().flatten());
+        };
+        let previous = self.lookup(&exe, now);
+        if previous == Some(CaptureStrategy::ClipboardFallback) {
+            return native;
+        }
+        let missed_once = previous == Some(CaptureStrategy::Uia { missed_once: true });
+        let (strategy, text) = if native.is_some() {
+            if missed_once {
+                return native;
+            }
+            (CaptureStrategy::NativeEdit, native)
+        } else {
+            match probe() {
+                Ok(Some(text)) => (CaptureStrategy::Uia { missed_once: false }, Some(text)),
+                Ok(None) if !missed_once => (CaptureStrategy::Uia { missed_once: true }, None),
+                Ok(None) | Err(UiaQueryError::TimedOut) => {
+                    (CaptureStrategy::ClipboardFallback, None)
+                }
+                Err(UiaQueryError::Unavailable) => return None,
+            }
+        };
+        let mut entries = self.entries.lock().expect("selection strategy cache");
+        if let Some(index) = entries.iter().rposition(|entry| entry.exe == exe) {
+            if entries[index].observed_at > now {
+                return text;
+            }
+            entries.remove(index);
+        } else if entries.len() == STRATEGY_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(StrategyEntry {
+            exe,
+            observed_at: now,
+            strategy,
+        });
+        text
+    }
+}
+
 fn bounded_uia_query(
     target: isize,
+    exe: Option<&str>,
     cursor: Option<(i32, i32)>,
     cancelled: &CaptureCancellation,
 ) -> Option<String> {
-    if let Some(native) = try_capture_via_native_edit(target) {
-        return Some(native);
-    }
-    const TIMEOUT: Duration = Duration::from_millis(350);
-    let token = cancelled.clone();
-    let deadline = Instant::now() + TIMEOUT;
-    uia_gate().query(cancelled, TIMEOUT, move || {
-        try_capture_via_uia(target, cursor, &token, deadline)
-    })
-}
-
-fn try_capture_via_native_edit(target: isize) -> Option<String> {
-    if target == 0
+    static STRATEGIES: std::sync::LazyLock<CaptureStrategies> =
+        std::sync::LazyLock::new(CaptureStrategies::default);
+    if cancelled.is_cancelled()
+        || target == 0
         || target != crate::platform::foreground_window()
         || crate::platform::window_process_id(target) == std::process::id()
     {
         return None;
     }
+    let native = try_capture_via_native_edit(target);
+    let current = || !cancelled.is_cancelled() && target == crate::platform::foreground_window();
+    if !current() {
+        return None;
+    }
+    STRATEGIES.capture(exe, Instant::now(), native, || {
+        let token = cancelled.clone();
+        let deadline = Instant::now() + UIA_TIMEOUT;
+        let result = uia_gate().query_until(cancelled, deadline, move || {
+            try_capture_via_uia(target, cursor, &token, deadline)
+        });
+        if current() {
+            result
+        } else {
+            Err(UiaQueryError::Unavailable)
+        }
+    })
+}
+
+fn try_capture_via_native_edit(target: isize) -> Option<String> {
     let control = focused_control(target)?;
     let class = crate::platform::window_class_name(control)?.to_ascii_lowercase();
     let rich = matches!(
@@ -415,12 +532,24 @@ fn try_capture_via_uia(
 /// touches the clipboard and never sends synthetic keystrokes.
 #[cfg(test)]
 pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
-    bounded_uia_query(target, None, &CaptureCancellation::default())
+    let exe = crate::platform::process_executable_name(target);
+    bounded_uia_query(
+        target,
+        exe.as_deref(),
+        None,
+        &CaptureCancellation::default(),
+    )
 }
 
 /// Passive non-invasive selection query that also checks the UIA element under `cursor`.
 pub fn capture_via_uia_at_point(target: isize, cursor: (i32, i32)) -> Option<String> {
-    bounded_uia_query(target, Some(cursor), &CaptureCancellation::default())
+    let exe = crate::platform::process_executable_name(target);
+    bounded_uia_query(
+        target,
+        exe.as_deref(),
+        Some(cursor),
+        &CaptureCancellation::default(),
+    )
 }
 
 /// Collect privacy-safe UIA & clipboard format metadata for compatibility diagnostics.
@@ -1015,6 +1144,11 @@ pub fn capture_selected_text_detailed(
     cancelled: &CaptureCancellation,
 ) -> Result<CaptureResult, CaptureError> {
     let started = Instant::now();
+    let target = if target == 0 {
+        crate::platform::foreground_window()
+    } else {
+        target
+    };
     let foreground_changed = || {
         let current = crate::platform::foreground_window();
         target != 0
@@ -1026,7 +1160,8 @@ pub fn capture_selected_text_detailed(
         return Err(CaptureError::Cancelled);
     }
     let cursor = crate::screen::cursor_position();
-    if let Some(text) = bounded_uia_query(target, cursor, cancelled) {
+    let target_exe = crate::platform::process_executable_name(target);
+    if let Some(text) = bounded_uia_query(target, target_exe.as_deref(), cursor, cancelled) {
         return if cancelled.is_cancelled() || foreground_changed() {
             Err(CaptureError::Cancelled)
         } else {
@@ -1034,7 +1169,7 @@ pub fn capture_selected_text_detailed(
                 diagnostics::Category::Selection,
                 "uia_capture_ok",
                 serde_json::json!({
-                    "exe": crate::platform::process_executable_name(target),
+                    "exe": target_exe,
                     "elapsed_ms": started.elapsed().as_millis() as u64,
                     "text": diagnostics::text_summary(&text),
                 }),
@@ -1046,13 +1181,7 @@ pub fn capture_selected_text_detailed(
         };
     }
 
-    let target = if target == 0 {
-        crate::platform::foreground_window()
-    } else {
-        target
-    };
     let target_pid = crate::platform::window_process_id(target);
-    let target_exe = crate::platform::process_executable_name(target);
     let target_class = crate::platform::window_class_name(target);
     let target_integrity = crate::platform::window_integrity_relation(target);
     let own_window = HWND(clipboard_owner as *mut _);
@@ -1084,7 +1213,7 @@ pub fn capture_selected_text_detailed(
         }
         thread::sleep(Duration::from_millis(80));
         refocused = true;
-        if let Some(text) = bounded_uia_query(target, cursor, cancelled) {
+        if let Some(text) = bounded_uia_query(target, target_exe.as_deref(), cursor, cancelled) {
             return if cancelled.is_cancelled() || foreground_changed() {
                 Err(CaptureError::Cancelled)
             } else {
@@ -1894,6 +2023,100 @@ mod tests {
                 ..copied
             }
         );
+    }
+
+    #[test]
+    fn uia_timeout_skips_only_the_matching_executable_and_still_accepts_native() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        cache.capture(Some("Code.exe"), now, None, || Err(UiaQueryError::TimedOut));
+        assert_eq!(
+            cache.capture(Some("CODE.EXE"), now, None, || panic!("unexpected UIA")),
+            None
+        );
+        for exe in [Some("other.exe"), None] {
+            let text = cache.capture(exe, now, None, || Ok(Some("uia".into())));
+            assert_eq!(text.as_deref(), Some("uia"));
+        }
+        let text = cache.capture(Some("code.exe"), now, Some("edit".into()), || {
+            panic!("native edit takes priority")
+        });
+        assert_eq!(text.as_deref(), Some("edit"));
+        assert_eq!(
+            cache.capture(Some("code.exe"), now, None, || panic!("unexpected UIA")),
+            None
+        );
+    }
+
+    #[test]
+    fn two_consecutive_uia_misses_prefer_clipboard() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        let exe = Some("terminal.exe");
+        cache.capture(exe, now, None, || Err(UiaQueryError::Unavailable));
+        assert_eq!(cache.lookup("terminal.exe", now), None);
+        cache.capture(exe, now, None, || Ok(None));
+        cache.capture(exe, now, None, || Ok(None));
+        assert_eq!(
+            cache.capture(exe, now, None, || panic!("unexpected UIA")),
+            None
+        );
+    }
+
+    #[test]
+    fn uia_success_resets_the_miss_streak() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        let exe = Some("browser.exe");
+        for _ in 0..2 {
+            cache.capture(exe, now, None, || Ok(None));
+            let text = cache.capture(exe, now, None, || Ok(Some("selection".into())));
+            assert_eq!(text.as_deref(), Some("selection"));
+        }
+    }
+
+    #[test]
+    fn clipboard_strategy_expires_even_when_reused() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        let exe = Some("electron.exe");
+        cache.capture(exe, now, None, || Err(UiaQueryError::TimedOut));
+        let expiry = now + STRATEGY_TTL;
+        cache.capture(exe, expiry - Duration::from_secs(1), None, || {
+            panic!("unexpected probe before expiry")
+        });
+        let mut probes = 0;
+        cache.capture(exe, expiry, None, || {
+            probes += 1;
+            Err(UiaQueryError::Unavailable)
+        });
+        cache.capture(exe, expiry, None, || {
+            probes += 1;
+            Ok(None)
+        });
+        assert_eq!(probes, 2);
+        cache.capture(exe, expiry, None, || panic!("failed probe renews cooldown"));
+        let text = cache.capture(exe, expiry + STRATEGY_TTL, None, || {
+            Ok(Some("available".into()))
+        });
+        assert_eq!(text.as_deref(), Some("available"));
+    }
+
+    #[test]
+    fn capture_strategies_evict_the_least_recently_used_executable() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        for index in 0..STRATEGY_CAPACITY {
+            cache.capture(Some(&format!("{index}.exe")), now, None, || {
+                Err(UiaQueryError::TimedOut)
+            });
+        }
+        cache.capture(Some("0.exe"), now, None, || panic!("unexpected UIA"));
+        cache.capture(Some("new.exe"), now, None, || Ok(None));
+        assert_eq!(cache.entries.lock().unwrap().len(), STRATEGY_CAPACITY);
+        assert!(cache.lookup("0.exe", now).is_some());
+        assert!(cache.lookup("1.exe", now).is_none());
+        assert!(cache.lookup("new.exe", now).is_some());
     }
 
     #[test]
