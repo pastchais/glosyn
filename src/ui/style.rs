@@ -1,4 +1,4 @@
-use crate::translate::Service;
+use crate::{config::BackdropStyle, translate::Service};
 use gpui_kit::{
     component::{ActiveTheme, Theme, ThemeMode, scroll::ScrollbarMode},
     *,
@@ -23,6 +23,7 @@ gpui_kit::assets::icon_assets!(
         GripVertical,
         Square,
         Copy,
+        Check,
         Eye,
         Trash,
         Download,
@@ -78,7 +79,25 @@ impl AssetSource for Assets {
     }
 }
 
-pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
+fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
+    let mut color = rgb(if dark { 0x131417 } else { 0xf0efec });
+    color.a = match style {
+        BackdropStyle::Solid => 1.,
+        BackdropStyle::Mica => 0.985,
+        BackdropStyle::Acrylic => 0.93,
+    };
+    color
+}
+
+fn text_colors(dark: bool) -> (Rgba, Rgba) {
+    if dark {
+        (rgb(0xf4f5f7), rgb(0xb3b7c2))
+    } else {
+        (rgb(0x191a20), rgb(0x505362))
+    }
+}
+
+pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx: &mut App) {
     cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
     static HAS_VARIABLE_TEXT: OnceLock<bool> = OnceLock::new();
     let has_variable_text = *HAS_VARIABLE_TEXT.get_or_init(|| {
@@ -113,14 +132,15 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
         t.focus_ring = true;
         t.scrollbar_mode = ScrollbarMode::Always;
         let c = &mut t.colors;
-        c.background = color(0x131417, 0xf0efec);
-        c.sidebar = color(0x0e0f12, 0xebe9e4);
-        c.popover = color(0x1b1d22, 0xffffff);
-        c.foreground = color(0xf2f3f6, 0x18181b);
-        c.muted_foreground = color(0x9398a6, 0x57534e);
+        c.background = backdrop_color(dark, backdrop_style).into();
+        c.sidebar = color(0x14161a, 0xefeff2);
+        c.popover = color(0x22242b, 0xffffff);
+        let (foreground, muted) = text_colors(dark);
+        c.foreground = foreground.into();
+        c.muted_foreground = muted.into();
         c.sidebar_foreground = c.foreground;
         c.popover_foreground = c.foreground;
-        c.primary = color(0x4c9aff, 0x2563eb);
+        c.primary = color(0x70b1ff, 0x1d52c4);
         c.primary_hover = color(0x66a9ff, 0x1d55d8);
         c.primary_active = color(0x3689f5, 0x194bbf);
         c.primary_foreground = color(0x0d0e11, 0xffffff);
@@ -145,12 +165,12 @@ pub(crate) fn install(dark: bool, scale: f32, cx: &mut App) {
         c.button_primary_hover = c.primary_hover;
         c.button_primary_active = c.primary_active;
         c.button_primary_foreground = c.primary_foreground;
-        c.muted = color(0x0d0e11, 0xeceae4);
+        c.muted = color(0x191b20, 0xededf1);
         c.switch = overlay(0xffffff28, 0x18181b28);
         c.list_active = c.accent;
         c.list_hover = c.secondary_hover;
-        c.danger = color(0xf87171, 0xdc2626);
-        c.success = color(0x34d399, 0x059669);
+        c.danger = color(0xff8989, 0xb91c1c);
+        c.success = color(0x45d6a2, 0x056847);
     });
 }
 
@@ -174,10 +194,64 @@ pub(super) fn logo(dark: bool, sz: f32) -> Img {
 }
 pub(super) fn surface(cx: &App) -> Div {
     div()
+        .relative()
         .bg(cx.theme().popover)
         .border_1()
         .border_color(cx.theme().border)
-        .rounded(px(8.))
+        .rounded(px(10.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_2()
+                .right_2()
+                .h(px(1.))
+                .bg(rgba(0xffffff19)),
+        )
+}
+pub(super) fn pill(cx: &App) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+pub(super) fn kbd(label: impl Into<SharedString>, cx: &App) -> Div {
+    let label = label.into();
+    div()
+        .flex_shrink_0()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(rems(0.8))
+        .text_color(cx.theme().muted_foreground)
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_b_2()
+        .border_color(cx.theme().border)
+        .rounded(px(4.))
+        .px_1()
+        .py(px(1.))
+        .child(label)
+}
+pub(super) fn skeleton(width: f32, height: f32, cx: &App) -> Div {
+    div()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(4.))
+        .bg(cx.theme().secondary_hover)
+}
+pub(super) fn soft_transition(element: Div, id: &'static str, cx: &App) -> AnyElement {
+    if cx.reduce_motion() {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(cx.theme().motion.duration_fast),
+            |element, progress| element.opacity(0.9 + progress * 0.1),
+        )
+        .into_any_element()
 }
 pub(super) fn dot(color: Hsla) -> Div {
     div().size(px(7.)).flex_shrink_0().rounded_full().bg(color)
@@ -199,4 +273,51 @@ pub(super) fn service_color(service: Service) -> Hsla {
         Service::Azure => 0x0284c7,
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackdropStyle, Rgba, backdrop_color, text_colors};
+
+    #[test]
+    fn material_opacity_preserves_readability_in_both_themes() {
+        for dark in [false, true] {
+            let solid = backdrop_color(dark, BackdropStyle::Solid);
+            let mica = backdrop_color(dark, BackdropStyle::Mica);
+            let acrylic = backdrop_color(dark, BackdropStyle::Acrylic);
+            assert_eq!(solid.a, 1.);
+            assert!(solid.a > mica.a && mica.a > acrylic.a && acrylic.a >= 0.9);
+        }
+    }
+
+    #[test]
+    fn primary_and_secondary_text_meet_aa_against_worst_case_backdrop() {
+        fn luminance(color: Rgba) -> f32 {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        for dark in [false, true] {
+            let base = backdrop_color(dark, BackdropStyle::Acrylic);
+            let desktop = if dark { 1. } else { 0. };
+            let blend = |channel: f32| channel * base.a + desktop * (1. - base.a);
+            let background = luminance(Rgba {
+                r: blend(base.r),
+                g: blend(base.g),
+                b: blend(base.b),
+                a: 1.,
+            });
+            let (primary, secondary) = text_colors(dark);
+            for color in [primary, secondary] {
+                let text = luminance(color);
+                let ratio = (text.max(background) + 0.05) / (text.min(background) + 0.05);
+                assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
+            }
+        }
+    }
 }
