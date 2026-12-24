@@ -555,6 +555,7 @@ pub enum AppEvent {
     Wakeup {
         open_settings: bool,
     },
+    BadgeClicked,
 }
 
 enum TrayEvent {
@@ -680,6 +681,8 @@ impl Drop for GlosynApp {
         }
         // The desktop exit gate completes persistence before the model is dropped.
         platform::destroy_window(self.tray_popup_hwnd);
+        platform::hide_native_badge();
+        platform::clear_badge_click_handler();
     }
 }
 
@@ -698,12 +701,20 @@ impl GlosynApp {
         let credentials = Credentials::load(&settings.services);
         let history = HistoryStore::load();
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
             .enable_all()
             .build()
             .ok();
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
+        {
+            let badge_tx = event_tx.clone();
+            let badge_wake = wake.clone();
+            platform::set_badge_click_handler(move || {
+                let _ = badge_tx.send(AppEvent::BadgeClicked);
+                badge_wake.send();
+            });
+        }
         let (tray_tx, tray_rx) = crossbeam_unbounded();
         let (hotkey_tx, hotkey_rx) = crossbeam_unbounded();
         {
@@ -884,12 +895,6 @@ impl GlosynApp {
         app.bubble.target_lang = app.settings.reading_language().into();
         app.bubble.focus_composer = !hidden && !start_settings;
         app.bootstrap_release_notes(settings_existed, hidden, start_settings);
-        if app.settings.service_enabled("dictionary") {
-            translate::dictionary::warm_up({
-                let wake = app.wake.clone();
-                move || wake.send()
-            });
-        }
         if let Some(err) = app.history.load_error() {
             app.notify(err.to_owned(), true);
         } else if let Some(error) = &app.autostart_error {
@@ -4108,6 +4113,11 @@ impl GlosynApp {
                     self.open_settings();
                 } else {
                     self.show_bubble(None);
+                }
+            }
+            AppEvent::BadgeClicked => {
+                if self.mode == Mode::Badge {
+                    self.activate_selection_badge();
                 }
             }
             AppEvent::ModelsLoaded {

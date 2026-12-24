@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use gpui_kit::*;
@@ -13,6 +14,35 @@ use crate::{
     platform, screen,
     ui::Panel,
 };
+
+#[cfg(not(test))]
+const DEFAULT_WARM_WINDOW_GRACE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+static TEST_WARM_WINDOW_GRACE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(60_000);
+static LAST_FIT_RESIZE: OnceLock<Mutex<Option<(isize, Instant)>>> = OnceLock::new();
+
+#[cfg(test)]
+fn warm_window_grace() -> Duration {
+    Duration::from_millis(TEST_WARM_WINDOW_GRACE_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(not(test))]
+fn warm_window_grace() -> Duration {
+    DEFAULT_WARM_WINDOW_GRACE
+}
+
+fn warm_window_expired(hidden_since: Instant, now: Instant, grace: Duration) -> bool {
+    now.saturating_duration_since(hidden_since) >= grace
+}
+
+#[cfg(test)]
+pub(crate) fn set_warm_window_grace_for_tests(grace: Duration) {
+    TEST_WARM_WINDOW_GRACE_MS.store(
+        grace.as_millis().min(u64::MAX as u128) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 
 /// A single pending notification is enough: the foreground task drains all producers.
 #[derive(Clone)]
@@ -51,6 +81,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
             let mut active: Option<(Mode, AnyWindowHandle)> = None;
             let mut revision = None;
             let mut theme = None;
+            let mut hidden_since = None;
             loop {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
                     m.drain_events();
@@ -62,6 +93,29 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     cx.update(|cx| cx.quit());
                     break;
                 }
+                if matches!(
+                    mode,
+                    Mode::Settings | Mode::Bubble | Mode::Minimal | Mode::WhatsNew
+                ) && hidden_since.is_some_and(|since| {
+                    warm_window_expired(since, Instant::now(), warm_window_grace())
+                })
+                {
+                    if let Some((_, handle)) = active.take() {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                    }
+                    platform::set_main_window(0);
+                    hidden_since = None;
+                    if cx.update(|cx| cx.graphical_environment().is_some()) {
+                        let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
+                        if let Err(error) = switch.await {
+                            platform::show_error(&format!("无法释放图形设备：{error}"));
+                        }
+                        platform::trim_working_set();
+                    }
+                }
+                if mode != Mode::Badge {
+                    platform::hide_native_badge();
+                }
                 if active.is_some_and(|(old, _)| old != mode)
                     && let Some((old, handle)) = active.take() {
                     let regular = |mode| {
@@ -70,27 +124,71 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                             Mode::Settings | Mode::Bubble | Mode::Minimal | Mode::WhatsNew
                         )
                     };
-                    let can_reuse = regular(mode) && regular(old);
-                    if can_reuse && handle.update(cx, |_, w, cx| {
-                        if w.is_window_active() { model.update(cx, |m, _| m.activation_changed(true)); }
-                        w.replace_root(cx, |w, cx| {
-                            let panel = cx.new(|cx| Panel::new(model.clone(), w, cx));
-                            gpui_kit::base::Root::new(panel, w, cx)
-                        });
-                    }).is_ok() {
-                        active = Some((mode, handle));
+                    if mode == Mode::Hidden && regular(old) {
+                        platform::hide_window(platform::main_window());
+                        active = Some((Mode::Hidden, handle));
+                        hidden_since = Some(Instant::now());
+                        revision = None;
                     } else {
-                        let _ = handle.update(cx, |_, win, _| win.remove_window());
-                        platform::set_main_window(0);
+                        let can_reuse = regular(mode) && (regular(old) || old == Mode::Hidden);
+                        if can_reuse && handle.update(cx, |_, w, cx| {
+                            if w.is_window_active() { model.update(cx, |m, _| m.activation_changed(true)); }
+                            w.replace_root(cx, |w, cx| {
+                                let panel = cx.new(|cx| Panel::new(model.clone(), w, cx));
+                                gpui_kit::base::Root::new(panel, w, cx)
+                            });
+                        }).is_ok() {
+                            active = Some((mode, handle));
+                            hidden_since = None;
+                        } else {
+                            let _ = handle.update(cx, |_, win, _| win.remove_window());
+                            platform::set_main_window(0);
+                            hidden_since = None;
+                        }
                     }
                 }
-                if mode == Mode::Hidden {
+                if mode == Mode::Badge {
+                    if let Some((_, handle)) = active.take() {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                        platform::set_main_window(0);
+                        hidden_since = None;
+                    }
+                    if cx.update(|cx| cx.graphical_environment().is_some()) {
+                        let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
+                        if let Err(error) = switch.await {
+                            platform::show_error(&format!("无法释放图形设备：{error}"));
+                        }
+                        platform::trim_working_set();
+                    }
+                    let badge = model.read_with(cx, |m, _| {
+                        (
+                            m.badge.badge_phys_rect.0,
+                            m.badge.badge_phys_rect.1,
+                            (m.badge.badge_phys_rect.2 - m.badge.badge_phys_rect.0).max(1) as u32,
+                            m.dark,
+                        )
+                    });
+                    if let Err(error) = platform::show_native_badge(badge.0, badge.1, badge.2, badge.3) {
+                        platform::show_error(&error);
+                        model.update(cx, |m, _| m.request_hide());
+                    }
+                } else if mode == Mode::Hidden {
                     model.update(cx, |m, _| {
                         if std::mem::take(&mut m.restore_focus) { platform::focus_window(m.previous_foreground); }
                     });
-                    if cx.update(|cx| cx.graphical_environment().is_some()) {
+                    let expired = hidden_since
+                        .is_some_and(|since| warm_window_expired(since, Instant::now(), warm_window_grace()));
+                    if expired {
+                        if let Some((_, handle)) = active.take() {
+                            let _ = handle.update(cx, |_, win, _| win.remove_window());
+                        }
+                        platform::set_main_window(0);
+                        hidden_since = None;
+                    }
+                    if active.is_none() && cx.update(|cx| cx.graphical_environment().is_some()) {
                         let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
                         if let Err(error) = switch.await { platform::show_error(&format!("无法释放图形设备：{error}")); }
+                        platform::trim_working_set();
                     }
                     model.update(cx, |m, _| m.capture_after_hide());
                 } else {
@@ -124,7 +222,9 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     }
                 }
                 revision = Some(serial);
-                if let Some(due) = deadline {
+                let warm_deadline = hidden_since.map(|since| since + warm_window_grace());
+                let due = deadline.into_iter().chain(warm_deadline).min();
+                if let Some(due) = due {
                     let timer = cx.background_executor().timer(due.saturating_duration_since(Instant::now()));
                     futures_util::select_biased! { signal = rx.recv().fuse() => if signal.is_err() { break }, _ = timer.fuse() => {} }
                 } else if rx.recv().await.is_err() { break; }
@@ -190,13 +290,36 @@ pub(crate) fn fit_translation_height(
     let scale = window.scale_factor();
     let measured_width = (f32::from(window.viewport_size().width) * scale).round() as i32;
     let height = (height * scale).round() as i32;
+    let Some((_, top, _, bottom)) = platform::window_rect(hwnd) else {
+        return;
+    };
+    if (bottom - top - height).abs() <= 2 {
+        return;
+    }
+    let streaming = model
+        .read(cx)
+        .bubble
+        .cards
+        .iter()
+        .any(|card| card.streaming);
+    if streaming {
+        let last = LAST_FIT_RESIZE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut last) = last.lock() {
+            if last.is_some_and(|(previous_hwnd, at)| {
+                previous_hwnd == hwnd && at.elapsed() < Duration::from_millis(48)
+            }) {
+                return;
+            }
+            *last = Some((hwnd, Instant::now()));
+        }
+    }
     update_native_window(model, revision, hwnd, cx, move || {
         let Some((left, top, right, bottom)) = platform::window_rect(hwnd) else {
             return;
         };
         let width = right - left;
         // A drag or a new viewport can overtake this deferred measurement.
-        if (width - measured_width).abs() > 1 || (bottom - top - height).abs() <= 1 {
+        if (width - measured_width).abs() > 1 || (bottom - top - height).abs() <= 2 {
             return;
         }
         let Some(mon) = screen::monitor_at_point((left + right) / 2, (top + bottom) / 2) else {
