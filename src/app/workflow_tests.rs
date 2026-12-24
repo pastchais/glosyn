@@ -2819,3 +2819,371 @@ fn failed_update_install_retains_staged_artifact_for_retry() {
         Some("新版本 v99.0.0 安装失败（点击重试）")
     );
 }
+
+#[test]
+fn minimal_temp_style_retranslates_without_mutating_saved_default_or_replacement_and_ocr() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    config::save(&app.settings).unwrap();
+    let saved_before = std::fs::read(config::settings_path()).unwrap();
+    app.mode = Mode::Minimal;
+    app.bubble.source = "hello".into();
+    app.minimal.ocr_text = None;
+    app.set_temp_llm_profile("technical");
+    assert!(
+        app.active_run.is_some(),
+        "Minimal style change starts a new run"
+    );
+    assert_eq!(app.active_llm_profile(), "technical");
+    assert_eq!(app.settings.llm_profile, "standard");
+    assert_eq!(
+        std::fs::read(config::settings_path()).unwrap(),
+        saved_before
+    );
+
+    let mut app = offline_app();
+    app.preview_replacement(selection::replacement::Captured {
+        text: "hello".into(),
+        target: Some(selection::replacement::Target::browser_for_test()),
+        warning: None,
+    });
+    assert!(app.replacing());
+    let run_id = app
+        .active_run
+        .as_ref()
+        .expect("replacement preview starts")
+        .id;
+    let next_run = app.next_run_id;
+    app.set_temp_llm_profile("technical");
+    assert_eq!(app.active_run.as_ref().unwrap().id, run_id);
+    assert_eq!(app.next_run_id, next_run);
+
+    let mut app = offline_app();
+    app.snip.text_only = true;
+    start_test_ocr(&mut app);
+    app.handle_app_event(AppEvent::Ocr {
+        seq: app.capture_seq,
+        result: Ok("world".into()),
+    });
+    assert_eq!(app.mode, Mode::Minimal);
+    assert_eq!(app.minimal.ocr_text.as_deref(), Some("world"));
+    let next_run = app.next_run_id;
+    app.set_temp_llm_profile("technical");
+    assert!(app.active_run.is_none());
+    assert_eq!(app.next_run_id, next_run);
+    assert!(app.bubble.cards.is_empty());
+    // Even if a source is present, OCR-only mode must not re-translate on style keys.
+    app.bubble.source = "hello".into();
+    app.set_temp_llm_profile("academic");
+    assert!(app.active_run.is_none());
+    assert_eq!(app.next_run_id, next_run);
+}
+
+#[test]
+fn flashcard_reviews_persist_fsrs_schedule_and_context_through_history_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 30 * 86_400;
+    let mut store = HistoryStore::default();
+    store.entries = vec![
+        HistoryEntry {
+            source: "alpha".into(),
+            translation: "甲".into(),
+            target_lang: "zh-HANS".into(),
+            starred: true,
+            mastery: 1,
+            context_sentence: "Alpha appears in this sentence.".into(),
+            ..Default::default()
+        },
+        HistoryEntry {
+            source: "beta".into(),
+            translation: "乙".into(),
+            target_lang: "zh-HANS".into(),
+            starred: true,
+            mastery: 0,
+            stability: 3.5,
+            difficulty: 6.5,
+            next_review_at: future,
+            context_sentence: "Beta appears in this sentence.".into(),
+            ..Default::default()
+        },
+        HistoryEntry {
+            source: "gamma".into(),
+            translation: "丙".into(),
+            target_lang: "zh-HANS".into(),
+            starred: true,
+            mastery: 2,
+            context_sentence: "Gamma appears in this sentence.".into(),
+            ..Default::default()
+        },
+    ];
+    store.save_to(&path).unwrap();
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.history = Arc::new(store);
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+    let deck_before: Vec<String> = app
+        .flashcard_deck(10)
+        .into_iter()
+        .map(|entry| entry.source)
+        .collect();
+    assert_eq!(deck_before, ["alpha", "gamma", "beta"]);
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    app.record_flashcard_review("alpha", "zh-HANS", true);
+    app.record_flashcard_review("gamma", "zh-HANS", false);
+    app.flush_history().unwrap();
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let disk = HistoryStore::try_load_from(&path).unwrap();
+    let alpha = disk.lookup("alpha", "zh-HANS").unwrap();
+    assert_eq!(alpha.review_count, 1);
+    assert_eq!(alpha.mastery, 2);
+    assert!((alpha.stability - 1.0).abs() < 1e-5);
+    assert!((alpha.difficulty - 4.7).abs() < 1e-4);
+    assert!(alpha.last_reviewed_at >= before && alpha.last_reviewed_at <= after);
+    assert_eq!(alpha.next_review_at, alpha.last_reviewed_at + 86_400);
+    assert_eq!(alpha.context_sentence, "Alpha appears in this sentence.");
+
+    let gamma = disk.lookup("gamma", "zh-HANS").unwrap();
+    assert_eq!(gamma.review_count, 1);
+    assert_eq!(gamma.mastery, 0);
+    assert!((gamma.stability - 0.5).abs() < 1e-5);
+    assert!((gamma.difficulty - 5.8).abs() < 1e-4);
+    assert!(gamma.last_reviewed_at >= before && gamma.last_reviewed_at <= after);
+    assert_eq!(gamma.next_review_at, gamma.last_reviewed_at + 600);
+    assert_eq!(gamma.context_sentence, "Gamma appears in this sentence.");
+
+    let beta = disk.lookup("beta", "zh-HANS").unwrap();
+    assert_eq!(beta.review_count, 0);
+    assert_eq!(beta.mastery, 0);
+    assert!((beta.stability - 3.5).abs() < 1e-5);
+    assert!((beta.difficulty - 6.5).abs() < 1e-4);
+    assert_eq!(beta.next_review_at, future);
+    assert_eq!(beta.context_sentence, "Beta appears in this sentence.");
+
+    let deck_after: Vec<String> = app
+        .flashcard_deck(10)
+        .into_iter()
+        .map(|entry| entry.source)
+        .collect();
+    assert_eq!(deck_after, ["gamma", "beta", "alpha"]);
+}
+
+#[test]
+fn history_search_handles_pinyin_fuzzy_dedup_capacity_and_removal() {
+    fn hit_sources(store: &HistoryStore, query: &str, starred_only: bool) -> Vec<String> {
+        store
+            .search_indices(query, starred_only)
+            .into_iter()
+            .map(|index| store.entries[index].source.clone())
+            .collect()
+    }
+
+    let mut store = HistoryStore::default();
+    for (source, translation, starred, context) in [
+        ("翻译", "translate", false, "请翻译这段文字。"),
+        ("用户配置", "user configuration", true, "打开用户配置面板。"),
+        ("设置", "settings", true, "修改设置并保存。"),
+        ("数据", "data", false, "同步数据到云端。"),
+        ("ephemeral", "短暂的", false, "The joy was ephemeral."),
+        ("config", "配置", false, "Load the config first."),
+        (
+            "retry_interval_ms",
+            "重试间隔",
+            false,
+            "Tune retry_interval_ms carefully.",
+        ),
+    ] {
+        store.record(HistoryEntry {
+            source: source.into(),
+            translation: translation.into(),
+            target_lang: "zh-HANS".into(),
+            starred,
+            context_sentence: context.into(),
+            ..Default::default()
+        });
+    }
+
+    assert_eq!(hit_sources(&store, "fy", false), ["翻译"]);
+    assert_eq!(hit_sources(&store, "fy", true), Vec::<String>::new());
+    assert_eq!(hit_sources(&store, "yhpz", false), ["用户配置"]);
+    let pz = hit_sources(&store, "pz", true);
+    assert_eq!(pz.first().map(String::as_str), Some("用户配置"));
+    let sj = hit_sources(&store, "sj", false);
+    assert!(sj.iter().any(|source| source == "数据"), "{sj:?}");
+    assert!(sj.iter().any(|source| source == "设置"), "{sj:?}");
+    assert_eq!(hit_sources(&store, "ephml", false), ["ephemeral"]);
+    let confgi = hit_sources(&store, "confgi", false);
+    assert_eq!(confgi.first().map(String::as_str), Some("config"));
+    assert!(
+        hit_sources(&store, "rtry", false)
+            .iter()
+            .any(|source| source == "retry_interval_ms")
+    );
+    assert!(
+        hit_sources(&store, "fy translate", false)
+            .iter()
+            .any(|source| source == "翻译")
+    );
+    assert_eq!(hit_sources(&store, "yhpz 配置", true), ["用户配置"]);
+
+    // Deduplicating a lookup keeps the star, context, and searchability.
+    let count_before = store.entries.len();
+    store.record(HistoryEntry {
+        source: "用户配置".into(),
+        translation: "user settings".into(),
+        target_lang: "zh-HANS".into(),
+        ..Default::default()
+    });
+    assert_eq!(store.entries.len(), count_before);
+    let deduped = store.lookup("用户配置", "zh-HANS").unwrap();
+    assert!(deduped.starred);
+    assert_eq!(deduped.context_sentence, "打开用户配置面板。");
+    assert!(deduped.lookup_count >= 2);
+    assert_eq!(hit_sources(&store, "yhpz", false), ["用户配置"]);
+
+    // Capacity trimming evicts oldest unstarred lookups but keeps starred vocabulary searchable.
+    for index in 0..(crate::history::MAX_UNSTARRED + 25) {
+        store.record(HistoryEntry {
+            source: format!("词{index}"),
+            translation: format!("filler {index}"),
+            target_lang: "zh-HANS".into(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(store.starred_count(), 2);
+    assert_eq!(store.unstarred_count(), crate::history::MAX_UNSTARRED);
+    assert_eq!(store.entries.len(), crate::history::MAX_UNSTARRED + 2);
+    assert!(store.lookup("翻译", "zh-HANS").is_none());
+    assert_eq!(hit_sources(&store, "yhpz", false), ["用户配置"]);
+    assert_eq!(hit_sources(&store, "fy", false), Vec::<String>::new());
+    for index in store.search_indices("filler", false) {
+        assert!(index < store.entries.len());
+    }
+
+    assert!(store.remove("用户配置", "zh-HANS"));
+    assert!(store.search_indices("yhpz", true).is_empty());
+    assert_eq!(store.starred_count(), 1);
+    store.clear_unstarred();
+    assert_eq!(store.entries.len(), 1);
+    assert_eq!(store.entries[0].source, "设置");
+    assert!(
+        store
+            .search_indices("sj", false)
+            .iter()
+            .all(|&index| index < store.entries.len())
+    );
+
+    store.record(HistoryEntry {
+        source: "翻译".into(),
+        translation: "translate".into(),
+        target_lang: "zh-HANS".into(),
+        starred: true,
+        context_sentence: "第二次语境".into(),
+        ..Default::default()
+    });
+    assert_eq!(hit_sources(&store, "fy", true), ["翻译"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    store.save_to(&path).unwrap();
+    let reloaded = HistoryStore::try_load_from(&path).unwrap();
+    assert_eq!(hit_sources(&reloaded, "fy", true), ["翻译"]);
+    assert_eq!(hit_sources(&reloaded, "sz", false), ["设置"]);
+}
+
+#[test]
+fn legacy_v051_settings_and_history_upgrade_with_wave2_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{
+            "targetLanguage": "ja",
+            "historyEnabled": false,
+            "glossary": "legacy = 旧版",
+            "uiScale": 1.1,
+            "services": { "enabled": ["dictionary"], "order": ["dictionary"] },
+            "hotkeys": { "panel": "Alt+Space" }
+        }"#,
+    )
+    .unwrap();
+    let mut settings = config::load_from(&settings_path).unwrap().unwrap();
+    assert_eq!(settings.target_language, "ja");
+    assert!(!settings.history_enabled);
+    assert_eq!(settings.glossary, "legacy = 旧版");
+    assert_eq!(settings.hotkeys.panel, "Alt+Space");
+    assert_eq!(settings.backdrop_style, config::BackdropStyle::Mica);
+    assert!(settings.merge_dictionary_cards);
+    assert!(!settings.onboarding_dismissed);
+
+    settings.backdrop_style = config::BackdropStyle::Acrylic;
+    settings.merge_dictionary_cards = false;
+    settings.onboarding_dismissed = true;
+    config::save_to(&settings, &settings_path).unwrap();
+    let raw = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(raw.contains("\"backdropStyle\": \"acrylic\""), "{raw}");
+    assert!(raw.contains("\"mergeDictionaryCards\": false"), "{raw}");
+    assert!(raw.contains("\"onboardingDismissed\": true"), "{raw}");
+    let restored = config::load_from(&settings_path).unwrap().unwrap();
+    assert_eq!(restored, settings);
+    assert_eq!(restored.backdrop_style, config::BackdropStyle::Acrylic);
+    assert!(!restored.merge_dictionary_cards);
+    assert!(restored.onboarding_dismissed);
+
+    let history_path = dir.path().join("history.json");
+    std::fs::write(
+        &history_path,
+        r#"{"entries":[{"source":"hello","translation":"你好","starred":true,"sourceLang":"en","targetLang":"zh-HANS","service":"dictionary"}]}"#,
+    )
+    .unwrap();
+    let mut history = HistoryStore::try_load_from(&history_path).unwrap();
+    let legacy = history.lookup("hello", "zh-HANS").unwrap();
+    assert!(legacy.starred);
+    assert_eq!(legacy.lookup_count, 1);
+    assert_eq!(legacy.context_sentence, "");
+    assert_eq!(legacy.review_count, 0);
+    assert_eq!(legacy.mastery, 0);
+    assert_eq!(legacy.stability, 0.0);
+    assert_eq!(legacy.difficulty, 0.0);
+    assert_eq!(legacy.next_review_at, 0);
+
+    history.record(HistoryEntry {
+        source: "翻译".into(),
+        translation: "translate".into(),
+        starred: true,
+        context_sentence: "请翻译这段文字。".into(),
+        stability: 2.0,
+        difficulty: 4.7,
+        next_review_at: 1234,
+        ..Default::default()
+    });
+    history.save_to(&history_path).unwrap();
+    let reloaded = HistoryStore::try_load_from(&history_path).unwrap();
+    let old = reloaded.lookup("hello", "zh-HANS").unwrap();
+    assert!(old.starred && old.context_sentence.is_empty());
+    assert_eq!(old.stability, 0.0);
+    assert_eq!(old.next_review_at, 0);
+    let new = reloaded.lookup("翻译", "zh-HANS").unwrap();
+    assert_eq!(new.context_sentence, "请翻译这段文字。");
+    assert_eq!(new.stability, 2.0);
+    assert_eq!(new.difficulty, 4.7);
+    assert_eq!(new.next_review_at, 1234);
+    assert!(reloaded.search_indices("fy", true).iter().any(|&index| {
+        reloaded
+            .entries
+            .get(index)
+            .is_some_and(|entry| entry.source == "翻译")
+    }));
+}
