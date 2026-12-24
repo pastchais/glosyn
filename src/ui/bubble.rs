@@ -37,20 +37,7 @@ impl HistoryList {
         self.query = query.to_owned();
         self.starred_only = starred_only;
         self.starred_count = store.starred_count();
-        let q = query.to_lowercase();
-        self.indices = store
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                let matches = (!starred_only || entry.starred)
-                    && (q.is_empty()
-                        || entry.source.to_lowercase().contains(&q)
-                        || entry.translation.to_lowercase().contains(&q)
-                        || entry.source_app.to_lowercase().contains(&q));
-                matches.then_some(i)
-            })
-            .collect();
+        self.indices = store.search_indices(query, starred_only).into();
     }
 
     /// Move the keyboard highlight within the filtered rows. Returns false only
@@ -337,6 +324,22 @@ fn dictionary_pair(cards: &[CardState], enabled: bool) -> Option<DictionaryPair<
         online,
         entry,
     })
+}
+
+pub(super) fn visible_card_services(m: &GlosynApp) -> Vec<Service> {
+    let pair = dictionary_pair(&m.bubble.cards, m.settings.merge_dictionary_cards);
+    m.bubble
+        .cards
+        .iter()
+        .filter(|card| !card.is_suppressed())
+        .filter(|anchor| {
+            let merged = pair
+                .as_ref()
+                .filter(|_| matches!(anchor.service, Service::Dictionary | Service::YoudaoWeb));
+            !merged.is_some_and(|pair| pair.anchor != anchor.service)
+        })
+        .map(|card| card.service)
+        .collect()
 }
 
 fn compact_style_query(source: &str, overridden: bool) -> bool {
@@ -1085,7 +1088,6 @@ impl Panel {
             let mut dock = h_flex()
                 .gap(px(2.))
                 .items_center()
-                .child(self.cheatsheet_button(cx))
                 .px(px(6.))
                 .h(rems(3.))
                 .bg(cx.theme().sidebar)
@@ -1229,6 +1231,7 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     })
+                    .child(self.cheatsheet_button(cx).flex_shrink_0())
                     .child(
                         pin(m.minimal.pinned, cx)
                             .flex_shrink_0()
@@ -1905,6 +1908,7 @@ impl Panel {
         let m = model.read(cx);
         let mut content = v_flex().gap_2();
         let primary = m.primary_card().map(|c| c.service);
+        let keyboard_selected = self.selected_card_service(m);
         let pair = dictionary_pair(&m.bubble.cards, m.settings.merge_dictionary_cards);
         let multiple = m
             .bubble
@@ -2047,6 +2051,9 @@ impl Panel {
             let mut body = style::surface(cx)
                 .id(format!("result-card-{id}"))
                 .group("result-card")
+                .when(keyboard_selected == Some(fold_service), |card| {
+                    card.border_color(cx.theme().accent_foreground)
+                })
                 .flex()
                 .flex_col()
                 .px(px(13.))
@@ -2575,6 +2582,18 @@ fn flashcard_view(
                     .text_size(rems(15. / 14.))
                     .child(plain_text(&entry.translation)),
             )
+            .when(!entry.context_sentence.trim().is_empty(), |card| {
+                card.child(
+                    div()
+                        .pl_2()
+                        .py_1()
+                        .border_l_2()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(entry.context_sentence.trim().to_owned()),
+                )
+            })
             .child(
                 row()
                     .gap_2()

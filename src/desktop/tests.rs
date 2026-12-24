@@ -1395,7 +1395,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     });
     check_window(model, Mode::Bubble, "conversion-panel", cx).await;
     let verify = crate::selection::verify_clipboard_copy("retryIntervalMs".into());
-    click(98., 173.);
+    click(98., 152.);
     wait_for(cx, "copy camel case in the full panel", |cx| {
         model
             .read(cx)

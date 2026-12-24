@@ -164,6 +164,7 @@ fn measure_v06_baseline() {
             target_lang: "zh-HANS".into(),
             service: "google".into(),
             starred: i < 300,
+            ..Default::default()
         });
     }
     let (hist_lookup_p50_us, hist_lookup_p95_us) = measure_us(21, 500, || {

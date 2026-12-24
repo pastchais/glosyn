@@ -22,6 +22,14 @@ fn default_lookup_count() -> u32 {
     1
 }
 
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HistoryEntry {
@@ -30,6 +38,8 @@ pub struct HistoryEntry {
     pub translation: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub phonetic: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context_sentence: String,
     #[serde(default = "default_lookup_count")]
     pub lookup_count: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -40,6 +50,12 @@ pub struct HistoryEntry {
     pub mastery: u8,
     #[serde(default)]
     pub last_reviewed_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub stability: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub difficulty: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_review_at: u64,
     pub source_lang: String,
     pub target_lang: String,
     pub service: String,
@@ -53,11 +69,15 @@ impl Default for HistoryEntry {
             source: String::new(),
             translation: String::new(),
             phonetic: String::new(),
+            context_sentence: String::new(),
             lookup_count: 1,
             source_app: String::new(),
             review_count: 0,
             mastery: 0,
             last_reviewed_at: 0,
+            stability: 0.0,
+            difficulty: 0.0,
+            next_review_at: 0,
             source_lang: "auto".into(),
             target_lang: "zh-HANS".into(),
             service: String::new(),
@@ -139,6 +159,7 @@ fn history_entry_bytes(entry: &HistoryEntry) -> usize {
     entry.source.len()
         + entry.translation.len()
         + entry.phonetic.len()
+        + entry.context_sentence.len()
         + entry.source_app.len()
         + entry.source_lang.len()
         + entry.target_lang.len()
@@ -194,11 +215,21 @@ impl PendingHistory {
             entry.review_count = entry.review_count.max(old.review_count);
             entry.mastery = entry.mastery.max(old.mastery);
             entry.last_reviewed_at = entry.last_reviewed_at.max(old.last_reviewed_at);
+            if entry.stability == 0.0 {
+                entry.stability = old.stability;
+            }
+            if entry.difficulty == 0.0 {
+                entry.difficulty = old.difficulty;
+            }
+            entry.next_review_at = entry.next_review_at.max(old.next_review_at);
             if entry.source_app.is_empty() {
                 entry.source_app.clone_from(&old.source_app);
             }
             if entry.phonetic.is_empty() {
                 entry.phonetic.clone_from(&old.phonetic);
+            }
+            if entry.context_sentence.is_empty() {
+                entry.context_sentence.clone_from(&old.context_sentence);
             }
             history_entry_bytes(old)
         } else {
@@ -835,11 +866,21 @@ impl HistoryStore {
                 existing.review_count = existing.review_count.max(item.review_count);
                 existing.mastery = existing.mastery.max(item.mastery);
                 existing.last_reviewed_at = existing.last_reviewed_at.max(item.last_reviewed_at);
+                if existing.stability == 0.0 {
+                    existing.stability = item.stability;
+                }
+                if existing.difficulty == 0.0 {
+                    existing.difficulty = item.difficulty;
+                }
+                existing.next_review_at = existing.next_review_at.max(item.next_review_at);
                 if existing.source_app.is_empty() && !item.source_app.is_empty() {
                     existing.source_app.clone_from(&item.source_app);
                 }
                 if existing.phonetic.is_empty() && !item.phonetic.is_empty() {
                     existing.phonetic = item.phonetic.clone();
+                }
+                if existing.context_sentence.is_empty() && !item.context_sentence.is_empty() {
+                    existing.context_sentence.clone_from(&item.context_sentence);
                 }
             } else {
                 self.entries.push(item.clone());
@@ -863,9 +904,13 @@ impl HistoryStore {
         let mut lookup_count = incoming.lookup_count.max(1);
         let mut source_app = String::new();
         let mut prev_phonetic = String::new();
+        let mut prev_context = String::new();
         let mut review_count = incoming.review_count;
         let mut mastery = incoming.mastery;
         let mut last_reviewed_at = incoming.last_reviewed_at;
+        let mut stability = incoming.stability;
+        let mut difficulty = incoming.difficulty;
+        let mut next_review_at = incoming.next_review_at;
         self.entries.retain(|existing| {
             let same = same_lookup_key(
                 &existing.source,
@@ -879,11 +924,21 @@ impl HistoryStore {
                 review_count = review_count.max(existing.review_count);
                 mastery = mastery.max(existing.mastery);
                 last_reviewed_at = last_reviewed_at.max(existing.last_reviewed_at);
+                if stability == 0.0 {
+                    stability = existing.stability;
+                }
+                if difficulty == 0.0 {
+                    difficulty = existing.difficulty;
+                }
+                next_review_at = next_review_at.max(existing.next_review_at);
                 if source_app.is_empty() {
                     source_app.clone_from(&existing.source_app);
                 }
                 if prev_phonetic.is_empty() && !existing.phonetic.is_empty() {
                     prev_phonetic = existing.phonetic.clone();
+                }
+                if prev_context.is_empty() && !existing.context_sentence.is_empty() {
+                    prev_context.clone_from(&existing.context_sentence);
                 }
             }
             !same
@@ -893,11 +948,17 @@ impl HistoryStore {
         incoming.review_count = review_count;
         incoming.mastery = mastery;
         incoming.last_reviewed_at = last_reviewed_at;
+        incoming.stability = stability;
+        incoming.difficulty = difficulty;
+        incoming.next_review_at = next_review_at;
         if incoming.source_app.is_empty() {
             incoming.source_app = source_app;
         }
         if incoming.phonetic.is_empty() {
             incoming.phonetic = prev_phonetic;
+        }
+        if incoming.context_sentence.is_empty() {
+            incoming.context_sentence = prev_context;
         }
         self.entries.insert(0, incoming);
         self.enforce_capacity();
@@ -941,6 +1002,22 @@ impl HistoryStore {
 
     pub fn lookup(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
         self.lookup_indexed(source, target_lang)
+    }
+
+    pub fn search_indices(&self, query: &str, starred_only: bool) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let matches = (!starred_only || entry.starred)
+                    && (q.is_empty()
+                        || entry.source.to_lowercase().contains(&q)
+                        || entry.translation.to_lowercase().contains(&q)
+                        || entry.source_app.to_lowercase().contains(&q));
+                matches.then_some(i)
+            })
+            .collect()
     }
 
     pub fn is_starred(&self, source: &str, target_lang: &str) -> bool {

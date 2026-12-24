@@ -1019,7 +1019,7 @@ impl Panel {
         let search_input = self.field(
             "settings-search".into(),
             search_value.clone(),
-            FieldKind::Text("搜索设置项（外观、代理、OCR、术语、快捷键…）"),
+            FieldKind::Text("搜索设置（外观、代理、OCR、快捷键）"),
             window,
             cx,
             |_, _| {},

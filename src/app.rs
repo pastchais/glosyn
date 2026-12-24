@@ -1385,7 +1385,11 @@ impl GlosynApp {
         if self.bubble.llm_profile_override == profile {
             return;
         }
-        let translate = self.mode == Mode::Bubble && self.can_resubmit_source();
+        let translate = (self.mode == Mode::Bubble
+            || (self.mode == Mode::Minimal
+                && !self.replacing()
+                && self.minimal.ocr_text.is_none()))
+            && self.can_resubmit_source();
         if !self.translation_change_allowed() || (translate && !self.abort_translations()) {
             return;
         }
@@ -4528,10 +4532,24 @@ impl GlosynApp {
             .find(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default();
+        let context_sentence = self
+            .bubble
+            .cards
+            .iter()
+            .filter_map(|c| c.dictionary.as_ref())
+            .chain(self.bubble.lexical.iter())
+            .chain(self.minimal.dictionary.iter())
+            .flat_map(|d| d.pos_items.iter())
+            .flat_map(|p| p.senses.iter())
+            .map(|s| s.example_en.trim())
+            .find(|s| !s.is_empty())
+            .map(|s| s.replace("<b>", "").replace("</b>", "").trim().to_owned())
+            .unwrap_or_default();
         Some(HistoryEntry {
             source: source.into(),
             translation: card.text.clone(),
             phonetic,
+            context_sentence,
             source_app: platform::process_executable_name(self.previous_foreground)
                 .unwrap_or_default(),
             source_lang: source_lang.into(),

@@ -49,6 +49,7 @@ pub struct Panel {
     expanded_release_notes: bool,
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
+    selected_card: Option<usize>,
     history_list: bubble::HistoryList,
     resize_drag: Option<ResizeDrag>,
     result_text: markdown::ResultTextCache,
@@ -175,6 +176,7 @@ impl Panel {
                     {
                         let source = this.model.read(cx).bubble.source.clone();
                         this.style_bar_expanded = false;
+                        this.selected_card = None;
                         this.copy_feedback_until.clear();
                         editor.update(cx, |input, c| input.set_value(source, win, c));
                     }
@@ -230,6 +232,7 @@ impl Panel {
                         this.model.update(cx, |m, _| {
                             if value != m.bubble.source {
                                 this.style_bar_expanded = false;
+                                this.selected_card = None;
                                 this.copy_feedback_until.clear();
                                 m.on_source_edited(value);
                                 m.wake.send();
@@ -272,6 +275,7 @@ impl Panel {
             expanded_release_notes: false,
             expanded_custom_style: None,
             expanded_scene_rule: None,
+            selected_card: None,
             history_list: bubble::HistoryList::default(),
             resize_drag: None,
             result_text: markdown::ResultTextCache::default(),
@@ -667,6 +671,11 @@ impl Panel {
         self.show_cheatsheet = !self.show_cheatsheet;
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn selected_card_service(&self, m: &GlosynApp) -> Option<crate::translate::Service> {
+        let index = self.selected_card?;
+        bubble::visible_card_services(m).get(index).copied()
     }
 
     fn cheatsheet_button(&self, cx: &Context<Self>) -> Button {
