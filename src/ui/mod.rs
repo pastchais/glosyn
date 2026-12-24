@@ -1,5 +1,6 @@
 mod bubble;
 mod markdown;
+mod onboarding;
 mod settings;
 mod snip;
 pub(crate) mod style;

@@ -281,6 +281,15 @@ fn default_dict_sense_limit() -> usize {
     DEFAULT_DICT_SENSE_LIMIT
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    Solid,
+    #[default]
+    Mica,
+    Acrylic,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -330,6 +339,15 @@ pub struct Settings {
     pub custom_styles: Vec<CustomLlmStyle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_scene_rules: Vec<AppSceneRule>,
+    /// Native window surface material (`solid`, `mica`, or `acrylic`).
+    #[serde(default)]
+    pub backdrop_style: BackdropStyle,
+    /// Merge offline ECDICT and online Youdao dictionary cards into one progressive card.
+    #[serde(default = "default_true")]
+    pub merge_dictionary_cards: bool,
+    /// Dismiss the empty-state quick onboarding cards once the user has tried or closed them.
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
 }
 
 impl Default for ServiceSettings {
@@ -647,6 +665,9 @@ impl Default for Settings {
             app_scene_presets: true,
             custom_styles: Vec::new(),
             app_scene_rules: Vec::new(),
+            backdrop_style: BackdropStyle::default(),
+            merge_dictionary_cards: true,
+            onboarding_dismissed: false,
         }
     }
 }
