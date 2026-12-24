@@ -953,12 +953,21 @@ impl Panel {
         if self.mode == Mode::Bubble
             && self.flashcard.is_none()
             && !focused_composer
+            && !self
+                .fields
+                .values()
+                .any(|(e, _, _)| e.focus_handle(cx).is_focused(window))
+            && !self
+                .textareas
+                .values()
+                .any(|(e, _)| e.focus_handle(cx).is_focused(window))
             && key.modifiers == Modifiers::default()
             && matches!(key.key.as_str(), "up" | "down" | "enter" | "escape")
-            && !event
-                .context_stack
-                .iter()
-                .any(|context| context.contains("PopupMenu") || context.contains("Dropdown"))
+            && !event.context_stack.iter().any(|context| {
+                context.contains("Input")
+                    || context.contains("PopupMenu")
+                    || context.contains("Dropdown")
+            })
         {
             let (show_history, show_services) = {
                 let m = self.model.read(cx);
@@ -969,6 +978,10 @@ impl Panel {
                     "up" | "down" => {
                         let len = bubble::visible_card_services(self.model.read(cx)).len();
                         let delta = if key.key == "up" { -1 } else { 1 };
+                        if len == 0 {
+                            self.selected_card = None;
+                            return;
+                        }
                         self.selected_card = move_card_selection(self.selected_card, delta, len);
                         window.prevent_default();
                         cx.stop_propagation();
