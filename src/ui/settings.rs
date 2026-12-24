@@ -601,26 +601,13 @@ fn switch(
             })
         })
 }
-/// Autostart persists the flag and updates the OS registration; revert and show
-/// the OS error when registration fails.
-fn autostart_switch(model: &Entity<GlosynApp>, on: bool) -> Switch {
-    let model = model.clone();
-    Switch::new("open-at-login")
-        .accessibility_label("开机自动启动")
-        .checked(on)
-        .on_click(move |v, _, cx| {
-            let enabled = *v;
-            model.update(cx, |m, _| {
-                m.apply_instant_setting(|s| s.open_at_login = enabled);
-                if m.settings.open_at_login != enabled {
-                    return;
-                }
-                if let Err(err) = platform::set_autostart(enabled) {
-                    m.apply_instant_setting(|s| s.open_at_login = !enabled);
-                    m.notify(format!("开机自动启动设置失败：{err}"), true);
-                }
-            });
-        })
+fn toggle(
+    model: &Entity<GlosynApp>,
+    label: &'static str,
+    on: bool,
+    set: impl Fn(&mut Settings, bool) + 'static,
+) -> Div {
+    setting(label, switch(model, label, label, on, set))
 }
 /// A switch saved and applied immediately, without going through the draft.
 fn instant_switch(
@@ -1398,7 +1385,9 @@ impl Panel {
                 instant_toggle(&m, "全屏勿扰模式", d.fullscreen_dnd, |s, v| {
                     s.fullscreen_dnd = v
                 }),
-                setting("开机自动启动", autostart_switch(&m, d.open_at_login)),
+                toggle(&m, "开机自动启动", d.open_at_login, |d, v| {
+                    d.open_at_login = v
+                }),
             ],
             cx,
         );
@@ -1553,12 +1542,12 @@ impl Panel {
                         })),
                 )
             })
-            .child(instant_switch(
+            .child(switch(
                 &m,
                 "history-enabled",
                 "保存本地查询历史",
                 d.history_enabled,
-                |s, v| s.history_enabled = v,
+                |d, v| d.history_enabled = v,
             ));
         let storage = group(
             "本地存储与词库",
