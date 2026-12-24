@@ -208,7 +208,6 @@ fn is_english_pronounceable(text: &str) -> bool {
 static RUNTIME_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 /// Inject the application's shared Tokio runtime for audio downloads.
-#[allow(dead_code)] // Wired by application startup outside the Track 1A file boundary.
 pub fn set_runtime_handle(handle: tokio::runtime::Handle) {
     let _ = RUNTIME_HANDLE.set(handle);
 }

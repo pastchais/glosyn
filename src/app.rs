@@ -705,6 +705,9 @@ impl GlosynApp {
             .enable_all()
             .build()
             .ok();
+        if let Some(rt) = &runtime {
+            audio::set_runtime_handle(rt.handle().clone());
+        }
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
         {
