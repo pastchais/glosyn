@@ -1143,6 +1143,7 @@ impl Panel {
                                     )
                                 }),
                         )
+                        .child(self.cheatsheet_button(cx))
                         .child(
                             tool("minimize", "minus", "最小化")
                                 .on_click(|_, window, _| window.minimize_window()),

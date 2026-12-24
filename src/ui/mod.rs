@@ -1592,15 +1592,6 @@ impl Render for Panel {
             .text_color(cx.theme().foreground)
             .when(mode == Mode::Badge, |d| d.items_center().justify_center())
             .child(inner);
-        if mode == Mode::Settings {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(rems(0.95))
-                    .right(rems(4.75))
-                    .child(self.cheatsheet_button(cx)),
-            );
-        }
         if mode == Mode::Bubble {
             let edge = |side: ResizeSide| {
                 let (id, edge) = match side {

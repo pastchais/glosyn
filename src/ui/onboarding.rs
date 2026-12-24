@@ -106,7 +106,6 @@ fn guide_card(
         )
 }
 
-#[allow(dead_code)] // Mounted by Track 2A in `src/ui/bubble.rs` and implemented by Track 2B.
 pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &App) -> Option<Div> {
     if !onboarding_visible(&m.settings) {
         return None;
@@ -498,7 +497,6 @@ fn shortcut_group_view(group: &ShortcutGroup, cx: &App) -> Div {
         )
 }
 
-#[allow(dead_code)] // Mounted by Track 2A in `src/ui/mod.rs` and implemented by Track 2B.
 pub(super) fn shortcut_cheatsheet(
     m: &GlosynApp,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
