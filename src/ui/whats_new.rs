@@ -95,6 +95,47 @@ fn version_key(version: &str) -> String {
         .to_owned()
 }
 
+fn brand_tile(dark: bool, size: f32, cx: &App) -> Div {
+    div()
+        .flex_shrink_0()
+        .size(px(size + 12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.))
+        .bg(cx.theme().accent)
+        .child(style::logo(dark, size))
+}
+
+fn version_badge(text: impl Into<SharedString>, accent: bool, cx: &App) -> Div {
+    let badge = div()
+        .flex_shrink_0()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .font_family("Consolas")
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM);
+    if accent {
+        badge
+            .bg(cx.theme().accent)
+            .text_color(cx.theme().accent_foreground)
+            .child(text.into())
+    } else {
+        badge
+            .bg(cx.theme().secondary)
+            .text_color(cx.theme().muted_foreground)
+            .child(text.into())
+    }
+}
+
+fn close_hint(cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child("按 Esc 关闭")
+}
+
 impl Panel {
     pub(super) fn open_whats_new_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
@@ -114,30 +155,22 @@ impl Panel {
             let title_row = row()
                 .min_w_0()
                 .gap_2()
-                .child(style::logo(m.dark, 24.))
+                .child(brand_tile(m.dark, 22., cx))
                 .child(
-                    title(format!("Glosyn 已更新至 v{version}"))
-                        .min_w_0()
-                        .truncate(),
+                    title("Glosyn 已更新至")
+                        .flex_shrink_0()
+                        .text_size(rems(1.06)),
                 )
+                .child(version_badge(format!("v{version}"), true, cx))
                 .when_some(from, |r, from| {
-                    r.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .bg(cx.theme().secondary)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("从 v{from} 升级")),
-                    )
+                    r.child(version_badge(format!("从 v{from} 升级"), false, cx))
                 });
             let footer = row()
                 .w_full()
                 .flex_wrap()
-                .justify_end()
+                .items_center()
                 .gap_2()
+                .child(div().flex_1().min_w_0().child(close_hint(cx)))
                 .child(
                     command("whats-new-dialog-github", "GitHub 发布记录")
                         .ghost()
@@ -214,12 +247,12 @@ impl Panel {
             .child(
                 row()
                     .flex_shrink_0()
-                    .px(px(18.))
-                    .h(px(64.))
+                    .px(px(20.))
+                    .h(px(66.))
                     .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(style::logo(m.dark, 28.))
+                    .child(brand_tile(m.dark, 26., cx))
                     .child(
                         row()
                             .flex_1()
@@ -228,23 +261,14 @@ impl Panel {
                             .gap_2()
                             .window_control_area(WindowControlArea::Drag)
                             .child(
-                                title(format!("Glosyn 已更新至 v{version}"))
-                                    .min_w_0()
-                                    .truncate()
+                                title("Glosyn 已更新至")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_size(rems(1.15)),
                             )
+                            .child(version_badge(format!("v{version}"), true, cx))
                             .when_some(from, |r, from| {
-                                r.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded(px(6.))
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("从 v{from} 升级")),
-                                )
+                                r.child(version_badge(format!("从 v{from} 升级"), false, cx))
                             }),
                     )
                     .child(
@@ -264,7 +288,7 @@ impl Panel {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            .px(px(18.))
+                            .px(px(20.))
                             .py_3()
                             .child(markdown::render_markdown_document(
                                 "whats-new-notes",
@@ -277,21 +301,24 @@ impl Panel {
             .child(
                 row()
                     .flex_shrink_0()
-                    .justify_end()
+                    .items_center()
                     .gap_2()
-                    .px(px(18.))
-                    .py_3()
+                    .px(px(20.))
+                    .py(px(10.))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().sidebar)
+                    .child(div().flex_1().min_w_0().child(close_hint(cx)))
                     .child(
                         command("whats-new-github", "GitHub 发布记录")
                             .ghost()
+                            .flex_shrink_0()
                             .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
                     )
                     .child(
                         command("whats-new-start", "开始使用")
                             .primary()
+                            .flex_shrink_0()
                             .on_click(action(&model, GlosynApp::dismiss_whats_new)),
                     ),
             )

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     app::{ModelList, SettingsTab, SettingsUi, TestState},
-    config::{self, AppSceneRule, CustomLlmStyle, ReplacementPolicy, Settings},
+    config::{self, AppSceneRule, BackdropStyle, CustomLlmStyle, ReplacementPolicy, Settings},
     languages, naming, platform,
     translate::{self, Service},
     updater::{self, UpdateState},
@@ -56,6 +56,453 @@ fn connection_status(test: &TestState, cx: &App) -> (&'static str, Hsla) {
         ("测试失败", cx.theme().danger)
     }
 }
+
+/// Compact sub-group pills at the top of the General page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneralSection {
+    All,
+    Appearance,
+    Selection,
+    Storage,
+    Style,
+}
+
+impl GeneralSection {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Appearance,
+        Self::Selection,
+        Self::Storage,
+        Self::Style,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Appearance => "外观与浮窗",
+            Self::Selection => "划词与替换",
+            Self::Storage => "词典与存储",
+            Self::Style => "风格与规则",
+        }
+    }
+
+    fn includes(self, group: GeneralGroup) -> bool {
+        match self {
+            Self::All => true,
+            Self::Appearance => matches!(group, GeneralGroup::Appearance | GeneralGroup::Popup),
+            Self::Selection => matches!(group, GeneralGroup::Selection | GeneralGroup::Preprocess),
+            Self::Storage => matches!(group, GeneralGroup::Storage),
+            Self::Style => matches!(
+                group,
+                GeneralGroup::Style | GeneralGroup::Scene | GeneralGroup::Naming
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneralGroup {
+    Appearance,
+    Popup,
+    Storage,
+    Selection,
+    Preprocess,
+    Style,
+    Scene,
+    Naming,
+}
+
+impl GeneralGroup {
+    fn search_haystack(self) -> &'static str {
+        match self {
+            Self::Appearance => {
+                "界面外观 外观 主题 深色 浅色 跟随系统 字号 缩放 窗口材质 纯净 云母 mica 亚克力 acrylic 材质 背景 theme appearance scale backdrop material 新手引导 onboarding 重新显示"
+            }
+            Self::Popup => {
+                "翻译与浮窗 翻译 浮窗 母语 常用外语 目标语言 语言方向 义项 词典默认显示义项数 自动翻译 停止输入 延迟 合并离线与在线词典为精编卡 合并词典 精编卡 merge dictionary 有道在线发音 发音 划词翻译默认使用极简浮窗 极简 截图翻译使用极简浮窗 截图 ocr 仅取字 截图识别语言 固定窗口 自动跟随划词 固定 跟随 失焦 自动收起 全屏勿扰 开机自动启动 启动 autostart"
+            }
+            Self::Storage => {
+                "本地存储与词库 本地存储 词库 历史 保存本地查询历史 清空未收藏 生词本 anki 闪卡 导出 配置目录 词库目录 存储 目录 路径 storage history vocabulary folder path"
+            }
+            Self::Selection => {
+                "划词与替换 划词 替换 直接替换 原地替换 写回 selection replace replacement direct"
+            }
+            Self::Preprocess => {
+                "原文预处理 预处理 标识符 拆分 自动拆分代码标识符 markdown 标记 代码注释 注释 断行 合并多余断行 preprocess identifier markdown comments newline"
+            }
+            Self::Style => {
+                "翻译风格与术语表 翻译风格 风格 大模型 llm 模型 润色 提示词 prompt 自定义快捷风格 自定义风格 术语表 术语 glossary style llm polish"
+            }
+            Self::Scene => {
+                "应用场景与偏好 场景 应用场景 规则 前景应用 自动切换 翻译场景 应用进程 ide 终端 pdf 浏览器 聊天 软件 scene rule app preset"
+            }
+            Self::Naming => {
+                "开发者标识符转换 开发者 标识符 命名 命名转换 驼峰 小驼峰 大驼峰 下划线 常量 短横线 camel snake kebab constant naming format 复制格式"
+            }
+        }
+    }
+}
+
+/// Interchangeable keywords: Chinese labels, English abbreviations and common synonyms.
+const SEARCH_SYNONYMS: &[&[&str]] = &[
+    &[
+        "ocr",
+        "截图",
+        "识图",
+        "文字识别",
+        "提字",
+        "提取文字",
+        "识别",
+        "screenshot",
+        "snip",
+    ],
+    &[
+        "llm",
+        "大模型",
+        "模型",
+        "风格",
+        "润色",
+        "提示词",
+        "prompt",
+        "polish",
+        "style",
+    ],
+    &[
+        "api",
+        "接口",
+        "密钥",
+        "key",
+        "凭据",
+        "token",
+        "自定义服务",
+        "openai",
+    ],
+    &[
+        "mica",
+        "云母",
+        "材质",
+        "窗口材质",
+        "背景",
+        "毛玻璃",
+        "透明",
+        "亚克力",
+        "acrylic",
+        "backdrop",
+    ],
+    &[
+        "anki",
+        "生词本",
+        "闪卡",
+        "单词",
+        "词汇",
+        "词表",
+        "vocabulary",
+    ],
+    &["proxy", "代理", "网络", "直连"],
+    &["hotkey", "快捷键", "按键", "键位", "组合键", "shortcut"],
+    &[
+        "theme", "主题", "外观", "深色", "浅色", "暗色", "亮色", "dark", "light",
+    ],
+    &[
+        "dictionary",
+        "dict",
+        "词典",
+        "字典",
+        "义项",
+        "释义",
+        "离线",
+        "ecdict",
+    ],
+    &[
+        "pronunciation",
+        "朗读",
+        "发音",
+        "语音",
+        "tts",
+        "voice",
+        "audio",
+    ],
+    &["history", "历史", "记录"],
+    &[
+        "storage",
+        "存储",
+        "目录",
+        "路径",
+        "数据目录",
+        "词库目录",
+        "文件夹",
+        "folder",
+        "path",
+    ],
+    &["glossary", "术语", "术语表", "专有名词"],
+    &["preprocess", "预处理", "断行", "注释", "markdown"],
+    &["identifier", "标识符", "拆分", "split"],
+    &[
+        "replace",
+        "replacement",
+        "替换",
+        "原地替换",
+        "写回",
+        "direct",
+    ],
+    &[
+        "naming",
+        "命名",
+        "命名转换",
+        "驼峰",
+        "蛇形",
+        "短横线",
+        "camel",
+        "snake",
+        "kebab",
+        "constant",
+    ],
+    &["autostart", "startup", "开机", "启动", "自启"],
+    &["scale", "缩放", "字号", "大小", "字体大小", "zoom", "dpi"],
+    &["scene", "场景", "应用规则", "前景", "应用偏好"],
+    &["update", "更新", "升级", "版本", "release"],
+    &[
+        "diagnostics",
+        "诊断",
+        "日志",
+        "排查",
+        "log",
+        "probe",
+        "探针",
+    ],
+    &[
+        "language",
+        "语言",
+        "母语",
+        "外语",
+        "目标语言",
+        "direction",
+        "pair",
+    ],
+];
+
+fn query_terms(token: &str) -> Vec<String> {
+    let mut terms = vec![token.to_owned()];
+    for group in SEARCH_SYNONYMS {
+        if group.contains(&token) {
+            for alias in *group {
+                if !terms.iter().any(|term| term == alias) {
+                    terms.push((*alias).to_owned());
+                }
+            }
+        }
+    }
+    terms
+}
+
+/// Case-insensitive keyword filter: every whitespace-separated query token must
+/// match one of its synonyms inside `haystack`. An empty query matches everything.
+fn matches_setting_query(query: &str, haystack: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let haystack = haystack.to_lowercase();
+    tokens.iter().all(|token| {
+        query_terms(token)
+            .iter()
+            .any(|term| haystack.contains(term.as_str()))
+    })
+}
+
+fn general_group_visible(section: GeneralSection, group: GeneralGroup, query: &str) -> bool {
+    if query.trim().is_empty() {
+        section.includes(group)
+    } else {
+        matches_setting_query(query, group.search_haystack())
+    }
+}
+
+const ABOUT_BRAND_SEARCH: &str = "关于 关于本应用 应用信息 应用 glosyn github 项目 发布页 releases 许可证 license mit gpui rustc 版本信息 whats new changelog";
+const ABOUT_UPDATE_SEARCH: &str = "版本更新 版本 更新 升级 检查更新 自动更新 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动";
+const ABOUT_DIAG_SEARCH: &str = "故障排查与诊断 故障 排查 诊断 日志 diagnostics logging 探针 兼容性 应用 采样 导出诊断报告 复制摘要 探测窗口";
+
+fn tab_label(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "通用",
+        SettingsTab::Services => "翻译服务",
+        SettingsTab::Hotkeys => "快捷键",
+        SettingsTab::About => "关于",
+    }
+}
+
+fn tab_haystack(tab: SettingsTab) -> String {
+    match tab {
+        SettingsTab::General => [
+            GeneralGroup::Appearance,
+            GeneralGroup::Popup,
+            GeneralGroup::Storage,
+            GeneralGroup::Selection,
+            GeneralGroup::Preprocess,
+            GeneralGroup::Style,
+            GeneralGroup::Scene,
+            GeneralGroup::Naming,
+        ]
+        .into_iter()
+        .map(GeneralGroup::search_haystack)
+        .collect::<Vec<_>>()
+        .join(" "),
+        SettingsTab::Services => "翻译服务 服务 引擎 接口 api 密钥 key 凭据 令牌 token 模型 llm 大模型 openai 兼容 自定义服务 代理 网络 系统代理 直连 测试连接 状态 离线 本地 词典 词库 有道 百度 谷歌 腾讯 火山引擎 智谱 硅基流动 deepseek ollama lm studio openrouter azure deepl google bilibili".into(),
+        SettingsTab::Hotkeys => "快捷键 按键 键位 组合键 绑定 触发 hotkey shortcut ctrl alt shift 全局快捷键 打开翻译面板 划词翻译 翻译并替换选区 截图翻译 切换极简模式 浮窗快捷键 复制首选译文 按序号复制译文 固定浮窗 打开历史与生词本 输入与划词 划词 微图标 徽章 双击 ctrl 免打扰 排除应用 应用名单 提交 录音 恢复默认".into(),
+        SettingsTab::About => format!("{ABOUT_BRAND_SEARCH} {ABOUT_UPDATE_SEARCH} {ABOUT_DIAG_SEARCH}"),
+    }
+}
+
+fn other_tab_matches(current: SettingsTab, query: &str) -> Vec<SettingsTab> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    [
+        SettingsTab::General,
+        SettingsTab::Services,
+        SettingsTab::Hotkeys,
+        SettingsTab::About,
+    ]
+    .into_iter()
+    .filter(|&tab| tab != current && matches_setting_query(query, &tab_haystack(tab)))
+    .collect()
+}
+
+fn search_jump_strip(
+    current: SettingsTab,
+    query: &str,
+    model: &Entity<GlosynApp>,
+    cx: &App,
+) -> Option<Div> {
+    let tabs = other_tab_matches(current, query);
+    if tabs.is_empty() {
+        return None;
+    }
+    let mut strip = row().flex_wrap().gap_1().child(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("其他页面匹配："),
+    );
+    for tab in tabs {
+        strip = strip.child(
+            command(
+                ("search-jump", tab as usize),
+                format!("前往「{}」", tab_label(tab)),
+            )
+            .ghost()
+            .on_click(action(model, move |m| {
+                if let Some(s) = &mut m.settings_ui {
+                    s.tab = tab;
+                    s.recording = None;
+                }
+            })),
+        );
+    }
+    Some(strip)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceTone {
+    Ready,
+    NeedsConfig,
+    Local,
+    Disabled,
+}
+
+fn service_tone(enabled: bool, local_offline: bool, needs_config: bool) -> ServiceTone {
+    if !enabled {
+        ServiceTone::Disabled
+    } else if local_offline {
+        ServiceTone::Local
+    } else if needs_config {
+        ServiceTone::NeedsConfig
+    } else {
+        ServiceTone::Ready
+    }
+}
+
+fn service_tone_color(tone: ServiceTone, cx: &App) -> Hsla {
+    match tone {
+        ServiceTone::Ready => cx.theme().success,
+        ServiceTone::NeedsConfig => rgb(0xc98719).into(),
+        ServiceTone::Local => rgb(0x0ea5e9).into(),
+        ServiceTone::Disabled => cx.theme().muted_foreground,
+    }
+}
+
+fn service_keywords(service: Service) -> &'static str {
+    match service {
+        Service::IndexTranslate => "bilibili index-translate 免密钥 网页 在线 视频 字幕 translate",
+        Service::Google => "google 谷歌 免费 翻译 google-cloud translation",
+        Service::SiliconFlow => "siliconflow 硅基流动 大模型 llm 模型 api 密钥",
+        Service::Zhipu => "zhipu 智谱 glm 大模型 llm 模型 api 密钥",
+        Service::Baidu => "baidu 百度翻译 百度 通用 领域 翻译 api 密钥",
+        Service::Volcengine => "volcengine 火山引擎 火山 翻译 api 密钥",
+        Service::DeepL => "deepl 翻译 高精度 专业 api 密钥",
+        Service::OpenAI => {
+            "openai 兼容 大模型 llm gpt 模型 接口地址 api 密钥 自定义 deepseek ollama 润色"
+        }
+        Service::Tencent => "tencent 腾讯云 腾讯 翻译 api 密钥",
+        Service::Youdao => "youdao 有道智云 有道 翻译 api 密钥",
+        Service::YoudaoWeb => "youdao 有道网页 有道 网页 词典 免密钥",
+        Service::Azure => "azure 微软 认知 翻译 api 密钥",
+        Service::Dictionary => "dictionary 离线词典 离线 词典 字典 本地 词库 ecdict 查词 生词本",
+        Service::Custom(_) => {
+            "custom 自定义服务 自定义 openai 兼容 大模型 llm 模型 接口地址 api 密钥 deepseek ollama openrouter"
+        }
+        Service::SavedResult => "history 历史译文 历史 记录",
+    }
+}
+
+fn service_matches_query(query: &str, service: Service, label: &str, status: &str) -> bool {
+    let haystack = format!(
+        "{label} {} {status} {}",
+        service.name(),
+        service_keywords(service)
+    );
+    matches_setting_query(query, &haystack)
+}
+
+const GLOBAL_HOTKEY_SEARCH: &str = "全局快捷键 全局 触发 快捷键 恢复默认 重置 hotkey shortcut";
+const PANEL_HOTKEY_SEARCH: &str = "浮窗快捷键 浮窗 快捷键 hotkey shortcut";
+const INPUT_HOTKEY_SEARCH: &str = "输入与划词 输入 划词 提交 ctrl+enter ctrl enter 双击 ctrl 微图标 徽章 光标 i-beam ibeam 免打扰 排除应用 应用名单 快捷键 按键 组合键";
+
+fn hotkey_binding_matches(
+    query: &str,
+    group_search: &str,
+    id: &str,
+    label: &str,
+    combo: &str,
+) -> bool {
+    let haystack = format!("{group_search} {label} {id} {combo}");
+    matches_setting_query(query, &haystack)
+}
+
+thread_local! {
+    /// General-page sub-section per open settings session. `Panel` is recreated
+    /// when the settings window reopens, so a new entity id resets to `All`.
+    static GENERAL_SECTION: std::cell::RefCell<(u64, GeneralSection)> =
+        const { std::cell::RefCell::new((0, GeneralSection::All)) };
+}
+
+fn current_general_section(cx: &Context<Panel>) -> GeneralSection {
+    let id = cx.entity_id().as_non_zero_u64().get();
+    GENERAL_SECTION.with(|cell| match *cell.borrow() {
+        (remembered, section) if remembered == id => section,
+        _ => GeneralSection::All,
+    })
+}
+
+fn remember_general_section(cx: &Context<Panel>, section: GeneralSection) {
+    let id = cx.entity_id().as_non_zero_u64().get();
+    GENERAL_SECTION.with(|cell| *cell.borrow_mut() = (id, section));
+}
+
 fn setting(label: &str, control: impl IntoElement) -> Div {
     row()
         .flex_wrap()
@@ -350,6 +797,107 @@ impl Panel {
         self.settings_scroll[&tab].clone()
     }
 
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `set_value` does not emit `InputEvent::Change`, so notify the panel directly.
+        let editor = self
+            .fields
+            .get("settings-search")
+            .map(|(editor, _, _)| editor.clone());
+        if let Some(editor) = editor {
+            editor.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.model.update(cx, |m, _| m.wake.send());
+        cx.notify();
+    }
+
+    fn general_section_pills(&self, active: GeneralSection, cx: &mut Context<Self>) -> Div {
+        let mut strip = row().flex_wrap().gap_1();
+        for section in GeneralSection::ALL {
+            let selected = section == active;
+            let variant = ButtonCustomVariant::new(cx)
+                .color(if selected {
+                    cx.theme().accent
+                } else {
+                    transparent_black()
+                })
+                .foreground(if selected {
+                    cx.theme().accent_foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .hover(cx.theme().secondary_hover);
+            strip = strip.child(
+                command(("general-section", section as usize), section.label())
+                    .custom(variant)
+                    .px_3()
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .when(selected, |b| {
+                        b.border_1().border_color(cx.theme().primary.opacity(0.45))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        remember_general_section(cx, section);
+                        this.model.update(cx, |m, _| m.wake.send());
+                        cx.notify();
+                    })),
+            );
+        }
+        strip
+    }
+
+    fn search_empty_state(&self, tab: SettingsTab, query: &str, cx: &mut Context<Self>) -> Div {
+        let other_tabs = other_tab_matches(tab, query);
+        let mut empty = v_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .py(px(42.))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("没有找到与「{}」匹配的设置项", query.trim())),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("试试「外观」「OCR」「代理」「术语」「快捷键」等关键词"),
+            )
+            .child(
+                row().gap_2().pt_1().child(
+                    command("search-empty-clear", "清除搜索")
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                ),
+            );
+        if !other_tabs.is_empty() {
+            let mut jumps = row().flex_wrap().justify_center().gap_1().pt_2().child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("在其他页面找到相关设置："),
+            );
+            for target in other_tabs {
+                jumps = jumps.child(
+                    command(
+                        ("search-empty-jump", target as usize),
+                        format!("前往「{}」", tab_label(target)),
+                    )
+                    .ghost()
+                    .on_click(action(&self.model, move |m| {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.tab = target;
+                            s.recording = None;
+                        }
+                    })),
+                );
+            }
+            empty = empty.child(jumps);
+        }
+        page().child(empty)
+    }
+
     pub(super) fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let model = self.model.clone();
         let Some(s) = model.read(cx).settings_ui.clone() else {
@@ -463,11 +1011,25 @@ impl Panel {
                         .child("MIT"),
                 )
             });
+        let search_value = self
+            .fields
+            .get("settings-search")
+            .map(|(editor, _, _)| editor.read(cx).value().to_string())
+            .unwrap_or_default();
+        let search_input = self.field(
+            "settings-search".into(),
+            search_value.clone(),
+            FieldKind::Text("搜索设置项（外观、代理、OCR、术语、快捷键…）"),
+            window,
+            cx,
+            |_, _| {},
+        );
+        let query = search_value.trim().to_owned();
         let body = match s.tab {
-            SettingsTab::General => self.general(&s, window, cx),
-            SettingsTab::Services => self.services(&s, window, cx),
-            SettingsTab::Hotkeys => self.hotkeys(&s, window, cx),
-            SettingsTab::About => self.about(&s, window, cx),
+            SettingsTab::General => self.general(&s, window, cx, &query),
+            SettingsTab::Services => self.services(&s, window, cx, &query),
+            SettingsTab::Hotkeys => self.hotkeys(&s, window, cx, &query),
+            SettingsTab::About => self.about(&s, window, cx, &query),
         };
         let changed = s.has_unsaved_changes();
         let latest_test = s.tests.iter().max_by_key(|(_, test)| test.request_id);
@@ -477,9 +1039,17 @@ impl Panel {
             div().child(notice(n, cx))
         } else if changed {
             row()
+                .min_w_0()
+                .flex_wrap()
                 .gap_2()
                 .child(style::dot(rgb(0xf59e0b).into()))
-                .child("有未保存的修改")
+                .child("有未保存的草稿变更")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("编辑完密钥、自定义服务、存储路径或术语后点击「保存设置」"),
+                )
         } else if s.tab == SettingsTab::Services
             && let Some((service, test)) = latest_test
         {
@@ -497,7 +1067,7 @@ impl Panel {
                 } else if s.saved_at.is_some() {
                     "已自动保存"
                 } else {
-                    "已同步"
+                    "更改即自动保存"
                 },
             )
         };
@@ -539,19 +1109,39 @@ impl Panel {
                         .pl(px(24.))
                         .pr_3()
                         .flex_shrink_0()
+                        .gap_1()
                         .border_b_1()
                         .border_color(cx.theme().border)
                         .child(
                             row()
                                 .flex_1()
+                                .min_w_0()
                                 .h(rems(3.4))
                                 .window_control_area(WindowControlArea::Drag)
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_size(px(16.5 * scale))
                                         .child(heading),
                                 ),
+                        )
+                        .child(
+                            row()
+                                .gap_1()
+                                .w(px(if narrow { 150. } else { 268. }))
+                                .mr_1()
+                                .child(div().flex_1().min_w_0().child(search_input))
+                                .when(!search_value.is_empty(), |r| {
+                                    r.child(
+                                        tool("settings-search-clear", "x", "清除搜索").on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.clear_search(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                }),
                         )
                         .child(
                             tool("minimize", "minus", "最小化")
@@ -585,7 +1175,13 @@ impl Panel {
         )
     }
 
-    fn general(&mut self, s: &SettingsUi, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn general(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> Div {
         let m = self.model.clone();
         let d = &s.draft;
         let theme = segments(
@@ -608,11 +1204,44 @@ impl Panel {
             |m, v| m.apply_instant_setting(|s| s.ui_scale = v),
             cx,
         );
-        let appearance = group(
-            "界面外观",
-            [setting("外观主题", theme), setting("界面字号缩放", scale)],
+        let material = segments(
+            "backdrop",
+            &[
+                ("纯净", BackdropStyle::Solid),
+                ("云母 Mica", BackdropStyle::Mica),
+                ("亚克力 Acrylic", BackdropStyle::Acrylic),
+            ],
+            d.backdrop_style,
+            &m,
+            |m, v| m.apply_instant_setting(|s| s.backdrop_style = v),
             cx,
         );
+        let mut appearance_rows = vec![
+            setting("外观主题", theme),
+            setting("界面字号缩放", scale),
+            setting("窗口材质", material),
+        ];
+        if d.onboarding_dismissed {
+            appearance_rows.push(setting(
+                "新手引导",
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("已隐藏"),
+                    )
+                    .child(
+                        command("show-onboarding", "重新显示新手引导")
+                            .ghost()
+                            .on_click(action(&m, |m| {
+                                m.apply_instant_setting(|s| s.onboarding_dismissed = false)
+                            })),
+                    ),
+            ));
+        }
+        let appearance = group("界面外观", appearance_rows, cx);
         let language_control = |id: &'static str, value: &str, set: fn(&mut Settings, &str)| {
             div()
                 .w(px(156.))
@@ -708,9 +1337,9 @@ impl Panel {
                 setting("停止输入后自动翻译", delay),
                 instant_toggle(
                     &m,
-                    "方向明确且可验证选区时直接替换",
-                    d.direct_replacement,
-                    |s, v| s.direct_replacement = v,
+                    "合并离线与在线词典为精编卡",
+                    d.merge_dictionary_cards,
+                    |s, v| s.merge_dictionary_cards = v,
                 ),
                 instant_toggle(&m, "有道在线发音", d.online_pronunciation, |s, v| {
                     s.online_pronunciation = v
@@ -760,6 +1389,24 @@ impl Panel {
                     d.open_at_login = v
                 }),
             ],
+            cx,
+        );
+        let replacement = group(
+            "划词与替换",
+            [v_flex()
+                .child(instant_toggle(
+                    &m,
+                    "方向明确且可验证选区时直接替换",
+                    d.direct_replacement,
+                    |s, v| s.direct_replacement = v,
+                ))
+                .child(
+                    div()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("仅在语言方向明确且目标选区可验证写回时直接替换原文；不确定时仍会先展示预览。"),
+                )],
             cx,
         );
         let style_choices: Vec<(String, String)> = translate::all_style_codes(d)
@@ -911,14 +1558,38 @@ impl Panel {
             ],
             cx,
         );
-        page()
-            .child(appearance)
-            .child(translation)
-            .child(storage)
-            .child(preprocess)
-            .child(terms)
-            .child(scene_rules_section)
-            .child(group("开发者标识符转换", [styles.py_2()], cx))
+        let naming_group = group("开发者标识符转换", [styles.py_2()], cx);
+        let section = current_general_section(cx);
+        let searching = !query.trim().is_empty();
+        let mut body = page();
+        if searching {
+            if let Some(strip) = search_jump_strip(SettingsTab::General, query, &m, cx) {
+                body = body.child(strip);
+            }
+        } else {
+            body = body.child(self.general_section_pills(section, cx));
+        }
+        let groups = [
+            (GeneralGroup::Appearance, appearance),
+            (GeneralGroup::Popup, translation),
+            (GeneralGroup::Storage, storage),
+            (GeneralGroup::Selection, replacement),
+            (GeneralGroup::Preprocess, preprocess),
+            (GeneralGroup::Style, terms),
+            (GeneralGroup::Scene, scene_rules_section),
+            (GeneralGroup::Naming, naming_group),
+        ];
+        let mut shown = 0usize;
+        for (id, content) in groups {
+            if general_group_visible(section, id, query) {
+                shown += 1;
+                body = body.child(content);
+            }
+        }
+        if shown == 0 {
+            return page().child(self.search_empty_state(SettingsTab::General, query, cx));
+        }
+        body
     }
 
     fn custom_styles_editor(
@@ -1601,7 +2272,13 @@ impl Panel {
             .child(controls.ml_auto())
     }
 
-    fn services(&mut self, s: &SettingsUi, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn services(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> Div {
         let model = self.model.clone();
         let list = &s.draft.services;
         let scroll = &self.settings_scroll[&SettingsTab::Services];
@@ -1621,15 +2298,23 @@ impl Panel {
         let scroll = scroll.clone();
         let network = s.proxy_status.clone();
         let menu_model = model.clone();
-        let mut body = page()
-            .gap_2()
-            .child(
+        let searching = !query.trim().is_empty();
+        let network_matches =
+            !searching || matches_setting_query(query, "网络 代理 proxy 系统代理 环境变量 直连");
+        let mut body = page().gap_2();
+        if let Some(strip) = search_jump_strip(SettingsTab::Services, query, &model, cx) {
+            body = body.child(strip);
+        }
+        if network_matches {
+            body = body.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(network),
-            )
-            .child(
+            );
+        }
+        if !searching {
+            body = body.child(
                 row()
                     .child(
                         div()
@@ -1690,22 +2375,11 @@ impl Panel {
                         )),
                     ),
             );
+        }
+        let mut matched = 0usize;
         for (index, name) in list.order.iter().enumerate() {
             let Some(svc) = list.resolve(name) else {
                 continue;
-            };
-            let id = svc.name();
-            let on = list.enabled.contains(name);
-            let key_up = id.clone();
-            let key_down = id.clone();
-            let drag = ServiceDrag {
-                service: id.clone(),
-                label: svc.label(list).to_owned(),
-            };
-            let drop_target = |card: Stateful<Div>| {
-                card.when(dragging, |card| {
-                    card.child(service_drop_targets(&model, index))
-                })
             };
             let keys = svc.required_keys();
             let configured = keys.iter().all(|k| {
@@ -1729,6 +2403,31 @@ impl Panel {
                 _ if configured => "已配置",
                 _ => "需配置",
             };
+            let label = svc.label(list);
+            if searching && !service_matches_query(query, svc, label, status) {
+                continue;
+            }
+            matched += 1;
+            let id = svc.name();
+            let on = list.enabled.contains(name);
+            let key_up = id.clone();
+            let key_down = id.clone();
+            let drag = ServiceDrag {
+                service: id.clone(),
+                label: label.to_owned(),
+            };
+            let drop_target = |card: Stateful<Div>| {
+                card.when(dragging, |card| {
+                    card.child(service_drop_targets(&model, index))
+                })
+            };
+            let local_offline = svc == Service::Dictionary;
+            let needs_config = match svc {
+                Service::Custom(_) => status == "待配置",
+                _ => !local_offline && !keys.is_empty() && !configured,
+            };
+            let tone = service_tone(on, local_offline, needs_config);
+            let tone_color = service_tone_color(tone, cx);
             let mut card = style::surface(cx)
                 .id(format!("service-{id}"))
                 .relative()
@@ -1803,21 +2502,46 @@ impl Panel {
                         })),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .px_1()
-                        .rounded(px(4.))
-                        .bg(cx.theme().secondary)
-                        .text_color(if status == "待配置" {
-                            rgb(0xc98719).into()
-                        } else if configured {
-                            cx.theme().success
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(status),
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(style::dot(tone_color))
+                        .child(
+                            div()
+                                .text_xs()
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(cx.theme().secondary)
+                                .text_color(if tone == ServiceTone::Disabled {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    tone_color
+                                })
+                                .child(status),
+                        ),
                 )
                 .child(div().flex_1())
+                .when_some(s.tests.get(&svc), |line, test| {
+                    let (label, color) = connection_status(test, cx);
+                    let detail = test.message.clone();
+                    line.child(
+                        div()
+                            .id(format!("test-result-{id}"))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(color.opacity(0.12))
+                            .text_xs()
+                            .text_color(color)
+                            .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
+                            .child(style::dot(color))
+                            .child(label),
+                    )
+                })
                 .child(
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
@@ -2102,6 +2826,9 @@ impl Panel {
                 });
             body = body.child(drop_target(card.pb_2()));
         }
+        if searching && matched == 0 && !network_matches {
+            return page().child(self.search_empty_state(SettingsTab::Services, query, cx));
+        }
         body
     }
 
@@ -2131,9 +2858,16 @@ impl Panel {
             .child(div().flex_1().child(input))
     }
 
-    fn hotkeys(&mut self, s: &SettingsUi, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn hotkeys(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> Div {
         let m = self.model.clone();
         let hk = &s.draft.hotkeys;
+        let searching = !query.trim().is_empty();
         let binding = |id: &'static str, label: &'static str| {
             setting(
                 label,
@@ -2181,93 +2915,142 @@ impl Panel {
                     s.recording = None;
                 })),
         );
-        let global = group(
-            heading,
-            crate::app::GLOBAL_SHORTCUTS
-                .iter()
-                .map(|&(id, label, _)| binding(id, label)),
-            cx,
-        );
-        let panel = group(
-            "浮窗快捷键",
-            config::PANEL_SHORTCUTS
-                .iter()
-                .map(|&(id, label)| binding(id, label)),
-            cx,
-        );
-        let excluded = self.field(
-            "excluded".into(),
-            hk.excluded_apps.clone(),
-            FieldKind::Text("Code.exe, WindowsTerminal.exe, devenv.exe"),
-            w,
-            cx,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.hotkeys.excluded_apps = v;
-                }
-            },
-        );
-        page().child(global).child(panel).child(group(
-            "输入与划词",
-            [
-                instant_toggle(
-                    &m,
-                    "使用 Ctrl+Enter 提交翻译",
-                    hk.app.submit_with_ctrl_enter,
-                    |s, v| s.hotkeys.app.submit_with_ctrl_enter = v,
-                ),
-                v_flex()
-                    .child(instant_toggle(
+        let global: Vec<(&'static str, &'static str)> = crate::app::GLOBAL_SHORTCUTS
+            .iter()
+            .filter(|&&(id, label, _)| {
+                !searching
+                    || hotkey_binding_matches(
+                        query,
+                        GLOBAL_HOTKEY_SEARCH,
+                        id,
+                        label,
+                        hk.raw_combo(id),
+                    )
+            })
+            .map(|&(id, label, _)| (id, label))
+            .collect();
+        let panel: Vec<(&'static str, &'static str)> = config::PANEL_SHORTCUTS
+            .iter()
+            .filter(|&&(id, label)| {
+                !searching
+                    || hotkey_binding_matches(
+                        query,
+                        PANEL_HOTKEY_SEARCH,
+                        id,
+                        label,
+                        hk.raw_combo(id),
+                    )
+            })
+            .map(|&(id, label)| (id, label))
+            .collect();
+        let input_matches = !searching || matches_setting_query(query, INPUT_HOTKEY_SEARCH);
+        let mut body = page();
+        if let Some(strip) = search_jump_strip(SettingsTab::Hotkeys, query, &m, cx) {
+            body = body.child(strip);
+        }
+        let mut shown = 0usize;
+        if !global.is_empty() {
+            shown += 1;
+            body = body.child(group(
+                heading,
+                global.iter().map(|&(id, label)| binding(id, label)),
+                cx,
+            ));
+        }
+        if !panel.is_empty() {
+            shown += 1;
+            body = body.child(group(
+                "浮窗快捷键",
+                panel.iter().map(|&(id, label)| binding(id, label)),
+                cx,
+            ));
+        }
+        if input_matches {
+            shown += 1;
+            let excluded = self.field(
+                "excluded".into(),
+                hk.excluded_apps.clone(),
+                FieldKind::Text("Code.exe, WindowsTerminal.exe, devenv.exe"),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.hotkeys.excluded_apps = v;
+                    }
+                },
+            );
+            body = body.child(group(
+                "输入与划词",
+                [
+                    instant_toggle(
                         &m,
-                        "双击 Ctrl 划词翻译",
-                        hk.double_ctrl,
-                        |s, v| s.hotkeys.double_ctrl = v,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
+                        "使用 Ctrl+Enter 提交翻译",
+                        hk.app.submit_with_ctrl_enter,
+                        |s, v| s.hotkeys.app.submit_with_ctrl_enter = v,
                     ),
-                v_flex()
-                    .child(instant_toggle(
-                        &m,
-                        "划词悬浮微图标",
-                        hk.selection_badge,
-                        |s, v| s.hotkeys.selection_badge = v,
-                    ))
-                    .when(hk.selection_badge, |col| {
-                        col.child(instant_toggle(
+                    v_flex()
+                        .child(instant_toggle(
                             &m,
-                            "非 UIA 应用文本光标兜底（仅点击微图标时取词）",
-                            hk.selection_badge_ibeam,
-                            |s, v| s.hotkeys.selection_badge_ibeam = v,
+                            "双击 Ctrl 划词翻译",
+                            hk.double_ctrl,
+                            |s, v| s.hotkeys.double_ctrl = v,
                         ))
                         .child(
                             div()
-                                .pb_2()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("在不支持无障碍接口的应用中，检测到文本光标（I-Beam）拖选或双击时显示微图标；平时不触碰剪贴板，点击后才取词。"),
-                        )
-                    }),
-                v_flex()
-                    .py_2()
-                    .gap_1()
-                    .child("划词免打扰应用名单")
-                    .child(excluded)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("仅在名单中的应用位于前台时停用自动划词，不能解决其他应用的全局手势冲突。"),
-                    ),
-            ],
-            cx,
-        ))
+                                .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
+                        ),
+                    v_flex()
+                        .child(instant_toggle(
+                            &m,
+                            "划词悬浮微图标",
+                            hk.selection_badge,
+                            |s, v| s.hotkeys.selection_badge = v,
+                        ))
+                        .when(hk.selection_badge, |col| {
+                            col.child(instant_toggle(
+                                &m,
+                                "非 UIA 应用文本光标兜底（仅点击微图标时取词）",
+                                hk.selection_badge_ibeam,
+                                |s, v| s.hotkeys.selection_badge_ibeam = v,
+                            ))
+                            .child(
+                                div()
+                                    .pb_2()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("在不支持无障碍接口的应用中，检测到文本光标（I-Beam）拖选或双击时显示微图标；平时不触碰剪贴板，点击后才取词。"),
+                            )
+                        }),
+                    v_flex()
+                        .py_2()
+                        .gap_1()
+                        .child("划词免打扰应用名单")
+                        .child(excluded)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("仅在名单中的应用位于前台时停用自动划词，不能解决其他应用的全局手势冲突。"),
+                        ),
+                ],
+                cx,
+            ));
+        }
+        if searching && shown == 0 {
+            return page().child(self.search_empty_state(SettingsTab::Hotkeys, query, cx));
+        }
+        body
     }
 
-    fn about(&mut self, s: &SettingsUi, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn about(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> Div {
         let m = self.model.clone();
         let u = &s.draft.update;
         let version = format!(
@@ -2689,15 +3472,32 @@ impl Panel {
             cx,
         );
 
-        page()
-            .child(brand)
-            .child(
+        let searching = !query.trim().is_empty();
+        let show_brand = matches_setting_query(query, ABOUT_BRAND_SEARCH);
+        let show_update = matches_setting_query(query, ABOUT_UPDATE_SEARCH);
+        let show_diag = matches_setting_query(query, ABOUT_DIAG_SEARCH);
+        let mut body = page();
+        if let Some(strip) = search_jump_strip(SettingsTab::About, query, &m, cx) {
+            body = body.child(strip);
+        }
+        let mut shown = 0usize;
+        if show_brand {
+            shown += 1;
+            body = body.child(brand).child(
                 command("whats-new", "查看本版更新内容")
                     .on_click(action(&m, GlosynApp::open_whats_new)),
-            )
-            .child(group("版本更新", rows, cx))
-            .child(diag_group)
-            .child(
+            );
+        }
+        if show_update {
+            shown += 1;
+            body = body.child(group("版本更新", rows, cx));
+        }
+        if show_diag {
+            shown += 1;
+            body = body.child(diag_group);
+        }
+        if show_brand {
+            body = body.child(
                 row()
                     .child(
                         command("project", "GitHub 项目")
@@ -2716,7 +3516,12 @@ impl Panel {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("GPUI Kit · {}", env!("GLOSYN_RUSTC_VER"))),
                     ),
-            )
+            );
+        }
+        if searching && shown == 0 {
+            return page().child(self.search_empty_state(SettingsTab::About, query, cx));
+        }
+        body
     }
 }
 
@@ -2767,5 +3572,211 @@ fn key_label(name: &str) -> &str {
         YOUDAO_WEB_KEY => "网页翻译签名密钥",
         YOUDAO_WEB_DICT_KEY => "网页词典签名密钥",
         _ => "API 密钥",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: `use super::*` would also pull in gpui's `#[test]` attribute
+    // macro and shadow the built-in test attribute.
+    use super::{
+        GLOBAL_HOTKEY_SEARCH, GeneralGroup, GeneralSection, ServiceTone, general_group_visible,
+        hotkey_binding_matches, matches_setting_query, other_tab_matches, service_matches_query,
+        service_tone, tab_haystack,
+    };
+    use crate::{app::SettingsTab, config, translate::Service};
+
+    const GROUPS: [GeneralGroup; 8] = [
+        GeneralGroup::Appearance,
+        GeneralGroup::Popup,
+        GeneralGroup::Storage,
+        GeneralGroup::Selection,
+        GeneralGroup::Preprocess,
+        GeneralGroup::Style,
+        GeneralGroup::Scene,
+        GeneralGroup::Naming,
+    ];
+
+    fn visible(section: GeneralSection, query: &str) -> Vec<GeneralGroup> {
+        GROUPS
+            .into_iter()
+            .filter(|&group| general_group_visible(section, group, query))
+            .collect()
+    }
+
+    #[test]
+    fn general_search_matches_groups_across_languages_and_synonyms() {
+        assert_eq!(visible(GeneralSection::All, ""), GROUPS);
+        assert_eq!(visible(GeneralSection::All, "OCR"), [GeneralGroup::Popup]);
+        assert_eq!(
+            visible(GeneralSection::All, "Mica"),
+            [GeneralGroup::Appearance]
+        );
+        assert_eq!(
+            visible(GeneralSection::All, "亚克力"),
+            [GeneralGroup::Appearance]
+        );
+        assert_eq!(visible(GeneralSection::All, "LLM"), [GeneralGroup::Style]);
+        assert_eq!(
+            visible(GeneralSection::All, "Anki"),
+            [GeneralGroup::Storage]
+        );
+        assert_eq!(
+            visible(GeneralSection::All, "生词本"),
+            [GeneralGroup::Storage]
+        );
+        assert_eq!(
+            visible(GeneralSection::All, "camel"),
+            [GeneralGroup::Naming]
+        );
+        assert_eq!(
+            visible(GeneralSection::All, "原地替换"),
+            [GeneralGroup::Selection]
+        );
+        assert_eq!(
+            visible(GeneralSection::All, "markdown"),
+            [GeneralGroup::Preprocess]
+        );
+        assert_eq!(visible(GeneralSection::All, "截图"), [GeneralGroup::Popup]);
+        assert_eq!(
+            visible(GeneralSection::All, "术语表"),
+            [GeneralGroup::Style]
+        );
+        assert!(visible(GeneralSection::All, "不存在关键词").is_empty());
+        assert_eq!(
+            visible(GeneralSection::All, "深色 mica"),
+            [GeneralGroup::Appearance]
+        );
+    }
+
+    #[test]
+    fn general_section_pills_partition_groups_until_a_search_takes_over() {
+        assert_eq!(visible(GeneralSection::All, ""), GROUPS);
+        assert_eq!(
+            visible(GeneralSection::Appearance, ""),
+            [GeneralGroup::Appearance, GeneralGroup::Popup]
+        );
+        assert_eq!(
+            visible(GeneralSection::Selection, ""),
+            [GeneralGroup::Selection, GeneralGroup::Preprocess]
+        );
+        assert_eq!(
+            visible(GeneralSection::Storage, ""),
+            [GeneralGroup::Storage]
+        );
+        assert_eq!(
+            visible(GeneralSection::Style, ""),
+            [
+                GeneralGroup::Style,
+                GeneralGroup::Scene,
+                GeneralGroup::Naming
+            ]
+        );
+        for group in GROUPS {
+            let owners = GeneralSection::ALL
+                .iter()
+                .filter(|section| **section != GeneralSection::All && section.includes(group))
+                .count();
+            assert_eq!(owners, 1, "{group:?} must belong to exactly one pill");
+        }
+        assert_eq!(
+            visible(GeneralSection::Appearance, "camel"),
+            [GeneralGroup::Naming]
+        );
+        assert!(visible(GeneralSection::Style, "不存在").is_empty());
+    }
+
+    #[test]
+    fn tab_search_catalog_finds_cross_page_matches() {
+        assert!(matches_setting_query(
+            "代理",
+            &tab_haystack(SettingsTab::Services)
+        ));
+        assert!(!matches_setting_query(
+            "代理",
+            &tab_haystack(SettingsTab::General)
+        ));
+        assert!(other_tab_matches(SettingsTab::General, "代理").contains(&SettingsTab::Services));
+        assert!(matches_setting_query(
+            "快捷键",
+            &tab_haystack(SettingsTab::Hotkeys)
+        ));
+        assert!(matches_setting_query(
+            "诊断",
+            &tab_haystack(SettingsTab::About)
+        ));
+        assert!(tab_haystack(SettingsTab::General).contains("ocr"));
+        assert!(other_tab_matches(SettingsTab::General, "   ").is_empty());
+    }
+
+    #[test]
+    fn service_search_uses_provider_keywords_and_status_dots() {
+        assert!(service_matches_query(
+            "离线",
+            Service::Dictionary,
+            "离线词典",
+            "本地离线"
+        ));
+        assert!(service_matches_query(
+            "api",
+            Service::OpenAI,
+            "OpenAI 兼容",
+            "需配置"
+        ));
+        assert!(service_matches_query(
+            "有道",
+            Service::YoudaoWeb,
+            "有道网页",
+            "免密钥"
+        ));
+        assert!(!service_matches_query(
+            "有道",
+            Service::Google,
+            "Google",
+            "免密钥"
+        ));
+        assert!(!service_matches_query(
+            "不存在的引擎",
+            Service::Dictionary,
+            "离线词典",
+            "本地离线"
+        ));
+
+        assert_eq!(service_tone(true, false, false), ServiceTone::Ready);
+        assert_eq!(service_tone(true, false, true), ServiceTone::NeedsConfig);
+        assert_eq!(service_tone(true, true, false), ServiceTone::Local);
+        assert_eq!(service_tone(false, false, true), ServiceTone::Disabled);
+    }
+
+    #[test]
+    fn hotkey_search_matches_labels_ids_and_combos() {
+        assert!(hotkey_binding_matches(
+            "截图",
+            GLOBAL_HOTKEY_SEARCH,
+            config::HK_OCR,
+            "截图翻译",
+            "Ctrl+Alt+S"
+        ));
+        assert!(hotkey_binding_matches(
+            "ctrl+alt+s",
+            GLOBAL_HOTKEY_SEARCH,
+            config::HK_OCR,
+            "截图翻译",
+            "Ctrl+Alt+S"
+        ));
+        assert!(!hotkey_binding_matches(
+            "截图",
+            GLOBAL_HOTKEY_SEARCH,
+            config::HK_PANEL,
+            "打开翻译面板",
+            "Ctrl+Alt+A"
+        ));
+        assert!(hotkey_binding_matches(
+            "ocr",
+            GLOBAL_HOTKEY_SEARCH,
+            config::HK_OCR,
+            "截图翻译",
+            "Ctrl+Alt+S"
+        ));
     }
 }
