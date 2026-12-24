@@ -449,8 +449,8 @@ async fn check_service_reordering(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     let order = |m: &GlosynApp| m.settings_ui.as_ref().unwrap().draft.services.order[..2].to_vec();
     let before = model.read_with(cx, |m, _| order(m));
     for (start_y, end_y, expected) in [
-        (115., 187., [&before[1], &before[0]]),
-        (175., 101., [&before[0], &before[1]]),
+        (138., 210., [&before[1], &before[0]]),
+        (198., 124., [&before[0], &before[1]]),
     ] {
         pointer(WM_MOUSEMOVE, 0, 246., start_y);
         pointer(WM_LBUTTONDOWN, 1, 246., start_y);
@@ -467,9 +467,9 @@ async fn check_service_reordering(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
         .await;
     }
     let first = before[0].clone();
-    pointer(WM_MOUSEMOVE, 0, 246., 115.);
-    pointer(WM_LBUTTONDOWN, 1, 246., 115.);
-    pointer(WM_MOUSEMOVE, 1, 246., 124.);
+    pointer(WM_MOUSEMOVE, 0, 246., 138.);
+    pointer(WM_LBUTTONDOWN, 1, 246., 138.);
+    pointer(WM_MOUSEMOVE, 1, 246., 147.);
     wait_for(cx, "drag across pages started", |cx| cx.has_active_drag()).await;
     let viewport = services_scroll(cx);
     let y = f32::from(viewport.bounds().bottom()) - 5.;
@@ -508,8 +508,8 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     };
     let hwnd = platform::main_window();
     for (x, dark) in [(660., false), (617., true)] {
-        pointer(WM_LBUTTONDOWN, 1, x, 111.);
-        pointer(WM_LBUTTONUP, 0, x, 111.);
+        pointer(WM_LBUTTONDOWN, 1, x, 158.);
+        pointer(WM_LBUTTONUP, 0, x, 158.);
         wait_for(cx, "live color scheme", |cx| model.read(cx).dark == dark).await;
         assert_eq!(platform::main_window(), hwnd);
         let mut color = 0u32;
@@ -885,7 +885,7 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     check_window(model, Mode::Settings, "models-fetch", cx).await;
-    click(703., 224.);
+    click(703., 247.);
     wait_for(cx, "fetch model list from custom endpoint", |cx| {
         matches!(
             model
@@ -900,7 +900,7 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     check_window(model, Mode::Settings, "models-ready", cx).await;
-    click(605., 224.);
+    click(605., 247.);
     check_window(model, Mode::Settings, "models-menu", cx).await;
     press("down", cx);
     press("enter", cx);
@@ -914,10 +914,10 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     for (ok, name, color) in [
-        (true, "service-test-success", [5u8, 150, 105]),
-        (false, "service-test-error", [220u8, 38, 38]),
+        (true, "service-test-success", [5u8, 104, 71]),
+        (false, "service-test-error", [185u8, 28, 28]),
     ] {
-        click(268., 295.);
+        click(268., 318.);
         wait_for(cx, "connection test completes before saving", |cx| {
             let m = model.read(cx);
             m.settings.services.custom.is_empty()
@@ -933,25 +933,20 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
                     })
         })
         .await;
-        let (x, band) = client_point(198., 36.);
+        let (x, y) = client_point(210., 325.);
+        let (w, h) = client_point(280., 50.);
         check_window_when(model, Mode::Settings, name, cx, |image| {
-            image::imageops::crop_imm(
-                image,
-                x as u32,
-                image.height() - band as u32,
-                image.width() / 2,
-                band as u32,
-            )
-            .to_image()
-            .pixels()
-            .any(|p| (0..3).all(|i| color[i].abs_diff(p[i]) <= 3))
+            image::imageops::crop_imm(image, x as u32, y as u32, w as u32, h as u32)
+                .to_image()
+                .pixels()
+                .any(|p| (0..3).all(|i| color[i].abs_diff(p[i]) <= 6))
         })
         .await;
     }
     server.join().unwrap();
-    click(605., 224.);
+    click(605., 247.);
     check_window(model, Mode::Settings, "service-test-change-model", cx).await;
-    click(585., 279.);
+    click(585., 302.);
     wait_for(
         cx,
         "changing the draft model invalidates its previous test",

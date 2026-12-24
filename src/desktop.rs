@@ -93,6 +93,7 @@ pub fn run(settings: Settings, settings_existed: bool) {
 }
 
 fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
+    model.read(cx).install_badge_click_handler();
     cx.spawn(async move |cx| {
             let mut active: Option<(Mode, AnyWindowHandle)> = None;
             let mut revision = None;

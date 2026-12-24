@@ -723,14 +723,6 @@ impl GlosynApp {
         }
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
-        {
-            let badge_tx = event_tx.clone();
-            let badge_wake = wake.clone();
-            platform::set_badge_click_handler(move || {
-                let _ = badge_tx.send(AppEvent::BadgeClicked);
-                badge_wake.send();
-            });
-        }
         let (tray_tx, tray_rx) = crossbeam_unbounded();
         let (hotkey_tx, hotkey_rx) = crossbeam_unbounded();
         {
@@ -926,7 +918,17 @@ impl GlosynApp {
             *app.ocr_languages_cache.borrow_mut() = Some(languages);
             app.settings_ui = Some(ui);
         }
+        app.install_badge_click_handler();
         app
+    }
+
+    pub(crate) fn install_badge_click_handler(&self) {
+        let badge_tx = self.event_tx.clone();
+        let badge_wake = self.wake.clone();
+        platform::set_badge_click_handler(move || {
+            let _ = badge_tx.send(AppEvent::BadgeClicked);
+            badge_wake.send();
+        });
     }
 
     #[cfg(test)]
