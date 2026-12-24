@@ -133,6 +133,11 @@ fn client() -> Result<reqwest::Client, TranslateError> {
     build(&proxy).map_err(TranslateError::Message)
 }
 
+/// Shared HTTP client for auxiliary runtime work such as audio downloads.
+pub(crate) fn shared_client() -> Result<reqwest::Client, TranslateError> {
+    client()
+}
+
 fn timeout_error() -> TranslateError {
     TranslateError::GenerationTimeout
 }

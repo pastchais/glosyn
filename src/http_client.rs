@@ -1,9 +1,19 @@
 //! Apply an explicit proxy without changing a caller's HTTP policy.
 
+use std::time::Duration;
+
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+
 pub(crate) fn build(
     mut builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    builder = builder
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE);
     if let Some(url) = proxy_url {
         builder = builder.proxy(reqwest::Proxy::all(url)?);
     }

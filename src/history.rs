@@ -4,11 +4,13 @@
 //! Unstarred lookups are capped at `MAX_UNSTARRED` (200) entries; starred
 //! vocabulary items are preserved indefinitely and can be exported to Markdown.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,12 +66,70 @@ impl Default for HistoryEntry {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default)]
+struct TargetIndex {
+    exact: HashMap<String, usize>,
+    folded: HashMap<String, usize>,
+}
+
+#[derive(Debug, Default)]
+struct HistoryIndex {
+    len: usize,
+    targets: HashMap<String, TargetIndex>,
+}
+
+impl HistoryIndex {
+    fn build(entries: &[HistoryEntry]) -> Self {
+        let mut index = Self {
+            len: entries.len(),
+            targets: HashMap::new(),
+        };
+        for (position, entry) in entries.iter().enumerate() {
+            let source = entry.source.trim();
+            let target = index.targets.entry(entry.target_lang.clone()).or_default();
+            target.exact.entry(source.to_owned()).or_insert(position);
+            if is_plain_lookup_word(source) {
+                target
+                    .folded
+                    .entry(source.to_ascii_lowercase())
+                    .or_insert(position);
+            }
+        }
+        index
+    }
+
+    fn find(&self, source: &str, target_lang: &str) -> Option<usize> {
+        let target = self.targets.get(target_lang)?;
+        let exact = target.exact.get(source).copied();
+        let folded = is_plain_lookup_word(source)
+            .then(|| target.folded.get(&source.to_ascii_lowercase()).copied())
+            .flatten();
+        match (exact, folded) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(position), None) | (None, Some(position)) => Some(position),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryStore {
     pub entries: Vec<HistoryEntry>,
     #[serde(skip)]
     load_error: Option<String>,
+    #[serde(skip)]
+    index: RwLock<Option<Arc<HistoryIndex>>>,
+}
+
+impl Clone for HistoryStore {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            load_error: self.load_error.clone(),
+            index: RwLock::new(None),
+        }
+    }
 }
 
 const MAX_PENDING_ENTRIES: usize = 512;
@@ -193,15 +253,71 @@ struct HistoryUpdates {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct Timings {
+    debounce: Duration,
+    retry: Duration,
+    idle_exit: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            debounce: Duration::from_millis(800),
+            retry: Duration::from_secs(1),
+            idle_exit: Duration::from_secs(60),
+        }
+    }
+}
+
+type Wake = Arc<Mutex<dyn Fn() + Send>>;
+
+fn notify(wake: &Wake) {
+    (wake.lock().unwrap_or_else(|error| error.into_inner()))();
+}
+
+type HistoryBarrier = (mpsc::Sender<Result<(), String>>, bool);
+
+struct WorkerShared {
+    path: PathBuf,
+    committed: Mutex<Arc<HistoryStore>>,
+    pending: Arc<Mutex<PendingHistory>>,
+    barrier: Arc<Mutex<Option<HistoryBarrier>>>,
+    saved: Arc<Mutex<HistoryUpdates>>,
+    wake: Wake,
+    failed: Arc<AtomicBool>,
+    state: Weak<Mutex<WriterState>>,
+    timings: Timings,
+}
+
+#[derive(Default)]
+struct WriterState {
+    requests: Option<mpsc::SyncSender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+    stopping: bool,
+    exiting: bool,
+}
+
 struct HistoryWorkerExit<'a> {
     signals: Option<mpsc::Receiver<()>>,
-    barrier: &'a std::sync::Mutex<Option<HistoryBarrier>>,
-    updates: &'a std::sync::Mutex<HistoryUpdates>,
-    wake: &'a dyn Fn(),
+    barrier: &'a Mutex<Option<HistoryBarrier>>,
+    updates: &'a Mutex<HistoryUpdates>,
+    wake: &'a Wake,
+    failed: &'a AtomicBool,
 }
 
 impl Drop for HistoryWorkerExit<'_> {
     fn drop(&mut self) {
+        let panicked = thread::panicking();
+        if panicked {
+            // Publish failure before disconnecting so senders never attempt to join
+            // a worker that is still unwinding.
+            self.failed.store(true, Ordering::SeqCst);
+            self.updates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .error = Some("历史写入线程异常退出。".into());
+        }
         // Disconnect first so no new barrier can be accepted during teardown.
         drop(self.signals.take());
         // A barrier may still be held by the shared mailbox when the worker exits.
@@ -214,144 +330,263 @@ impl Drop for HistoryWorkerExit<'_> {
         {
             let _ = reply.send(Err("历史写入线程已停止。".into()));
         }
-        if thread::panicking() {
-            self.updates
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .error = Some("历史写入线程异常退出。".into());
+        if panicked {
             // A failing wake callback must not cause a second panic during unwinding.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.wake)()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                notify(self.wake);
+            }));
+        }
+    }
+}
+
+fn spawn_worker(
+    shared: Arc<WorkerShared>,
+) -> Result<(mpsc::SyncSender<()>, thread::JoinHandle<()>), String> {
+    let (requests, signals) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("history-writer".into())
+        .spawn(move || run_worker(signals, shared))
+        .map_err(|error| format!("无法启动历史写入线程：{error}"))?;
+    Ok((requests, worker))
+}
+
+fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
+    let exit = HistoryWorkerExit {
+        signals: Some(signals),
+        barrier: &shared.barrier,
+        updates: &shared.saved,
+        wake: &shared.wake,
+        failed: &shared.failed,
+    };
+    let signals = exit.signals.as_ref().expect("history signals");
+    let timings = shared.timings;
+    let mut deadline: Option<Instant> = None;
+    let mut idle_deadline = Instant::now() + timings.idle_exit;
+    let mut last_error: Option<String> = None;
+    loop {
+        let reply = shared.barrier.lock().expect("history barrier").take();
+        let has_pending = {
+            let pending = shared.pending.lock().expect("pending history");
+            !pending.entries.is_empty() || !pending.reviews.is_empty()
+        };
+        if !has_pending {
+            deadline = None;
+        }
+        let now = Instant::now();
+        if has_pending && deadline.is_none() {
+            deadline = Some(now + timings.debounce);
+        }
+        let due = reply.is_some() || (has_pending && deadline.is_some_and(|at| now >= at));
+        if due {
+            let mut status = Ok(());
+            if has_pending {
+                let (version, batch, reviews) = {
+                    let pending = shared.pending.lock().expect("pending history");
+                    (
+                        pending.version,
+                        pending
+                            .entries
+                            .iter()
+                            .map(|(_, entry)| entry.clone())
+                            .collect::<Vec<_>>(),
+                        pending
+                            .reviews
+                            .iter()
+                            .map(|(_, source, target, known)| {
+                                (source.clone(), target.clone(), *known)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let base = shared.committed.lock().expect("committed history").clone();
+                let result = base.snapshot(&shared.path).and_then(|mut next| {
+                    for entry in batch {
+                        next.record(entry);
+                    }
+                    for (source, target, known) in reviews {
+                        next.record_review(&source, &target, known);
+                    }
+                    next.save_to(&shared.path)?;
+                    Ok(Arc::new(next))
+                });
+                match result {
+                    Ok(next) => {
+                        *shared.committed.lock().expect("committed history") = next.clone();
+                        let remaining = {
+                            let mut pending = shared.pending.lock().expect("pending history");
+                            pending.acknowledge(version);
+                            !pending.entries.is_empty() || !pending.reviews.is_empty()
+                        };
+                        let mut saved = shared.saved.lock().expect("history updates");
+                        saved.snapshot = Some(next);
+                        saved.error = None;
+                        drop(saved);
+                        deadline = remaining.then(|| Instant::now() + timings.debounce);
+                    }
+                    Err(error) => {
+                        shared.saved.lock().expect("history updates").error = Some(error.clone());
+                        status = Err(error);
+                        deadline = Some(Instant::now() + timings.retry);
+                    }
+                }
+                if status.is_ok() || status.as_ref().err() != last_error.as_ref() {
+                    notify(&shared.wake);
+                }
+                last_error = status.as_ref().err().cloned();
+            }
+            idle_deadline = Instant::now() + timings.idle_exit;
+            if let Some((reply, notify_ui)) = reply {
+                let _ = reply.send(status);
+                if notify_ui {
+                    notify(&shared.wake);
+                }
+            }
+            continue;
+        }
+        let wait = if let Some(deadline) = deadline {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            idle_deadline.saturating_duration_since(Instant::now())
+        };
+        if wait.is_zero() {
+            if has_pending {
+                continue;
+            }
+            let keep_running = match shared.state.upgrade() {
+                None => false,
+                Some(state) => {
+                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                    if state.stopping {
+                        false
+                    } else {
+                        let barrier_pending = shared
+                            .barrier
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .is_some();
+                        let pending_left = {
+                            let pending = shared
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            !pending.entries.is_empty() || !pending.reviews.is_empty()
+                        };
+                        if barrier_pending || pending_left {
+                            true
+                        } else {
+                            state.exiting = true;
+                            false
+                        }
+                    }
+                }
+            };
+            if !keep_running {
+                break;
+            }
+            idle_deadline = Instant::now() + timings.idle_exit;
+            continue;
+        }
+        match signals.recv_timeout(wait) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
 /// Publishes a new snapshot only after its atomic disk write succeeds.
 pub struct HistoryWriter {
-    requests: mpsc::SyncSender<()>,
-    pending: Arc<std::sync::Mutex<PendingHistory>>,
-    barrier: Arc<std::sync::Mutex<Option<HistoryBarrier>>>,
-    saved: Arc<std::sync::Mutex<HistoryUpdates>>,
-    worker: thread::JoinHandle<()>,
+    shared: Arc<WorkerShared>,
+    state: Arc<Mutex<WriterState>>,
 }
-
-type HistoryBarrier = (mpsc::Sender<Result<(), String>>, bool);
 
 impl HistoryWriter {
     pub fn new(
         path: PathBuf,
-        mut current: Arc<HistoryStore>,
+        current: Arc<HistoryStore>,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
-        let (requests, signals) = mpsc::sync_channel(1);
-        let pending = Arc::new(std::sync::Mutex::new(PendingHistory::default()));
-        let barrier = Arc::new(std::sync::Mutex::new(None::<HistoryBarrier>));
-        let saved = Arc::new(std::sync::Mutex::new(HistoryUpdates::default()));
-        let (queue, flush, updates) = (pending.clone(), barrier.clone(), saved.clone());
-        let worker = thread::Builder::new()
-            .name("history-writer".into())
-            .spawn(move || {
-                let exit = HistoryWorkerExit {
-                    signals: Some(signals),
-                    barrier: &flush,
-                    updates: &updates,
-                    wake: &wake,
-                };
-                let signals = exit.signals.as_ref().expect("history signals");
-                let mut retry = false;
-                let mut last_error = None;
-                loop {
-                    if retry {
-                        match signals.recv_timeout(std::time::Duration::from_secs(1)) {
-                            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => (),
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else if signals.recv().is_err() {
-                        break;
-                    }
-                    let reply = flush.lock().expect("history barrier").take();
-                    let (version, batch, reviews) = {
-                        let pending = queue.lock().expect("pending history");
-                        (
-                            pending.version,
-                            pending
-                                .entries
-                                .iter()
-                                .map(|(_, entry)| entry.clone())
-                                .collect::<Vec<_>>(),
-                            pending
-                                .reviews
-                                .iter()
-                                .map(|(_, source, target, known)| {
-                                    (source.clone(), target.clone(), *known)
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    };
-                    let mut status = Ok(());
-                    if !batch.is_empty() || !reviews.is_empty() {
-                        let result = current.snapshot(&path).and_then(|mut next| {
-                            for entry in batch {
-                                next.record(entry);
-                            }
-                            for (source, target, known) in reviews {
-                                next.record_review(&source, &target, known);
-                            }
-                            next.save_to(&path)?;
-                            Ok(Arc::new(next))
-                        });
-                        match result {
-                            Ok(next) => {
-                                current = next.clone();
-                                queue.lock().expect("pending history").acknowledge(version);
-                                let mut saved = updates.lock().expect("history updates");
-                                saved.snapshot = Some(next);
-                                saved.error = None;
-                            }
-                            Err(error) => {
-                                updates.lock().expect("history updates").error =
-                                    Some(error.clone());
-                                status = Err(error);
-                            }
-                        }
-                        if status.is_ok() || status.as_ref().err() != last_error.as_ref() {
-                            wake();
-                        }
-                        last_error = status.as_ref().err().cloned();
-                    }
-                    retry = {
-                        let pending = queue.lock().expect("pending history");
-                        !pending.entries.is_empty() || !pending.reviews.is_empty()
-                    };
-                    if let Some((reply, notify)) = reply {
-                        let _ = reply.send(status);
-                        if notify {
-                            wake();
-                        }
-                    }
-                }
-            })
-            .map_err(|error| format!("无法启动历史写入线程：{error}"))?;
-        Ok(Self {
-            requests,
+        Self::with_timings(path, current, wake, Timings::default())
+    }
+
+    fn with_timings(
+        path: PathBuf,
+        current: Arc<HistoryStore>,
+        wake: impl Fn() + Send + 'static,
+        timings: Timings,
+    ) -> Result<Self, String> {
+        let pending = Arc::new(Mutex::new(PendingHistory::default()));
+        let barrier = Arc::new(Mutex::new(None));
+        let saved = Arc::new(Mutex::new(HistoryUpdates::default()));
+        let failed = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(WriterState::default()));
+        let shared = Arc::new(WorkerShared {
+            path,
+            committed: Mutex::new(current),
             pending,
             barrier,
             saved,
-            worker,
-        })
+            wake: Arc::new(Mutex::new(wake)),
+            failed,
+            state: Arc::downgrade(&state),
+            timings,
+        });
+        let (requests, worker) = spawn_worker(shared.clone())?;
+        {
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            state.requests = Some(requests);
+            state.worker = Some(worker);
+        }
+        Ok(Self { shared, state })
     }
 
     fn signal(&self) -> Result<(), String> {
-        match self.requests.try_send(()) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopping {
+            return Err("历史写入线程已停止。".into());
+        }
+        if self.shared.failed.load(Ordering::SeqCst) {
+            return Err("历史写入线程异常退出。".into());
+        }
+        if !state.exiting
+            && let Some(requests) = state.requests.as_ref()
+        {
+            match requests.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(())) => (),
+            }
+        }
+        self.restart_worker_locked(&mut state)?;
+        let requests = state.requests.as_ref().expect("restarted history requests");
+        match requests.try_send(()) {
             Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
             Err(mpsc::TrySendError::Disconnected(())) => Err("历史写入线程已停止。".into()),
         }
     }
 
-    pub fn record(&self, entry: HistoryEntry) -> Result<(), String> {
-        if self.worker.is_finished() {
-            return Err("历史写入线程已停止。".into());
+    fn restart_worker_locked(&self, state: &mut WriterState) -> Result<(), String> {
+        state.requests.take();
+        if let Some(worker) = state.worker.take()
+            && worker.join().is_err()
+        {
+            self.shared.failed.store(true, Ordering::SeqCst);
+            return Err("历史写入线程异常退出。".into());
         }
-        self.pending
+        if self.shared.failed.load(Ordering::SeqCst) {
+            return Err("历史写入线程异常退出。".into());
+        }
+        let (requests, worker) = spawn_worker(self.shared.clone())?;
+        state.exiting = false;
+        state.requests = Some(requests);
+        state.worker = Some(worker);
+        Ok(())
+    }
+
+    pub fn record(&self, entry: HistoryEntry) -> Result<(), String> {
+        if self.shared.failed.load(Ordering::SeqCst) {
+            return Err("历史写入线程异常退出。".into());
+        }
+        self.shared
+            .pending
             .lock()
             .expect("pending history")
             .record(entry)?;
@@ -359,10 +594,11 @@ impl HistoryWriter {
     }
 
     pub fn save_review(&self, source: &str, target_lang: &str, known: bool) -> Result<(), String> {
-        if self.worker.is_finished() {
-            return Err("历史写入线程已停止。".into());
+        if self.shared.failed.load(Ordering::SeqCst) {
+            return Err("历史写入线程异常退出。".into());
         }
-        self.pending
+        self.shared
+            .pending
             .lock()
             .expect("pending history")
             .save_review(source, target_lang, known)?;
@@ -370,7 +606,7 @@ impl HistoryWriter {
     }
 
     pub fn poll(&self, current: &mut Arc<HistoryStore>) -> Result<(), String> {
-        let mut saved = self.saved.lock().expect("history updates");
+        let mut saved = self.shared.saved.lock().expect("history updates");
         if let Some(snapshot) = saved.snapshot.take() {
             *current = snapshot;
         }
@@ -383,13 +619,15 @@ impl HistoryWriter {
 
     fn request_flush(&self, notify: bool) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let (reply, ack) = mpsc::channel();
-        let mut barrier = self.barrier.lock().expect("history barrier");
-        if barrier.is_some() {
-            return Err("已有历史保存请求，请稍候重试。".into());
+        {
+            let mut barrier = self.shared.barrier.lock().expect("history barrier");
+            if barrier.is_some() {
+                return Err("已有历史保存请求，请稍候重试。".into());
+            }
+            *barrier = Some((reply, notify));
         }
-        *barrier = Some((reply, notify));
         if let Err(error) = self.signal() {
-            barrier.take();
+            self.shared.barrier.lock().expect("history barrier").take();
             return Err(error);
         }
         Ok(ack)
@@ -406,10 +644,26 @@ impl HistoryWriter {
     }
 
     pub fn stop(self) -> Result<(), String> {
-        drop(self.requests);
-        self.worker
-            .join()
-            .map_err(|_| "历史写入线程异常退出。".into())
+        let worker = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopping = true;
+            state.requests.take();
+            state.worker.take()
+        };
+        match worker {
+            Some(worker) => worker.join().map_err(|_| "历史写入线程异常退出。".into()),
+            None => Err("历史写入线程已停止。".into()),
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
     }
 }
 
@@ -432,6 +686,19 @@ pub fn vocabulary_anki_export_path() -> PathBuf {
     config::data_dir().join("vocabulary-anki.tsv")
 }
 
+fn is_plain_lookup_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.split([' ', '-', '\'']).all(|word| {
+            let mut letters = word.chars();
+            letters.next();
+            // Preserve camelCase, PascalCase compounds, and acronyms.
+            letters.all(|c| c.is_ascii_lowercase())
+        })
+        && s.chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '\''))
+}
+
 fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &str) -> bool {
     if a_target != b_target {
         return false;
@@ -443,19 +710,7 @@ fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &st
     }
     // Case-insensitive match for plain ASCII words/phrases, while preserving
     // distinct mixed-case code identifiers like `userId` vs `USERID` if needed.
-    let plain_words = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 48
-            && s.split([' ', '-', '\'']).all(|word| {
-                let mut letters = word.chars();
-                letters.next();
-                // Preserve camelCase, PascalCase compounds, and acronyms.
-                letters.all(|c| c.is_ascii_lowercase())
-            })
-            && s.chars()
-                .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '\''))
-    };
-    plain_words(a) && plain_words(b) && a.eq_ignore_ascii_case(b)
+    is_plain_lookup_word(a) && is_plain_lookup_word(b) && a.eq_ignore_ascii_case(b)
 }
 
 pub fn format_relative_time(timestamp: u64) -> String {
@@ -483,6 +738,7 @@ impl HistoryStore {
         Self::try_load_from(path).unwrap_or_else(|err| Self {
             entries: Vec::new(),
             load_error: Some(err),
+            index: RwLock::new(None),
         })
     }
 
@@ -520,8 +776,51 @@ impl HistoryStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
         crate::atomic_file::write_text(path, &json, "history", "历史记录")
+    }
+
+    fn invalidate_index(&mut self) {
+        *self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn cached_index(&self) -> Arc<HistoryIndex> {
+        if let Some(index) = self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            && index.len == self.entries.len()
+        {
+            return index.clone();
+        }
+        let rebuilt = Arc::new(HistoryIndex::build(&self.entries));
+        *self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(rebuilt.clone());
+        rebuilt
+    }
+
+    fn lookup_indexed(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
+        let s = source.trim();
+        let index = self.cached_index();
+        let position = index.find(s, target_lang)?;
+        if let Some(entry) = self.entries.get(position)
+            && same_lookup_key(&entry.source, &entry.target_lang, s, target_lang)
+        {
+            return Some(entry);
+        }
+        let rebuilt = Arc::new(HistoryIndex::build(&self.entries));
+        let position = rebuilt.find(s, target_lang)?;
+        *self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(rebuilt);
+        self.entries.get(position)
     }
 
     /// Merge entries from `other` that are not already present, preserving any
@@ -641,10 +940,7 @@ impl HistoryStore {
     }
 
     pub fn lookup(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
-        let s = source.trim();
-        self.entries
-            .iter()
-            .find(|e| same_lookup_key(&e.source, &e.target_lang, s, target_lang))
+        self.lookup_indexed(source, target_lang)
     }
 
     pub fn is_starred(&self, source: &str, target_lang: &str) -> bool {
@@ -700,7 +996,11 @@ impl HistoryStore {
         let before = self.entries.len();
         self.entries
             .retain(|e| !same_lookup_key(&e.source, &e.target_lang, s, target_lang));
-        self.entries.len() != before
+        let changed = self.entries.len() != before;
+        if changed {
+            self.invalidate_index();
+        }
+        changed
     }
 
     pub fn starred_count(&self) -> usize {
@@ -713,7 +1013,11 @@ impl HistoryStore {
 
     /// Clear unstarred history while keeping starred vocabulary safe.
     pub fn clear_unstarred(&mut self) {
+        let before = self.entries.len();
         self.entries.retain(|e| e.starred);
+        if self.entries.len() != before {
+            self.invalidate_index();
+        }
     }
 
     /// Format all starred entries into clean Obsidian/Anki-ready Markdown.
@@ -786,6 +1090,7 @@ impl HistoryStore {
                 unstarred_seen <= MAX_UNSTARRED
             }
         });
+        self.invalidate_index();
     }
 }
 
@@ -1367,5 +1672,159 @@ mod tests {
         assert!(store.is_starred("Ephemeral", "zh-HANS"));
         assert!(store.remove("word_200", "zh-HANS"));
         assert!(!store.remove("word_200", "zh-HANS"));
+    }
+
+    #[test]
+    fn lookup_index_recovers_after_direct_entries_push_and_compact_save_round_trips() {
+        let mut store = HistoryStore::default();
+        store.record(HistoryEntry {
+            source: "Alpha".into(),
+            translation: "甲".into(),
+            target_lang: "zh-HANS".into(),
+            ..Default::default()
+        });
+        assert!(store.lookup("alpha", "zh-HANS").is_some());
+        store.entries.push(HistoryEntry {
+            source: "Beta".into(),
+            translation: "乙".into(),
+            target_lang: "zh-HANS".into(),
+            starred: true,
+            ..Default::default()
+        });
+        assert!(store.is_starred("beta", "zh-HANS"));
+        assert_eq!(store.lookup("alpha", "zh-HANS").unwrap().translation, "甲");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let pretty = serde_json::to_string_pretty(&store).unwrap();
+        fs::write(&path, pretty).unwrap();
+        let legacy = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(legacy.lookup("beta", "zh-HANS").unwrap().translation, "乙");
+
+        legacy.save_to(&path).unwrap();
+        let compact = fs::read_to_string(&path).unwrap();
+        assert_eq!(compact.lines().count(), 1);
+        assert!(compact.len() < serde_json::to_string_pretty(&legacy).unwrap().len());
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert!(reloaded.is_starred("beta", "zh-HANS"));
+        assert_eq!(
+            reloaded.lookup("alpha", "zh-HANS").unwrap().translation,
+            "甲"
+        );
+    }
+
+    #[test]
+    fn writer_debounces_records_but_flush_latches_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let current = Arc::new(HistoryStore::default());
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let writer = HistoryWriter::with_timings(
+            path.clone(),
+            current.clone(),
+            move || {
+                wake_count.fetch_add(1, Ordering::SeqCst);
+            },
+            Timings {
+                debounce: Duration::from_millis(250),
+                retry: Duration::from_millis(100),
+                idle_exit: Duration::from_secs(30),
+            },
+        )
+        .unwrap();
+        for index in 0..5 {
+            writer
+                .record(HistoryEntry {
+                    source: format!("batched{index}"),
+                    translation: format!("批量{index}"),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            HistoryStore::try_load_from(&path)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !HistoryStore::try_load_from(&path)
+            .unwrap()
+            .lookup("batched0", "zh-HANS")
+            .is_some()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(HistoryStore::try_load_from(&path).unwrap().entries.len(), 5);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        writer
+            .record(HistoryEntry {
+                source: "urgent".into(),
+                translation: "立即".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let started = Instant::now();
+        let mut live = current.clone();
+        writer.begin_flush().unwrap().recv().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        writer.poll(&mut live).unwrap();
+        assert!(live.lookup("urgent", "zh-HANS").is_some());
+        assert!(
+            HistoryStore::try_load_from(&path)
+                .unwrap()
+                .lookup("urgent", "zh-HANS")
+                .is_some()
+        );
+        writer.stop().unwrap();
+    }
+
+    #[test]
+    fn idle_writer_exits_and_restarts_lazily_on_next_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut current = Arc::new(HistoryStore::default());
+        let writer = HistoryWriter::with_timings(
+            path.clone(),
+            current.clone(),
+            || {},
+            Timings {
+                debounce: Duration::from_millis(20),
+                retry: Duration::from_millis(50),
+                idle_exit: Duration::from_millis(100),
+            },
+        )
+        .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "first".into(),
+                translation: "第一".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut current).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !writer.worker_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(writer.worker_finished());
+        writer
+            .record(HistoryEntry {
+                source: "second".into(),
+                translation: "第二".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut current).unwrap();
+        assert!(!writer.worker_finished());
+        assert!(current.lookup("second", "zh-HANS").is_some());
+        writer.stop().unwrap();
+        let disk = HistoryStore::try_load_from(&path).unwrap();
+        assert!(disk.lookup("first", "zh-HANS").is_some());
+        assert!(disk.lookup("second", "zh-HANS").is_some());
     }
 }

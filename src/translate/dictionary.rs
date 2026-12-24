@@ -13,6 +13,19 @@ use flate2::read::MultiGzDecoder as GzDecoder;
 
 use super::{DictionaryEntry, PosItem, Request, TranslateError, parse_pos_items};
 
+const EMBEDDED_MAGIC: &[u8; 8] = b"GLOSDICT";
+const EMBEDDED_VERSION: u32 = 1;
+const EMBEDDED_HEADER_LEN: usize = 64;
+const EMBEDDED_ENTRY_LEN: usize = 20;
+const EMBEDDED_TERM_LEN: usize = 16;
+const EMBEDDED_CANDIDATE_LEN: usize = 8;
+const CANDIDATE_BUCKET_COUNT: usize = 34;
+const OVERLAY_FILES: [(&str, u8); 3] = [
+    ("dictionary.csv", b','),
+    ("custom_dict.csv", b','),
+    ("custom_dict.tsv", b'\t'),
+];
+
 #[derive(Clone)]
 struct RawEntry {
     phonetic: String,
@@ -21,12 +34,396 @@ struct RawEntry {
 
 type DictMap = HashMap<String, RawEntry>;
 
-struct Dictionary {
+#[derive(Clone, Copy)]
+struct EntryView<'a> {
+    phonetic: &'a str,
+    meanings: &'a str,
+}
+
+trait WordSource {
+    fn meanings(&self, key: &str) -> Option<&str>;
+}
+
+impl WordSource for DictMap {
+    fn meanings(&self, key: &str) -> Option<&str> {
+        self.get(key).map(|entry| entry.meanings.as_str())
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn section_end(offset: usize, count: usize, item_size: usize, len: usize) -> Result<usize, String> {
+    offset
+        .checked_add(
+            count
+                .checked_mul(item_size)
+                .ok_or_else(|| "内嵌词典二进制偏移溢出。".to_owned())?,
+        )
+        .filter(|end| *end <= len)
+        .ok_or_else(|| "内嵌词典二进制分区越界。".to_owned())
+}
+
+/// Read-only view over `OUT_DIR/ecdict.bin`, compiled by `build.rs` and mapped
+/// straight from the executable image without allocating a heap dictionary.
+#[derive(Clone, Copy)]
+struct EmbeddedDict {
+    bytes: &'static [u8],
+    entry_count: usize,
+    entries_off: usize,
+    buckets_off: usize,
+    candidates_off: usize,
+    candidate_count: usize,
+    terms_off: usize,
+    term_count: usize,
+    postings_off: usize,
+    posting_count: usize,
+}
+
+impl EmbeddedDict {
+    fn parse(bytes: &'static [u8]) -> Result<Self, String> {
+        if bytes.len() < EMBEDDED_HEADER_LEN {
+            return Err("内嵌词典二进制头长度不足。".into());
+        }
+        if &bytes[..EMBEDDED_MAGIC.len()] != EMBEDDED_MAGIC {
+            return Err("内嵌词典二进制魔数不匹配。".into());
+        }
+        let header_u32 = |offset: usize| {
+            read_u32(bytes, offset).ok_or_else(|| "内嵌词典二进制头不完整。".to_owned())
+        };
+        let version = header_u32(8)?;
+        if version != EMBEDDED_VERSION {
+            return Err(format!("内嵌词典二进制版本不支持：{version}"));
+        }
+        let entry_count = header_u32(12)? as usize;
+        let entries_off = header_u32(16)? as usize;
+        let pool_off = header_u32(20)? as usize;
+        let pool_len = header_u32(24)? as usize;
+        let buckets_off = header_u32(28)? as usize;
+        let candidates_off = header_u32(32)? as usize;
+        let candidate_count = header_u32(36)? as usize;
+        let terms_off = header_u32(40)? as usize;
+        let term_count = header_u32(44)? as usize;
+        let postings_off = header_u32(48)? as usize;
+        let posting_count = header_u32(52)? as usize;
+        if entries_off < EMBEDDED_HEADER_LEN || pool_off < EMBEDDED_HEADER_LEN {
+            return Err("内嵌词典二进制分区偏移非法。".into());
+        }
+        section_end(entries_off, entry_count, EMBEDDED_ENTRY_LEN, bytes.len())?;
+        section_end(buckets_off, CANDIDATE_BUCKET_COUNT, 4, bytes.len())?;
+        section_end(
+            candidates_off,
+            candidate_count,
+            EMBEDDED_CANDIDATE_LEN,
+            bytes.len(),
+        )?;
+        section_end(terms_off, term_count, EMBEDDED_TERM_LEN, bytes.len())?;
+        section_end(postings_off, posting_count, 4, bytes.len())?;
+        let pool_end = pool_off
+            .checked_add(pool_len)
+            .ok_or_else(|| "内嵌词典字符串池偏移溢出。".to_owned())?;
+        if pool_end != bytes.len() {
+            return Err("内嵌词典字符串池范围非法。".into());
+        }
+        Ok(Self {
+            bytes,
+            entry_count,
+            entries_off,
+            buckets_off,
+            candidates_off,
+            candidate_count,
+            terms_off,
+            term_count,
+            postings_off,
+            posting_count,
+        })
+    }
+
+    fn entry_field_u32(&self, index: usize, field: usize) -> Option<u32> {
+        if index >= self.entry_count {
+            return None;
+        }
+        let offset = self
+            .entries_off
+            .checked_add(index.checked_mul(EMBEDDED_ENTRY_LEN)?)?
+            .checked_add(field)?;
+        read_u32(self.bytes, offset)
+    }
+
+    fn entry_field_u16(&self, index: usize, field: usize) -> Option<u16> {
+        if index >= self.entry_count {
+            return None;
+        }
+        let offset = self
+            .entries_off
+            .checked_add(index.checked_mul(EMBEDDED_ENTRY_LEN)?)?
+            .checked_add(field)?;
+        read_u16(self.bytes, offset)
+    }
+
+    fn key_bytes_at(&self, index: usize) -> Option<&'static [u8]> {
+        let bytes: &'static [u8] = self.bytes;
+        let offset = self.entry_field_u32(index, 0)? as usize;
+        let len = self.entry_field_u16(index, 12)? as usize;
+        bytes.get(offset..offset.checked_add(len)?)
+    }
+
+    fn key_str_at(&self, index: usize) -> Option<&'static str> {
+        std::str::from_utf8(self.key_bytes_at(index)?).ok()
+    }
+
+    fn field_str(
+        &self,
+        index: usize,
+        offset_field: usize,
+        len_field: usize,
+    ) -> Option<&'static str> {
+        let bytes: &'static [u8] = self.bytes;
+        let offset = self.entry_field_u32(index, offset_field)? as usize;
+        let len = self.entry_field_u16(index, len_field)? as usize;
+        std::str::from_utf8(bytes.get(offset..offset.checked_add(len)?)?).ok()
+    }
+
+    fn meanings_at(&self, index: usize) -> Option<&'static str> {
+        self.field_str(index, 8, 16)
+    }
+
+    fn entry(&self, key: &str) -> Option<EntryView<'static>> {
+        let index = self.find_key(key)?;
+        Some(EntryView {
+            phonetic: self.field_str(index, 4, 14)?,
+            meanings: self.meanings_at(index)?,
+        })
+    }
+
+    fn find_key(&self, key: &str) -> Option<usize> {
+        let target = key.as_bytes();
+        let (mut low, mut high) = (0usize, self.entry_count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let current = self.key_bytes_at(middle)?;
+            match current.cmp(target) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(middle),
+            }
+        }
+        None
+    }
+
+    fn lower_bound(&self, target: &[u8]) -> Option<usize> {
+        let (mut low, mut high) = (0usize, self.entry_count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let current = self.key_bytes_at(middle)?;
+            if current < target {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        Some(low)
+    }
+
+    fn bucket_range(&self, len: usize) -> Option<(usize, usize)> {
+        if !(3..=32).contains(&len) {
+            return None;
+        }
+        let start_off = self.buckets_off.checked_add(len.checked_mul(4)?)?;
+        let end_off = self
+            .buckets_off
+            .checked_add(len.checked_add(1)?.checked_mul(4)?)?;
+        let start = read_u32(self.bytes, start_off)? as usize;
+        let end = read_u32(self.bytes, end_off)? as usize;
+        if start > end || end > self.candidate_count {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    fn candidate(&self, index: usize) -> Option<(usize, u32)> {
+        if index >= self.candidate_count {
+            return None;
+        }
+        let offset = self
+            .candidates_off
+            .checked_add(index.checked_mul(EMBEDDED_CANDIDATE_LEN)?)?;
+        let entry = read_u32(self.bytes, offset)? as usize;
+        let mask = read_u32(self.bytes, offset.checked_add(4)?)?;
+        (entry < self.entry_count).then_some((entry, mask))
+    }
+
+    fn term_meta(&self, index: usize) -> Option<(&'static [u8], u32, u32)> {
+        let bytes: &'static [u8] = self.bytes;
+        if index >= self.term_count {
+            return None;
+        }
+        let offset = self
+            .terms_off
+            .checked_add(index.checked_mul(EMBEDDED_TERM_LEN)?)?;
+        let term_offset = read_u32(bytes, offset)? as usize;
+        let term_len = read_u32(bytes, offset.checked_add(4)?)? as usize;
+        let post_start = read_u32(bytes, offset.checked_add(8)?)?;
+        let post_count = read_u32(bytes, offset.checked_add(12)?)?;
+        let term = bytes.get(term_offset..term_offset.checked_add(term_len)?)?;
+        Some((term, post_start, post_count))
+    }
+
+    fn find_term(&self, term: &str) -> Option<usize> {
+        let target = term.as_bytes();
+        let (mut low, mut high) = (0usize, self.term_count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let (current, _, _) = self.term_meta(middle)?;
+            match current.cmp(target) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Some(middle),
+            }
+        }
+        None
+    }
+
+    fn posting(&self, index: usize) -> Option<u32> {
+        if index >= self.posting_count {
+            return None;
+        }
+        read_u32(
+            self.bytes,
+            self.postings_off.checked_add(index.checked_mul(4)?)?,
+        )
+    }
+
+    fn posting_range(&self, post_start: u32, post_count: u32) -> Option<std::ops::Range<usize>> {
+        let start = post_start as usize;
+        let end = start.checked_add(post_count as usize)?;
+        (end <= self.posting_count).then_some(start..end)
+    }
+}
+
+fn embedded() -> Result<&'static EmbeddedDict, String> {
+    static PARSED: OnceLock<Result<EmbeddedDict, String>> = OnceLock::new();
+    let bytes: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ecdict.bin"));
+    PARSED
+        .get_or_init(|| EmbeddedDict::parse(bytes))
+        .as_ref()
+        .map_err(|error| format!("内嵌词典加载失败：{error}"))
+}
+
+type GlossIndex = HashMap<String, Vec<(usize, Arc<str>)>>;
+
+struct ExternalDictionary {
     words: DictMap,
     reverse: OnceLock<GlossIndex>,
 }
 
-type GlossIndex = HashMap<String, Vec<(usize, Arc<str>)>>;
+enum BaseDictionary {
+    Embedded(EmbeddedDict),
+    External(ExternalDictionary),
+}
+
+struct Dictionary {
+    base: BaseDictionary,
+    overlay: DictMap,
+    overlay_reverse: OnceLock<HashMap<String, Vec<(u8, String)>>>,
+}
+
+impl Dictionary {
+    fn embedded_default() -> Result<Self, String> {
+        Ok(Self {
+            base: BaseDictionary::Embedded(*embedded()?),
+            overlay: DictMap::new(),
+            overlay_reverse: OnceLock::new(),
+        })
+    }
+
+    fn entry<'a>(&'a self, key: &str) -> Option<EntryView<'a>> {
+        if let Some(raw) = self.overlay.get(key) {
+            return Some(EntryView {
+                phonetic: &raw.phonetic,
+                meanings: &raw.meanings,
+            });
+        }
+        match &self.base {
+            BaseDictionary::Embedded(embedded) => embedded.entry(key),
+            BaseDictionary::External(external) => external.words.get(key).map(|raw| EntryView {
+                phonetic: &raw.phonetic,
+                meanings: &raw.meanings,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        if self.overlay.contains_key(key) {
+            return true;
+        }
+        match &self.base {
+            BaseDictionary::Embedded(embedded) => embedded.find_key(key).is_some(),
+            BaseDictionary::External(external) => external.words.contains_key(key),
+        }
+    }
+
+    #[cfg(test)]
+    fn word_count(&self) -> usize {
+        match &self.base {
+            BaseDictionary::Embedded(embedded) => {
+                embedded.entry_count
+                    + self
+                        .overlay
+                        .keys()
+                        .filter(|key| embedded.find_key(key.as_str()).is_none())
+                        .count()
+            }
+            BaseDictionary::External(external) => external.words.len(),
+        }
+    }
+
+    fn overlay(&self) -> Option<&DictMap> {
+        (!self.overlay.is_empty()).then_some(&self.overlay)
+    }
+
+    fn overlay_reverse(&self) -> &HashMap<String, Vec<(u8, String)>> {
+        self.overlay_reverse
+            .get_or_init(|| build_overlay_reverse(&self.overlay))
+    }
+
+    fn suggest_corrections(&self, word: &str, limit: usize) -> Vec<String> {
+        match &self.base {
+            BaseDictionary::Embedded(embedded) => {
+                suggest_corrections_embedded(embedded, self.overlay(), word, limit)
+            }
+            BaseDictionary::External(external) => {
+                suggest_corrections_in(&external.words, word, limit)
+            }
+        }
+    }
+
+    fn prefix_completions(&self, prefix: &str, limit: usize) -> Vec<(String, String)> {
+        match &self.base {
+            BaseDictionary::Embedded(embedded) => {
+                prefix_completions_embedded(embedded, self.overlay(), prefix, limit)
+            }
+            BaseDictionary::External(external) => {
+                prefix_completions_in(&external.words, prefix, limit)
+            }
+        }
+    }
+}
+
+impl WordSource for Dictionary {
+    fn meanings(&self, key: &str) -> Option<&str> {
+        self.entry(key).map(|entry| entry.meanings)
+    }
+}
+
 #[derive(Default)]
 struct DictionaryCache {
     current: RwLock<Option<Arc<Dictionary>>>,
@@ -44,18 +441,15 @@ impl DictionaryCache {
         if let Some(current) = &*self.current.read().expect("dictionary snapshot") {
             return Ok(current.clone());
         }
-        let words = match build_dictionary_from_dir(dir) {
-            Ok(words) => words,
+        let dictionary = match build_dictionary_from_dir(dir) {
+            Ok(dictionary) => dictionary,
             Err(error) => {
                 *self.warning.lock().expect("dictionary warning") =
                     Some(format!("外部词典加载失败，已使用内嵌词典：{error}"));
-                embedded_dictionary()?
+                Dictionary::embedded_default()?
             }
         };
-        let current = Arc::new(Dictionary {
-            words,
-            reverse: OnceLock::new(),
-        });
+        let current = Arc::new(dictionary);
         *self.current.write().expect("dictionary snapshot") = Some(current.clone());
         Ok(current)
     }
@@ -70,18 +464,15 @@ impl DictionaryCache {
         if request != self.reload_requested.load(Ordering::Acquire) {
             return Ok(());
         }
-        let words = match result {
-            Ok(words) => words,
+        let dictionary = match result {
+            Ok(dictionary) => dictionary,
             Err(error) => {
                 *self.warning.lock().expect("dictionary warning") =
                     Some(format!("词典重新加载失败，继续使用原词典：{error}"));
                 return Err(error);
             }
         };
-        *self.current.write().expect("dictionary snapshot") = Some(Arc::new(Dictionary {
-            words,
-            reverse: OnceLock::new(),
-        }));
+        *self.current.write().expect("dictionary snapshot") = Some(Arc::new(dictionary));
         *self.warning.lock().expect("dictionary warning") = None;
         Ok(())
     }
@@ -102,16 +493,20 @@ fn valid_ascii_word(word: &str, min: usize, max: usize) -> bool {
 }
 
 fn bounded_damerau(left: &[u8], right: &[u8]) -> Option<u8> {
-    if left.len().abs_diff(right.len()) > 2 {
+    if left.len().abs_diff(right.len()) > 2 || left.len() > 32 || right.len() > 32 {
         return None;
     }
-    let mut previous_previous = vec![0u8; right.len() + 1];
-    let mut previous: Vec<u8> = (0..=right.len()).map(|value| value as u8).collect();
+    let mut previous_previous = [0u8; 33];
+    let mut previous = [0u8; 33];
+    let mut current = [0u8; 33];
+    for (index, slot) in previous[..=right.len()].iter_mut().enumerate() {
+        *slot = index as u8;
+    }
     for left_index in 1..=left.len() {
-        let mut current = vec![0u8; right.len() + 1];
         current[0] = left_index as u8;
         for right_index in 1..=right.len() {
-            current[right_index] = (previous[right_index].saturating_add(1))
+            let mut distance = previous[right_index]
+                .saturating_add(1)
                 .min(current[right_index - 1].saturating_add(1))
                 .min(
                     previous[right_index - 1]
@@ -122,14 +517,150 @@ fn bounded_damerau(left: &[u8], right: &[u8]) -> Option<u8> {
                 && left[left_index - 1] == right[right_index - 2]
                 && left[left_index - 2] == right[right_index - 1]
             {
-                current[right_index] =
-                    current[right_index].min(previous_previous[right_index - 2].saturating_add(1));
+                distance = distance.min(previous_previous[right_index - 2].saturating_add(1));
             }
+            current[right_index] = distance;
         }
         previous_previous = previous;
         previous = current;
     }
-    (previous[right.len()] <= 2).then_some(previous[right.len()])
+    let distance = previous[right.len()];
+    (distance <= 2).then_some(distance)
+}
+
+fn letter_mask(word: &[u8]) -> u32 {
+    word.iter()
+        .filter(|byte| byte.is_ascii_alphabetic())
+        .fold(0u32, |mask, byte| {
+            mask | (1u32 << (byte.to_ascii_lowercase() - b'a'))
+        })
+}
+
+fn levenshtein_peq(pattern: &[u8]) -> [u64; 26] {
+    let mut peq = [0u64; 26];
+    for (index, &byte) in pattern.iter().enumerate() {
+        peq[(byte - b'a') as usize] |= 1u64 << index;
+    }
+    peq
+}
+
+/// Myers bit-parallel Levenshtein distance for patterns up to 32 bytes.
+fn levenshtein_distance(pattern_len: usize, peq: &[u64; 26], text: &[u8]) -> usize {
+    if pattern_len == 0 {
+        return text.len();
+    }
+    let last = 1u64 << (pattern_len - 1);
+    let mut positive = !0u64;
+    let mut negative = 0u64;
+    let mut score = pattern_len;
+    for &byte in text {
+        let eq = if byte.is_ascii_lowercase() {
+            peq[(byte - b'a') as usize]
+        } else {
+            0
+        };
+        let xv = eq | negative;
+        let xh = (((eq & positive).wrapping_add(positive)) ^ positive) | eq;
+        let ph = negative | !(xh | positive);
+        let mh = positive & xh;
+        if ph & last != 0 {
+            score += 1;
+        }
+        if mh & last != 0 {
+            score -= 1;
+        }
+        let ph = (ph << 1) | 1;
+        positive = (mh << 1) | !(xv | ph);
+        negative = ph & xv;
+    }
+    score
+}
+
+/// OSA distance <= 2 implies Levenshtein distance <= 4, so the bit-parallel
+/// bound cheaply rejects distant candidates before the exact DP.
+fn bounded_damerau_pruned(query: &[u8], peq: &[u64; 26], candidate: &[u8]) -> Option<u8> {
+    if levenshtein_distance(query.len(), peq, candidate) > 4 {
+        return None;
+    }
+    bounded_damerau(query, candidate)
+}
+
+fn first_meaning(meanings: &str) -> String {
+    meanings
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(96)
+        .collect()
+}
+
+fn suggest_corrections_embedded(
+    embedded: &EmbeddedDict,
+    overlay: Option<&DictMap>,
+    word: &str,
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 || !valid_ascii_word(word, 3, 32) {
+        return Vec::new();
+    }
+    let query = word.to_ascii_lowercase();
+    let query_bytes = query.as_bytes();
+    let query_mask = letter_mask(query_bytes);
+    let query_peq = levenshtein_peq(query_bytes);
+    let min_len = query.len().saturating_sub(2).max(3);
+    let max_len = (query.len() + 2).min(32);
+    let mut hits: Vec<(u8, &str)> = Vec::new();
+    for len in min_len..=max_len {
+        let Some((start, end)) = embedded.bucket_range(len) else {
+            continue;
+        };
+        for bucket_index in start..end {
+            let Some((entry_index, mask)) = embedded.candidate(bucket_index) else {
+                continue;
+            };
+            if (mask ^ query_mask).count_ones() > 4 {
+                continue;
+            }
+            let Some(candidate) = embedded.key_str_at(entry_index) else {
+                continue;
+            };
+            if overlay.is_some_and(|overlay| overlay.contains_key(candidate)) {
+                continue;
+            }
+            if let Some(distance) =
+                bounded_damerau_pruned(query_bytes, &query_peq, candidate.as_bytes())
+            {
+                hits.push((distance, candidate));
+            }
+        }
+    }
+    if let Some(overlay) = overlay {
+        for candidate in overlay.keys() {
+            if !valid_ascii_word(candidate, 3, 32)
+                || candidate.len().abs_diff(query.len()) > 2
+                || (letter_mask(candidate.as_bytes()) ^ query_mask).count_ones() > 4
+            {
+                continue;
+            }
+            if let Some(distance) =
+                bounded_damerau_pruned(query_bytes, &query_peq, candidate.as_bytes())
+            {
+                hits.push((distance, candidate.as_str()));
+            }
+        }
+    }
+    hits.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.len().cmp(&right.1.len()))
+            .then_with(|| left.1.cmp(right.1))
+    });
+    hits.into_iter()
+        .take(limit)
+        .map(|(_, candidate)| candidate.to_owned())
+        .collect()
 }
 
 pub fn suggest_corrections(word: &str, limit: usize) -> Vec<String> {
@@ -137,10 +668,14 @@ pub fn suggest_corrections(word: &str, limit: usize) -> Vec<String> {
         return Vec::new();
     }
     let snapshot = slot().current.read().expect("dictionary snapshot");
-    let Some(dictionary) = snapshot.as_ref() else {
-        return Vec::new();
-    };
-    suggest_corrections_in(&dictionary.words, word, limit)
+    if let Some(dictionary) = snapshot.as_ref() {
+        return dictionary.suggest_corrections(word, limit);
+    }
+    drop(snapshot);
+    match embedded() {
+        Ok(embedded) => suggest_corrections_embedded(embedded, None, word, limit),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn suggest_corrections_in(words: &DictMap, word: &str, limit: usize) -> Vec<String> {
@@ -174,15 +709,73 @@ fn suggest_corrections_in(words: &DictMap, word: &str, limit: usize) -> Vec<Stri
         .collect()
 }
 
+fn prefix_completions_embedded(
+    embedded: &EmbeddedDict,
+    overlay: Option<&DictMap>,
+    prefix: &str,
+    limit: usize,
+) -> Vec<(String, String)> {
+    if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
+        return Vec::new();
+    }
+    let prefix = prefix.to_ascii_lowercase();
+    let prefix_bytes = prefix.as_bytes();
+    let mut matches = Vec::new();
+    if let Some(start) = embedded.lower_bound(prefix_bytes) {
+        for index in start..embedded.entry_count {
+            let Some(key_bytes) = embedded.key_bytes_at(index) else {
+                break;
+            };
+            if !key_bytes.starts_with(prefix_bytes) {
+                break;
+            }
+            if key_bytes.len() > 32 || !key_bytes.iter().all(u8::is_ascii_alphabetic) {
+                continue;
+            }
+            let Some(key) = std::str::from_utf8(key_bytes).ok() else {
+                continue;
+            };
+            if overlay.is_some_and(|overlay| overlay.contains_key(key)) {
+                continue;
+            }
+            let Some(meanings) = embedded.meanings_at(index) else {
+                continue;
+            };
+            matches.push((key.to_owned(), first_meaning(meanings)));
+        }
+    }
+    if let Some(overlay) = overlay {
+        for (key, entry) in overlay {
+            if key.len() <= 32
+                && key.bytes().all(|byte| byte.is_ascii_alphabetic())
+                && key.starts_with(&prefix)
+            {
+                matches.push((key.clone(), first_meaning(&entry.meanings)));
+            }
+        }
+    }
+    matches.sort_by(|left, right| {
+        left.0
+            .len()
+            .cmp(&right.0.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    matches.into_iter().take(limit).collect()
+}
+
 pub fn prefix_completions(prefix: &str, limit: usize) -> Vec<(String, String)> {
     if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
         return Vec::new();
     }
     let snapshot = slot().current.read().expect("dictionary snapshot");
-    let Some(dictionary) = snapshot.as_ref() else {
-        return Vec::new();
-    };
-    prefix_completions_in(&dictionary.words, prefix, limit)
+    if let Some(dictionary) = snapshot.as_ref() {
+        return dictionary.prefix_completions(prefix, limit);
+    }
+    drop(snapshot);
+    match embedded() {
+        Ok(embedded) => prefix_completions_embedded(embedded, None, prefix, limit),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn prefix_completions_in(words: &DictMap, prefix: &str, limit: usize) -> Vec<(String, String)> {
@@ -197,18 +790,7 @@ fn prefix_completions_in(words: &DictMap, prefix: &str, limit: usize) -> Vec<(St
                 && word.bytes().all(|byte| byte.is_ascii_alphabetic())
                 && word.starts_with(&prefix)
         })
-        .map(|(word, entry)| {
-            let meaning = entry
-                .meanings
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .unwrap_or_default()
-                .chars()
-                .take(96)
-                .collect();
-            (word.clone(), meaning)
-        })
+        .map(|(word, entry)| (word.clone(), first_meaning(&entry.meanings)))
         .collect();
     matches.sort_by(|left, right| {
         left.0
@@ -291,18 +873,6 @@ fn parse_csv_into<R: Read>(
     Ok(())
 }
 
-fn embedded_dictionary() -> Result<DictMap, String> {
-    let mut map = DictMap::new();
-    parse_csv_into(
-        GzDecoder::new(&include_bytes!("../../assets/ecdict.csv.gz")[..]),
-        b',',
-        false,
-        &mut map,
-    )
-    .map_err(|error| format!("内嵌词典加载失败：{error}"))?;
-    Ok(map)
-}
-
 fn load_dictionary_file(
     path: &Path,
     delimiter: u8,
@@ -324,29 +894,41 @@ fn load_dictionary_file(
     Ok(true)
 }
 
-fn build_dictionary_from_dir(dir: &Path) -> Result<DictMap, String> {
-    let mut map = DictMap::new();
+fn build_dictionary_from_dir(dir: &Path) -> Result<Dictionary, String> {
+    let mut external = DictMap::new();
     let mut external_base = false;
     for name in ["ecdict.csv.gz", "ecdict.csv"] {
-        if load_dictionary_file(&dir.join(name), b',', false, &mut map)? {
+        if load_dictionary_file(&dir.join(name), b',', false, &mut external)? {
             external_base = true;
-            if map.is_empty() {
+            if external.is_empty() {
                 return Err(format!("{}：没有有效词条。", dir.join(name).display()));
             }
             break;
         }
     }
-    if !external_base {
-        map = embedded_dictionary()?;
+    if external_base {
+        for (name, delimiter) in OVERLAY_FILES {
+            load_dictionary_file(&dir.join(name), delimiter, true, &mut external)?;
+        }
+        return Ok(Dictionary {
+            base: BaseDictionary::External(ExternalDictionary {
+                words: external,
+                reverse: OnceLock::new(),
+            }),
+            overlay: DictMap::new(),
+            overlay_reverse: OnceLock::new(),
+        });
     }
-    for (name, delimiter) in [
-        ("dictionary.csv", b','),
-        ("custom_dict.csv", b','),
-        ("custom_dict.tsv", b'\t'),
-    ] {
-        load_dictionary_file(&dir.join(name), delimiter, true, &mut map)?;
+
+    let mut overlay = DictMap::new();
+    for (name, delimiter) in OVERLAY_FILES {
+        load_dictionary_file(&dir.join(name), delimiter, true, &mut overlay)?;
     }
-    Ok(map)
+    Ok(Dictionary {
+        base: BaseDictionary::Embedded(*embedded()?),
+        overlay,
+        overlay_reverse: OnceLock::new(),
+    })
 }
 
 fn entries() -> Result<Arc<Dictionary>, TranslateError> {
@@ -675,7 +1257,10 @@ fn extract_stub_lemma(meanings: &str) -> Option<String> {
 
 /// Fast O(1) hash probes against ECDICT to surface sibling verb/noun/adjective
 /// derivatives (e.g. `configure` <-> `configuration` / `configurable`).
-fn discover_offline_derivatives(lemma: &str, map: &DictMap) -> Vec<(String, String)> {
+fn discover_offline_derivatives<W: WordSource + ?Sized>(
+    lemma: &str,
+    map: &W,
+) -> Vec<(String, String)> {
     if lemma.len() < 3 || lemma.contains(' ') {
         return Vec::new();
     }
@@ -723,10 +1308,10 @@ fn discover_offline_derivatives(lemma: &str, map: &DictMap) -> Vec<(String, Stri
 
     let mut out = Vec::new();
     for cand in candidates {
-        let Some(raw) = map.get(&cand) else {
+        let Some(meanings) = map.meanings(&cand) else {
             continue;
         };
-        let items = parse_pos_items(&raw.meanings);
+        let items = parse_pos_items(meanings);
         if let Some(first_pos) = items.iter().find(|i| !i.pos.is_empty()) {
             let brief = first_pos
                 .meaning
@@ -748,24 +1333,27 @@ fn discover_offline_derivatives(lemma: &str, map: &DictMap) -> Vec<(String, Stri
 }
 
 /// Discover standard inflected forms present in ECDICT for a base lemma.
-fn discover_offline_word_forms(lemma: &str, map: &DictMap) -> Vec<(String, String)> {
+fn discover_offline_word_forms<W: WordSource + ?Sized>(
+    lemma: &str,
+    map: &W,
+) -> Vec<(String, String)> {
     if lemma.len() < 2 || lemma.contains(' ') {
         return Vec::new();
     }
-    let Some(base) = map.get(lemma) else {
+    let Some(base_meanings) = map.meanings(lemma) else {
         return Vec::new();
     };
     let mut noun = false;
     let mut verb = false;
-    for (pos, _) in base.meanings.lines().filter_map(super::split_pos_line) {
+    for (pos, _) in base_meanings.lines().filter_map(super::split_pos_line) {
         noun |= pos == "n.";
         verb |= pos.starts_with('v');
     }
     let mut forms = Vec::new();
     let mut add = |label: &str, candidates: Vec<String>| {
-        if let Some(word) = candidates.into_iter().find(|s| {
-            map.get(s).is_some_and(|entry| {
-                extract_stub_lemma(&entry.meanings).is_none_or(|base| base == lemma)
+        if let Some(word) = candidates.into_iter().find(|candidate| {
+            map.meanings(candidate).is_some_and(|meanings| {
+                extract_stub_lemma(meanings).is_none_or(|base| base == lemma)
             })
         }) {
             forms.push((label.to_owned(), word));
@@ -823,11 +1411,10 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     }
     let key = cleaned.to_ascii_lowercase();
     let dictionary = entries()?;
-    let map = &dictionary.words;
 
-    if let Some(exact) = map.get(&key) {
-        let mut meanings = exact.meanings.clone();
-        let mut phonetic = exact.phonetic.clone();
+    if let Some(exact) = dictionary.entry(&key) {
+        let mut meanings = exact.meanings.to_owned();
+        let mut phonetic = exact.phonetic.to_owned();
         let mut base_lemma = None;
         let mut pos_items = parse_pos_items(&meanings);
         let has_real_pos = pos_items.iter().any(|i| !i.pos.is_empty());
@@ -835,19 +1422,19 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         // If exact hit is only an inflection stub (e.g. `ran -> run的过去式`), enrich from lemma.
         if !has_real_pos
             && let Some(lemma) = extract_stub_lemma(&meanings)
-            && let Some(base) = map.get(&lemma)
+            && let Some(base) = dictionary.entry(&lemma)
         {
-            base_lemma = Some(lemma.clone());
+            base_lemma = Some(lemma);
             if phonetic.is_empty() {
-                phonetic = base.phonetic.clone();
+                phonetic = base.phonetic.to_owned();
             }
             meanings = format!("{meanings}\n{}", base.meanings);
             pos_items = parse_pos_items(&meanings);
         }
 
         let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
-        let word_forms = discover_offline_word_forms(target_for_rel, map);
-        let derivatives = discover_offline_derivatives(target_for_rel, map);
+        let word_forms = discover_offline_word_forms(target_for_rel, dictionary.as_ref());
+        let derivatives = discover_offline_derivatives(target_for_rel, dictionary.as_ref());
         return Ok(DictionaryEntry {
             headword: cleaned,
             base_lemma,
@@ -863,21 +1450,22 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
 
     // Fallback to morphological lemmatization (`configured` -> `configure`, `runs` -> `run`).
     for (lemma, relation) in lemma_candidates(&key) {
-        if let Some(base) = map.get(&lemma) {
-            let pos_items = parse_pos_items(&base.meanings);
+        if let Some(base) = dictionary.entry(&lemma) {
+            let base_meanings = base.meanings.to_owned();
+            let pos_items = parse_pos_items(&base_meanings);
             let mut word_forms = vec![(relation.to_owned(), cleaned.clone())];
-            for (lbl, wf) in discover_offline_word_forms(&lemma, map) {
+            for (lbl, wf) in discover_offline_word_forms(&lemma, dictionary.as_ref()) {
                 if !word_forms.iter().any(|(_, existing)| existing == &wf) {
                     word_forms.push((lbl, wf));
                 }
             }
-            let derivatives = discover_offline_derivatives(&lemma, map);
+            let derivatives = discover_offline_derivatives(&lemma, dictionary.as_ref());
             return Ok(DictionaryEntry {
                 headword: cleaned,
                 base_lemma: Some(lemma),
-                meanings: base.meanings.clone(),
+                meanings: base_meanings,
                 pos_items,
-                phonetic: base.phonetic.clone(),
+                phonetic: base.phonetic.to_owned(),
                 uk_phonetic: String::new(),
                 us_phonetic: String::new(),
                 word_forms,
@@ -890,6 +1478,43 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
 }
 
 const REVERSE_POS: [&str; 7] = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
+
+fn build_overlay_reverse(overlay: &DictMap) -> HashMap<String, Vec<(u8, String)>> {
+    let mut index: HashMap<String, Vec<(u8, String)>> = HashMap::new();
+    for (eng_word, raw) in overlay {
+        if eng_word.len() < 2 || eng_word.len() > 18 || eng_word.contains([' ', '-', '\'']) {
+            continue;
+        }
+        for line in raw.meanings.lines() {
+            let Some((pos, rest)) = super::split_pos_line(line) else {
+                continue;
+            };
+            let pos = match pos.as_str() {
+                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.",
+                other => other,
+            };
+            let Some(rank) = REVERSE_POS.iter().position(|&p| p == pos) else {
+                continue;
+            };
+            for term in rest
+                .split([',', '，', '、', ';', '；', '(', '（', ')', '）', ']'])
+                .map(str::trim)
+            {
+                if is_short_cjk_word_query(term) && clean_lookup_word(term) == term {
+                    index
+                        .entry(term.to_owned())
+                        .or_default()
+                        .push((rank as u8, eng_word.clone()));
+                }
+            }
+        }
+    }
+    for hits in index.values_mut() {
+        hits.sort_unstable_by(|(a, x), (b, y)| (*a, x.len(), x).cmp(&(*b, y.len(), y)));
+        hits.dedup();
+    }
+    index
+}
 
 fn build_gloss_index(words: &DictMap) -> GlossIndex {
     let mut index = GlossIndex::new();
@@ -929,38 +1554,135 @@ fn build_gloss_index(words: &DictMap) -> GlossIndex {
     index
 }
 
+fn reverse_entry_from_hits<'a, I>(term: &str, hits: I) -> Option<DictionaryEntry>
+where
+    I: IntoIterator<Item = (u8, &'a str)>,
+{
+    let mut iter = hits.into_iter().peekable();
+    let mut pos_items = Vec::new();
+    let mut lines = Vec::new();
+    while let Some(&(rank, _)) = iter.peek() {
+        let pos = *REVERSE_POS.get(rank as usize)?;
+        let mut words = Vec::with_capacity(5);
+        while let Some(&(next_rank, word)) = iter.peek() {
+            if next_rank != rank {
+                break;
+            }
+            iter.next();
+            if words.len() < 5 {
+                words.push(word);
+            }
+        }
+        let joined = words.join(" / ");
+        lines.push(format!("{pos} {joined}"));
+        pos_items.push(PosItem::simple(pos, joined));
+    }
+    Some(DictionaryEntry {
+        headword: term.to_owned(),
+        meanings: lines.join("\n"),
+        pos_items,
+        ..Default::default()
+    })
+}
+
+fn embedded_reverse_entry(embedded: &EmbeddedDict, term: &str) -> Option<DictionaryEntry> {
+    let term_index = embedded.find_term(term)?;
+    let (_, post_start, post_count) = embedded.term_meta(term_index)?;
+    let range = embedded.posting_range(post_start, post_count)?;
+    let mut pos_items = Vec::new();
+    let mut lines = Vec::new();
+    let mut index = range.start;
+    while index < range.end {
+        let first = embedded.posting(index)?;
+        let rank = (first >> 24) as u8;
+        let pos = *REVERSE_POS.get(rank as usize)?;
+        let mut words = Vec::with_capacity(5);
+        while index < range.end && words.len() < 5 {
+            let posting = embedded.posting(index)?;
+            if (posting >> 24) as u8 != rank {
+                break;
+            }
+            let entry_index = (posting & 0x00FF_FFFF) as usize;
+            words.push(embedded.key_str_at(entry_index)?);
+            index += 1;
+        }
+        while index < range.end {
+            let posting = embedded.posting(index)?;
+            if (posting >> 24) as u8 != rank {
+                break;
+            }
+            index += 1;
+        }
+        let joined = words.join(" / ");
+        lines.push(format!("{pos} {joined}"));
+        pos_items.push(PosItem::simple(pos, joined));
+    }
+    Some(DictionaryEntry {
+        headword: term.to_owned(),
+        meanings: lines.join("\n"),
+        pos_items,
+        ..Default::default()
+    })
+}
+
+fn merged_reverse_entry(
+    dictionary: &Dictionary,
+    embedded: &EmbeddedDict,
+    term: &str,
+) -> Option<DictionaryEntry> {
+    let mut hits: Vec<(u8, String)> = Vec::new();
+    if let Some(term_index) = embedded.find_term(term) {
+        let (_, post_start, post_count) = embedded.term_meta(term_index)?;
+        for index in embedded.posting_range(post_start, post_count)? {
+            let posting = embedded.posting(index)?;
+            let rank = (posting >> 24) as u8;
+            let entry_index = (posting & 0x00FF_FFFF) as usize;
+            let word = embedded.key_str_at(entry_index)?;
+            if dictionary.overlay.contains_key(word) {
+                continue;
+            }
+            hits.push((rank, word.to_owned()));
+        }
+    }
+    if let Some(overlay_hits) = dictionary.overlay_reverse().get(term) {
+        hits.extend(overlay_hits.iter().cloned());
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort_unstable_by(|(a, x), (b, y)| (*a, x.len(), x).cmp(&(*b, y.len(), y)));
+    hits.dedup();
+    reverse_entry_from_hits(term, hits.iter().map(|(rank, word)| (*rank, word.as_str())))
+}
+
+fn external_reverse_entry(external: &ExternalDictionary, term: &str) -> Option<DictionaryEntry> {
+    let hits = external
+        .reverse
+        .get_or_init(|| build_gloss_index(&external.words))
+        .get(term)?;
+    reverse_entry_from_hits(
+        term,
+        hits.iter().map(|(rank, word)| (*rank as u8, word.as_ref())),
+    )
+}
+
 pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, TranslateError> {
     let term = clean_lookup_word(cjk_word);
     if !is_short_cjk_word_query(term) {
         return Ok(None);
     }
     let dictionary = entries()?;
-    let Some(hits) = dictionary
-        .reverse
-        .get_or_init(|| build_gloss_index(&dictionary.words))
-        .get(term)
-    else {
-        return Ok(None);
+    let entry = match &dictionary.base {
+        BaseDictionary::Embedded(embedded) => {
+            if dictionary.overlay.is_empty() {
+                embedded_reverse_entry(embedded, term)
+            } else {
+                merged_reverse_entry(&dictionary, embedded, term)
+            }
+        }
+        BaseDictionary::External(external) => external_reverse_entry(external, term),
     };
-    let mut pos_items = Vec::new();
-    let mut lines = Vec::new();
-    for group in hits.chunk_by(|a, b| a.0 == b.0) {
-        let pos = REVERSE_POS[group[0].0];
-        let joined = group
-            .iter()
-            .take(5)
-            .map(|(_, word)| word.as_ref())
-            .collect::<Vec<_>>()
-            .join(" / ");
-        lines.push(format!("{pos} {joined}"));
-        pos_items.push(PosItem::simple(pos, joined));
-    }
-    Ok(Some(DictionaryEntry {
-        headword: term.to_owned(),
-        meanings: lines.join("\n"),
-        pos_items,
-        ..Default::default()
-    }))
+    Ok(entry)
 }
 
 pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError> {
@@ -1091,7 +1813,7 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
             let cache = DictionaryCache::default();
             let original = cache.load(dir.path()).unwrap();
-            prop_assert_eq!(original.words.len(), meanings.len());
+            prop_assert_eq!(original.word_count(), meanings.len());
             let cut = cut_seed % bytes.len();
             std::fs::write(&path, &bytes[..cut]).unwrap();
             let error = cache.reload(dir.path(), cache.request_reload()).unwrap_err();
@@ -1109,9 +1831,12 @@ mod tests {
             std::fs::write(dir.path().join("custom_dict.tsv"), "word0\tfinal\n").unwrap();
             cache.reload(dir.path(), cache.request_reload()).unwrap();
             let updated = cache.load(dir.path()).unwrap();
-            prop_assert_eq!(updated.words.len(), meanings.len());
-            prop_assert_eq!(&updated.words["word0"].meanings, "final");
-            prop_assert_eq!(&original.words["word0"].meanings, &format!("n. {}", meanings[0]));
+            prop_assert_eq!(updated.word_count(), meanings.len());
+            prop_assert_eq!(updated.entry("word0").unwrap().meanings, "final");
+            prop_assert_eq!(
+                original.entry("word0").unwrap().meanings,
+                format!("n. {}", meanings[0])
+            );
         }
     }
 
@@ -1126,8 +1851,8 @@ mod tests {
             std::fs::write(&path, invalid).unwrap();
             let cache = DictionaryCache::default();
             let current = cache.load(dir.path()).unwrap();
-            assert!(current.words.contains_key("world"));
-            assert!(current.words.len() > 40_000);
+            assert!(current.contains_key("world"));
+            assert!(current.word_count() > 40_000);
             let warning = cache.warning.lock().unwrap().take().unwrap();
             assert!(warning.contains("custom_dict.csv"));
             assert!(warning.contains('2'));
@@ -1146,7 +1871,12 @@ mod tests {
         cache.reload(new.path(), second).unwrap();
         cache.reload(old.path(), first).unwrap();
         assert_eq!(
-            cache.load(new.path()).unwrap().words["word"].meanings,
+            cache
+                .load(new.path())
+                .unwrap()
+                .entry("word")
+                .unwrap()
+                .meanings,
             "new"
         );
     }
@@ -1218,14 +1948,16 @@ mod tests {
         )
         .unwrap();
 
-        let map = build_dictionary_from_dir(&tmp_dir).unwrap();
-        assert!(map["word"].meanings.contains('词'));
+        let dictionary = build_dictionary_from_dir(&tmp_dir).unwrap();
+        assert!(dictionary.entry("word").unwrap().meanings.contains('词'));
         assert_eq!(
-            map.get("glosyn_custom_term").map(|e| e.meanings.as_str()),
+            dictionary
+                .entry("glosyn_custom_term")
+                .map(|entry| entry.meanings),
             Some("n. 自定义词库测试释义")
         );
         assert_eq!(
-            map.get("hello").map(|e| e.meanings.as_str()),
+            dictionary.entry("hello").map(|entry| entry.meanings),
             Some("int. 自定义覆盖问候")
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1264,5 +1996,208 @@ mod tests {
         let entry = lookup_cjk_pos("记录").unwrap().expect("cjk lookup 记录");
         assert!(entry.pos_items.iter().any(|i| i.pos == "n."));
         assert!(entry.pos_items.iter().any(|i| i.pos == "v."));
+    }
+
+    #[test]
+    fn embedded_binary_rejects_corrupt_headers_and_truncation() {
+        let original = embedded().unwrap().bytes;
+        assert_eq!(&original[..8], b"GLOSDICT");
+        let parsed = EmbeddedDict::parse(original).unwrap();
+        assert!(parsed.entry_count > 40_000);
+        let leak = |bytes: Vec<u8>| -> &'static [u8] { Box::leak(bytes.into_boxed_slice()) };
+
+        let mut bad_magic = original.to_vec();
+        bad_magic[0] ^= 1;
+        assert!(EmbeddedDict::parse(leak(bad_magic)).is_err());
+
+        let mut bad_version = original.to_vec();
+        bad_version[8..12].copy_from_slice(&99u32.to_le_bytes());
+        assert!(
+            EmbeddedDict::parse(leak(bad_version))
+                .err()
+                .unwrap()
+                .contains("版本")
+        );
+
+        let truncated = original[..original.len() - 10].to_vec();
+        assert!(EmbeddedDict::parse(leak(truncated)).is_err());
+
+        let mut bad_pool = original.to_vec();
+        let pool_len = u32::from_le_bytes(original[24..28].try_into().unwrap());
+        bad_pool[24..28].copy_from_slice(&(pool_len - 1).to_le_bytes());
+        assert!(EmbeddedDict::parse(leak(bad_pool)).is_err());
+    }
+
+    #[test]
+    fn embedded_completion_and_correction_match_legacy_full_scan() {
+        let mut legacy = DictMap::new();
+        parse_csv_into(
+            GzDecoder::new(&include_bytes!("../../assets/ecdict.csv.gz")[..]),
+            b',',
+            false,
+            &mut legacy,
+        )
+        .unwrap();
+        let embedded = embedded().unwrap();
+        for prefix in ["config", "ephem", "wor", "runn", "hello", "z", ""] {
+            for limit in [0, 1, 4, 8, 64] {
+                assert_eq!(
+                    prefix_completions_embedded(embedded, None, prefix, limit),
+                    prefix_completions_in(&legacy, prefix, limit),
+                    "prefix={prefix} limit={limit}"
+                );
+            }
+        }
+        for word in [
+            "ephemerl",
+            "recieve",
+            "configured",
+            "helllo",
+            "worl",
+            "abc",
+            "xyzzy",
+            "teh",
+        ] {
+            for limit in [0, 1, 4, 8, 64] {
+                assert_eq!(
+                    suggest_corrections_embedded(embedded, None, word, limit),
+                    suggest_corrections_in(&legacy, word, limit),
+                    "word={word} limit={limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_overlay_applies_to_lookup_reverse_completion_and_corrections() {
+        let embedded = embedded().unwrap();
+        let term_index = embedded.find_term("记录").expect("reverse term 记录");
+        let (_, post_start, _) = embedded.term_meta(term_index).unwrap();
+        let posting = embedded.posting(post_start as usize).unwrap();
+        let overridden = embedded
+            .key_str_at((posting & 0x00FF_FFFF) as usize)
+            .unwrap()
+            .to_owned();
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("custom_dict.csv"),
+            format!(
+                "{overridden},n. 无关释义\nconfigure,n. 覆盖配置\nglosyword,\"n. 叠加测试\nsecond line\"\n"
+            ),
+        )
+        .unwrap();
+        let dictionary = build_dictionary_from_dir(dir.path()).unwrap();
+        assert_eq!(
+            dictionary.entry("configure").unwrap().meanings,
+            "n. 覆盖配置"
+        );
+        assert_eq!(
+            dictionary.entry("glosyword").unwrap().meanings,
+            "n. 叠加测试\nsecond line"
+        );
+
+        let stale = merged_reverse_entry(&dictionary, embedded, "记录").unwrap();
+        let words: Vec<&str> = stale
+            .pos_items
+            .iter()
+            .flat_map(|item| item.meaning.split(" / ").map(str::trim))
+            .collect();
+        assert!(!words.contains(&overridden.as_str()));
+
+        let overlay_reverse = merged_reverse_entry(&dictionary, embedded, "叠加测试").unwrap();
+        assert!(
+            overlay_reverse
+                .pos_items
+                .iter()
+                .any(|item| item.meaning == "glosyword")
+        );
+
+        let prefix = prefix_completions_embedded(embedded, dictionary.overlay(), "config", 8);
+        assert_eq!(
+            prefix
+                .iter()
+                .filter(|(word, _)| word == "configure")
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![("configure".to_owned(), "n. 覆盖配置".to_owned())]
+        );
+        let overlay_prefix =
+            prefix_completions_embedded(embedded, dictionary.overlay(), "glosy", 8);
+        assert_eq!(
+            overlay_prefix,
+            vec![("glosyword".to_owned(), "n. 叠加测试".to_owned())]
+        );
+        let corrections =
+            suggest_corrections_embedded(embedded, dictionary.overlay(), "glosywrd", 4);
+        assert!(corrections.contains(&"glosyword".to_owned()));
+    }
+
+    #[test]
+    fn bounded_damerau_uses_bounded_stack_storage_for_long_words() {
+        assert_eq!(bounded_damerau(b"recieve", b"receive"), Some(1));
+        assert_eq!(bounded_damerau(b"a", b"a"), Some(0));
+        let longest = [b'a'; 32];
+        assert_eq!(bounded_damerau(&longest, &longest), Some(0));
+        let too_long = [b'a'; 33];
+        assert_eq!(bounded_damerau(&too_long, &too_long), None);
+        assert!(
+            prefix_completions("config", 8)
+                .iter()
+                .any(|(w, _)| w == "configure")
+        );
+        assert!(suggest_corrections("ephemerl", 4).contains(&"ephemeral".to_owned()));
+    }
+
+    #[test]
+    fn bit_parallel_levenshtein_and_pruned_osa_match_reference() {
+        fn reference_levenshtein(left: &[u8], right: &[u8]) -> usize {
+            let mut previous: Vec<usize> = (0..=right.len()).collect();
+            for (left_index, left_byte) in left.iter().enumerate() {
+                let mut current = vec![left_index + 1];
+                for (right_index, right_byte) in right.iter().enumerate() {
+                    current.push(
+                        (previous[right_index + 1] + 1)
+                            .min(current[right_index] + 1)
+                            .min(previous[right_index] + usize::from(left_byte != right_byte)),
+                    );
+                }
+                previous = current;
+            }
+            previous[right.len()]
+        }
+
+        let pairs = [
+            ("ephemerl", "ephemeral"),
+            ("recieve", "receive"),
+            ("abcd", "badc"),
+            ("abcdef", "fedcba"),
+            ("abcdefgh", "abcdefgi"),
+            ("abcdefgh", "bcdefghi"),
+            ("configured", "configuration"),
+            ("hello", "yellow"),
+            ("zzzzzzzz", "zzzzzzzz"),
+        ];
+        for (query, candidate) in pairs {
+            let peq = levenshtein_peq(query.as_bytes());
+            assert_eq!(
+                levenshtein_distance(query.len(), &peq, candidate.as_bytes()),
+                reference_levenshtein(query.as_bytes(), candidate.as_bytes()),
+                "query={query} candidate={candidate}"
+            );
+            assert_eq!(
+                bounded_damerau_pruned(query.as_bytes(), &peq, candidate.as_bytes()),
+                bounded_damerau(query.as_bytes(), candidate.as_bytes()),
+                "query={query} candidate={candidate}"
+            );
+        }
+        let longest = [b'a'; 32];
+        let peq = levenshtein_peq(&longest);
+        assert_eq!(levenshtein_distance(32, &peq, &longest), 0);
+        let last_changed = [b'a'; 31].into_iter().chain(*b"b").collect::<Vec<_>>();
+        assert_eq!(
+            bounded_damerau_pruned(&longest, &peq, &last_changed),
+            Some(1)
+        );
     }
 }

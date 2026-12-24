@@ -1,14 +1,14 @@
 use super::{ProviderResult, Request, Service};
 use crate::config::Settings;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_ENTRIES: usize = 300;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryKey([u8; 32]);
 
 impl QueryKey {
@@ -67,38 +67,75 @@ struct Entry {
     result: ProviderResult,
     inserted: Instant,
     bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct TranslationCache {
-    entries: VecDeque<Entry>,
+    entries: Vec<Option<Entry>>,
+    index: HashMap<QueryKey, usize>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     bytes: usize,
 }
 
 impl TranslationCache {
     pub fn get(&mut self, key: QueryKey) -> Option<ProviderResult> {
-        while self
-            .entries
-            .front()
-            .is_some_and(|entry| entry.inserted.elapsed() >= LIFETIME)
-        {
-            self.remove_at(0);
-        }
-        self.entries
-            .iter()
-            .find(|entry| entry.key == key)
+        self.purge_expired();
+        let index = *self.index.get(&key)?;
+        self.entries[index]
+            .as_ref()
             .map(|entry| entry.result.clone())
     }
 
-    fn remove_at(&mut self, index: usize) {
-        if let Some(entry) = self.entries.remove(index) {
-            self.bytes -= entry.bytes;
+    fn purge_expired(&mut self) {
+        while let Some(index) = self.head {
+            let expired = self.entries[index]
+                .as_ref()
+                .is_some_and(|entry| entry.inserted.elapsed() >= LIFETIME);
+            if !expired {
+                break;
+            }
+            self.detach(index);
         }
     }
 
+    fn evict_oldest(&mut self) {
+        if let Some(index) = self.head {
+            self.detach(index);
+        }
+    }
+
+    fn detach(&mut self, index: usize) {
+        let Some(entry) = self.entries[index].take() else {
+            return;
+        };
+        match entry.prev {
+            Some(prev) => {
+                if let Some(prev_entry) = self.entries[prev].as_mut() {
+                    prev_entry.next = entry.next;
+                }
+            }
+            None => self.head = entry.next,
+        }
+        match entry.next {
+            Some(next) => {
+                if let Some(next_entry) = self.entries[next].as_mut() {
+                    next_entry.prev = entry.prev;
+                }
+            }
+            None => self.tail = entry.prev,
+        }
+        self.index.remove(&entry.key);
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
+        self.free.push(index);
+    }
+
     pub fn remove(&mut self, key: QueryKey) {
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            self.remove_at(index);
+        if let Some(index) = self.index.get(&key).copied() {
+            self.detach(index);
         }
     }
 
@@ -113,15 +150,35 @@ impl TranslationCache {
             return;
         }
         self.remove(key);
-        while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
-            self.remove_at(0);
+        while self.index.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
+            self.evict_oldest();
         }
-        self.entries.push_back(Entry {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                self.entries.push(None);
+                self.entries.len() - 1
+            }
+        };
+        let prev = self.tail;
+        self.entries[index] = Some(Entry {
             key,
             result: result.clone(),
             inserted: Instant::now(),
             bytes,
+            prev,
+            next: None,
         });
+        match prev {
+            Some(prev) => {
+                if let Some(prev_entry) = self.entries[prev].as_mut() {
+                    prev_entry.next = Some(index);
+                }
+            }
+            None => self.head = Some(index),
+        }
+        self.tail = Some(index);
+        self.index.insert(key, index);
         self.bytes += bytes;
     }
 }
@@ -135,16 +192,51 @@ mod tests {
         let mut cache = TranslationCache::default();
         let mut result = ProviderResult::default();
         cache.insert(QueryKey([0; 32]), &result);
-        assert!(cache.entries.is_empty());
+        assert!(cache.index.is_empty());
         result.text = "a".repeat(64 * 1024);
         for i in 0..100 {
             cache.insert(QueryKey([i; 32]), &result);
         }
         assert_eq!(cache.bytes, MAX_BYTES);
         assert!(cache.get(QueryKey([0; 32])).is_none());
-        cache.entries.front_mut().unwrap().inserted -= LIFETIME;
+        for entry in cache.entries.iter_mut().flatten() {
+            if entry.key == QueryKey([36; 32]) {
+                entry.inserted -= LIFETIME;
+            }
+        }
         assert!(cache.get(QueryKey([36; 32])).is_none());
         assert!(cache.get(QueryKey([99; 32])).is_some());
+    }
+
+    #[test]
+    fn remove_and_replace_keep_index_order_and_bytes_consistent() {
+        let mut cache = TranslationCache::default();
+        let mut result = ProviderResult {
+            text: "first".into(),
+            ..Default::default()
+        };
+        for key in 0..10u8 {
+            cache.insert(QueryKey([key; 32]), &result);
+        }
+        cache.remove(QueryKey([4; 32]));
+        assert!(cache.get(QueryKey([4; 32])).is_none());
+        assert_eq!(cache.index.len(), 9);
+        assert_eq!(cache.bytes, 9 * "first".len());
+        result.text = "second".into();
+        cache.insert(QueryKey([2; 32]), &result);
+        assert_eq!(cache.get(QueryKey([2; 32])).unwrap().text, "second");
+        assert_eq!(cache.index.len(), 9);
+        assert_eq!(cache.bytes, 8 * "first".len() + "second".len());
+        assert_eq!(cache.head, cache.index.get(&QueryKey([0; 32])).copied());
+        assert_eq!(cache.tail, cache.index.get(&QueryKey([2; 32])).copied());
+
+        for entry in cache.entries.iter_mut().flatten() {
+            entry.inserted -= LIFETIME;
+        }
+        assert!(cache.get(QueryKey([0; 32])).is_none());
+        assert!(cache.index.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.head.is_none() && cache.tail.is_none());
     }
 
     #[test]

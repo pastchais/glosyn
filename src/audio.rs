@@ -1,6 +1,7 @@
 //! Dictionary human pronunciation streaming (UK/US) with automatic offline
 //! SAPI TTS fallback, active playback tracking, and click-to-stop cancellation.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -204,38 +205,33 @@ fn is_english_pronounceable(text: &str) -> bool {
     (1..=4).contains(&t.split_whitespace().count())
 }
 
-fn audio_http_client() -> Option<reqwest::Client> {
-    static CLIENT: OnceLock<Mutex<(Option<String>, Option<reqwest::Client>)>> = OnceLock::new();
-    let proxy = crate::platform::system_proxy_url();
-    let build = |proxy_url: &Option<String>| -> Option<reqwest::Client> {
-        crate::http_client::build(
-            reqwest::Client::builder().timeout(Duration::from_millis(2600)),
-            proxy_url.as_deref(),
-        )
-        .ok()
-    };
-    let cache = CLIENT.get_or_init(|| Mutex::new((proxy.clone(), build(&proxy))));
-    if let Ok(mut guard) = cache.lock() {
-        if guard.0 != proxy || guard.1.is_none() {
-            guard.0 = proxy.clone();
-            guard.1 = build(&proxy);
-        }
-        return guard.1.clone();
+static RUNTIME_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// Inject the application's shared Tokio runtime for audio downloads.
+#[allow(dead_code)] // Wired by application startup outside the Track 1A file boundary.
+pub fn set_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = RUNTIME_HANDLE.set(handle);
+}
+
+fn block_on_audio<F: Future>(
+    handle: Option<&tokio::runtime::Handle>,
+    future: F,
+) -> Option<F::Output> {
+    if let Some(handle) = handle {
+        return Some(handle.block_on(future));
     }
-    build(&proxy)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    Some(runtime.block_on(future))
+}
+
+fn run_audio_future<F: Future>(future: F) -> Option<F::Output> {
+    block_on_audio(RUNTIME_HANDLE.get(), future)
 }
 
 fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
-    static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    let rt = RT
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-        })
-        .as_ref()?;
-
     let normalized = clean_pronounce_word(word).replace('’', "'");
     if normalized.is_empty() {
         return None;
@@ -249,21 +245,27 @@ fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
         &[("audio", normalized.as_str()), ("type", voice_type)],
     )
     .ok()?;
-    let client = audio_http_client()?;
+    let client = crate::translate::providers::shared_client().ok()?;
 
-    rt.block_on(async move {
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = crate::http_body::read_bytes(resp, 2 * 1024 * 1024)
-            .await
-            .ok()?;
-        if bytes.len() < 128 {
-            return None;
-        }
-        Some(bytes)
+    run_audio_future(async move {
+        tokio::time::timeout(Duration::from_millis(2600), async {
+            let resp = client.get(url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = crate::http_body::read_bytes(resp, 2 * 1024 * 1024)
+                .await
+                .ok()?;
+            if bytes.len() < 128 {
+                return None;
+            }
+            Some(bytes)
+        })
+        .await
+        .ok()
+        .flatten()
     })
+    .flatten()
 }
 
 fn play_mp3_in_memory(bytes: &[u8], seq: u64) -> bool {
@@ -354,33 +356,68 @@ fn speak_job(job: &SpeakJob, engine: &mut Option<tts::Tts>) -> Result<(), String
     Err("朗读超过 45 秒，已停止，请缩短文本后重试。".into())
 }
 
-fn audio_worker(rx: mpsc::Receiver<()>, pending: std::sync::Arc<Mutex<Option<SpeakJob>>>) {
-    let mut com_initialized = false;
-    let mut engine = None;
-    while rx.recv().is_ok() {
-        let Some(job) = pending.lock().expect("audio pending").take() else {
+const AUDIO_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn listen_audio_jobs(
+    rx: mpsc::Receiver<()>,
+    pending: std::sync::Arc<Mutex<Option<SpeakJob>>>,
+    idle: Duration,
+    handle: &mut impl FnMut(&SpeakJob) -> Result<(), String>,
+) {
+    let mut rx = Some(rx);
+    loop {
+        let job = {
+            let receiver = rx.as_ref().expect("audio receiver");
+            match receiver.recv_timeout(idle) {
+                Ok(()) => pending.lock().expect("audio pending").take(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut guard = pending.lock().expect("audio pending");
+                    if guard.is_none() {
+                        // Dropping the receiver under the pending lock makes submit either
+                        // enqueue the job before exit or observe Disconnected and start a new worker.
+                        drop(rx.take());
+                        break;
+                    }
+                    guard.take()
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        let Some(job) = job else {
             continue;
         };
         if CURRENT_GEN.load(Ordering::SeqCst) != job.seq {
             continue;
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !com_initialized {
-                unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-                    .ok()
-                    .map_err(|error| format!("朗读 COM 初始化失败：{error}"))?;
-                com_initialized = true;
-            }
-            speak_job(&job, &mut engine)
-        }))
-        .unwrap_or_else(|_| Err("朗读引擎异常退出，请重试。".into()));
-        if result.is_err() {
-            if let Some(tts) = engine.as_mut() {
-                let _ = tts.stop();
-            }
-            engine = None;
-        }
+        let result = handle(&job);
         finish_playback(job.seq, &job.target_id, result, &job.ctx);
+    }
+}
+
+fn audio_worker(rx: mpsc::Receiver<()>, pending: std::sync::Arc<Mutex<Option<SpeakJob>>>) {
+    let mut com_initialized = false;
+    let mut engine = None;
+    {
+        let mut handle = |job: &SpeakJob| -> Result<(), String> {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !com_initialized {
+                    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                        .ok()
+                        .map_err(|error| format!("朗读 COM 初始化失败：{error}"))?;
+                    com_initialized = true;
+                }
+                speak_job(job, &mut engine)
+            }))
+            .unwrap_or_else(|_| Err("朗读引擎异常退出，请重试。".into()));
+            if result.is_err() {
+                if let Some(tts) = engine.as_mut() {
+                    let _ = tts.stop();
+                }
+                engine = None;
+            }
+            result
+        };
+        listen_audio_jobs(rx, pending, AUDIO_IDLE_TIMEOUT, &mut handle);
     }
     drop(engine);
     if com_initialized {
@@ -485,5 +522,77 @@ mod tests {
         assert!(!is_english_pronounceable(
             "this sentence has way too many words for word audio"
         ));
+    }
+
+    #[test]
+    fn audio_futures_use_injected_runtime_or_temporary_fallback() {
+        assert_eq!(block_on_audio(None, async { 7u8 }), Some(7));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(
+            block_on_audio(Some(runtime.handle()), async { 8u8 }),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn idle_audio_worker_exits_and_slot_starts_fresh_worker_for_next_job() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pending = std::sync::Arc::new(Mutex::new(None));
+        let (done_tx, done_rx) = mpsc::channel();
+        let listener_pending = pending.clone();
+        std::thread::spawn(move || {
+            listen_audio_jobs(rx, listener_pending, Duration::from_millis(30), &mut |_| {
+                Ok(())
+            });
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(pending.lock().unwrap().is_none());
+        drop(tx);
+
+        let mut slot = AudioWorkerSlot::default();
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let first_starts = starts.clone();
+        slot.submit(test_job(0), move |rx, pending| {
+            first_starts.fetch_add(1, Ordering::SeqCst);
+            std::thread::Builder::new()
+                .name("test-audio".into())
+                .spawn(move || {
+                    listen_audio_jobs(rx, pending, Duration::from_millis(30), &mut |_| Ok(()));
+                    exited_tx.send(()).unwrap();
+                })
+                .map(|_| ())
+                .map_err(|error| format!("{error}"))
+        })
+        .unwrap();
+        exited_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(slot.pending.lock().unwrap().is_none());
+
+        let second_starts = starts.clone();
+        let (handled_tx, handled_rx) = mpsc::channel();
+        slot.submit(test_job(0), move |rx, pending| {
+            second_starts.fetch_add(1, Ordering::SeqCst);
+            std::thread::Builder::new()
+                .name("test-audio".into())
+                .spawn(move || {
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                    let text = pending.lock().unwrap().take().map(|job| job.text);
+                    handled_tx.send(text).unwrap();
+                })
+                .map(|_| ())
+                .map_err(|error| format!("{error}"))
+        })
+        .unwrap();
+        assert_eq!(
+            handled_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some("hello".into())
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 }
