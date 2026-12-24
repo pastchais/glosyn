@@ -3,6 +3,8 @@
 mod app;
 mod atomic_file;
 mod audio;
+#[cfg(test)]
+mod bench_v06;
 mod config;
 mod desktop;
 mod diagnostics;
