@@ -1586,4 +1586,69 @@ mod tests {
         assert!(from_legacy.hotkeys.selection_badge_ibeam);
         assert!(!from_legacy.diagnostics_logging);
     }
+
+    #[test]
+    fn legacy_v051_config_upgrades_with_wave2_defaults() {
+        // A v0.5.1 settings file never wrote the Wave 2 fields.
+        let legacy = r#"{
+            "targetLanguage": "ja",
+            "historyEnabled": false,
+            "glossary": "swapchain = 交换链",
+            "uiScale": 1.1,
+            "services": { "enabled": ["dictionary"], "order": ["dictionary"] },
+            "hotkeys": { "panel": "Alt+Space" }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, legacy).unwrap();
+
+        let settings = load_from(&path)
+            .unwrap()
+            .expect("legacy settings file loads");
+        assert_eq!(settings.target_language, "ja");
+        assert!(!settings.history_enabled);
+        assert_eq!(settings.glossary, "swapchain = 交换链");
+        assert_eq!(settings.ui_scale, 1.1);
+        assert_eq!(settings.hotkeys.panel, "Alt+Space");
+        assert!(settings.service_enabled("dictionary"));
+        assert_eq!(settings.backdrop_style, BackdropStyle::Mica);
+        assert!(settings.merge_dictionary_cards);
+        assert!(!settings.onboarding_dismissed);
+
+        save_to(&settings, &path).unwrap();
+        let restored = load_from(&path).unwrap().unwrap();
+        assert_eq!(restored, settings);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"backdropStyle\": \"mica\""));
+        assert!(written.contains("\"mergeDictionaryCards\": true"));
+        assert!(written.contains("\"onboardingDismissed\": false"));
+    }
+
+    #[test]
+    fn backdrop_style_roundtrips_all_variants() {
+        for (style, wire) in [
+            (BackdropStyle::Solid, "\"solid\""),
+            (BackdropStyle::Mica, "\"mica\""),
+            (BackdropStyle::Acrylic, "\"acrylic\""),
+        ] {
+            assert_eq!(serde_json::to_string(&style).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<BackdropStyle>(wire).unwrap(), style);
+        }
+        assert_eq!(BackdropStyle::default(), BackdropStyle::Mica);
+
+        let mut settings = Settings::default();
+        for style in [
+            BackdropStyle::Solid,
+            BackdropStyle::Mica,
+            BackdropStyle::Acrylic,
+        ] {
+            settings.backdrop_style = style;
+            settings.merge_dictionary_cards = style != BackdropStyle::Mica;
+            settings.onboarding_dismissed = style == BackdropStyle::Acrylic;
+            let encoded = serde_json::to_string(&settings).unwrap();
+            let restored: Settings = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(restored, settings);
+            assert_eq!(restored.backdrop_style, style);
+        }
+    }
 }
