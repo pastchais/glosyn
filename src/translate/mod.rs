@@ -1329,16 +1329,12 @@ pub fn run(
                         }
                         let len = truncate_utf8(&text, MAX_RESULT_BYTES - offset).len();
                         text.truncate(len);
-                        if cfg!(test) {
-                            send_streaming_event(&tx, &wake, run_id, service, offset, text);
-                        } else {
-                            coalescer
-                                .lock()
-                                .expect("stream coalescer mutex poisoned")
-                                .push(offset, text, |offset, text| {
-                                    send_streaming_event(&tx, &wake, run_id, service, offset, text);
-                                });
-                        }
+                        coalescer
+                            .lock()
+                            .expect("stream coalescer mutex poisoned")
+                            .push(offset, text, |offset, text| {
+                                send_streaming_event(&tx, &wake, run_id, service, offset, text);
+                            });
                     };
                     let result =
                         providers::translate(service, &chunk_req, &settings, &creds, &emit).await;

@@ -1821,6 +1821,56 @@ fn native_panels_and_tray_lifecycle() {
                     }
             })
             .await;
+            let warm_badge_hwnd = platform::main_window();
+            let badge_pos = crate::screen::cursor_position().unwrap();
+            let badge_previous = platform::foreground_window();
+            model.update(cx, |m, _| {
+                m.show_selection_badge("warm badge".into(), badge_pos, badge_previous);
+            });
+            wait_for(cx, "warm window survives native badge", |cx| {
+                model.read(cx).mode == Mode::Badge
+                    && cx.windows().len() == 1
+                    && cx.graphical_environment().is_some()
+                    && platform::main_window() != warm_badge_hwnd
+                    && unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(
+                            HWND(warm_badge_hwnd as *mut _),
+                        ))
+                        .as_bool()
+                            && !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                                HWND(warm_badge_hwnd as *mut _),
+                            )
+                            .as_bool()
+                    }
+            })
+            .await;
+            let native_badge_hwnd = platform::main_window();
+            mouse_message(
+                windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN,
+                1,
+                15,
+                15,
+            );
+            mouse_message(
+                windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP,
+                0,
+                15,
+                15,
+            );
+            wait_for(cx, "warm badge click reuses panel", |cx| {
+                matches!(model.read(cx).mode, Mode::Bubble | Mode::Minimal)
+                    && cx.windows().len() == 1
+                    && platform::main_window() == warm_badge_hwnd
+                    && platform::main_window() != native_badge_hwnd
+            })
+            .await;
+            check_window(
+                &model,
+                model.read_with(cx, |m, _| m.mode),
+                "warm-badge-reopened",
+                cx,
+            )
+            .await;
             model.update(cx, |m, _| m.show_bubble(None));
             check_window(&model, Mode::Bubble, "warm-window-reused", cx).await;
             assert_eq!(platform::main_window(), warm_hwnd);

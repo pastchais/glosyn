@@ -95,7 +95,12 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                 }
                 if matches!(
                     mode,
-                    Mode::Settings | Mode::Bubble | Mode::Minimal | Mode::WhatsNew
+                    Mode::Hidden
+                        | Mode::Badge
+                        | Mode::Settings
+                        | Mode::Bubble
+                        | Mode::Minimal
+                        | Mode::WhatsNew
                 ) && hidden_since.is_some_and(|since| {
                     warm_window_expired(since, Instant::now(), warm_window_grace())
                 })
@@ -124,7 +129,9 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                             Mode::Settings | Mode::Bubble | Mode::Minimal | Mode::WhatsNew
                         )
                     };
-                    if mode == Mode::Hidden && regular(old) {
+                    if mode == Mode::Badge && old == Mode::Hidden && hidden_since.is_some() {
+                        active = Some((Mode::Hidden, handle));
+                    } else if mode == Mode::Hidden && regular(old) {
                         platform::hide_window(platform::main_window());
                         active = Some((Mode::Hidden, handle));
                         hidden_since = Some(Instant::now());
@@ -132,6 +139,11 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     } else {
                         let can_reuse = regular(mode) && (regular(old) || old == Mode::Hidden);
                         if can_reuse && handle.update(cx, |_, w, cx| {
+                            if let Ok(handle) = w.window_handle()
+                                && let RawWindowHandle::Win32(win) = handle.as_raw()
+                            {
+                                platform::set_main_window(win.hwnd.get());
+                            }
                             if w.is_window_active() { model.update(cx, |m, _| m.activation_changed(true)); }
                             w.replace_root(cx, |w, cx| {
                                 let panel = cx.new(|cx| Panel::new(model.clone(), w, cx));
@@ -148,12 +160,17 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     }
                 }
                 if mode == Mode::Badge {
-                    if let Some((_, handle)) = active.take() {
-                        let _ = handle.update(cx, |_, win, _| win.remove_window());
-                        platform::set_main_window(0);
+                    let warm_hidden = active
+                        .as_ref()
+                        .is_some_and(|(active_mode, _)| *active_mode == Mode::Hidden && hidden_since.is_some());
+                    if !warm_hidden {
+                        if let Some((_, handle)) = active.take() {
+                            let _ = handle.update(cx, |_, win, _| win.remove_window());
+                            platform::set_main_window(0);
+                        }
                         hidden_since = None;
                     }
-                    if cx.update(|cx| cx.graphical_environment().is_some()) {
+                    if !warm_hidden && cx.update(|cx| cx.graphical_environment().is_some()) {
                         let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
                         if let Err(error) = switch.await {
                             platform::show_error(&format!("无法释放图形设备：{error}"));

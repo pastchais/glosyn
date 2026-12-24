@@ -1557,11 +1557,17 @@ proptest::proptest! {
             }).await.unwrap();
         });
         prop_assert!(app.bubble.cards[0].error.is_none(), "{:?}", app.bubble.cards[0].error);
-        prop_assert_eq!(previews.len(), pieces.len());
-        for (index, preview) in previews.iter().enumerate() {
-            prop_assert_eq!(preview, &pieces[..=index].concat());
+        let expected = pieces.concat();
+        prop_assert!(!previews.is_empty());
+        prop_assert!(previews.len() <= pieces.len());
+        let mut previous_len = 0;
+        for preview in &previews {
+            prop_assert!(expected.starts_with(preview));
+            prop_assert!(preview.len() > previous_len);
+            prop_assert!(std::str::from_utf8(preview.as_bytes()).is_ok());
+            previous_len = preview.len();
         }
-        prop_assert_eq!(app.minimal_text(), pieces.concat());
+        prop_assert_eq!(app.minimal_text(), expected);
         prop_assert!(!app.minimal.loading && !app.minimal.streaming);
     }
 }

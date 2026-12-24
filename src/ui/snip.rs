@@ -1,27 +1,12 @@
 use super::*;
 use gpui_kit::ObjectFit;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, Weak};
-
-type ScreenshotRenderCache = HashMap<(usize, u32, u32), Weak<RenderImage>>;
 
 pub(super) fn display_image(image: &image::RgbaImage) -> Arc<RenderImage> {
-    static CACHE: OnceLock<Mutex<ScreenshotRenderCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let dimensions = image.dimensions();
-    let key = (image.as_ptr() as usize, dimensions.0, dimensions.1);
-    let mut cache = cache.lock().expect("screenshot image cache poisoned");
-    cache.retain(|_, image| image.strong_count() > 0);
-    if let Some(render_image) = cache.get(&key).and_then(Weak::upgrade) {
-        return render_image;
-    }
     let mut bgra = image.clone();
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    let render_image = Arc::new(RenderImage::new([image::Frame::new(bgra)]));
-    cache.insert(key, Arc::downgrade(&render_image));
-    render_image
+    Arc::new(RenderImage::new([image::Frame::new(bgra)]))
 }
 
 /// Convert both corners independently so reversed drags and fractional DPI cover the same pixels.

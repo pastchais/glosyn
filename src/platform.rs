@@ -116,13 +116,14 @@ pub fn has_system_or_env_proxy() -> bool {
 /// Read the active Windows system HTTP proxy from Internet Settings, if enabled
 /// and no explicit proxy environment variable overrides it.
 pub fn system_proxy_url() -> Option<String> {
-    cached_system_proxy_url(system_state())
-}
-
-fn cached_system_proxy_url(state: &SystemStateCache) -> Option<String> {
-    if state.env_proxy {
+    if has_env_proxy() {
         return None;
     }
+    system_state().proxy.read().ok()?.clone()
+}
+
+#[cfg(test)]
+fn cached_system_proxy_url(state: &SystemStateCache) -> Option<String> {
     state.proxy.read().ok()?.clone()
 }
 
@@ -144,7 +145,6 @@ fn read_system_proxy_url() -> Option<String> {
 struct SystemStateCache {
     apps_dark: AtomicBool,
     system_dark: AtomicBool,
-    env_proxy: bool,
     proxy: RwLock<Option<String>>,
 }
 
@@ -157,7 +157,6 @@ fn system_state() -> &'static SystemStateCache {
         SystemStateCache {
             apps_dark: AtomicBool::new(apps_dark),
             system_dark: AtomicBool::new(system_dark),
-            env_proxy: has_env_proxy(),
             proxy: RwLock::new(read_system_proxy_url()),
         }
     });
@@ -1783,7 +1782,6 @@ mod tests {
         let state = SystemStateCache {
             apps_dark: AtomicBool::new(true),
             system_dark: AtomicBool::new(false),
-            env_proxy: false,
             proxy: RwLock::new(Some("http://127.0.0.1:8080".into())),
         };
         assert_eq!(
