@@ -13,6 +13,17 @@ pub(super) struct Replacement {
     writing: bool,
     issue: Option<&'static str>,
     polish: bool,
+    back_translation: Option<BackTranslation>,
+}
+
+pub(crate) struct BackTranslation {
+    request_id: u64,
+    candidate: (u64, Service),
+    source_text: String,
+    pub target_lang: String,
+    pub loading: bool,
+    pub text: String,
+    pub error: Option<String>,
 }
 
 impl GlosynApp {
@@ -55,6 +66,7 @@ impl GlosynApp {
             .then_some("选区只读或无法验证，请复制译文。");
         // Replacement previews require translation-only queries; keep the marker
         // in place so the initial query and any cached reroute see it.
+        self.clear_replacement_back_translation();
         let previous = self.replacement.replace(Replacement {
             run_id: first_run,
             target: captured.target,
@@ -65,6 +77,7 @@ impl GlosynApp {
             writing: false,
             issue: default_issue,
             polish: false,
+            back_translation: None,
         });
         self.open_with_text(captured.text, true);
         let policy = self
@@ -136,6 +149,11 @@ impl GlosynApp {
         }
     }
 
+    pub(super) fn take_preview(&mut self) -> Option<Replacement> {
+        self.clear_replacement_back_translation();
+        self.replacement.take()
+    }
+
     pub(super) fn resume_preview(&mut self, mut preview: Replacement) {
         if self.mode == Mode::Minimal
             && let Some(run) = &self.active_run
@@ -192,6 +210,9 @@ impl GlosynApp {
                 (card.run_id, crate::ui::plain_text(&card.text)),
             );
         }
+        if preview.back_translation.is_some() && self.replacement_back_translation().is_none() {
+            self.clear_replacement_back_translation();
+        }
     }
 
     pub fn replacement_candidates(&self) -> impl Iterator<Item = Service> + '_ {
@@ -240,6 +261,146 @@ impl GlosynApp {
         {
             let (task, service) = key;
             r.texts.insert(service, (task, text));
+            self.clear_replacement_back_translation();
+        }
+    }
+
+    pub fn replacement_back_translation_target(&self) -> Option<String> {
+        if self.replacement_polishing() {
+            return None;
+        }
+        let detected = self.bubble.detected.trim();
+        let detected = (!detected.is_empty()).then_some(detected);
+        let reference = self
+            .settings
+            .language_pair
+            .as_ref()
+            .map(|pair| pair.native.as_str())
+            .or(detected)
+            .unwrap_or_else(|| self.settings.reading_language());
+        if !languages::same_language(reference, &self.bubble.target_lang) {
+            return Some(reference.to_owned());
+        }
+        detected
+            .filter(|language| !languages::same_language(language, &self.bubble.target_lang))
+            .map(str::to_owned)
+    }
+
+    pub fn replacement_back_translation(&self) -> Option<&BackTranslation> {
+        let state = self.current_replacement()?.back_translation.as_ref()?;
+        let card = self.primary_card()?;
+        (state.candidate == (card.run_id, card.service)
+            && self.replacement_text()? == state.source_text
+            && self.replacement_back_translation_target()? == state.target_lang)
+            .then_some(state)
+    }
+
+    pub fn clear_replacement_back_translation(&mut self) {
+        if let Some(handle) = self.back_translation_handle.take() {
+            handle.abort();
+        }
+        if let Some(preview) = &mut self.replacement {
+            preview.back_translation = None;
+        }
+    }
+
+    pub fn request_replacement_back_translation(&mut self) {
+        if !self
+            .current_replacement()
+            .is_some_and(|preview| !preview.direct && !preview.writing)
+            || !self.translation_change_allowed()
+        {
+            return;
+        }
+        let (Some(target_lang), Some(card), Some(text)) = (
+            self.replacement_back_translation_target(),
+            self.primary_card(),
+            self.replacement_text(),
+        ) else {
+            return;
+        };
+        if text.trim().is_empty() || text.contains('\0') {
+            return;
+        }
+        let candidate = (card.run_id, card.service);
+        let service = match card.service {
+            Service::Dictionary | Service::SavedResult => {
+                self.settings.services.active().find(|service| {
+                    !matches!(service, Service::Dictionary | Service::SavedResult)
+                        && self.credentials.require(service.required_keys()).is_ok()
+                })
+            }
+            service => Some(service),
+        };
+        let Some(service) = service else {
+            self.notify("请先启用可用的翻译服务。".into(), true);
+            return;
+        };
+        let Some(runtime) = self
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.handle().clone())
+        else {
+            self.notify("异步运行时初始化失败，无法回译。".into(), true);
+            return;
+        };
+        let request = Request {
+            text: text.to_owned(),
+            source_lang: self.bubble.target_lang.clone(),
+            target_lang: target_lang.clone(),
+            translation_only: true,
+            polish: false,
+        };
+        self.clear_replacement_back_translation();
+        let request_id = self.next_run_id;
+        self.next_run_id += 1;
+        let seq = self.capture_seq;
+        let mut settings = self.settings.clone();
+        settings.llm_profile = self.active_llm_profile().to_owned();
+        let credentials = self.credentials.clone();
+        let tx = self.event_sender();
+        let wake = self.wake.clone();
+        self.replacement.as_mut().unwrap().back_translation = Some(BackTranslation {
+            request_id,
+            candidate,
+            source_text: request.text.clone(),
+            target_lang,
+            loading: true,
+            text: String::new(),
+            error: None,
+        });
+        self.back_translation_handle = Some(runtime.spawn(async move {
+            let result = back_translate(service, request, &settings, &credentials).await;
+            let _ = tx.send(AppEvent::BackTranslation {
+                seq,
+                request_id,
+                result,
+            });
+            wake.send();
+        }));
+    }
+
+    pub(super) fn finish_back_translation(
+        &mut self,
+        request_id: u64,
+        result: Result<String, String>,
+    ) {
+        let Some(state) = self
+            .replacement
+            .as_mut()
+            .and_then(|preview| preview.back_translation.as_mut())
+        else {
+            return;
+        };
+        if state.request_id != request_id || !state.loading {
+            return;
+        }
+        self.back_translation_handle = None;
+        state.loading = false;
+        match result {
+            Ok(text) if !text.trim().is_empty() => state.text = text,
+            Err(error) if !error.is_empty() => state.error = Some(error),
+            _ => state.error = Some("服务未返回回译结果。".into()),
         }
     }
 
@@ -521,6 +682,7 @@ impl GlosynApp {
             return None;
         }
         let translation = self.replacement_text()?.to_owned();
+        self.clear_replacement_back_translation();
         let r = self.replacement.as_mut()?;
         // Consume the target before dispatch. A double click, retry or late
         // translation can never issue a second write against this snapshot.
@@ -607,6 +769,33 @@ impl GlosynApp {
     }
 }
 
+async fn back_translate(
+    service: Service,
+    mut request: Request,
+    settings: &Settings,
+    credentials: &Credentials,
+) -> Result<String, String> {
+    translate::validate_input(&request.text).map_err(|error| error.user_message())?;
+    let mut output = String::new();
+    for chunk in translate::split_text(&request.text) {
+        let body = chunk.trim_start();
+        output.push_str(&chunk[..chunk.len() - body.len()]);
+        if body.is_empty() {
+            continue;
+        }
+        request.text = body.trim_end().to_owned();
+        let result = providers::translate(service, &request, settings, credentials, &|_, _| {})
+            .await
+            .map_err(|error| error.user_message())?;
+        output.push_str(&result.text);
+        output.push_str(&body[request.text.len()..]);
+        if output.len() > translate::MAX_RESULT_BYTES {
+            return Err("回译结果过长，请分段核对。".into());
+        }
+    }
+    Ok(crate::ui::plain_text(&output))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,6 +837,195 @@ mod tests {
                 ..Default::default()
             }),
         });
+    }
+
+    #[test]
+    fn back_translation_uses_native_then_detected_then_reading_language() {
+        let mut app = preview();
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "ja".into(),
+            foreign: "en".into(),
+        });
+        app.bubble.detected = "fr".into();
+        app.bubble.target_lang = "en".into();
+        assert_eq!(
+            app.replacement_back_translation_target().as_deref(),
+            Some("ja")
+        );
+        app.bubble.target_lang = "ja".into();
+        assert_eq!(
+            app.replacement_back_translation_target().as_deref(),
+            Some("fr")
+        );
+        app.settings.language_pair = None;
+        app.settings.target_language = "de".into();
+        assert_eq!(
+            app.replacement_back_translation_target().as_deref(),
+            Some("fr")
+        );
+        app.bubble.detected.clear();
+        assert_eq!(
+            app.replacement_back_translation_target().as_deref(),
+            Some("de")
+        );
+        app.bubble.target_lang = "de".into();
+        assert!(app.replacement_back_translation_target().is_none());
+    }
+
+    #[test]
+    fn back_translation_checks_edited_english_in_japanese() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+        let mut app = GlosynApp::for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        app.settings.history_enabled = false;
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "ja".into(),
+            foreign: "en".into(),
+        });
+        app.settings.services.enabled.clear();
+        let service = app.settings.services.add_custom_preset(
+            "local",
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            "test-model",
+        );
+        app.runtime = Some(runtime);
+        app.preview_replacement(Captured {
+            text: "明日の朝は駅で会いましょう。".into(),
+            target: Some(Target::browser_for_test()),
+            warning: None,
+        });
+        assert_eq!(app.bubble.target_lang, "en");
+        app.translation_handles.remove(&service).unwrap().abort();
+        complete(&mut app, service, "Meet at the station tomorrow.");
+        let edited = "Meet at the station tomorrow morning.";
+        app.edit_replacement(app.replacement_key().unwrap(), edited.into());
+        app.request_replacement_back_translation();
+        let handle = app.back_translation_handle.take().unwrap();
+        app.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _, body) = crate::app::workflow_tests::receive_request(&listener).await;
+                assert_eq!(body["messages"][1]["content"], edited);
+                assert!(body["messages"][0]["content"].as_str().unwrap().contains("Japanese"));
+                let response = concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    r#"data: {"choices":[{"delta":{"content":"明朝、駅で会いましょう。"}}]}"#,
+                    "\n\ndata: [DONE]\n\n",
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                handle.await.unwrap();
+            }).await.unwrap();
+        });
+        while let Ok(event) = app.event_rx.try_recv() {
+            app.handle_app_event(event);
+        }
+        let check = app.replacement_back_translation().unwrap();
+        assert!(!check.loading);
+        assert_eq!(check.target_lang, "ja");
+        assert_eq!(check.text, "明朝、駅で会いましょう。");
+        assert_eq!(app.replacement_text(), Some(edited));
+        assert!(app.can_replace());
+    }
+
+    #[test]
+    fn back_translation_is_cancelled_on_edit_switch_retry_and_close() {
+        let mut app = preview();
+        app.bubble.detected = "en".into();
+        complete(&mut app, Service::Google, "再见");
+        app.request_replacement_back_translation();
+        let old = app.replacement_back_translation().unwrap().request_id;
+        app.edit_replacement(app.replacement_key().unwrap(), "回见".into());
+        assert!(app.back_translation_handle.is_none());
+        app.handle_app_event(AppEvent::BackTranslation {
+            seq: app.capture_seq,
+            request_id: old,
+            result: Ok("Goodbye".into()),
+        });
+        assert!(app.replacement_back_translation().is_none());
+        app.request_replacement_back_translation();
+        app.dispatch_deferred_services();
+        complete(&mut app, Service::YoudaoWeb, "回见");
+        assert!(app.replacement_back_translation().is_some());
+        app.choose_primary(Service::YoudaoWeb);
+        assert!(app.back_translation_handle.is_none());
+        assert!(app.replacement_back_translation().is_none());
+        app.request_replacement_back_translation();
+        app.retry_card(Service::YoudaoWeb);
+        assert!(app.back_translation_handle.is_none());
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_some());
+        app.submit();
+        assert!(app.back_translation_handle.is_none());
+        complete(&mut app, Service::YoudaoWeb, "再见");
+        app.bubble.detected = "en".into();
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_some());
+        app.set_target_language("fr");
+        assert!(app.back_translation_handle.is_none());
+        assert!(app.replacement_back_translation().is_none());
+        complete(&mut app, Service::Google, "À bientôt");
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_some());
+        app.close_panel();
+        assert!(app.back_translation_handle.is_none());
+        assert!(!app.replacing());
+    }
+
+    #[test]
+    fn polish_and_write_hide_back_translation() {
+        let mut app = preview();
+        app.bubble.detected = "en".into();
+        complete(&mut app, Service::Google, "再见");
+        app.request_replacement_back_translation();
+        assert!(app.take_replacement_write().is_some());
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_none());
+
+        let mut app = preview();
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        app.toggle_replacement_polish();
+        complete(&mut app, Service::IndexTranslate, "See you later");
+        assert!(app.replacement_polishing());
+        assert!(app.replacement_back_translation_target().is_none());
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_none());
+    }
+
+    #[test]
+    fn back_translation_ignores_stale_request_and_capture_ids() {
+        let mut app = preview();
+        app.bubble.detected = "en".into();
+        complete(&mut app, Service::Google, "再见");
+        app.request_replacement_back_translation();
+        let old = app.replacement_back_translation().unwrap().request_id;
+        app.request_replacement_back_translation();
+        let current = app.replacement_back_translation().unwrap().request_id;
+        for (seq, request_id) in [(app.capture_seq, old), (app.capture_seq + 1, current)] {
+            app.handle_app_event(AppEvent::BackTranslation {
+                seq,
+                request_id,
+                result: Ok("old".into()),
+            });
+            assert!(app.replacement_back_translation().unwrap().loading);
+            assert!(app.back_translation_handle.is_some());
+        }
+        app.handle_app_event(AppEvent::BackTranslation {
+            seq: app.capture_seq,
+            request_id: current,
+            result: Err("timeout".into()),
+        });
+        let check = app.replacement_back_translation().unwrap();
+        assert!(!check.loading);
+        assert_eq!(check.error.as_deref(), Some("timeout"));
+        assert!(app.back_translation_handle.is_none());
     }
 
     #[test]

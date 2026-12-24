@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ChatMessage, DictionaryEntry, PosItem, ProviderResult, Request, SenseItem, Service,
-    TranslateError, dictionary, hunyuan_prompt, index_translate_prompt, normalize_pos_tag,
-    parse_pos_items, short_detail_pos, translation_messages,
+    ChatMessage, DictionaryEntry, PosItem, ProviderResult, RefineRequest, Request, SenseItem,
+    Service, TranslateError, dictionary, hunyuan_prompt, hunyuan_refine_prompt,
+    index_refine_prompt, index_translate_prompt, normalize_pos_tag, parse_pos_items,
+    refine_messages, short_detail_pos, translation_messages,
 };
 use crate::config::Settings;
 use crate::keys::{self, Credentials};
@@ -34,16 +35,14 @@ pub async fn translate(
         return Err(TranslateError::Skip);
     }
     match service {
-        Service::IndexTranslate => index_translate(req, settings, emit).await,
+        Service::IndexTranslate
+        | Service::SiliconFlow
+        | Service::Zhipu
+        | Service::OpenAI
+        | Service::Custom(_) => {
+            run_model(service, ModelRequest::Translate(req), settings, creds, emit).await
+        }
         Service::Google => google(req).await,
-        Service::SiliconFlow => {
-            creds.require(&[keys::SILICONFLOW_KEY])?;
-            siliconflow(req, settings, &creds.get(keys::SILICONFLOW_KEY), emit).await
-        }
-        Service::Zhipu => {
-            creds.require(&[keys::ZHIPU_KEY])?;
-            zhipu(req, settings, &creds.get(keys::ZHIPU_KEY), emit).await
-        }
         Service::Baidu => {
             creds.require(&[keys::BAIDU_APPID, keys::BAIDU_KEY])?;
             baidu(
@@ -66,7 +65,6 @@ pub async fn translate(
             creds.require(&[keys::DEEPL_KEY])?;
             deepl(req, &creds.get(keys::DEEPL_KEY)).await
         }
-        Service::OpenAI | Service::Custom(_) => openai(service, req, settings, creds, emit).await,
         Service::Tencent => {
             creds.require(&[keys::TENCENT_SECRET_ID, keys::TENCENT_SECRET_KEY])?;
             tencent(
@@ -108,6 +106,69 @@ pub async fn translate(
                 .map_err(TranslateError::Message)?
         }
         Service::SavedResult => Err(TranslateError::Skip),
+    }
+}
+
+pub async fn refine(
+    service: Service,
+    req: &RefineRequest,
+    settings: &Settings,
+    creds: &Credentials,
+    emit: &StreamCallback<'_>,
+) -> Result<ProviderResult, TranslateError> {
+    if !service.supports_polish() {
+        return Err(TranslateError::Skip);
+    }
+    if req.source.trim().is_empty()
+        || req.current_translation.trim().is_empty()
+        || req.instruction.trim().is_empty()
+    {
+        return Err(TranslateError::Message("微调需要原文、译文和指令。".into()));
+    }
+    let result = run_model(service, ModelRequest::Refine(req), settings, creds, emit).await?;
+    if result.text.len() > super::MAX_RESULT_BYTES {
+        return Err(TranslateError::Message("译文过长，已停止生成。".into()));
+    }
+    Ok(result)
+}
+
+enum ModelRequest<'a> {
+    Translate(&'a Request),
+    Refine(&'a RefineRequest),
+}
+
+impl ModelRequest<'_> {
+    fn source(&self) -> &str {
+        match self {
+            Self::Translate(req) => &req.text,
+            Self::Refine(req) => &req.current_translation,
+        }
+    }
+
+    fn messages(&self, settings: &Settings) -> Vec<ChatMessage> {
+        match self {
+            Self::Translate(req) => translation_messages(req, settings),
+            Self::Refine(req) => refine_messages(req, settings),
+        }
+    }
+}
+
+async fn run_model(
+    service: Service,
+    req: ModelRequest<'_>,
+    settings: &Settings,
+    creds: &Credentials,
+    emit: &StreamCallback<'_>,
+) -> Result<ProviderResult, TranslateError> {
+    creds.require(service.required_keys())?;
+    match service {
+        Service::IndexTranslate => index_translate(req, settings, emit).await,
+        Service::SiliconFlow => {
+            siliconflow(req, settings, &creds.get(keys::SILICONFLOW_KEY), emit).await
+        }
+        Service::Zhipu => zhipu(req, settings, &creds.get(keys::ZHIPU_KEY), emit).await,
+        Service::OpenAI | Service::Custom(_) => openai(service, req, settings, creds, emit).await,
+        _ => Err(TranslateError::Skip),
     }
 }
 
@@ -532,11 +593,14 @@ async fn chat_completion(
 }
 
 async fn index_translate(
-    req: &Request,
+    req: ModelRequest<'_>,
     settings: &Settings,
     emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
-    let prompt = index_translate_prompt(req, settings);
+    let prompt = match req {
+        ModelRequest::Translate(request) => index_translate_prompt(request, settings),
+        ModelRequest::Refine(request) => index_refine_prompt(request, settings),
+    };
     let payload = json!({
         "model": "Index-Translate-35B-A3B",
         "messages": [{"role":"user","content":prompt}],
@@ -548,7 +612,7 @@ async fn index_translate(
         "Bilibili",
         "https://index-translate.bilibili.com/v1/chat/completions",
         None,
-        &req.text,
+        req.source(),
         payload,
         emit,
     )
@@ -561,15 +625,12 @@ async fn index_translate(
 
 async fn openai(
     service: Service,
-    req: &Request,
+    req: ModelRequest<'_>,
     settings: &Settings,
     creds: &Credentials,
     emit: &StreamCallback<'_>,
 ) -> Result<ProviderResult, TranslateError> {
     let (api, key) = openai_config(service, settings, creds)?;
-    if service == Service::OpenAI {
-        creds.require(&[keys::OPENAI_KEY])?;
-    }
     let endpoint = api.endpoint().map_err(TranslateError::Message)?;
     let model = service.model_name(&api.model);
     if model.is_empty() {
@@ -577,7 +638,7 @@ async fn openai(
     }
     let payload = json!({
         "model": model,
-        "messages": translation_messages(req, settings),
+        "messages": req.messages(settings),
         "temperature": 0.1,
         "stream": true
     });
@@ -585,7 +646,7 @@ async fn openai(
         service.label(&settings.services),
         endpoint.as_str(),
         (!key.is_empty()).then_some(key.as_str()),
-        &req.text,
+        req.source(),
         payload,
         emit,
     )
@@ -666,7 +727,7 @@ pub async fn list_openai_models(
 }
 
 async fn siliconflow(
-    req: &Request,
+    req: ModelRequest<'_>,
     settings: &Settings,
     key: &str,
     emit: &StreamCallback<'_>,
@@ -676,10 +737,13 @@ async fn siliconflow(
     let messages = if model.trim_start_matches("Pro/") == default_model {
         vec![ChatMessage {
             role: "user".into(),
-            content: hunyuan_prompt(req, settings),
+            content: match req {
+                ModelRequest::Translate(request) => hunyuan_prompt(request, settings),
+                ModelRequest::Refine(request) => hunyuan_refine_prompt(request, settings),
+            },
         }]
     } else {
-        translation_messages(req, settings)
+        req.messages(settings)
     };
     let mut payload = json!({
         "model": model,
@@ -694,7 +758,7 @@ async fn siliconflow(
         "硅基流动",
         "https://api.siliconflow.cn/v1/chat/completions",
         Some(key),
-        &req.text,
+        req.source(),
         payload,
         emit,
     )
@@ -706,7 +770,7 @@ async fn siliconflow(
 }
 
 async fn zhipu(
-    req: &Request,
+    req: ModelRequest<'_>,
     settings: &Settings,
     key: &str,
     emit: &StreamCallback<'_>,
@@ -714,7 +778,7 @@ async fn zhipu(
     let model = Service::Zhipu.model_name(&settings.services.zhipu.model);
     let mut payload = json!({
         "model": model,
-        "messages": translation_messages(req, settings),
+        "messages": req.messages(settings),
         "temperature": 0.1,
         "stream": true
     });
@@ -726,7 +790,7 @@ async fn zhipu(
         "智谱",
         "https://open.bigmodel.cn/api/paas/v4/chat/completions",
         Some(key),
-        &req.text,
+        req.source(),
         payload,
         emit,
     )
