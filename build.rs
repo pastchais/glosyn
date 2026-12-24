@@ -1,6 +1,21 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build_dict.rs"]
+mod build_dict;
+
+fn compile_ecdict() {
+    println!("cargo:rerun-if-changed=assets/ecdict.csv.gz");
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let compressed = std::fs::read("assets/ecdict.csv.gz")
+        .expect("读取 assets/ecdict.csv.gz 失败，无法生成离线词典二进制包");
+    let binary = build_dict::compile(&compressed).expect("预编译离线词典失败");
+    std::fs::write(Path::new(&out_dir).join("ecdict.bin"), binary)
+        .expect("写入 OUT_DIR/ecdict.bin 失败");
+}
+
 fn cmd_line(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
     if !out.status.success() {
@@ -83,6 +98,8 @@ fn main() {
     println!("cargo:rerun-if-changed=.git/packed-refs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=GLOSYN_UPDATE_PUBLIC_KEY");
+
+    compile_ecdict();
 
     let git_hash =
         cmd_line("git", &["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "local".into());
