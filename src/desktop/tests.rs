@@ -737,6 +737,76 @@ fn native_settings_minimize_and_restore() {
     assert!(passed.get());
 }
 
+#[test]
+#[ignore = "opens native windows on an interactive Windows desktop"]
+fn native_whats_new_dialog_on_startup_and_window_reuse() {
+    use gpui_kit::component::WindowExt;
+
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            // Keep tests hermetic: prevent dismiss_whats_new from persisting to disk.
+            m.settings.update.last_seen_version = crate::updater::current_version().to_owned();
+            m.mode = Mode::Hidden;
+            m.open_whats_new();
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            // 1. Cold open via gpui_kit::open_window with whats_new.show_dialog == true.
+            wait_for(cx, "what's new dialog opens on cold startup", |cx| {
+                model.read(cx).mode == Mode::Settings
+                    && cx.windows().len() == 1
+                    && platform::main_window() != 0
+                    && cx.windows()[0]
+                        .update(cx, |_, w, cx| w.has_active_dialog(cx))
+                        .unwrap_or(false)
+            })
+            .await;
+            let hwnd = platform::main_window();
+
+            // Dismiss and switch to Bubble so the window stays alive for reuse.
+            cx.update(|cx| {
+                cx.windows()[0]
+                    .update(cx, |_, w, cx| w.close_dialog(cx))
+                    .unwrap();
+            });
+            model.update(cx, |m, _| {
+                m.start_whats_new();
+                m.wake.send();
+            });
+            check_window(&model, Mode::Bubble, "bubble-after-whats-new", cx).await;
+            assert_eq!(platform::main_window(), hwnd);
+
+            // 2. Warm reuse via Window::replace_root from Bubble -> Settings with show_dialog == true.
+            model.update(cx, |m, _| {
+                m.open_whats_new();
+                m.wake.send();
+            });
+            wait_for(cx, "what's new dialog opens after replace_root", |cx| {
+                model.read(cx).mode == Mode::Settings
+                    && cx.windows().len() == 1
+                    && platform::main_window() == hwnd
+                    && cx.windows()[0]
+                        .update(cx, |_, w, cx| w.has_active_dialog(cx))
+                        .unwrap_or(false)
+            })
+            .await;
+
+            result.set(true);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
 async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

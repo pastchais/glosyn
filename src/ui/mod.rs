@@ -282,7 +282,21 @@ impl Panel {
                 .as_ref()
                 .is_some_and(|w| w.show_dialog)
         {
-            panel.open_whats_new_dialog(window, cx);
+            // Panel::new runs inside gpui_kit::open_window and Window::replace_root
+            // before the new gpui_base::Root (and gpui_component::WindowState)
+            // is installed on the window. Defer dialog creation until the root is mounted.
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |panel, cx| {
+                    let m = panel.model.read(cx);
+                    if panel.mode == Mode::Settings
+                        && !m.settings_ui.as_ref().is_some_and(|s| s.confirm_discard)
+                        && m.whats_new.as_ref().is_some_and(|w| w.show_dialog)
+                    {
+                        panel.open_whats_new_dialog(window, cx);
+                    }
+                });
+            });
         }
         panel
     }
