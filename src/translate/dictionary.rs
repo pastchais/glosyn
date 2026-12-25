@@ -1392,7 +1392,7 @@ fn discover_offline_word_forms<W: WordSource + ?Sized>(
         };
         if last.is_ascii_lowercase()
             && !vowel(last)
-            && !matches!(last, 'w' | 'x' | 'y')
+            && !matches!(last, 'w'..='y')
             && lemma[..lemma.len() - 1].ends_with(vowel)
         {
             past.push(format!("{lemma}{last}ed"));
