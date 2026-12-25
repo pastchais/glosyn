@@ -55,6 +55,7 @@ pub struct Panel {
     resize_drag: Option<ResizeDrag>,
     result_text: markdown::ResultTextCache,
     screenshot: Option<Arc<RenderImage>>,
+    magnifier: snip::MagnifierCache,
     settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
     translation_scroll: ScrollHandle,
     whats_new_scroll: ScrollHandle,
@@ -150,6 +151,12 @@ impl Panel {
             cx.observe_in(&model, window, |this, _, win, cx| {
                 let m = this.model.read(cx);
                 if m.mode != this.mode {
+                    if let Some(photo) = this.screenshot.take() {
+                        let _ = win.drop_image(photo);
+                    }
+                    if let Some((_, lens)) = this.magnifier.take() {
+                        let _ = win.drop_image(lens);
+                    }
                     return;
                 }
                 if this
@@ -251,12 +258,12 @@ impl Panel {
             input
         });
         let screenshot = if mode == Mode::Snip {
-            model
-                .read(cx)
-                .snip
-                .screenshot
-                .as_ref()
-                .map(|s| snip::display_image(&s.image))
+            model.update(cx, |m, _| {
+                m.snip
+                    .screenshot
+                    .as_mut()
+                    .map(|s| snip::take_display_image(&mut s.image))
+            })
         } else {
             None
         };
@@ -284,6 +291,7 @@ impl Panel {
             resize_drag: None,
             result_text: markdown::ResultTextCache::default(),
             screenshot,
+            magnifier: None,
             settings_scroll: HashMap::new(),
             translation_scroll: ScrollHandle::new(),
             whats_new_scroll: ScrollHandle::new(),
@@ -391,16 +399,16 @@ impl Panel {
         cx.notify();
     }
 
-    fn rate_flashcard(&mut self, known: bool, cx: &mut Context<Self>) {
+    fn rate_flashcard(&mut self, grade: history::ReviewGrade, cx: &mut Context<Self>) {
         let rating = self.flashcard.as_mut().and_then(|session| {
             session
-                .rate(known, Instant::now())
+                .rate_grade(grade, Instant::now())
                 .then(|| session.last_ratings.last().cloned())
                 .flatten()
         });
         if let Some(rating) = rating {
             self.model.update(cx, |m, _| {
-                m.record_flashcard_review(&rating.source, &rating.target_lang, rating.known);
+                m.record_flashcard_review_grade(&rating.source, &rating.target_lang, rating.grade);
                 m.wake.send();
             });
         }
@@ -891,10 +899,13 @@ impl Panel {
                 }
                 handled = true;
             } else if plain && matches!(key.key.as_str(), "1" | "left") {
-                self.rate_flashcard(false, cx);
+                self.rate_flashcard(history::ReviewGrade::Again, cx);
                 handled = true;
-            } else if plain && matches!(key.key.as_str(), "2" | "right") {
-                self.rate_flashcard(true, cx);
+            } else if plain && key.key == "2" {
+                self.rate_flashcard(history::ReviewGrade::Hard, cx);
+                handled = true;
+            } else if plain && matches!(key.key.as_str(), "3" | "right") {
+                self.rate_flashcard(history::ReviewGrade::Good, cx);
                 handled = true;
             } else if alt_only && key.key.eq_ignore_ascii_case("s") {
                 speak = self
@@ -1729,12 +1740,19 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.mode;
         let scale = self.model.read(cx).active_ui_scale();
-        if mode == Mode::Bubble
-            && !self.model.read(cx).bubble.show_history
-            && self.flashcard.is_some()
-        {
-            self.flashcard = None;
-            self.flashcard_run = self.flashcard_run.wrapping_add(1);
+        if mode == Mode::Bubble {
+            if self.model.read(cx).bubble.pending_flashcard {
+                let deck = self.model.update(cx, |m, _| {
+                    m.bubble.pending_flashcard = false;
+                    m.flashcard_deck(10)
+                });
+                if !deck.is_empty() {
+                    self.start_flashcard(deck, window, cx);
+                }
+            } else if !self.model.read(cx).bubble.show_history && self.flashcard.is_some() {
+                self.flashcard = None;
+                self.flashcard_run = self.flashcard_run.wrapping_add(1);
+            }
         }
         if mode == Mode::Settings {
             let typing = self

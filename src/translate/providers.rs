@@ -601,8 +601,9 @@ async fn index_translate(
         ModelRequest::Translate(request) => index_translate_prompt(request, settings),
         ModelRequest::Refine(request) => index_refine_prompt(request, settings),
     };
+    let model = Service::IndexTranslate.model_name(&settings.services.index_translate.model);
     let payload = json!({
-        "model": "Index-Translate-35B-A3B",
+        "model": model,
         "messages": [{"role":"user","content":prompt}],
         "temperature": 0,
         "stream": true,

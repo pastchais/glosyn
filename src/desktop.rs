@@ -115,7 +115,9 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
             loop {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
                     m.drain_events();
-                    c.notify();
+                    if !matches!(m.mode, Mode::Hidden | Mode::Badge) {
+                        c.notify();
+                    }
                     (
                         m.mode,
                         m.window_revision,

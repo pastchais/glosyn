@@ -85,7 +85,7 @@ const FLASHCARD_DURATION: Duration = Duration::from_secs(30);
 pub(super) struct FlashcardRating {
     pub source: String,
     pub target_lang: String,
-    pub known: bool,
+    pub grade: history::ReviewGrade,
 }
 
 #[derive(Clone)]
@@ -94,6 +94,7 @@ pub(super) struct FlashcardSession {
     pub index: usize,
     pub revealed: bool,
     pub known: usize,
+    pub hard: usize,
     pub again: usize,
     pub started_at: Instant,
     pub duration: Duration,
@@ -109,6 +110,7 @@ impl FlashcardSession {
             index: 0,
             revealed: false,
             known: 0,
+            hard: 0,
             again: 0,
             started_at: now,
             duration: FLASHCARD_DURATION,
@@ -162,13 +164,14 @@ impl FlashcardSession {
         self.index = 0;
         self.revealed = false;
         self.known = 0;
+        self.hard = 0;
         self.again = 0;
         self.started_at = now;
         self.finished = self.deck.is_empty();
         self.last_ratings.clear();
     }
 
-    pub(super) fn rate(&mut self, known: bool, now: Instant) -> bool {
+    pub(super) fn rate_grade(&mut self, grade: history::ReviewGrade, now: Instant) -> bool {
         self.refresh_timeout(now);
         if self.finished || !self.revealed {
             return false;
@@ -180,12 +183,12 @@ impl FlashcardSession {
         self.last_ratings.push(FlashcardRating {
             source: entry.source.clone(),
             target_lang: entry.target_lang.clone(),
-            known,
+            grade,
         });
-        if known {
-            self.known += 1;
-        } else {
-            self.again += 1;
+        match grade {
+            history::ReviewGrade::Good => self.known += 1,
+            history::ReviewGrade::Hard => self.hard += 1,
+            history::ReviewGrade::Again => self.again += 1,
         }
         self.index += 1;
         self.revealed = false;
@@ -193,6 +196,11 @@ impl FlashcardSession {
             self.finish();
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn rate(&mut self, known: bool, now: Instant) -> bool {
+        self.rate_grade(history::ReviewGrade::from_bool(known), now)
     }
 }
 
@@ -375,6 +383,10 @@ fn history_row(
     cx: &App,
 ) -> Div {
     let entry = &store.entries[index];
+    let (anki_enabled, anki_syncing) = {
+        let m = model.read(cx);
+        (m.settings.anki.enabled, m.anki_syncing)
+    };
     let copy_id = format!("history-copy-{index}-{}", entry.timestamp);
     let copied = panel
         .read_with(cx, |panel, _| panel.copy_feedback_active(&copy_id))
@@ -445,6 +457,15 @@ fn history_row(
                     }),
                 )),
         )
+        .when(anki_enabled && entry.starred, |r| {
+            r.child(
+                command(("anki-send", index), "Anki")
+                    .ghost()
+                    .disabled(anki_syncing)
+                    .tooltip("发送该词条到本机 Anki")
+                    .on_click(on_entry(|m, e| m.send_entry_to_anki(e.clone()))),
+            )
+        })
         .child(
             favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
                 let e = e.clone();
@@ -490,7 +511,7 @@ impl Panel {
     ) -> Div {
         let mut buttons = row().gap_0().flex_shrink_0();
         if show_markdown && value.is_markdown() {
-            let raw = value.raw;
+            let raw = value.raw.clone();
             let markdown_id = format!("{id}-markdown");
             buttons = buttons.child(
                 self.copy_label_button(
@@ -507,7 +528,7 @@ impl Panel {
                 .tooltip("复制为 Markdown"),
             );
         }
-        let plain = value.plain;
+        let plain = value.plain();
         buttons.child(self.copy_feedback_button(
             id,
             tool(id.to_owned(), "copy", "复制纯文本"),
@@ -654,7 +675,7 @@ impl Panel {
                     if let Some(edited) = m.replacement_candidate_text(service) {
                         edited.to_owned()
                     } else if let Some(cached) = self.result_text.get(service) {
-                        cached.plain.to_string()
+                        cached.plain().to_string()
                     } else {
                         card.text.clone()
                     }
@@ -776,7 +797,7 @@ impl Panel {
         let comparing = self
             .compare_run
             .is_some_and(|run| m.primary_card().is_some_and(|c| c.run_id == run));
-        self.result_text.sync(
+        self.result_text.sync_with_streaming(
             m.bubble
                 .cards
                 .iter()
@@ -787,7 +808,7 @@ impl Panel {
                                 && (Some(card.service) == m.minimal.service
                                     || comparing && card.complete())))
                 })
-                .map(|card| (card.service, card.text.as_str())),
+                .map(|card| (card.service, card.text.as_str(), card.streaming)),
         );
         let mut top = v_flex().flex_shrink_0();
         let mut content = v_flex();
@@ -1114,7 +1135,12 @@ impl Panel {
                     .is_some_and(|pair| pair.covers_translation(result))
                 && (m.minimal.service != Some(Service::Dictionary) || dictionary.is_none())
             {
-                content = content.child(markdown::render_result("minimal-result", &derived, cx));
+                content = content.child(markdown::render_result(
+                    "minimal-result",
+                    &derived,
+                    m.minimal.streaming,
+                    cx,
+                ));
             }
             if let Some(d) = dictionary
                 && !m.replacing()
@@ -1141,13 +1167,19 @@ impl Panel {
                 None
             } else if naming::is_code_identifier(&m.bubble.source) {
                 Some(("minimal", m.bubble.source.clone()))
-            } else if !derived.plain.is_empty()
+            } else if !derived.raw.is_empty()
                 && m.primary_card()
                     .is_some_and(|card| card.complete() && card.service != Service::Dictionary)
-                && naming::is_identifier_like(&derived.plain)
-                && !naming::same_words(&m.bubble.source, &derived.plain)
             {
-                Some(("minimal-result", derived.plain.to_string()))
+                let plain = derived.plain();
+                if !plain.is_empty()
+                    && naming::is_identifier_like(&plain)
+                    && !naming::same_words(&m.bubble.source, &plain)
+                {
+                    Some(("minimal-result", plain.to_string()))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1268,7 +1300,11 @@ impl Panel {
                         .child(gap)
                         .child(speak_button(
                             "minimal".into(),
-                            derived.plain.clone(),
+                            if m.minimal.streaming {
+                                SharedString::default()
+                            } else {
+                                derived.plain()
+                            },
                             VoiceAccent::Auto,
                             m,
                         ))
@@ -1469,6 +1505,7 @@ impl Panel {
                 );
             let suggestions = self.cached_suggestions(m, &m.bubble.source);
             if let Some(input) = &self.composer {
+                let composer_focused = input.focus_handle(cx).is_focused(w);
                 let well = v_flex()
                     .gap_1()
                     .px(px(12.))
@@ -1476,7 +1513,11 @@ impl Panel {
                     .rounded(px(8.))
                     .bg(cx.theme().muted)
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(if composer_focused {
+                        cx.theme().accent.opacity(0.45)
+                    } else {
+                        cx.theme().border
+                    })
                     .child(
                         Textarea::new(input)
                             .text_size(rems(15. / 14.))
@@ -1496,9 +1537,12 @@ impl Panel {
                             ))
                         },
                     );
-                let completions = (m.bubble.dirty && has_text)
-                    .then(|| prefix_completions_bar(&model, &suggestions.0, cx))
-                    .flatten();
+                let completions = if m.bubble.dirty && has_text {
+                    slash_commands_bar(&model, &m.bubble.source, &m.settings, cx)
+                        .or_else(|| prefix_completions_bar(&model, &suggestions.0, cx))
+                } else {
+                    None
+                };
                 let composer = v_flex()
                     .gap_1()
                     .child(well)
@@ -2165,14 +2209,19 @@ impl Panel {
                 );
             }
             if let Some(value) = derived
-                && !value.plain.is_empty()
+                && !value.raw.is_empty()
+                && !card.streaming
             {
-                let spoken = if let Some(pair) = merged {
-                    SharedString::from(pair.entry.headword.clone())
-                } else {
-                    value.plain.clone()
-                };
-                secondary = secondary.child(speak_button(speak_id, spoken, VoiceAccent::Auto, m));
+                let plain = value.plain();
+                if !plain.is_empty() {
+                    let spoken = if let Some(pair) = merged {
+                        SharedString::from(pair.entry.headword.clone())
+                    } else {
+                        plain
+                    };
+                    secondary =
+                        secondary.child(speak_button(speak_id, spoken, VoiceAccent::Auto, m));
+                }
             }
             if card.streaming || !card.finished {
                 secondary = secondary.child(
@@ -2289,13 +2338,9 @@ impl Panel {
                     && !merged.is_some_and(|pair| pair.covers_translation(&card.text))
                     && let Some(value) = self.result_text.get(svc)
                 {
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(rems(15. / 14.))
-                            .child(markdown::render_result(&format!("result-{id}"), value, cx)),
-                    );
+                    body = body.child(div().w_full().min_w_0().text_size(rems(15. / 14.)).child(
+                        markdown::render_result(&format!("result-{id}"), value, card.streaming, cx),
+                    ));
                 }
                 if let Some(entry) = dictionary {
                     body = body.child(self.dictionary(&id, entry, cx));
@@ -2305,22 +2350,25 @@ impl Panel {
                 if card.complete()
                     && let Some(derived) = derived
                     && !m.settings.copy_formats.is_empty()
-                    && naming::is_identifier_like(&derived.plain)
-                    && !naming::same_words(&m.bubble.source, &derived.plain)
                 {
-                    body = body.child(
-                        div()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .pt_1()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.naming_buttons(
-                                &id,
-                                &derived.plain,
-                                &m.settings.copy_formats,
-                                cx,
-                            )),
-                    );
+                    let plain = derived.plain();
+                    if naming::is_identifier_like(&plain)
+                        && !naming::same_words(&m.bubble.source, &plain)
+                    {
+                        body = body.child(
+                            div()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .pt_1()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(self.naming_buttons(
+                                    &id,
+                                    &plain,
+                                    &m.settings.copy_formats,
+                                    cx,
+                                )),
+                        );
+                    }
                 }
                 if refine_open {
                     body = body.child(self.refine_actions(card, cx));
@@ -2563,6 +2611,14 @@ impl Panel {
             cx,
             |m, v| m.bubble.history_query = v,
         );
+        let (context_vocab_enabled, anki_enabled, anki_syncing) = {
+            let m = model.read(cx);
+            (
+                m.settings.context_vocab_enabled,
+                m.settings.anki.enabled,
+                m.anki_syncing,
+            )
+        };
         let header = row()
             .flex_wrap()
             .items_center()
@@ -2585,21 +2641,40 @@ impl Panel {
                 .selected(starred)
                 .on_click(action(&model, |m| m.bubble.history_starred_only = true)),
             )
-            .when(self.history_list.starred_count > 0, |r| {
+            .when(
+                context_vocab_enabled && self.history_list.starred_count > 0,
+                |r| {
+                    r.child(
+                        command("flashcard-start", "闪卡")
+                            .icon(Icon::empty().path("icons/book-open.svg"))
+                            .ghost()
+                            .tooltip("30秒闪卡抽查")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let deck = this.model.read(cx).flashcard_deck(10);
+                                if !deck.is_empty() {
+                                    this.start_flashcard(deck, w, cx);
+                                }
+                            })),
+                    )
+                },
+            )
+            .child(div().flex_1())
+            .when(anki_enabled && self.history_list.starred_count > 0, |r| {
                 r.child(
-                    command("flashcard-start", "闪卡")
-                        .icon(Icon::empty().path("icons/book-open.svg"))
-                        .ghost()
-                        .tooltip("30秒闪卡抽查")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            let deck = this.model.read(cx).flashcard_deck(10);
-                            if !deck.is_empty() {
-                                this.start_flashcard(deck, w, cx);
-                            }
-                        })),
+                    command(
+                        "sync-anki",
+                        if anki_syncing {
+                            "同步中…"
+                        } else {
+                            "同步 Anki"
+                        },
+                    )
+                    .ghost()
+                    .disabled(anki_syncing)
+                    .tooltip("通过本地 AnkiConnect 同步生词卡片到 Anki")
+                    .on_click(action(&model, GlosynApp::sync_vocabulary_anki)),
                 )
             })
-            .child(div().flex_1())
             .child(
                 tool("export", "download", "导出生词本 (Markdown)")
                     .on_click(action(&model, GlosynApp::export_vocabulary)),
@@ -2698,7 +2773,7 @@ fn flashcard_view(
                 .on_click(cx.listener(|this, _, _, cx| this.close_flashcard(cx))),
         );
     if session.finished {
-        let rated = session.known + session.again;
+        let rated = session.known + session.hard + session.again;
         return v_flex().gap_1().child(header).child(
             style::surface(cx)
                 .p_3()
@@ -2706,8 +2781,8 @@ fn flashcard_view(
                 .flex()
                 .flex_col()
                 .child(format!(
-                    "本轮 30 秒闪卡完成 · 复习 {rated} 词（记住 {} · 再练 {}）",
-                    session.known, session.again
+                    "本轮 30 秒闪卡完成 · 复习 {rated} 词（记牢 {} · 模糊 {} · 重来 {}）",
+                    session.known, session.hard, session.again
                 ))
                 .child(
                     row().gap_2().justify_end().child(
@@ -2778,34 +2853,46 @@ fn flashcard_view(
                     .text_size(rems(15. / 14.))
                     .child(plain_text(&entry.translation)),
             )
-            .when(!entry.context_sentence.trim().is_empty(), |card| {
-                card.child(
-                    div()
-                        .pl_2()
-                        .py_1()
-                        .border_l_2()
-                        .border_color(cx.theme().border)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(entry.context_sentence.trim().to_owned()),
-                )
-            })
+            .when(
+                m.settings.context_vocab_enabled && !entry.context_sentence.trim().is_empty(),
+                |card| {
+                    card.child(
+                        div()
+                            .pl_2()
+                            .py_1()
+                            .border_l_2()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(entry.context_sentence.trim().to_owned()),
+                    )
+                },
+            )
             .child(
                 row()
                     .gap_2()
                     .justify_end()
                     .child(
-                        command("flashcard-again", "再练 (1)")
+                        command("flashcard-again", "重来 (1)")
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.rate_flashcard(false, cx);
+                                this.rate_flashcard(history::ReviewGrade::Again, cx);
                             })),
                     )
-                    .child(command("flashcard-known", "记住了 (2)").primary().on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.rate_flashcard(true, cx);
-                        }),
-                    )),
+                    .child(
+                        command("flashcard-hard", "模糊 (2)")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rate_flashcard(history::ReviewGrade::Hard, cx);
+                            })),
+                    )
+                    .child(
+                        command("flashcard-known", "记牢 (3)")
+                            .primary()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rate_flashcard(history::ReviewGrade::Good, cx);
+                            })),
+                    ),
             );
     } else {
         card = card.child(
@@ -2849,6 +2936,47 @@ fn follow_button(model: &Entity<GlosynApp>, enabled: bool, paused: bool, cx: &Ap
             .tooltip("开启固定窗口时自动跟随划词")
             .on_click(toggle_setting)
     }
+}
+
+fn slash_commands_bar(
+    model: &Entity<GlosynApp>,
+    source: &str,
+    cfg: &config::Settings,
+    cx: &App,
+) -> Option<Div> {
+    let matches = crate::slash::suggestions(source, cfg, 5);
+    if matches.is_empty() {
+        return None;
+    }
+    let mut bar = row().flex_wrap().gap_1().child(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("快捷指令"),
+    );
+    for (idx, item) in matches.into_iter().enumerate() {
+        let trigger = item.trigger;
+        let takes_text = item.takes_text;
+        let click_trigger = trigger.clone();
+        bar = bar.child(
+            command(format!("slash-{idx}"), format!("{trigger} {}", item.label))
+                .ghost()
+                .tooltip(if takes_text {
+                    format!("填入 {trigger} 并继续输入文本")
+                } else {
+                    format!("立即执行：{}", item.label)
+                })
+                .on_click(action(model, move |m| {
+                    m.apply_slash_suggestion(&click_trigger, takes_text);
+                })),
+        );
+    }
+    Some(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(bar),
+    )
 }
 
 fn prefix_completions_bar(
@@ -2947,7 +3075,11 @@ fn frequent_lookup_banner(
     dismissed: &HashSet<String>,
     cx: &Context<Panel>,
 ) -> Option<Div> {
-    if m.bubble.dirty || m.bubble.local_ocr || m.bubble.source.trim().is_empty() {
+    if !m.settings.context_vocab_enabled
+        || m.bubble.dirty
+        || m.bubble.local_ocr
+        || m.bubble.source.trim().is_empty()
+    {
         return None;
     }
     let key = frequent_key(&m.bubble.source, &m.bubble.target_lang);
@@ -3321,12 +3453,13 @@ mod tests {
         assert_eq!(session.last_ratings.len(), 1);
         assert_eq!(session.last_ratings[0].source, "apple");
         assert_eq!(session.last_ratings[0].target_lang, "zh-Hant");
-        assert!(!session.last_ratings[0].known);
+        assert_eq!(session.last_ratings[0].grade, history::ReviewGrade::Again);
         assert_eq!(session.remaining_secs(start + Duration::from_secs(1)), 29);
         assert!(session.reveal(start + Duration::from_secs(2)));
-        assert!(session.rate(true, start + Duration::from_secs(3)));
+        assert!(session.rate_grade(history::ReviewGrade::Hard, start + Duration::from_secs(3)));
         assert!(session.finished);
-        assert_eq!(session.known, 1);
+        assert_eq!(session.known, 0);
+        assert_eq!(session.hard, 1);
         assert_eq!(session.again, 1);
         assert!(session.current().is_none());
         assert_eq!(session.remaining_secs(start + Duration::from_secs(3)), 0);
@@ -3336,6 +3469,7 @@ mod tests {
         assert!(!session.finished);
         assert_eq!(session.index, 0);
         assert_eq!(session.known, 0);
+        assert_eq!(session.hard, 0);
         assert_eq!(session.again, 0);
         assert!(!session.revealed);
         assert!(session.last_ratings.is_empty());

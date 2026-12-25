@@ -1,34 +1,46 @@
-//! Build-time compiler for `assets/ecdict.csv.gz` -> `OUT_DIR/ecdict.bin`.
+//! Build-time compiler for `assets/ecdict.csv.gz` -> `OUT_DIR/ecdict.bin` (`GLOSDICT v2`).
 //!
 //! Format (little-endian), matching the reader constants in
 //! `src/translate/dictionary.rs`:
 //!
 //! Header (64 bytes):
-//!   magic `GLOSDICT` | version u32 | entry_count u32 | entries_off u32
-//!   pool_off u32 | pool_len u32 | cand_buckets_off u32 | candidates_off u32
-//!   candidate_count u32 | reverse_terms_off u32 | reverse_term_count u32
-//!   postings_off u32 | posting_count u32 | reserved u64
+//!   [0..8]   magic `GLOSDICT`
+//!   [8..12]  version u32 (= 2)
+//!   [12..16] entry_count u32
+//!   [16..20] key_offs_off u32        // (entry_count + 1) * u32, relative to key_pool_off
+//!   [20..24] key_pool_off u32        // contiguous sorted UTF-8 keys (uncompressed)
+//!   [24..28] key_pool_len u32
+//!   [28..32] cand_buckets_off u32    // 34 * u32
+//!   [32..36] candidates_off u32      // candidate_count * 8B ({ entry_idx: u32, mask: u32 })
+//!   [36..40] candidate_count u32
+//!   [40..44] payload_offs_off u32    // (payload_block_count + 1) * u32, relative to payload_data_off
+//!   [44..48] payload_data_off u32    // raw deflate blocks of 128 (phonetic, meanings) payloads
+//!   [48..52] rev_block_count u32     // number of 128-term CJK reverse blocks
+//!   [52..56] rev_head_offs_off u32   // (rev_block_count + 1) * u32, relative to rev_head_pool_off
+//!   [56..60] rev_blk_offs_off u32    // (rev_block_count + 1) * u32, relative to rev_data_off
+//!   [60..64] rev_data_off u32        // raw deflate blocks of 128 CJK reverse terms + postings
 //!
-//! Sections:
-//!   entries:      entry_count * 20 bytes (`EntryMeta`)
-//!   buckets:      34 * u32 (start offset per word length 0..=33)
-//!   candidates:   candidate_count * 8 bytes (`{ entry_idx: u32, mask: u32 }`)
-//!   reverse_terms:reverse_term_count * 16 bytes (`TermMeta`)
-//!   postings:     posting_count * 4 bytes (`rank << 24 | entry_idx`)
-//!   pool:         UTF-8 keys (sorted), phonetics, meanings, reverse terms
+//! Section order:
+//!   Header -> key_offs -> key_pool -> cand_buckets -> candidates ->
+//!   payload_offs -> payload_data -> rev_head_offs -> rev_blk_offs ->
+//!   rev_head_pool -> rev_data
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 
+use flate2::Compression;
 use flate2::read::MultiGzDecoder;
+use flate2::write::DeflateEncoder;
 
 pub const MAGIC: &[u8; 8] = b"GLOSDICT";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const HEADER_LEN: usize = 64;
-const ENTRY_LEN: usize = 20;
-const TERM_LEN: usize = 16;
 const CANDIDATE_LEN: usize = 8;
 const BUCKET_COUNT: usize = 34;
+pub const PAYLOAD_BLOCK_SIZE: usize = 128;
+pub const REVERSE_BLOCK_SIZE: usize = 128;
+/// Must stay in sync with `MAX_DECOMPRESSED_BLOCK_BYTES` in `src/translate/dictionary.rs`.
+pub const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 512 * 1024;
 const REVERSE_POS: [&str; 7] = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
 
 struct RawEntry {
@@ -203,15 +215,6 @@ fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, RawEntry>, String> {
     Ok(entries)
 }
 
-struct EntryMeta {
-    key_off: u32,
-    key_len: u16,
-    phon_off: u32,
-    phon_len: u16,
-    mean_off: u32,
-    mean_len: u16,
-}
-
 struct Candidate {
     entry_idx: u32,
     mask: u32,
@@ -237,6 +240,28 @@ fn push_u16(buf: &mut Vec<u8>, value: u16) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
+fn compress_block(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() > MAX_DECOMPRESSED_BLOCK_BYTES {
+        return Err(format!(
+            "词典压缩块原始体积超出运行时上限（{} > {} 字节）。",
+            raw.len(),
+            MAX_DECOMPRESSED_BLOCK_BYTES
+        ));
+    }
+    let level = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        Compression::best()
+    } else {
+        Compression::fast()
+    };
+    let mut encoder = DeflateEncoder::new(Vec::new(), level);
+    encoder
+        .write_all(raw)
+        .map_err(|error| format!("压缩词典数据块失败：{error}"))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("完成压缩词典数据块失败：{error}"))
+}
+
 pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let entries = parse_entries(compressed)?;
     let count = entries.len();
@@ -244,35 +269,44 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("词条数量超出二进制格式范围：{count}"));
     }
 
-    // Pool: keys, phonetics, meanings, reverse terms.
+    let as_u32 = |value: usize| -> Result<u32, String> {
+        u32::try_from(value).map_err(|_| format!("二进制词典超出 u32 偏移上限：{value}"))
+    };
+    let as_u16 = |value: usize, label: &str| -> Result<u16, String> {
+        u16::try_from(value).map_err(|_| format!("词条字段超出 u16 长度上限：{label}"))
+    };
+
+    // Uncompressed contiguous keys + compact u32 offset table.
     let mut key_pool = Vec::new();
-    let mut phon_pool = Vec::new();
-    let mut mean_pool = Vec::new();
-    let mut metas = Vec::with_capacity(count);
+    let mut key_offs = Vec::with_capacity(count + 1);
     let mut keys: Vec<&str> = Vec::with_capacity(count);
+    let mut ordered_entries: Vec<&RawEntry> = Vec::with_capacity(count);
     for (key, entry) in &entries {
-        if key.len() > u16::MAX as usize
-            || entry.phonetic.len() > u16::MAX as usize
-            || entry.meanings.len() > u16::MAX as usize
-        {
-            return Err(format!("词条字段超出 u16 长度上限：{key}"));
-        }
-        let key_off = key_pool.len() as u32;
+        key_offs.push(as_u32(key_pool.len())?);
         key_pool.extend_from_slice(key.as_bytes());
-        let phon_off = phon_pool.len() as u32;
-        phon_pool.extend_from_slice(entry.phonetic.as_bytes());
-        let mean_off = mean_pool.len() as u32;
-        mean_pool.extend_from_slice(entry.meanings.as_bytes());
-        metas.push(EntryMeta {
-            key_off,
-            key_len: key.len() as u16,
-            phon_off,
-            phon_len: entry.phonetic.len() as u16,
-            mean_off,
-            mean_len: entry.meanings.len() as u16,
-        });
         keys.push(key.as_str());
+        ordered_entries.push(entry);
     }
+    key_offs.push(as_u32(key_pool.len())?);
+
+    // Block-compressed (phonetic, meanings) payload blocks.
+    let payload_block_count = count.div_ceil(PAYLOAD_BLOCK_SIZE);
+    let mut payload_offs = Vec::with_capacity(payload_block_count + 1);
+    let mut payload_data = Vec::new();
+    let mut block_raw = Vec::with_capacity(8192);
+    for chunk in ordered_entries.chunks(PAYLOAD_BLOCK_SIZE) {
+        block_raw.clear();
+        for entry in chunk {
+            push_u16(&mut block_raw, as_u16(entry.phonetic.len(), "phonetic")?);
+            push_u16(&mut block_raw, as_u16(entry.meanings.len(), "meanings")?);
+            block_raw.extend_from_slice(entry.phonetic.as_bytes());
+            block_raw.extend_from_slice(entry.meanings.as_bytes());
+        }
+        payload_offs.push(as_u32(payload_data.len())?);
+        let compressed_block = compress_block(&block_raw)?;
+        payload_data.extend_from_slice(&compressed_block);
+    }
+    payload_offs.push(as_u32(payload_data.len())?);
 
     // Spelling candidates grouped by word length (3..=32), in sorted key order.
     let mut by_len: Vec<Vec<Candidate>> = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
@@ -286,8 +320,8 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     }
     let mut buckets = [0u32; BUCKET_COUNT];
     let mut candidates = Vec::new();
-    for len in 0..BUCKET_COUNT {
-        buckets[len] = candidates.len() as u32;
+    for (len, bucket) in buckets.iter_mut().enumerate() {
+        *bucket = candidates.len() as u32;
         if (3..=32).contains(&len) {
             candidates.extend(by_len[len].iter().map(|candidate| Candidate {
                 entry_idx: candidate.entry_idx,
@@ -297,13 +331,14 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     }
     let candidate_count = candidates.len();
 
-    // CJK reverse index: exact clone of `build_gloss_index` rules.
+    // CJK reverse index: exact clone of `build_gloss_index` rules, grouped into
+    // 128-term Raw Deflate blocks with an uncompressed block-head search table.
     let mut reverse: BTreeMap<String, Vec<(u8, u32)>> = BTreeMap::new();
     for (index, key) in keys.iter().enumerate() {
         if key.len() < 2 || key.len() > 18 || key.contains([' ', '-', '\'']) {
             continue;
         }
-        let entry = &entries[*key];
+        let entry = ordered_entries[index];
         for line in entry.meanings.lines() {
             let Some((pos, rest)) = split_pos_line(line) else {
                 continue;
@@ -328,68 +363,81 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
     }
-    let keys_ref: Vec<&str> = keys.clone();
-    let mut postings: Vec<u32> = Vec::new();
-    let mut terms: Vec<(String, u32, u32)> = Vec::with_capacity(reverse.len());
+    let mut terms: Vec<(String, Vec<u32>)> = Vec::with_capacity(reverse.len());
     for (term, mut hits) in reverse {
         hits.sort_unstable_by(|(a_rank, a_idx), (b_rank, b_idx)| {
-            let a = keys_ref[*a_idx as usize];
-            let b = keys_ref[*b_idx as usize];
+            let a = keys[*a_idx as usize];
+            let b = keys[*b_idx as usize];
             (*a_rank, a.len(), a).cmp(&(*b_rank, b.len(), b))
         });
         hits.dedup_by(|a, b| a == b);
-        let start = postings.len() as u32;
-        for (rank, entry_idx) in &hits {
-            postings.push(((u32::from(*rank)) << 24) | (*entry_idx & 0x00FF_FFFF));
-        }
-        terms.push((term, start, hits.len() as u32));
+        let postings = hits
+            .into_iter()
+            .map(|(rank, entry_idx)| (u32::from(rank) << 24) | (entry_idx & 0x00FF_FFFF))
+            .collect();
+        terms.push((term, postings));
     }
-    let posting_count = postings.len();
-    let term_count = terms.len();
 
-    // Layout.
-    let entries_off = HEADER_LEN;
-    let cand_buckets_off = entries_off + count * ENTRY_LEN;
+    let rev_block_count = terms.len().div_ceil(REVERSE_BLOCK_SIZE);
+    let mut rev_head_offs = Vec::with_capacity(rev_block_count + 1);
+    let mut rev_head_pool = Vec::new();
+    let mut rev_blk_offs = Vec::with_capacity(rev_block_count + 1);
+    let mut rev_data = Vec::new();
+    for chunk in terms.chunks(REVERSE_BLOCK_SIZE) {
+        rev_head_offs.push(as_u32(rev_head_pool.len())?);
+        rev_head_pool.extend_from_slice(chunk[0].0.as_bytes());
+        block_raw.clear();
+        for (term, postings) in chunk {
+            push_u16(&mut block_raw, as_u16(term.len(), term)?);
+            block_raw.extend_from_slice(term.as_bytes());
+            push_u16(&mut block_raw, as_u16(postings.len(), term)?);
+            for &posting in postings {
+                push_u32(&mut block_raw, posting);
+            }
+        }
+        rev_blk_offs.push(as_u32(rev_data.len())?);
+        let compressed_block = compress_block(&block_raw)?;
+        rev_data.extend_from_slice(&compressed_block);
+    }
+    rev_head_offs.push(as_u32(rev_head_pool.len())?);
+    rev_blk_offs.push(as_u32(rev_data.len())?);
+
+    // Sequential section layout.
+    let key_offs_off = HEADER_LEN;
+    let key_pool_off = key_offs_off + key_offs.len() * 4;
+    let cand_buckets_off = key_pool_off + key_pool.len();
     let candidates_off = cand_buckets_off + BUCKET_COUNT * 4;
-    let reverse_terms_off = candidates_off + candidate_count * CANDIDATE_LEN;
-    let postings_off = reverse_terms_off + term_count * TERM_LEN;
-    let pool_off = postings_off + posting_count * 4;
-    let term_pool_len: usize = terms.iter().map(|(term, ..)| term.len()).sum();
-    let pool_len = key_pool.len() + phon_pool.len() + mean_pool.len() + term_pool_len;
-    let total = pool_off + pool_len;
-    let as_u32 = |value: usize| -> Result<u32, String> {
-        u32::try_from(value).map_err(|_| format!("二进制词典超出 u32 偏移上限：{value}"))
-    };
+    let payload_offs_off = candidates_off + candidate_count * CANDIDATE_LEN;
+    let payload_data_off = payload_offs_off + payload_offs.len() * 4;
+    let rev_head_offs_off = payload_data_off + payload_data.len();
+    let rev_blk_offs_off = rev_head_offs_off + rev_head_offs.len() * 4;
+    let rev_head_pool_off = rev_blk_offs_off + rev_blk_offs.len() * 4;
+    let rev_data_off = rev_head_pool_off + rev_head_pool.len();
+    let total = rev_data_off + rev_data.len();
 
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(MAGIC);
     push_u32(&mut out, VERSION);
     push_u32(&mut out, as_u32(count)?);
-    push_u32(&mut out, as_u32(entries_off)?);
-    push_u32(&mut out, as_u32(pool_off)?);
-    push_u32(&mut out, as_u32(pool_len)?);
+    push_u32(&mut out, as_u32(key_offs_off)?);
+    push_u32(&mut out, as_u32(key_pool_off)?);
+    push_u32(&mut out, as_u32(key_pool.len())?);
     push_u32(&mut out, as_u32(cand_buckets_off)?);
     push_u32(&mut out, as_u32(candidates_off)?);
     push_u32(&mut out, as_u32(candidate_count)?);
-    push_u32(&mut out, as_u32(reverse_terms_off)?);
-    push_u32(&mut out, as_u32(term_count)?);
-    push_u32(&mut out, as_u32(postings_off)?);
-    push_u32(&mut out, as_u32(posting_count)?);
-    out.extend_from_slice(&[0u8; 8]);
+    push_u32(&mut out, as_u32(payload_offs_off)?);
+    push_u32(&mut out, as_u32(payload_data_off)?);
+    push_u32(&mut out, as_u32(rev_block_count)?);
+    push_u32(&mut out, as_u32(rev_head_offs_off)?);
+    push_u32(&mut out, as_u32(rev_blk_offs_off)?);
+    push_u32(&mut out, as_u32(rev_data_off)?);
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    let phon_base = pool_off + key_pool.len();
-    let mean_base = phon_base + phon_pool.len();
-    let term_base = mean_base + mean_pool.len();
-    for meta in &metas {
-        push_u32(&mut out, as_u32(pool_off + meta.key_off as usize)?);
-        push_u32(&mut out, as_u32(phon_base + meta.phon_off as usize)?);
-        push_u32(&mut out, as_u32(mean_base + meta.mean_off as usize)?);
-        push_u16(&mut out, meta.key_len);
-        push_u16(&mut out, meta.phon_len);
-        push_u16(&mut out, meta.mean_len);
-        push_u16(&mut out, 0);
+    for offset in key_offs {
+        push_u32(&mut out, offset);
     }
+    debug_assert_eq!(out.len(), key_pool_off);
+    out.extend_from_slice(&key_pool);
     debug_assert_eq!(out.len(), cand_buckets_off);
     for bucket in buckets {
         push_u32(&mut out, bucket);
@@ -399,26 +447,24 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
         push_u32(&mut out, candidate.entry_idx);
         push_u32(&mut out, candidate.mask);
     }
-    debug_assert_eq!(out.len(), reverse_terms_off);
-    let mut term_cursor = term_base;
-    for (term, start, count) in &terms {
-        push_u32(&mut out, as_u32(term_cursor)?);
-        push_u32(&mut out, as_u32(term.len())?);
-        push_u32(&mut out, *start);
-        push_u32(&mut out, *count);
-        term_cursor += term.len();
+    debug_assert_eq!(out.len(), payload_offs_off);
+    for offset in payload_offs {
+        push_u32(&mut out, offset);
     }
-    debug_assert_eq!(out.len(), postings_off);
-    for posting in &postings {
-        push_u32(&mut out, *posting);
+    debug_assert_eq!(out.len(), payload_data_off);
+    out.extend_from_slice(&payload_data);
+    debug_assert_eq!(out.len(), rev_head_offs_off);
+    for offset in rev_head_offs {
+        push_u32(&mut out, offset);
     }
-    debug_assert_eq!(out.len(), pool_off);
-    out.extend_from_slice(&key_pool);
-    out.extend_from_slice(&phon_pool);
-    out.extend_from_slice(&mean_pool);
-    for (term, ..) in &terms {
-        out.extend_from_slice(term.as_bytes());
+    debug_assert_eq!(out.len(), rev_blk_offs_off);
+    for offset in rev_blk_offs {
+        push_u32(&mut out, offset);
     }
+    debug_assert_eq!(out.len(), rev_head_pool_off);
+    out.extend_from_slice(&rev_head_pool);
+    debug_assert_eq!(out.len(), rev_data_off);
+    out.extend_from_slice(&rev_data);
     debug_assert_eq!(out.len(), total);
     Ok(out)
 }

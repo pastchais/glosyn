@@ -79,7 +79,7 @@ impl GeneralGroup {
                 "翻译与浮窗 翻译 浮窗 母语 常用外语 目标语言 语言方向 义项 词典默认显示义项数 自动翻译 停止输入 延迟 合并离线与在线词典为精编卡 合并词典 精编卡 merge dictionary 有道在线发音 发音 划词翻译默认使用极简浮窗 极简 截图翻译使用极简浮窗 截图 ocr 仅取字 截图识别语言 固定窗口 自动跟随划词 固定 跟随 失焦 自动收起 全屏勿扰 开机自动启动 启动 autostart"
             }
             Self::Storage => {
-                "本地存储与词库 本地存储 词库 历史 保存本地查询历史 清空未收藏 生词本 anki 闪卡 导出 配置目录 词库目录 存储 目录 路径 storage history vocabulary folder path"
+                "本地存储与词库 本地存储 词库 历史 保存本地查询历史 清空未收藏 生词本 语境生词本 语境 anki ankiconnect 同步 牌组 deck 闪卡 导出 配置目录 词库目录 存储 目录 路径 storage history vocabulary context folder path"
             }
             Self::Selection => {
                 "划词与替换 划词 替换 直接替换 原地替换 写回 selection replace replacement direct"
@@ -148,6 +148,10 @@ const SEARCH_SYNONYMS: &[&[&str]] = &[
     ],
     &[
         "anki",
+        "ankiconnect",
+        "制卡",
+        "语境",
+        "fsrs",
         "生词本",
         "闪卡",
         "单词",
@@ -390,7 +394,9 @@ fn service_tone_color(tone: ServiceTone, cx: &App) -> Hsla {
 
 fn service_keywords(service: Service) -> &'static str {
     match service {
-        Service::IndexTranslate => "bilibili index-translate 免密钥 网页 在线 视频 字幕 translate",
+        Service::IndexTranslate => {
+            "bilibili index-translate 2b 9b 35b 模型 model 免密钥 网页 在线 视频 字幕 translate"
+        }
         Service::Google => "google 谷歌 免费 翻译 google-cloud translation",
         Service::SiliconFlow => "siliconflow 硅基流动 大模型 llm 模型 api 密钥",
         Service::Zhipu => "zhipu 智谱 glm 大模型 llm 模型 api 密钥",
@@ -1475,10 +1481,198 @@ impl Panel {
                 d.history_enabled,
                 |d, v| d.history_enabled = v,
             ));
+        let (anki_testing, anki_status, anki_decks, anki_models) = {
+            let app = m.read(cx);
+            (
+                app.anki_testing,
+                app.anki_status.clone(),
+                app.anki_decks.clone(),
+                app.anki_models.clone(),
+            )
+        };
+        let context_vocab_row = v_flex()
+            .child(instant_toggle(
+                &m,
+                "启用语境生词本（可选）",
+                d.context_vocab_enabled,
+                |s, v| s.context_vocab_enabled = v,
+            ))
+            .child(
+                div()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("开启后在生词本中启用 FSRS 闪卡抽查、高频查词提醒与语境原句展示；关闭时保持简洁词表。"),
+            );
+        let mut anki_section = v_flex()
+            .child(instant_toggle(
+                &m,
+                "接入本地 Anki（AnkiConnect）",
+                d.anki.enabled,
+                |s, v| s.anki.enabled = v,
+            ))
+            .child(
+                div()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("通过本机 AnkiConnect 插件（默认 127.0.0.1:8765）一键制卡同步，不经任何云端。"),
+            );
+        if d.anki.enabled {
+            let endpoint_input = self.field(
+                "anki-endpoint".into(),
+                d.anki.endpoint.clone(),
+                FieldKind::Text(config::DEFAULT_ANKI_ENDPOINT),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.anki.endpoint = v;
+                    }
+                },
+            );
+            let deck_input = self.field(
+                "anki-deck".into(),
+                d.anki.deck.clone(),
+                FieldKind::Text(config::DEFAULT_ANKI_DECK),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.anki.deck = v;
+                    }
+                },
+            );
+            let model_input = self.field(
+                "anki-model".into(),
+                d.anki.model.clone(),
+                FieldKind::Text(config::DEFAULT_ANKI_MODEL),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.anki.model = v;
+                    }
+                },
+            );
+            let tags_input = self.field(
+                "anki-tags".into(),
+                d.anki.tags.clone(),
+                FieldKind::Text(config::DEFAULT_ANKI_TAGS),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.anki.tags = v;
+                    }
+                },
+            );
+            anki_section = anki_section.child(
+                v_flex()
+                    .gap_2()
+                    .p_2()
+                    .mb_2()
+                    .rounded(px(8.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(76.)).text_xs().child("接口地址"))
+                            .child(div().flex_1().child(endpoint_input)),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(76.)).text_xs().child("牌组 / 模板"))
+                            .child(div().flex_1().child(deck_input))
+                            .child(div().flex_1().child(model_input)),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(76.)).text_xs().child("卡片标签"))
+                            .child(div().flex_1().child(tags_input))
+                            .child(
+                                command(
+                                    "test-anki",
+                                    if anki_testing {
+                                        "测试中…"
+                                    } else {
+                                        "测试连接"
+                                    },
+                                )
+                                .disabled(anki_testing)
+                                .on_click(action(&m, GlosynApp::test_anki_connection)),
+                            ),
+                    )
+                    .when_some(anki_status, |box_div, (ok, msg)| {
+                        box_div.child(
+                            div()
+                                .text_xs()
+                                .text_color(if ok {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().danger
+                                })
+                                .child(msg),
+                        )
+                    })
+                    .when(!anki_decks.is_empty(), |box_div| {
+                        let current_deck = d.anki.effective_deck().to_owned();
+                        let mut picks = row().flex_wrap().gap_1().child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("可用牌组"),
+                        );
+                        for (idx, deck) in anki_decks.iter().take(6).enumerate() {
+                            let active = current_deck == *deck;
+                            let pick = deck.clone();
+                            picks = picks.child(
+                                command(format!("anki-deck-pick-{idx}"), deck.clone())
+                                    .ghost()
+                                    .selected(active)
+                                    .on_click(action(&m, move |app| {
+                                        if let Some(ui) = &mut app.settings_ui {
+                                            ui.draft.anki.deck = pick.clone();
+                                        }
+                                    })),
+                            );
+                        }
+                        box_div.child(picks)
+                    })
+                    .when(!anki_models.is_empty(), |box_div| {
+                        let current_model = d.anki.effective_model().to_owned();
+                        let mut picks = row().flex_wrap().gap_1().child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("可用模板"),
+                        );
+                        for (idx, card_model) in anki_models.iter().take(6).enumerate() {
+                            let active = current_model == *card_model;
+                            let pick = card_model.clone();
+                            picks = picks.child(
+                                command(format!("anki-model-pick-{idx}"), card_model.clone())
+                                    .ghost()
+                                    .selected(active)
+                                    .on_click(action(&m, move |app| {
+                                        if let Some(ui) = &mut app.settings_ui {
+                                            ui.draft.anki.model = pick.clone();
+                                        }
+                                    })),
+                            );
+                        }
+                        box_div.child(picks)
+                    }),
+            );
+        }
         let storage = group(
             "本地存储与词库",
             [
                 history_row,
+                context_vocab_row,
+                anki_section,
                 self.storage_row(s, false, cx),
                 self.storage_row(s, true, cx),
             ],
@@ -2367,6 +2561,13 @@ impl Panel {
                     }
                 });
             }
+            let bilibili_badge = (svc == Service::IndexTranslate).then(|| {
+                let active = Service::IndexTranslate.model_name(&list.index_translate.model);
+                active
+                    .strip_prefix("Index-Translate-")
+                    .unwrap_or(active)
+                    .to_owned()
+            });
             let line = row()
                 .min_h(px(45.))
                 .child(
@@ -2440,6 +2641,19 @@ impl Panel {
                                 .child(status),
                         ),
                 )
+                .when_some(bilibili_badge, |line, badge| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_family("Consolas")
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(cx.theme().secondary)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(badge),
+                    )
+                })
                 .child(div().flex_1())
                 .when_some(s.tests.get(&svc), |line, test| {
                     let (label, color) = connection_status(test, cx);
@@ -2556,10 +2770,38 @@ impl Panel {
                 ));
             }
             let model_name = match svc {
+                Service::IndexTranslate => Some(&list.index_translate.model),
                 Service::SiliconFlow => Some(&list.siliconflow.model),
                 Service::Zhipu => Some(&list.zhipu.model),
                 _ => api.map(|a| &a.model),
             };
+            if svc == Service::IndexTranslate {
+                let effective = Service::IndexTranslate.model_name(&list.index_translate.model);
+                let mut presets = row().flex_wrap().gap_1();
+                for &(model_id, preset_label) in config::INDEX_TRANSLATE_MODELS {
+                    let active = effective.eq_ignore_ascii_case(model_id);
+                    presets = presets.child(
+                        command(format!("bilibili-model-{model_id}"), preset_label)
+                            .ghost()
+                            .h(rems(1.8))
+                            .px_2()
+                            .selected(active)
+                            .on_click(action(&model, move |m| {
+                                m.apply_instant_setting(|s| {
+                                    s.services.index_translate.model = model_id.into();
+                                });
+                                if let Some(ui) = &mut m.settings_ui {
+                                    ui.tests.remove(&Service::IndexTranslate);
+                                }
+                            })),
+                    );
+                }
+                card = card.child(
+                    row()
+                        .child(div().w(px(90.)).child("推荐模型"))
+                        .child(div().flex_1().child(presets)),
+                );
+            }
             if let Some(value) = model_name {
                 card = card.child(self.service_field(
                     &id,
@@ -3454,6 +3696,7 @@ fn toggle_name(names: &mut Vec<String>, key: &str) {
 }
 fn set_service_model(s: &mut SettingsUi, svc: Service, value: &str) {
     let model = match svc {
+        Service::IndexTranslate => &mut s.draft.services.index_translate.model,
         Service::SiliconFlow => &mut s.draft.services.siliconflow.model,
         Service::Zhipu => &mut s.draft.services.zhipu.model,
         _ => {
@@ -3583,6 +3826,18 @@ mod tests {
             "有道",
             Service::YoudaoWeb,
             "有道网页",
+            "免密钥"
+        ));
+        assert!(service_matches_query(
+            "9B",
+            Service::IndexTranslate,
+            "Bilibili",
+            "免密钥"
+        ));
+        assert!(service_matches_query(
+            "2B",
+            Service::IndexTranslate,
+            "Bilibili",
             "免密钥"
         ));
         assert!(!service_matches_query(

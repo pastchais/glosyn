@@ -43,6 +43,7 @@ impl QueryKey {
         }
         let services = &settings.services;
         match service {
+            Service::IndexTranslate => field(service.model_name(&services.index_translate.model)),
             Service::OpenAI => {
                 field(&services.openai.base_url);
                 field(&services.openai.model);
@@ -306,6 +307,37 @@ mod tests {
         assert_ne!(
             QueryKey::new(&req, Service::OpenAI, &first),
             QueryKey::new(&req, Service::OpenAI, &second)
+        );
+    }
+
+    #[test]
+    fn bilibili_model_selection_uses_effective_model_for_cache_keys() {
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        };
+        let default_cfg = Settings::default();
+        let mut empty_cfg = default_cfg.clone();
+        empty_cfg.services.index_translate.model.clear();
+        let mut fast_cfg = default_cfg.clone();
+        fast_cfg.services.index_translate.model = "Index-Translate-2B".into();
+        let mut large_cfg = default_cfg.clone();
+        large_cfg.services.index_translate.model = "Index-Translate-35B-A3B".into();
+
+        assert_eq!(
+            QueryKey::new(&req, Service::IndexTranslate, &default_cfg),
+            QueryKey::new(&req, Service::IndexTranslate, &empty_cfg)
+        );
+        assert_ne!(
+            QueryKey::new(&req, Service::IndexTranslate, &default_cfg),
+            QueryKey::new(&req, Service::IndexTranslate, &fast_cfg)
+        );
+        assert_ne!(
+            QueryKey::new(&req, Service::IndexTranslate, &fast_cfg),
+            QueryKey::new(&req, Service::IndexTranslate, &large_cfg)
         );
     }
 }

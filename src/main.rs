@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod anki;
 mod app;
 mod atomic_file;
 mod audio;
@@ -20,6 +21,7 @@ mod ocr;
 mod platform;
 mod screen;
 mod selection;
+mod slash;
 mod translate;
 mod trigger;
 mod ui;

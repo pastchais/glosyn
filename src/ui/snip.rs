@@ -1,12 +1,50 @@
 use super::*;
 use gpui_kit::ObjectFit;
 
+pub(super) type MagnifierCache = Option<([u32; 4], Arc<RenderImage>)>;
+
 pub(super) fn display_image(image: &image::RgbaImage) -> Arc<RenderImage> {
     let mut bgra = image.clone();
     for pixel in bgra.pixels_mut() {
         pixel.0.swap(0, 2);
     }
     Arc::new(RenderImage::new([image::Frame::new(bgra)]))
+}
+
+/// Move a full-screen screenshot directly into a BGRA `RenderImage` without
+/// cloning the pixel buffer, halving peak 4K snip memory.
+pub(super) fn take_display_image(image: &mut image::RgbaImage) -> Arc<RenderImage> {
+    let mut bgra = std::mem::take(image);
+    for pixel in bgra.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(bgra)]))
+}
+
+fn crop_bgra_to_rgba(
+    photo: &RenderImage,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+) -> Option<image::RgbaImage> {
+    let size = photo.size(0);
+    let image_width = size.width.0.max(0) as u32;
+    let image_height = size.height.0.max(0) as u32;
+    if left.checked_add(width)? > image_width || top.checked_add(height)? > image_height {
+        return None;
+    }
+    let source = photo.as_bytes(0)?;
+    let row_bytes = width as usize * 4;
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in top..top + height {
+        let start = (row as usize * image_width as usize + left as usize) * 4;
+        let slice = source.get(start..start + row_bytes)?;
+        for px in slice.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    image::RgbaImage::from_raw(width, height, rgba)
 }
 
 /// Convert both corners independently so reversed drags and fractional DPI cover the same pixels.
@@ -172,6 +210,7 @@ impl Panel {
 
     pub(super) fn confirm_snip(&mut self, window: &Window, control: bool, cx: &mut Context<Self>) {
         self.snip_edit = SnipEdit::Selecting;
+        let photo = self.screenshot.clone();
         self.model.update(cx, |model, _| {
             if model.mode != Mode::Snip {
                 return;
@@ -183,13 +222,31 @@ impl Panel {
             ) else {
                 return;
             };
-            let Some(region) =
-                crop_bounds(start, end, viewport_size(window), shot.image.dimensions())
-            else {
+            let dims = photo
+                .as_deref()
+                .map(|img| {
+                    let s = img.size(0);
+                    (s.width.0.max(0) as u32, s.height.0.max(0) as u32)
+                })
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or_else(|| shot.image.dimensions());
+            let Some(region) = crop_bounds(start, end, viewport_size(window), dims) else {
                 return;
             };
             let (left, top, width, height) = region;
-            let crop = image::imageops::crop_imm(&shot.image, left, top, width, height).to_image();
+            let Some(crop) = photo
+                .as_deref()
+                .and_then(|img| crop_bgra_to_rgba(img, left, top, width, height))
+                .or_else(|| {
+                    (shot.image.width() >= left + width && shot.image.height() >= top + height)
+                        .then(|| {
+                            image::imageops::crop_imm(&shot.image, left, top, width, height)
+                                .to_image()
+                        })
+                })
+            else {
+                return;
+            };
             let monitor = shot.monitor.clone();
             let anchor = point(
                 monitor.logical_x() + start.x.min(end.x) + 8.,
@@ -293,7 +350,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn snip(&self, window: &Window, cx: &Context<Self>) -> Div {
+    pub(super) fn snip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let m = self.model.read(cx);
         let (width, height) = viewport_size(window);
         let pointer = pointer_position(window.mouse_position(), (width, height));
@@ -345,11 +402,19 @@ impl Panel {
             let shade = || div().absolute().bg(rgba(0x080a0e98));
             let w = (a.x - b.x).abs();
             let h = (a.y - b.y).abs();
-            let dimensions = m
-                .snip
-                .screenshot
-                .as_ref()
-                .and_then(|shot| crop_bounds(a, b, (width, height), shot.image.dimensions()));
+            let photo_dims = self.screenshot.as_deref().map(|img| {
+                let s = img.size(0);
+                (s.width.0.max(0) as u32, s.height.0.max(0) as u32)
+            });
+            let dimensions = photo_dims
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| {
+                    m.snip
+                        .screenshot
+                        .as_ref()
+                        .map(|shot| shot.image.dimensions())
+                })
+                .and_then(|dims| crop_bounds(a, b, (width, height), dims));
             let (pixel_width, pixel_height) = dimensions
                 .map(|(_, _, width, height)| (width, height))
                 .unwrap_or_else(|| ((w * scale).round() as u32, (h * scale).round() as u32));
@@ -429,6 +494,77 @@ impl Panel {
                             .border_color(accent),
                     );
                 }
+                if !dragging {
+                    let bar_w = 248.0_f32;
+                    let bar_h = 34.0_f32;
+                    let sel_right = a.x.max(b.x);
+                    let sel_top = a.y.min(b.y);
+                    let sel_bottom = a.y.max(b.y);
+                    let bar_left = (sel_right - bar_w).clamp(12., (width - bar_w - 12.).max(12.));
+                    let bar_top = if sel_bottom + bar_h + 62. <= height {
+                        sel_bottom + 8.
+                    } else {
+                        (sel_top - bar_h - 8.).max(52.)
+                    };
+                    let pill = |id: &'static str, label: &'static str, primary: bool| {
+                        div()
+                            .id(id)
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(primary, |d| d.bg(accent).text_color(rgb(0x0b1220)))
+                            .when(!primary, |d| {
+                                d.bg(rgba(0xffffff14))
+                                    .text_color(rgb(0xf4f4f5))
+                                    .hover(|s| s.bg(rgba(0xffffff24)))
+                            })
+                            .child(label)
+                    };
+                    surface = surface.child(
+                        hud()
+                            .id("snip-adjust-toolbar")
+                            .absolute()
+                            .left(px(bar_left))
+                            .top(px(bar_top))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .cursor_default()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(pill("snip-act-translate", "翻译 (Enter)", true).on_click(
+                                cx.listener(|panel, _, window, cx| {
+                                    cx.stop_propagation();
+                                    panel.confirm_snip(window, false, cx);
+                                }),
+                            ))
+                            .child(pill("snip-act-ocr", "仅提字", false).on_click(cx.listener(
+                                |panel, _, window, cx| {
+                                    cx.stop_propagation();
+                                    panel.confirm_snip(window, true, cx);
+                                },
+                            )))
+                            .child(pill("snip-act-reset", "重选", false).on_click(cx.listener(
+                                |panel, _, _, cx| {
+                                    cx.stop_propagation();
+                                    panel.reset_snip(cx);
+                                },
+                            )))
+                            .child(pill("snip-act-cancel", "取消", false).on_click(cx.listener(
+                                |panel, _, _, cx| {
+                                    cx.stop_propagation();
+                                    panel.model.update(cx, |model, _| {
+                                        model.cancel_snip();
+                                        model.wake.send();
+                                    });
+                                },
+                            ))),
+                    );
+                }
             }
         } else {
             surface = surface.child(div().absolute().inset_0().bg(rgba(0x080a0e76)));
@@ -470,16 +606,19 @@ impl Panel {
                 .justify_center()
                 .child(hud().px_3().py_1().child(top_badge)),
         );
+        let text_only = m.snip.text_only;
         if (!adjusting || dragging)
-            && let Some(photo) = &self.screenshot
+            && let Some(photo) = self.screenshot.clone()
             && let Some(magnifier) = magnifier(
-                photo,
+                &photo,
+                &mut self.magnifier,
+                window,
                 pointer,
                 width,
                 height,
                 caption,
                 accent,
-                m.snip.text_only,
+                text_only,
             )
         {
             surface = surface.child(magnifier);
@@ -535,8 +674,11 @@ fn hud() -> Div {
         .text_xs()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn magnifier(
     photo: &Arc<RenderImage>,
+    cache: &mut MagnifierCache,
+    window: &mut Window,
     pointer: Point<f32>,
     width: f32,
     height: f32,
@@ -573,15 +715,26 @@ fn magnifier(
         .clamp(0, image_width.saturating_sub(crop_width) as i32) as u32;
     let crop_top = (center_y - crop_height as i32 / 2)
         .clamp(0, image_height.saturating_sub(crop_height) as i32) as u32;
-    let source = photo.as_bytes(0)?;
-    let row_bytes = crop_width as usize * 4;
-    let mut pixels = Vec::with_capacity(row_bytes * crop_height as usize);
-    for row in crop_top..crop_top + crop_height {
-        let start = (row as usize * image_width as usize + crop_left as usize) * 4;
-        pixels.extend_from_slice(source.get(start..start + row_bytes)?);
-    }
-    let crop = image::RgbaImage::from_raw(crop_width, crop_height, pixels)?;
-    let photo = Arc::new(RenderImage::new([image::Frame::new(crop)]));
+    let crop_key = [crop_left, crop_top, crop_width, crop_height];
+    let photo = if let Some((cached_key, cached_img)) = cache.as_ref()
+        && *cached_key == crop_key
+    {
+        cached_img.clone()
+    } else {
+        let source = photo.as_bytes(0)?;
+        let row_bytes = crop_width as usize * 4;
+        let mut pixels = Vec::with_capacity(row_bytes * crop_height as usize);
+        for row in crop_top..crop_top + crop_height {
+            let start = (row as usize * image_width as usize + crop_left as usize) * 4;
+            pixels.extend_from_slice(source.get(start..start + row_bytes)?);
+        }
+        let crop = image::RgbaImage::from_raw(crop_width, crop_height, pixels)?;
+        let next = Arc::new(RenderImage::new([image::Frame::new(crop)]));
+        if let Some((_, previous)) = cache.replace((crop_key, next.clone())) {
+            let _ = window.drop_image(previous);
+        }
+        next
+    };
     let cross_x = ((center_x - crop_left as i32) as f32 / crop_width as f32 * w).clamp(0., w);
     let cross_y = ((center_y - crop_top as i32) as f32 / crop_height as f32 * h).clamp(0., h);
     let cross_color = if text_only {

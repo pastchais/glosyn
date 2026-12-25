@@ -80,7 +80,7 @@ impl AssetSource for Assets {
 }
 
 fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x131417 } else { 0xf5f6f8 });
+    let mut color = rgb(if dark { 0x131417 } else { 0xf0efec });
     color.a = match style {
         BackdropStyle::Solid => 1.,
         BackdropStyle::Mica => {
@@ -103,11 +103,11 @@ fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
 
 fn sidebar_color(dark: bool, style: BackdropStyle) -> Rgba {
     match style {
-        BackdropStyle::Solid => rgb(if dark { 0x0f1013 } else { 0xeceef2 }),
+        BackdropStyle::Solid => rgb(if dark { 0x0f1013 } else { 0xebe9e4 }),
         // Painted on top of Root's translucent backdrop (and over popover in segmented
         // tracks), so use a light veil rather than a second opaque layer.
-        BackdropStyle::Mica => rgba(if dark { 0x00000024 } else { 0x0f172a0c }),
-        BackdropStyle::Acrylic => rgba(if dark { 0x0000002b } else { 0x0f172a0f }),
+        BackdropStyle::Mica => rgba(if dark { 0x00000024 } else { 0x1c19170c }),
+        BackdropStyle::Acrylic => rgba(if dark { 0x0000002b } else { 0x1c19170f }),
     }
 }
 
@@ -134,7 +134,7 @@ fn surface_color(dark: bool, style: BackdropStyle) -> Rgba {
 }
 
 fn well_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x20232a } else { 0xe9ecf0 });
+    let mut color = rgb(if dark { 0x20232a } else { 0xeceae4 });
     color.a = match style {
         BackdropStyle::Solid => 1.,
         BackdropStyle::Mica | BackdropStyle::Acrylic => {
@@ -152,7 +152,7 @@ fn text_colors(dark: bool) -> (Rgba, Rgba) {
     if dark {
         (rgb(0xf3f4f6), rgb(0xa6acb8))
     } else {
-        (rgb(0x17191e), rgb(0x555b68))
+        (rgb(0x18181b), rgb(0x57534e))
     }
 }
 
@@ -207,14 +207,14 @@ pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx:
         c.accent_foreground = color(0x7bb5ff, 0x1d4ed8);
         c.sidebar_accent = c.accent;
         c.sidebar_accent_foreground = c.accent_foreground;
-        c.border = overlay(0xffffff14, 0x0f172a16);
+        c.border = overlay(0xffffff14, 0x1c191718);
         c.sidebar_border = c.border;
         c.input = c.border;
         c.ring = overlay(0x4c9aff5c, 0x2563eb4e);
         c.selection = c.ring;
-        c.secondary = overlay(0xffffff10, 0x0f172a0d);
+        c.secondary = overlay(0xffffff10, 0x18181b10);
         c.secondary_foreground = c.muted_foreground;
-        c.secondary_hover = overlay(0xffffff19, 0x0f172a16);
+        c.secondary_hover = overlay(0xffffff19, 0x18181b19);
         c.secondary_active = c.accent;
         c.button = c.secondary;
         c.button_hover = c.secondary_hover;
@@ -225,7 +225,7 @@ pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx:
         c.button_primary_active = c.primary_active;
         c.button_primary_foreground = c.primary_foreground;
         c.muted = well_color(dark, backdrop_style).into();
-        c.switch = overlay(0xffffff26, 0x0f172a26);
+        c.switch = overlay(0xffffff26, 0x18181b28);
         c.list_active = c.accent;
         c.list_hover = c.secondary_hover;
         c.danger = color(0xf87171, 0xb91c1c);
@@ -316,7 +316,26 @@ pub(super) fn service_color(service: Service) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackdropStyle, Rgba, backdrop_color, sidebar_color, surface_color, text_colors};
+    use super::{
+        BackdropStyle, Rgba, backdrop_color, sidebar_color, surface_color, text_colors, well_color,
+    };
+
+    #[test]
+    fn light_theme_preserves_warm_paper_surfaces_and_ink() {
+        for surface in [
+            backdrop_color(false, BackdropStyle::Solid),
+            sidebar_color(false, BackdropStyle::Solid),
+            well_color(false, BackdropStyle::Solid),
+        ] {
+            assert!(
+                surface.r >= surface.g && surface.g > surface.b,
+                "expected warm paper tone, got {:?}",
+                surface
+            );
+        }
+        let (_, muted) = text_colors(false);
+        assert!(muted.r > muted.g && muted.g > muted.b);
+    }
 
     #[test]
     fn material_opacity_separates_solid_mica_and_acrylic_while_keeping_cards_crisp() {

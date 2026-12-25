@@ -322,6 +322,7 @@ impl GlosynApp {
         if text.trim().is_empty() || text.contains('\0') {
             return;
         }
+        let text = text.to_owned();
         let candidate = (card.run_id, card.service);
         let service = match card.service {
             Service::Dictionary | Service::SavedResult => {
@@ -336,16 +337,12 @@ impl GlosynApp {
             self.notify("请先启用可用的翻译服务。".into(), true);
             return;
         };
-        let Some(runtime) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.handle().clone())
-        else {
+        let Some(runtime) = self.ensure_runtime() else {
             self.notify("异步运行时初始化失败，无法回译。".into(), true);
             return;
         };
         let request = Request {
-            text: text.to_owned(),
+            text,
             source_lang: self.bubble.target_lang.clone(),
             target_lang: target_lang.clone(),
             translation_only: true,
@@ -472,7 +469,7 @@ impl GlosynApp {
         }
     }
 
-    fn polish_language(&self) -> String {
+    pub(super) fn polish_language(&self) -> String {
         if !self.bubble.detected.is_empty() {
             languages::canonical(&self.bubble.detected).to_owned()
         } else if !self.bubble.source_lang.is_empty() && self.bubble.source_lang != "auto" {

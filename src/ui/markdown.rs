@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::markdown_fence::Fence;
 use crate::translate::Service;
@@ -13,35 +14,188 @@ use gpui_kit::{
     },
     div, px, relative, rems,
 };
-use regex::Regex;
 
 #[derive(Clone, Default)]
 pub(super) struct ResultText {
     pub(super) raw: SharedString,
-    pub(super) plain: SharedString,
+    plain: Arc<OnceLock<SharedString>>,
     rendered: Option<SharedString>,
+    /// Pre-prepared stable Markdown blocks frozen during streaming so long
+    /// responses update in O(tail) instead of O(N^2).
+    blocks: Arc<[SharedString]>,
+    tail: Option<SharedString>,
+    stable_raw_len: usize,
+    has_markdown: bool,
 }
 
 impl ResultText {
     fn new(text: &str) -> Self {
         let raw: SharedString = text.to_owned().into();
         if looks_like_markdown(text) {
+            let rendered: SharedString = prepare_for_render(text).into();
             Self {
                 raw,
-                plain: crate::translate::source::strip_markdown(text).into(),
-                rendered: Some(prepare_for_render(text).into()),
+                plain: Arc::new(OnceLock::new()),
+                rendered: Some(rendered),
+                blocks: Arc::from([]),
+                tail: None,
+                stable_raw_len: 0,
+                has_markdown: true,
             }
         } else {
+            let plain = Arc::new(OnceLock::new());
+            let _ = plain.set(raw.clone());
             Self {
-                plain: raw.clone(),
                 raw,
+                plain,
                 rendered: None,
+                blocks: Arc::from([]),
+                tail: None,
+                stable_raw_len: 0,
+                has_markdown: false,
             }
         }
     }
 
+    /// Incrementally advance a streaming result in O(tail) when `text` extends
+    /// `self.raw` by pure append. Falls back cleanly to full recomputation on
+    /// replacement or non-monotonic updates.
+    fn update_streaming(&mut self, text: &str) {
+        if self.raw.as_ref() == text {
+            return;
+        }
+        let pure_append = !self.raw.is_empty() && text.starts_with(self.raw.as_ref());
+        if !pure_append {
+            *self = Self::new_streaming(text);
+            return;
+        }
+        let tail_slice = &text[self.stable_raw_len..];
+        let (committed, split_offset) = split_completed_blocks(tail_slice);
+        let mut has_markdown = self.has_markdown;
+        if !committed.is_empty() {
+            let mut blocks = self.blocks.to_vec();
+            blocks.reserve(committed.len());
+            for chunk in committed {
+                if !has_markdown && looks_like_markdown(chunk) {
+                    has_markdown = true;
+                }
+                blocks.push(prepare_for_render(chunk).into());
+            }
+            self.blocks = blocks.into();
+        }
+        let next_stable_len = self.stable_raw_len + split_offset;
+        let active_tail = &text[next_stable_len..];
+        if !has_markdown && looks_like_markdown(active_tail) {
+            has_markdown = true;
+        }
+        let tail_rendered = (!active_tail.is_empty()).then(|| {
+            if has_markdown {
+                SharedString::from(prepare_for_render(active_tail))
+            } else {
+                SharedString::from(active_tail.to_owned())
+            }
+        });
+        let raw: SharedString = text.to_owned().into();
+        let plain = Arc::new(OnceLock::new());
+        if !has_markdown {
+            let _ = plain.set(raw.clone());
+        }
+        self.raw = raw;
+        self.plain = plain;
+        self.rendered = None;
+        self.tail = tail_rendered;
+        self.stable_raw_len = next_stable_len;
+        self.has_markdown = has_markdown;
+    }
+
+    fn new_streaming(text: &str) -> Self {
+        let (committed, split_offset) = split_completed_blocks(text);
+        let mut has_markdown = false;
+        let mut blocks = Vec::with_capacity(committed.len());
+        for chunk in committed {
+            if !has_markdown && looks_like_markdown(chunk) {
+                has_markdown = true;
+            }
+            blocks.push(SharedString::from(prepare_for_render(chunk)));
+        }
+        let active_tail = &text[split_offset..];
+        if !has_markdown && looks_like_markdown(active_tail) {
+            has_markdown = true;
+        }
+        let tail = (!active_tail.is_empty()).then(|| {
+            if has_markdown {
+                SharedString::from(prepare_for_render(active_tail))
+            } else {
+                SharedString::from(active_tail.to_owned())
+            }
+        });
+        let raw: SharedString = text.to_owned().into();
+        let plain = Arc::new(OnceLock::new());
+        if !has_markdown {
+            let _ = plain.set(raw.clone());
+        }
+        Self {
+            raw,
+            plain,
+            rendered: None,
+            blocks: blocks.into(),
+            tail,
+            stable_raw_len: split_offset,
+            has_markdown,
+        }
+    }
+
+    /// Materialize the unified Markdown document once streaming completes,
+    /// reusing pre-prepared blocks when available.
+    fn finalize_if_needed(&mut self, text: &str) {
+        if self.raw.as_ref() != text {
+            if !self.blocks.is_empty() && text.starts_with(self.raw.as_ref()) {
+                self.update_streaming(text);
+            } else {
+                *self = Self::new(text);
+                return;
+            }
+        }
+        if self.has_markdown && self.rendered.is_none() {
+            let unified = if self.blocks.is_empty() {
+                self.tail
+                    .clone()
+                    .unwrap_or_else(|| prepare_for_render(self.raw.as_ref()).into())
+            } else {
+                let mut joined = String::with_capacity(self.raw.len() + 16);
+                for (index, block) in self.blocks.iter().enumerate() {
+                    if index > 0 {
+                        joined.push_str("\n\n");
+                    }
+                    joined.push_str(block.as_ref());
+                }
+                if let Some(tail) = &self.tail {
+                    if !joined.is_empty() {
+                        joined.push_str("\n\n");
+                    }
+                    joined.push_str(tail.as_ref());
+                }
+                joined.into()
+            };
+            self.rendered = Some(unified);
+        }
+    }
+
     pub(super) fn is_markdown(&self) -> bool {
-        self.rendered.is_some()
+        self.has_markdown
+    }
+
+    /// Lazily strip Markdown only when plain text is actually needed (copy, speak, naming).
+    pub(super) fn plain(&self) -> SharedString {
+        self.plain
+            .get_or_init(|| {
+                if self.has_markdown {
+                    crate::translate::source::strip_markdown(self.raw.as_ref()).into()
+                } else {
+                    self.raw.clone()
+                }
+            })
+            .clone()
     }
 }
 
@@ -52,13 +206,27 @@ pub(super) struct ResultTextCache {
 
 impl ResultTextCache {
     /// Exact content comparison covers streaming edits, retries and same-length replacements.
+    #[cfg(test)]
     pub(super) fn sync<'a>(&mut self, cards: impl IntoIterator<Item = (Service, &'a str)>) {
+        self.sync_with_streaming(
+            cards
+                .into_iter()
+                .map(|(service, text)| (service, text, false)),
+        );
+    }
+
+    pub(super) fn sync_with_streaming<'a>(
+        &mut self,
+        cards: impl IntoIterator<Item = (Service, &'a str, bool)>,
+    ) {
         let mut active = HashSet::new();
-        for (service, text) in cards {
+        for (service, text, streaming) in cards {
             active.insert(service);
             let cached = self.entries.entry(service).or_default();
-            if cached.raw.as_ref() != text {
-                *cached = ResultText::new(text);
+            if streaming {
+                cached.update_streaming(text);
+            } else {
+                cached.finalize_if_needed(text);
             }
         }
         self.entries.retain(|service, _| active.contains(service));
@@ -69,31 +237,332 @@ impl ResultTextCache {
     }
 }
 
-static HEADING_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}#{1,6}[ \t]+\S").unwrap());
-static BULLET_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}[-*+][ \t]+\S").unwrap());
-static ORDERED_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[ \t]{0,3}\d+[.)][ \t]+\S").unwrap());
-static QUOTE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]{0,3}>[ \t]*\S").unwrap());
-static HR_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$").unwrap()
-});
-static TABLE_SEP_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$").unwrap()
-});
-static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
-static BOLD_STAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\*\*[^\s*](?:[^*\n]*?[^\s*])?\*\*").unwrap());
-static STRIKE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"~~[^\s~](?:[^~\n]*?[^\s~])?~~").unwrap());
-static MD_LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[[^\]\n]+\]\((?:https?|mailto):[^)\s]+\)").unwrap());
-
 fn safe_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
     EXT.get_or_init(|| MarkdownExtensions::default().raw_html(false))
         .clone()
+}
+
+/// Zero-allocation line splitter that handles `\n`, `\r\n`, and bare `\r`.
+fn iter_lines(text: &str) -> impl Iterator<Item = &str> {
+    struct LineIter<'a> {
+        bytes: &'a [u8],
+        text: &'a str,
+        pos: usize,
+        done: bool,
+    }
+    impl<'a> Iterator for LineIter<'a> {
+        type Item = &'a str;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done {
+                return None;
+            }
+            let start = self.pos;
+            while self.pos < self.bytes.len() {
+                match self.bytes[self.pos] {
+                    b'\n' => {
+                        let line = &self.text[start..self.pos];
+                        self.pos += 1;
+                        return Some(line);
+                    }
+                    b'\r' => {
+                        let line = &self.text[start..self.pos];
+                        self.pos += 1;
+                        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                            self.pos += 1;
+                        }
+                        return Some(line);
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+            self.done = true;
+            Some(&self.text[start..])
+        }
+    }
+    LineIter {
+        bytes: text.as_bytes(),
+        text,
+        pos: 0,
+        done: false,
+    }
+}
+
+/// Split `text` at blank-line (`\n\n` / `\r\n\r\n`) boundaries outside open code
+/// fences, returning the completed prefix blocks and the byte offset where the
+/// active tail begins.
+fn split_completed_blocks(text: &str) -> (Vec<&str>, usize) {
+    let bytes = text.as_bytes();
+    let mut blocks = Vec::new();
+    let mut block_start = 0usize;
+    let mut pos = 0usize;
+    let mut in_fence: Option<Fence> = None;
+    let mut last_non_empty_end = 0usize;
+    let mut saw_non_empty = false;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        let line = &text[line_start..line_end];
+        if let Some(fence) = in_fence {
+            saw_non_empty = true;
+            last_non_empty_end = line_end;
+            if fence.closes(line) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some(opener) = Fence::open(line) {
+            in_fence = Some(opener);
+            saw_non_empty = true;
+            last_non_empty_end = line_end;
+            continue;
+        }
+        if line.trim().is_empty() {
+            if saw_non_empty && pos < bytes.len() {
+                // Only commit once something follows the blank line so trailing
+                // single-newline/blank-line edits remain part of the active tail.
+                let next_non_ws = bytes[pos..]
+                    .iter()
+                    .position(|&b| b != b' ' && b != b'\t' && b != b'\r' && b != b'\n');
+                if let Some(rel) = next_non_ws {
+                    // Advance to the start of the line containing the next content.
+                    let mut next_line_start = pos + rel;
+                    while next_line_start > pos
+                        && bytes[next_line_start - 1] != b'\n'
+                        && bytes[next_line_start - 1] != b'\r'
+                    {
+                        next_line_start -= 1;
+                    }
+                    let chunk = &text[block_start..last_non_empty_end];
+                    if !chunk.trim().is_empty() {
+                        blocks.push(chunk);
+                    }
+                    block_start = next_line_start;
+                    pos = next_line_start;
+                    saw_non_empty = false;
+                }
+            }
+        } else {
+            if !saw_non_empty {
+                block_start = line_start;
+            }
+            saw_non_empty = true;
+            last_non_empty_end = line_end;
+        }
+    }
+
+    (blocks, block_start)
+}
+
+#[inline]
+fn skip_up_to_3_indent(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    Some(i)
+}
+
+#[inline]
+fn has_non_ws(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace())
+}
+
+fn is_heading_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(mut i) = skip_up_to_3_indent(bytes) else {
+        return false;
+    };
+    let start = i;
+    while i < bytes.len() && bytes[i] == b'#' {
+        i += 1;
+    }
+    let hashes = i - start;
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let ws_start = i;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i > ws_start && i < bytes.len() && !line[i..].chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_bullet_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(mut i) = skip_up_to_3_indent(bytes) else {
+        return false;
+    };
+    if i >= bytes.len() || !matches!(bytes[i], b'-' | b'*' | b'+') {
+        return false;
+    }
+    i += 1;
+    let ws_start = i;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i > ws_start && i < bytes.len() && !line[i..].chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_ordered_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(mut i) = skip_up_to_3_indent(bytes) else {
+        return false;
+    };
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
+        return false;
+    }
+    i += 1;
+    let ws_start = i;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i > ws_start && i < bytes.len() && !line[i..].chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_quote_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(mut i) = skip_up_to_3_indent(bytes) else {
+        return false;
+    };
+    if i >= bytes.len() || bytes[i] != b'>' {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i < bytes.len() && has_non_ws(&line[i..])
+}
+
+fn is_hr_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let Some(i) = skip_up_to_3_indent(bytes) else {
+        return false;
+    };
+    if i >= bytes.len() || !matches!(bytes[i], b'-' | b'*' | b'_') {
+        return false;
+    }
+    let marker = bytes[i];
+    let mut count = 0usize;
+    for &b in &bytes[i..] {
+        if b == marker {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_table_sep_line(line: &str) -> bool {
+    let trimmed = line.trim_matches([' ', '\t']);
+    if !trimmed.contains('|') || !trimmed.contains("---") {
+        return false;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let cell = cell.trim_matches([' ', '\t']);
+        let core = cell.strip_prefix(':').unwrap_or(cell);
+        let core = core.strip_suffix(':').unwrap_or(core);
+        if core.len() < 3 || !core.bytes().all(|b| b == b'-') {
+            return false;
+        }
+        cols += 1;
+    }
+    cols >= 2
+}
+
+fn has_inline_code(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i + 1;
+            if let Some(rel) = bytes[start..].iter().position(|&b| b == b'`')
+                && rel > 0
+            {
+                return true;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_paired_delim(line: &str, ch: u8) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == ch && bytes[i + 1] == ch {
+            let content_start = i + 2;
+            let first = line[content_start..].chars().next();
+            if first.is_some_and(|c| !c.is_whitespace() && c != ch as char) {
+                let mut j = content_start + 1;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == ch && bytes[j + 1] == ch {
+                        let last = line[content_start..j].chars().next_back();
+                        if last.is_some_and(|c| !c.is_whitespace() && c != ch as char) {
+                            return true;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_md_link(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(close_rel) = bytes[i + 1..].iter().position(|&b| b == b']')
+        {
+            if close_rel > 0 {
+                let after = i + 1 + close_rel + 1;
+                if after < bytes.len() && bytes[after] == b'(' {
+                    let rest = &line[after + 1..];
+                    if (rest.starts_with("https://")
+                        || rest.starts_with("http://")
+                        || rest.starts_with("mailto:"))
+                        && let Some(end) = rest.find(')')
+                        && !rest[..end].chars().any(char::is_whitespace)
+                    {
+                        return true;
+                    }
+                }
+            }
+            i += close_rel + 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn has_single_star_italic(line: &str) -> bool {
@@ -189,7 +658,6 @@ pub(super) fn looks_like_markdown(text: &str) -> bool {
     }) {
         return false;
     }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut non_empty_lines = 0usize;
     let mut bullet_lines = 0usize;
     let mut ordered_lines = 0usize;
@@ -197,28 +665,28 @@ pub(super) fn looks_like_markdown(text: &str) -> bool {
     let mut prose_quote = false;
     let mut prev_had_pipe = false;
 
-    for line in normalized.split('\n') {
+    for line in iter_lines(text) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             prev_had_pipe = false;
             continue;
         }
         non_empty_lines += 1;
-        if Fence::open(line).is_some() || HEADING_LINE.is_match(line) {
+        if Fence::open(line).is_some() || is_heading_line(line) {
             return true;
         }
-        if prev_had_pipe && TABLE_SEP_LINE.is_match(line) {
+        if prev_had_pipe && is_table_sep_line(line) {
             return true;
         }
         prev_had_pipe = line.contains('|');
 
-        if BULLET_LINE.is_match(line) {
+        if is_bullet_line(line) {
             bullet_lines += 1;
         }
-        if ORDERED_LINE.is_match(line) {
+        if is_ordered_line(line) {
             ordered_lines += 1;
         }
-        if QUOTE_LINE.is_match(line) {
+        if is_quote_line(line) {
             quote_lines += 1;
             let body = trimmed.trim_start_matches('>').trim_start();
             // Avoid mistaking numeric comparisons like `> 50% of users` for a blockquote.
@@ -226,12 +694,12 @@ pub(super) fn looks_like_markdown(text: &str) -> bool {
                 prose_quote = true;
             }
         }
-        if BOLD_STAR.is_match(line)
-            || INLINE_CODE.is_match(line)
-            || STRIKE.is_match(line)
-            || MD_LINK.is_match(line)
-            || has_single_star_italic(line)
-            || has_bounded_double_underscore(line)
+        if (line.contains("**") && has_paired_delim(line, b'*'))
+            || (line.contains('`') && has_inline_code(line))
+            || (line.contains("~~") && has_paired_delim(line, b'~'))
+            || (line.contains("](") && has_md_link(line))
+            || (line.contains('*') && has_single_star_italic(line))
+            || (line.contains("__") && has_bounded_double_underscore(line))
         {
             return true;
         }
@@ -260,7 +728,10 @@ fn is_unicode_punct(c: char) -> bool {
 
 /// Work around CommonMark's strict flanking rule when `**...**` borders punctuation on the
 /// inside and CJK/letter characters on the outside (e.g. `**类型（Type）**是指` or `这是**“类型”**`).
-fn fix_cjk_emphasis_flanking(line: &str) -> String {
+fn fix_cjk_emphasis_flanking(line: &str) -> Cow<'_, str> {
+    if !line.contains("**") {
+        return Cow::Borrowed(line);
+    }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 8);
     let mut i = 0;
@@ -385,12 +856,12 @@ fn fix_cjk_emphasis_flanking(line: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 fn is_table_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with('|') || TABLE_SEP_LINE.is_match(line)
+    trimmed.starts_with('|') || is_table_sep_line(line)
 }
 
 fn should_append_hard_break(cur: &str, next: &str) -> bool {
@@ -400,20 +871,20 @@ fn should_append_hard_break(cur: &str, next: &str) -> bool {
     if cur.ends_with("  ") || cur.ends_with('\\') {
         return false;
     }
-    if HEADING_LINE.is_match(cur)
-        || HR_LINE.is_match(cur)
+    if is_heading_line(cur)
+        || is_hr_line(cur)
         || is_table_line(cur)
         || Fence::open(next).is_some()
-        || HEADING_LINE.is_match(next)
-        || HR_LINE.is_match(next)
-        || BULLET_LINE.is_match(next)
-        || ORDERED_LINE.is_match(next)
+        || is_heading_line(next)
+        || is_hr_line(next)
+        || is_bullet_line(next)
+        || is_ordered_line(next)
         || is_table_line(next)
     {
         return false;
     }
-    if QUOTE_LINE.is_match(next) {
-        return QUOTE_LINE.is_match(cur);
+    if is_quote_line(next) {
+        return is_quote_line(cur);
     }
     true
 }
@@ -423,14 +894,12 @@ fn should_append_hard_break(cur: &str, next: &str) -> bool {
 /// - preserves fenced code blocks, lists, headings, and tables unchanged,
 /// - fixes CJK punctuation flanking around `**...**` emphasis.
 pub(super) fn prepare_for_render(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let raw_lines: Vec<&str> = normalized.split('\n').collect();
-    let mut processed: Vec<(String, bool)> = Vec::with_capacity(raw_lines.len());
+    let mut processed: Vec<(Cow<'_, str>, bool)> = Vec::new();
     let mut in_fence: Option<Fence> = None;
 
-    for &raw in &raw_lines {
+    for raw in iter_lines(text) {
         if let Some(fence) = in_fence {
-            processed.push((raw.to_string(), true));
+            processed.push((Cow::Borrowed(raw), true));
             if fence.closes(raw) {
                 in_fence = None;
             }
@@ -438,13 +907,13 @@ pub(super) fn prepare_for_render(text: &str) -> String {
         }
         if let Some(opener) = Fence::open(raw) {
             in_fence = Some(opener);
-            processed.push((raw.to_string(), true));
+            processed.push((Cow::Borrowed(raw), true));
             continue;
         }
         processed.push((fix_cjk_emphasis_flanking(raw), false));
     }
 
-    let mut out = String::with_capacity(normalized.len() + raw_lines.len() * 2);
+    let mut out = String::with_capacity(text.len() + processed.len() * 2);
     for (idx, (line, fenced)) in processed.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -536,9 +1005,15 @@ fn inline_code_style(cx: &App) -> StyleRefinement {
 }
 
 /// Render a translation result: formatted Markdown when Markdown syntax is present,
-/// or plain `SelectableText` otherwise.
-pub(super) fn render_result(id_prefix: &str, text: &ResultText, cx: &App) -> AnyElement {
-    let Some(rendered) = &text.rendered else {
+/// block-incremental while streaming to keep 60 Hz updates O(tail), and unified
+/// once completed for seamless cross-paragraph selection.
+pub(super) fn render_result(
+    id_prefix: &str,
+    text: &ResultText,
+    streaming: bool,
+    cx: &App,
+) -> AnyElement {
+    if !text.is_markdown() {
         return div()
             .w_full()
             .min_w_0()
@@ -548,10 +1023,36 @@ pub(super) fn render_result(id_prefix: &str, text: &ResultText, cx: &App) -> Any
                 text.raw.clone(),
             ))
             .into_any_element();
-    };
+    }
+    if streaming && !text.blocks.is_empty() {
+        let style = result_text_view_style(cx);
+        let mut container = div().flex().flex_col().w_full().min_w_0().gap(rems(0.5));
+        for (idx, block) in text.blocks.iter().enumerate() {
+            container = container.child(markdown_view(
+                format!("{id_prefix}-blk-{idx}"),
+                block.clone(),
+                style.clone(),
+                cx,
+            ));
+        }
+        if let Some(tail) = &text.tail {
+            container = container.child(markdown_view(
+                format!("{id_prefix}-tail"),
+                tail.clone(),
+                style,
+                cx,
+            ));
+        }
+        return container.into_any_element();
+    }
+    let rendered = text
+        .rendered
+        .clone()
+        .or_else(|| text.tail.clone())
+        .unwrap_or_else(|| prepare_for_render(text.raw.as_ref()).into());
     markdown_view(
         format!("{id_prefix}-md"),
-        rendered.clone(),
+        rendered,
         result_text_view_style(cx),
         cx,
     )
@@ -665,7 +1166,46 @@ mod tests {
                 cache.sync([(Service::Google, black_box(text.as_str()))]);
                 black_box(cache.get(Service::Google).unwrap().clone());
             });
+            // Measure 120-chunk incremental streaming of the full document.
+            let mut boundaries: Vec<usize> = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .step_by((size / 120).max(1))
+                .skip(1)
+                .collect();
+            boundaries.push(text.len());
+            measure(&format!("stream_120_chunks_{size}"), 1, || {
+                let mut stream_cache = ResultTextCache::default();
+                for &end in &boundaries {
+                    stream_cache.sync_with_streaming([(Service::Google, &text[..end], true)]);
+                }
+                stream_cache.sync_with_streaming([(Service::Google, text.as_str(), false)]);
+                black_box(stream_cache.get(Service::Google).unwrap().clone());
+            });
         }
+    }
+
+    #[test]
+    fn streaming_incremental_blocks_match_full_render_on_completion() {
+        let doc = "## 标题\n**类型（Type）**是指变量类型。\n第一行\n第二行\n\n```rust\nlet x = **a**;\n```\n\n- 要点一\n- 要点二";
+        let mut cache = ResultTextCache::default();
+        for (i, ch) in doc.char_indices() {
+            let end = i + ch.len_utf8();
+            cache.sync_with_streaming([(Service::IndexTranslate, &doc[..end], true)]);
+        }
+        let streaming_entry = cache.get(Service::IndexTranslate).unwrap();
+        assert!(streaming_entry.is_markdown());
+        assert!(
+            streaming_entry.blocks.len() >= 2,
+            "completed paragraphs and fences must freeze into stable blocks"
+        );
+        cache.sync_with_streaming([(Service::IndexTranslate, doc, false)]);
+        let final_entry = cache.get(Service::IndexTranslate).unwrap();
+        assert_eq!(
+            final_entry.rendered.as_deref(),
+            Some(prepare_for_render(doc).as_str())
+        );
+        assert_eq!(final_entry.plain().as_ref(), plain_text(doc));
     }
 
     #[test]
@@ -685,10 +1225,11 @@ mod tests {
         let replacement = format!("**{prefix}乙**");
         cache.sync([(Service::Google, first.as_str())]);
         let shown = cache.get(Service::Google).unwrap().clone();
+        let shown_plain = shown.plain();
         cache.sync([(Service::Google, first.as_str())]);
         let unchanged = cache.get(Service::Google).unwrap();
         assert_eq!(shown.raw.as_ptr(), unchanged.raw.as_ptr());
-        assert_eq!(shown.plain.as_ptr(), unchanged.plain.as_ptr());
+        assert_eq!(shown_plain.as_ptr(), unchanged.plain().as_ptr());
         assert_eq!(
             shown.rendered.as_ref().unwrap().as_ptr(),
             unchanged.rendered.as_ref().unwrap().as_ptr()
@@ -697,13 +1238,13 @@ mod tests {
         cache.sync([(Service::Google, replacement.as_str())]);
         let next = cache.get(Service::Google).unwrap();
         assert_eq!(next.raw.as_ref(), replacement);
-        assert_eq!(next.plain.as_ref(), format!("{prefix}乙"));
+        assert_eq!(next.plain().as_ref(), format!("{prefix}乙"));
         assert_eq!(next.rendered.as_deref(), Some(replacement.as_str()));
         // Menus retain the text they displayed even if a stream updates the card.
         assert_eq!(shown.raw.as_ref(), first);
-        assert_eq!(shown.plain.as_ref(), format!("{prefix}甲"));
+        assert_eq!(shown.plain().as_ref(), format!("{prefix}甲"));
         cache.sync([(Service::Google, "")]);
-        assert!(cache.get(Service::Google).unwrap().plain.is_empty());
+        assert!(cache.get(Service::Google).unwrap().plain().is_empty());
         assert!(!cache.get(Service::Google).unwrap().is_markdown());
         cache.sync([]);
         assert!(cache.get(Service::Google).is_none());
@@ -774,7 +1315,8 @@ mod tests {
                     if let Some((raw, plain, markdown)) = expected.get(&service) {
                         let result = cache.get(service).unwrap();
                         proptest::prop_assert_eq!(result.raw.as_ref(), raw.as_str());
-                        proptest::prop_assert_eq!(result.plain.as_ref(), plain.as_str());
+                        let actual_plain = result.plain();
+                        proptest::prop_assert_eq!(actual_plain.as_ref(), plain.as_str());
                         proptest::prop_assert_eq!(result.is_markdown(), *markdown);
                         if *markdown {
                             proptest::prop_assert_eq!(result.rendered.as_deref(), Some(raw.as_str()));
@@ -811,6 +1353,11 @@ mod tests {
         assert!(looks_like_markdown(
             "| 词 | 义 |\n| --- | --- |\n| a | 一 |"
         ));
+        assert!(looks_like_markdown(
+            "| 词 | 义 | 注 |\n| :--- | :---: | ---: |\n| a | 一 | ok |"
+        ));
+        assert!(looks_like_markdown("| 词 | 义\n| :--- | ---:\n| a | 一"));
+        assert!(looks_like_markdown("词 | 义\n--- | ---:\na | 一"));
         assert!(looks_like_markdown("点击[官网](https://example.com)查看"));
     }
 

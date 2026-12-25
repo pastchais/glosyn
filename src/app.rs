@@ -237,6 +237,7 @@ pub struct BubbleState {
     pub dirty: bool,
     pub show_services: bool,
     pub show_history: bool,
+    pub pending_flashcard: bool,
     pub history_starred_only: bool,
     pub history_query: String,
     pub focus_composer: bool,
@@ -563,6 +564,8 @@ pub enum AppEvent {
         result: Result<(), String>,
     },
     WindowProbeFinished(Result<String, String>),
+    AnkiTested(Result<crate::anki::AnkiConnectionInfo, String>),
+    AnkiSynced(Result<crate::anki::AnkiSyncSummary, String>),
     Wakeup {
         open_settings: bool,
     },
@@ -632,6 +635,7 @@ pub struct GlosynApp {
     pub hotkey_errors: Vec<String>,
     autostart_error: Option<String>,
     pub runtime: Option<tokio::runtime::Runtime>,
+    lazy_runtime: bool,
     pub wake: Wake,
     pub window_revision: u64,
     pub window_position: Option<(i32, i32)>,
@@ -667,6 +671,11 @@ pub struct GlosynApp {
     auto_update_failures: u32,
     pub probe_running: bool,
     pub probe_status: Option<String>,
+    pub anki_testing: bool,
+    pub anki_syncing: bool,
+    pub anki_status: Option<(bool, String)>,
+    pub anki_decks: Vec<String>,
+    pub anki_models: Vec<String>,
     pub bubble_height: f32,
     pub minimal_height: f32,
     pub bubble_resizing: bool,
@@ -699,6 +708,14 @@ impl Drop for GlosynApp {
     }
 }
 
+fn build_app_runtime() -> Option<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .ok()
+}
+
 impl GlosynApp {
     pub fn new(wake: Wake, settings: Settings, settings_existed: bool) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
@@ -713,11 +730,11 @@ impl GlosynApp {
         );
         let credentials = Credentials::load(&settings.services);
         let history = HistoryStore::load();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .ok();
+        let hidden = std::env::args().any(|arg| arg == "--hidden");
+        let start_settings = std::env::args().any(|arg| arg == "--settings");
+        // Defer spawning Tokio worker threads when starting hidden in the tray
+        // so background idle memory and OS thread count stay minimal.
+        let runtime = (!hidden).then(build_app_runtime).flatten();
         if let Some(rt) = &runtime {
             audio::set_runtime_handle(rt.handle().clone());
         }
@@ -812,8 +829,6 @@ impl GlosynApp {
             .err()
             .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"));
 
-        let hidden = std::env::args().any(|arg| arg == "--hidden");
-        let start_settings = std::env::args().any(|arg| arg == "--settings");
         let initial_update_due = settings
             .update
             .auto_check
@@ -852,6 +867,7 @@ impl GlosynApp {
             hotkey_errors,
             autostart_error,
             runtime,
+            lazy_runtime: true,
             wake,
             window_revision: 0,
             window_position: None,
@@ -887,6 +903,11 @@ impl GlosynApp {
             auto_update_failures: 0,
             probe_running: false,
             probe_status: None,
+            anki_testing: false,
+            anki_syncing: false,
+            anki_status: None,
+            anki_decks: Vec::new(),
+            anki_models: Vec::new(),
             bubble_height: 156.0,
             minimal_height: 112.0,
             bubble_resizing: false,
@@ -920,6 +941,22 @@ impl GlosynApp {
         }
         app.install_badge_click_handler();
         app
+    }
+
+    pub(crate) fn ensure_runtime(&mut self) -> Option<tokio::runtime::Handle> {
+        if let Some(rt) = &self.runtime {
+            return Some(rt.handle().clone());
+        }
+        if self.lazy_runtime {
+            if let Some(rt) = build_app_runtime() {
+                let handle = rt.handle().clone();
+                audio::set_runtime_handle(handle.clone());
+                self.runtime = Some(rt);
+                return Some(handle);
+            }
+            self.lazy_runtime = false;
+        }
+        None
     }
 
     pub(crate) fn install_badge_click_handler(&self) {
@@ -968,6 +1005,7 @@ impl GlosynApp {
             hotkey_errors: Vec::new(),
             autostart_error: None,
             runtime: None,
+            lazy_runtime: false,
             wake: Wake::channel().0,
             window_revision: 0,
             window_position: None,
@@ -1003,6 +1041,11 @@ impl GlosynApp {
             auto_update_failures: 0,
             probe_running: false,
             probe_status: None,
+            anki_testing: false,
+            anki_syncing: false,
+            anki_status: None,
+            anki_decks: Vec::new(),
+            anki_models: Vec::new(),
             bubble_height: 156.0,
             minimal_height: 112.0,
             bubble_resizing: false,
@@ -1538,9 +1581,14 @@ impl GlosynApp {
         self.history.flashcard_deck(limit)
     }
 
-    pub fn record_flashcard_review(&mut self, source: &str, target_lang: &str, known: bool) {
+    pub fn record_flashcard_review_grade(
+        &mut self,
+        source: &str,
+        target_lang: &str,
+        grade: crate::history::ReviewGrade,
+    ) {
         if let Some(writer) = &self.history_writer {
-            if let Err(error) = writer.save_review(source, target_lang, known) {
+            if let Err(error) = writer.save_review_grade(source, target_lang, grade) {
                 self.notify(error, true);
             }
             return;
@@ -1553,13 +1601,22 @@ impl GlosynApp {
                 return;
             }
         };
-        if !next.record_review(source, target_lang, known) {
+        if !next.record_review_grade(source, target_lang, grade) {
             return;
         }
         match next.save_to(&path) {
             Ok(()) => self.history = Arc::new(next),
             Err(error) => self.notify(error, true),
         }
+    }
+
+    #[cfg(test)]
+    pub fn record_flashcard_review(&mut self, source: &str, target_lang: &str, known: bool) {
+        self.record_flashcard_review_grade(
+            source,
+            target_lang,
+            crate::history::ReviewGrade::from_bool(known),
+        );
     }
 
     pub fn show_selection_badge(
@@ -2645,7 +2702,7 @@ impl GlosynApp {
             self.reject_translation("请先在设置中启用至少一个翻译服务。".into());
             return;
         }
-        let Some(runtime) = self.runtime.as_ref().map(|r| r.handle().clone()) else {
+        let Some(runtime) = self.ensure_runtime() else {
             self.reject_translation("异步运行时初始化失败，无法翻译。".into());
             return;
         };
@@ -2827,7 +2884,7 @@ impl GlosynApp {
     }
 
     fn start_lexical_lookup(&mut self, run_id: u64, card: Option<Service>, word: String) {
-        let Some(runtime) = &self.runtime else {
+        let Some(runtime) = self.ensure_runtime() else {
             return;
         };
         let tx = self.event_tx.clone();
@@ -2905,9 +2962,7 @@ impl GlosynApp {
             return;
         }
         let Some(runtime) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.handle().clone())
+            .ensure_runtime()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
             self.notify("异步运行时初始化失败，无法微调。".into(), true);
@@ -2971,9 +3026,7 @@ impl GlosynApp {
             return;
         }
         let Some(runtime) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.handle().clone())
+            .ensure_runtime()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
             self.notify("异步运行时初始化失败，无法翻译。".into(), true);
@@ -3259,7 +3312,7 @@ impl GlosynApp {
                     && self.bubble.target_lang == "en"
                     && translate::dictionary::is_english_word_query(&card.text)
                     && !card.text.trim().contains(' ')
-                    && self.runtime.is_some()
+                    && (self.runtime.is_some() || self.lazy_runtime)
                 {
                     let word = card.text.clone();
                     card.reverse_lookup_pending = true;
@@ -3418,9 +3471,7 @@ impl GlosynApp {
             return;
         }
         let Some(runtime) = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.handle().clone())
+            .ensure_runtime()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         else {
             if let Some(run) = &mut self.active_run {
@@ -3712,8 +3763,13 @@ impl GlosynApp {
     pub(crate) fn export_vocabulary(&mut self) {
         let history_path = crate::history::history_path();
         let path = crate::history::vocabulary_export_path();
+        let include_context = self.settings.context_vocab_enabled;
         self.begin_history_task(move |history| {
-            let (path, _) = history.export_starred_markdown_to(&history_path, path)?;
+            let (path, _) = history.export_starred_markdown_to_with_context(
+                &history_path,
+                path,
+                include_context,
+            )?;
             Ok(HistoryTaskOutcome::Exported(path))
         });
     }
@@ -3724,6 +3780,70 @@ impl GlosynApp {
         self.begin_history_task(move |history| {
             let (path, _) = history.export_starred_anki_tsv_to(&history_path, path)?;
             Ok(HistoryTaskOutcome::Exported(path))
+        });
+    }
+
+    pub fn test_anki_connection(&mut self) {
+        if self.anki_testing {
+            return;
+        }
+        let Some(runtime) = self.ensure_runtime() else {
+            self.anki_status = Some((false, "异步运行时未就绪，无法测试 AnkiConnect。".into()));
+            return;
+        };
+        let endpoint = self
+            .visible_settings()
+            .map(|ui| ui.draft.anki.effective_endpoint().to_owned())
+            .unwrap_or_else(|| self.settings.anki.effective_endpoint().to_owned());
+        self.anki_testing = true;
+        self.anki_status = None;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let result = crate::anki::test_connection(&endpoint).await;
+            let _ = tx.send(AppEvent::AnkiTested(result));
+            wake.send();
+        });
+    }
+
+    pub fn sync_vocabulary_anki(&mut self) {
+        if self.anki_syncing {
+            return;
+        }
+        let Some(runtime) = self.ensure_runtime() else {
+            self.notify("异步运行时未就绪，无法同步到 Anki。".into(), true);
+            return;
+        };
+        let cfg = self.settings.anki.clone();
+        let include_context = self.settings.context_vocab_enabled;
+        let entries = self.history.entries.clone();
+        self.anki_syncing = true;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let result = crate::anki::sync_entries(&cfg, &entries, include_context).await;
+            let _ = tx.send(AppEvent::AnkiSynced(result));
+            wake.send();
+        });
+    }
+
+    pub fn send_entry_to_anki(&mut self, entry: crate::history::HistoryEntry) {
+        if self.anki_syncing {
+            return;
+        }
+        let Some(runtime) = self.ensure_runtime() else {
+            self.notify("异步运行时未就绪，无法发送到 Anki。".into(), true);
+            return;
+        };
+        let cfg = self.settings.anki.clone();
+        let include_context = self.settings.context_vocab_enabled;
+        self.anki_syncing = true;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let result = crate::anki::sync_single_entry(&cfg, &entry, include_context).await;
+            let _ = tx.send(AppEvent::AnkiSynced(result));
+            wake.send();
         });
     }
 
@@ -4140,6 +4260,44 @@ impl GlosynApp {
                     }
                     Err(err) => {
                         self.probe_status = Some(err.clone());
+                        self.notify(err, true);
+                    }
+                }
+            }
+            AppEvent::AnkiTested(result) => {
+                self.anki_testing = false;
+                match result {
+                    Ok(info) => {
+                        self.anki_decks = info.decks;
+                        self.anki_models = info.models;
+                        self.anki_status = Some((true, info.summary.clone()));
+                        self.notify(info.summary, false);
+                    }
+                    Err(err) => {
+                        self.anki_status = Some((false, err.clone()));
+                        self.notify(err, true);
+                    }
+                }
+            }
+            AppEvent::AnkiSynced(result) => {
+                self.anki_syncing = false;
+                match result {
+                    Ok(summary) => {
+                        let msg = if summary.added == 0 {
+                            format!("Anki 牌组已是最新（{} 张已存在）", summary.skipped)
+                        } else if summary.skipped == 0 {
+                            format!("已同步 {} 张卡片到 Anki", summary.added)
+                        } else {
+                            format!(
+                                "已同步 {} 张卡片到 Anki（跳过 {} 张重复）",
+                                summary.added, summary.skipped
+                            )
+                        };
+                        self.anki_status = Some((true, msg.clone()));
+                        self.notify(msg, false);
+                    }
+                    Err(err) => {
+                        self.anki_status = Some((false, err.clone()));
                         self.notify(err, true);
                     }
                 }
@@ -4574,8 +4732,81 @@ impl GlosynApp {
         if self.replacement_writing() {
             return;
         }
-        let polish = self.replacement_polishing();
+        let mut polish = self.replacement_polishing();
         let replacing = self.replacing();
+        if !replacing && !self.bubble.local_ocr {
+            let chain = crate::slash::parse_chain(&self.bubble.source, &self.settings);
+            if chain.matched {
+                if chain.too_deep {
+                    self.notify(
+                        format!(
+                            "快捷指令链过长（最多连续组合 {} 项），请精简后重试。",
+                            crate::slash::MAX_CHAIN_DEPTH
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                if let Some(action) = chain.action {
+                    self.run_slash_action(action);
+                    return;
+                }
+                let chain_target = chain.target_lang;
+                let chain_style = chain.style;
+                let chain_polish = chain.polish;
+                let remainder = chain.remainder.to_owned();
+                let mut notes = Vec::new();
+                if let Some((code, label)) = chain_target {
+                    self.bubble.target_lang = code.into();
+                    self.bubble.target_lang_manual = code != "auto";
+                    notes.push(format!("目标语言：{label}"));
+                }
+                if let Some((code, label)) = chain_style {
+                    self.bubble.llm_profile_override = (self.bubble.active_scene.is_some()
+                        || code != self.settings.llm_profile)
+                        .then_some(code);
+                    notes.push(format!("风格：{label}"));
+                }
+                self.bubble.source = remainder;
+                self.bubble.dirty = !self.bubble.source.is_empty();
+                if chain_polish {
+                    let has_polish = self
+                        .settings
+                        .services
+                        .enabled
+                        .iter()
+                        .filter_map(|id| self.settings.services.resolve(id))
+                        .any(Service::supports_polish);
+                    if !has_polish {
+                        self.notify(
+                            "同语种润色需要启用至少一个支持润色的翻译服务（如 Bilibili 或大模型）。"
+                                .into(),
+                            true,
+                        );
+                        return;
+                    }
+                    if self.bubble.source.is_empty() {
+                        self.notify(
+                            "请在 /polish 后输入要润色的文本（例如：/polish 请润色这句话）。"
+                                .into(),
+                            false,
+                        );
+                        return;
+                    }
+                    polish = true;
+                    if chain_target.is_none() {
+                        self.bubble.target_lang = self.polish_language();
+                        self.bubble.target_lang_manual = true;
+                    }
+                }
+                if self.bubble.source.is_empty() {
+                    if !notes.is_empty() {
+                        self.notify(format!("已切换 {}", notes.join(" · ")), false);
+                    }
+                    return;
+                }
+            }
+        }
         let preview = self.take_preview();
         let intent = if !self.bubble.dirty && self.bubble.cards.iter().all(CardState::is_terminal) {
             TranslationIntent::Refresh
@@ -4592,6 +4823,61 @@ impl GlosynApp {
         );
         if let Some(preview) = preview {
             self.resume_preview(preview);
+        }
+    }
+
+    pub fn apply_slash_suggestion(&mut self, trigger: &str, takes_text: bool) {
+        if !takes_text {
+            if let Some(crate::slash::SlashCommand::Action(action)) =
+                crate::slash::parse(trigger, &self.settings)
+            {
+                self.run_slash_action(action);
+            }
+            return;
+        }
+        self.bubble.source = format!("{trigger} ");
+        self.bubble.dirty = true;
+    }
+
+    fn run_slash_action(&mut self, action: crate::slash::SlashAction) {
+        self.bubble.source.clear();
+        self.bubble.dirty = false;
+        match action {
+            crate::slash::SlashAction::Snip => self.begin_snip_with_mode(false),
+            crate::slash::SlashAction::Ocr => self.begin_snip_with_mode(true),
+            crate::slash::SlashAction::Flash => {
+                if !self.settings.context_vocab_enabled {
+                    self.open_settings();
+                    self.notify(
+                        "请先在「通用 → 本地存储与词库」中启用语境生词本".into(),
+                        false,
+                    );
+                } else if self.flashcard_deck(1).is_empty() {
+                    self.bubble.show_history = true;
+                    self.bubble.history_starred_only = true;
+                    self.notify(
+                        "生词本暂无收藏词条，先收藏词条后再开始闪卡抽查".into(),
+                        false,
+                    );
+                } else {
+                    self.bubble.show_history = true;
+                    self.bubble.history_starred_only = true;
+                    self.bubble.pending_flashcard = true;
+                }
+            }
+            crate::slash::SlashAction::Anki => {
+                if self.settings.anki.enabled {
+                    self.sync_vocabulary_anki();
+                } else {
+                    self.open_settings();
+                    self.notify(
+                        "请先在「通用 → 本地存储与词库」中启用本地 AnkiConnect".into(),
+                        false,
+                    );
+                }
+            }
+            crate::slash::SlashAction::Settings => self.open_settings(),
+            crate::slash::SlashAction::Clear => self.clear_bubble(),
         }
     }
 
@@ -4670,19 +4956,22 @@ impl GlosynApp {
             .find(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default();
-        let context_sentence = self
-            .bubble
-            .cards
-            .iter()
-            .filter_map(|c| c.dictionary.as_ref())
-            .chain(self.bubble.lexical.iter())
-            .chain(self.minimal.dictionary.iter())
-            .flat_map(|d| d.pos_items.iter())
-            .flat_map(|p| p.senses.iter())
-            .map(|s| s.example_en.trim())
-            .find(|s| !s.is_empty())
-            .map(|s| s.replace("<b>", "").replace("</b>", "").trim().to_owned())
-            .unwrap_or_default();
+        let context_sentence = if self.settings.context_vocab_enabled {
+            self.bubble
+                .cards
+                .iter()
+                .filter_map(|c| c.dictionary.as_ref())
+                .chain(self.bubble.lexical.iter())
+                .chain(self.minimal.dictionary.iter())
+                .flat_map(|d| d.pos_items.iter())
+                .flat_map(|p| p.senses.iter())
+                .map(|s| s.example_en.trim())
+                .find(|s| !s.is_empty())
+                .map(|s| s.replace("<b>", "").replace("</b>", "").trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         Some(HistoryEntry {
             source: source.into(),
             translation: card.text.clone(),
@@ -4782,7 +5071,7 @@ impl GlosynApp {
         if self.update_state.is_busy() {
             return;
         }
-        if self.runtime.is_none() {
+        let Some(runtime) = self.ensure_runtime() else {
             if manual {
                 self.update_state = crate::updater::UpdateState::Failed {
                     message: "异步运行时未就绪，无法检查更新。".into(),
@@ -4791,7 +5080,7 @@ impl GlosynApp {
                 };
             }
             return;
-        }
+        };
         self.update_state = crate::updater::UpdateState::Checking;
         self.next_auto_update_check = self
             .settings
@@ -4812,9 +5101,6 @@ impl GlosynApp {
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
         runtime.spawn(async move {
             let result = crate::updater::check_for_updates(include_pre, &mirror).await;
             let _ = tx.send(AppEvent::UpdateChecked { manual, result });
@@ -4823,9 +5109,12 @@ impl GlosynApp {
     }
 
     pub fn start_update_download(&mut self, info: crate::updater::ReleaseInfo, manual: bool) {
-        if self.update_state.is_busy() || self.runtime.is_none() {
+        if self.update_state.is_busy() {
             return;
         }
+        let Some(runtime) = self.ensure_runtime() else {
+            return;
+        };
         if let Some(handle) = self.download_handle.take() {
             handle.abort();
         }
@@ -4844,9 +5133,6 @@ impl GlosynApp {
             .unwrap_or_else(|| self.settings.update.mirror.clone());
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
         let handle = runtime.spawn(async move {
             let prog_tx = tx.clone();
             let prog_ctx = wake_ctx.clone();
@@ -5163,6 +5449,14 @@ impl GlosynApp {
             ui.saved_at = None;
             return;
         }
+        if draft.anki.enabled
+            && let Err(error) = crate::anki::validate_endpoint(&draft.anki.endpoint)
+        {
+            ui.error = Some(error);
+            ui.tab = SettingsTab::General;
+            ui.saved_at = None;
+            return;
+        }
         if let Err((service, err)) = draft.services.validate_models() {
             ui.error = Some(format!("{} · {err}", service.label(&draft.services)));
             ui.tab = SettingsTab::Services;
@@ -5355,15 +5649,21 @@ impl GlosynApp {
     }
 
     pub fn fetch_models(&mut self, service: Service) {
-        let Some(ui) = &mut self.settings_ui else {
-            return;
-        };
-        if matches!(ui.model_lists.get(&service), Some(ModelList::Loading(_))) {
+        if self
+            .settings_ui
+            .as_ref()
+            .is_none_or(|ui| matches!(ui.model_lists.get(&service), Some(ModelList::Loading(_))))
+        {
             return;
         }
-        let Some(runtime) = &self.runtime else {
-            ui.model_lists
-                .insert(service, ModelList::Failed("异步运行时未就绪。".into()));
+        let Some(runtime) = self.ensure_runtime() else {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.model_lists
+                    .insert(service, ModelList::Failed("异步运行时未就绪。".into()));
+            }
+            return;
+        };
+        let Some(ui) = &mut self.settings_ui else {
             return;
         };
         let request_id = self.next_run_id;
@@ -5386,11 +5686,16 @@ impl GlosynApp {
     }
 
     pub fn test_service(&mut self, service: Service) {
-        let Some(ui) = &mut self.settings_ui else {
+        if self.settings_ui.is_none() {
+            return;
+        }
+        let Some(runtime) = self.ensure_runtime() else {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some("异步运行时初始化失败，无法测试连接。".into());
+            }
             return;
         };
-        let Some(runtime) = &self.runtime else {
-            ui.error = Some("异步运行时初始化失败，无法测试连接。".into());
+        let Some(ui) = &mut self.settings_ui else {
             return;
         };
         let credentials = self.credentials.with_edits(&ui.creds, &ui.cleared);
@@ -5668,7 +5973,7 @@ impl GlosynApp {
         }
         self.poll_replacement();
 
-        if self.settings.update.auto_check && self.runtime.is_some() {
+        if self.settings.update.auto_check && (self.runtime.is_some() || self.lazy_runtime) {
             match self.next_auto_update_check {
                 Some(due) if Instant::now() >= due && self.update_state.can_auto_check() => {
                     self.check_updates(false);
@@ -7076,5 +7381,62 @@ mod tests {
         app.toggle_pause_selection();
         assert!(!app.selection_paused);
         assert!(!app.trigger_config().paused);
+    }
+
+    #[test]
+    fn slash_commands_chain_language_and_style_and_ignore_paths() {
+        let mut app = GlosynApp::for_test();
+        app.mode = Mode::Bubble;
+        app.bubble.source = "/ja /tech hello".into();
+        app.bubble.dirty = true;
+        app.submit();
+        assert_eq!(app.bubble.target_lang, "ja");
+        assert!(app.bubble.target_lang_manual);
+        assert_eq!(
+            app.bubble.llm_profile_override.as_deref(),
+            Some("technical")
+        );
+        assert_eq!(app.bubble.source, "hello");
+
+        app.bubble.source = "/usr/local/bin".into();
+        app.bubble.dirty = true;
+        app.submit();
+        assert_eq!(app.bubble.source, "/usr/local/bin");
+
+        app.apply_slash_suggestion("/en", true);
+        assert_eq!(app.bubble.source, "/en ");
+        assert!(app.bubble.dirty);
+
+        app.bubble.source = "/settings".into();
+        app.bubble.dirty = true;
+        app.submit();
+        assert_eq!(app.mode, Mode::Settings);
+        assert!(app.bubble.source.is_empty());
+
+        // Deeply repeated chain must reject cleanly without mutating state or forwarding `/ja ...`.
+        app.mode = Mode::Bubble;
+        app.bubble.target_lang = "en".into();
+        let huge = format!("{}tail", "/ja ".repeat(200));
+        app.bubble.source = huge.clone();
+        app.bubble.dirty = true;
+        app.submit();
+        assert_eq!(app.bubble.target_lang, "en");
+        assert_eq!(app.bubble.source, huge);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.error && n.text.contains("过长"))
+        );
+
+        // Standalone `/polish` without text prompts user instead of pretending state switched.
+        app.bubble.source = "/polish".into();
+        app.bubble.dirty = true;
+        app.submit();
+        assert!(app.bubble.source.is_empty());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| !n.error && n.text.contains("/polish"))
+        );
     }
 }

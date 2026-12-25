@@ -29,6 +29,7 @@ pub const DEFAULT_ORDER: &[&str] = &[
 pub struct ServiceSettings {
     pub enabled: Vec<String>,
     pub order: Vec<String>,
+    pub index_translate: ModelSettings,
     pub openai: OpenAISettings,
     pub siliconflow: ModelSettings,
     pub zhipu: ModelSettings,
@@ -171,6 +172,12 @@ pub struct HotkeySettings {
 }
 
 pub const UPDATE_MIRROR_AUTO: &str = "auto";
+pub const INDEX_TRANSLATE_MODEL: &str = "Index-Translate-9B";
+pub const INDEX_TRANSLATE_MODELS: &[(&str, &str)] = &[
+    ("Index-Translate-2B", "2B · 极速"),
+    ("Index-Translate-9B", "9B · 均衡"),
+    ("Index-Translate-35B-A3B", "35B-A3B · 高质"),
+];
 pub const OPENAI_MODEL: &str = "gpt-4o-mini";
 pub const SILICONFLOW_MODEL: &str = "tencent/Hunyuan-MT-7B";
 pub const ZHIPU_MODEL: &str = "glm-4.7-flash";
@@ -253,6 +260,61 @@ pub struct BubbleSettings {
 }
 
 pub const DEFAULT_DICT_SENSE_LIMIT: usize = 3;
+pub const DEFAULT_ANKI_ENDPOINT: &str = "http://127.0.0.1:8765";
+pub const DEFAULT_ANKI_DECK: &str = "Glosyn";
+pub const DEFAULT_ANKI_MODEL: &str = "Basic";
+pub const DEFAULT_ANKI_TAGS: &str = "glosyn";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AnkiSettings {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub deck: String,
+    pub model: String,
+    pub tags: String,
+}
+
+impl Default for AnkiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: DEFAULT_ANKI_ENDPOINT.into(),
+            deck: DEFAULT_ANKI_DECK.into(),
+            model: DEFAULT_ANKI_MODEL.into(),
+            tags: DEFAULT_ANKI_TAGS.into(),
+        }
+    }
+}
+
+impl AnkiSettings {
+    pub fn effective_endpoint(&self) -> &str {
+        let trimmed = self.endpoint.trim();
+        if trimmed.is_empty() {
+            DEFAULT_ANKI_ENDPOINT
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_deck(&self) -> &str {
+        let trimmed = self.deck.trim();
+        if trimmed.is_empty() {
+            DEFAULT_ANKI_DECK
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            DEFAULT_ANKI_MODEL
+        } else {
+            trimmed
+        }
+    }
+}
 pub const DEFAULT_BUBBLE_WIDTH: f32 = 480.0;
 pub const MIN_BUBBLE_WIDTH: f32 = 400.0;
 pub const MAX_BUBBLE_WIDTH: f32 = 820.0;
@@ -348,6 +410,12 @@ pub struct Settings {
     /// Dismiss the empty-state quick onboarding cards once the user has tried or closed them.
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    /// Optional context-aware vocabulary features (context sentences, FSRS flashcards, frequent lookup prompts).
+    #[serde(default)]
+    pub context_vocab_enabled: bool,
+    /// Optional local AnkiConnect sync settings.
+    #[serde(default)]
+    pub anki: AnkiSettings,
 }
 
 impl Default for ServiceSettings {
@@ -355,6 +423,9 @@ impl Default for ServiceSettings {
         Self {
             enabled: vec!["index-translate".into(), "dictionary".into()],
             order: DEFAULT_ORDER.iter().map(|s| s.to_string()).collect(),
+            index_translate: ModelSettings {
+                model: INDEX_TRANSLATE_MODEL.into(),
+            },
             openai: OpenAISettings::builtin(),
             siliconflow: ModelSettings {
                 model: SILICONFLOW_MODEL.into(),
@@ -668,6 +739,8 @@ impl Default for Settings {
             backdrop_style: BackdropStyle::default(),
             merge_dictionary_cards: true,
             onboarding_dismissed: false,
+            context_vocab_enabled: false,
+            anki: AnkiSettings::default(),
         }
     }
 }
@@ -1086,9 +1159,15 @@ impl Settings {
         if self.services.openai.base_url.is_empty() {
             self.services.openai.base_url = OpenAISettings::builtin().base_url;
         }
+        self.services.index_translate.model =
+            self.services.index_translate.model.trim().to_string();
         self.services.openai.model = self.services.openai.model.trim().to_string();
         self.services.siliconflow.model = self.services.siliconflow.model.trim().to_string();
         self.services.zhipu.model = self.services.zhipu.model.trim().to_string();
+        self.anki.endpoint = self.anki.endpoint.trim().to_string();
+        self.anki.deck = self.anki.deck.trim().to_string();
+        self.anki.model = self.anki.model.trim().to_string();
+        self.anki.tags = self.anki.tags.trim().to_string();
 
         let valid_langs = crate::languages::list();
         if self.target_language != "auto" && !valid_langs.iter().any(|l| l == &self.target_language)
@@ -1318,6 +1397,7 @@ mod tests {
     fn blank_builtin_models_roundtrip_and_resolve_only_when_used() {
         use crate::translate::Service;
         let mut settings = Settings::default();
+        settings.services.index_translate.model.clear();
         settings.services.openai.model.clear();
         settings.services.siliconflow.model.clear();
         settings.services.zhipu.model.clear();
@@ -1326,6 +1406,11 @@ mod tests {
         save_to(&settings, &path).unwrap();
         let services = load_from(&path).unwrap().unwrap().services;
         for (service, raw, expected) in [
+            (
+                Service::IndexTranslate,
+                services.index_translate.model,
+                INDEX_TRANSLATE_MODEL,
+            ),
             (Service::OpenAI, services.openai.model, OPENAI_MODEL),
             (
                 Service::SiliconFlow,
@@ -1622,6 +1707,32 @@ mod tests {
         assert!(written.contains("\"backdropStyle\": \"solid\""));
         assert!(written.contains("\"mergeDictionaryCards\": true"));
         assert!(written.contains("\"onboardingDismissed\": false"));
+        assert!(!settings.context_vocab_enabled);
+        assert!(!settings.anki.enabled);
+        assert_eq!(settings.anki.effective_endpoint(), DEFAULT_ANKI_ENDPOINT);
+        assert_eq!(settings.anki.effective_deck(), DEFAULT_ANKI_DECK);
+        assert_eq!(settings.anki.effective_model(), DEFAULT_ANKI_MODEL);
+    }
+
+    #[test]
+    fn context_vocab_and_anki_settings_roundtrip() {
+        let mut settings = Settings::default();
+        assert!(!settings.context_vocab_enabled);
+        assert!(!settings.anki.enabled);
+        settings.context_vocab_enabled = true;
+        settings.anki.enabled = true;
+        settings.anki.endpoint = "http://localhost:8765".into();
+        settings.anki.deck = "English::Glosyn".into();
+        settings.anki.model = "Glosyn Card".into();
+        settings.anki.tags = "glosyn,reading".into();
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, settings);
+        assert!(restored.context_vocab_enabled);
+        assert!(restored.anki.enabled);
+        assert_eq!(restored.anki.effective_endpoint(), "http://localhost:8765");
+        assert_eq!(restored.anki.effective_deck(), "English::Glosyn");
+        assert_eq!(restored.anki.effective_model(), "Glosyn Card");
     }
 
     #[test]

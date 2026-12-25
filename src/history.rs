@@ -29,7 +29,21 @@ const FSRS_LAPSE_INTERVAL_SECS: u64 = 600;
 
 /// Apply a lightweight FSRS/SM-2 review step while keeping the legacy
 /// `review_count`/`mastery`/`last_reviewed_at` fields strictly compatible.
-fn apply_fsrs_review(entry: &mut HistoryEntry, known: bool, now: u64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewGrade {
+    Again,
+    Hard,
+    Good,
+}
+
+impl ReviewGrade {
+    #[cfg(test)]
+    pub fn from_bool(known: bool) -> Self {
+        if known { Self::Good } else { Self::Again }
+    }
+}
+
+fn apply_fsrs_review(entry: &mut HistoryEntry, grade: ReviewGrade, now: u64) {
     let previous_difficulty = if entry.difficulty > 0.0 {
         entry
             .difficulty
@@ -38,28 +52,41 @@ fn apply_fsrs_review(entry: &mut HistoryEntry, known: bool, now: u64) {
         FSRS_INITIAL_DIFFICULTY
     };
     entry.review_count = entry.review_count.saturating_add(1);
-    entry.mastery = if known {
-        entry.mastery.saturating_add(1).min(3)
-    } else {
-        0
-    };
     entry.last_reviewed_at = now;
-    if known {
-        let difficulty = (previous_difficulty - 0.3).max(FSRS_MIN_DIFFICULTY);
-        let stability = if entry.stability <= 0.0 {
-            FSRS_INITIAL_STABILITY
-        } else {
-            let ease = (11.0 - difficulty) / 5.0;
-            (entry.stability * (1.5 + ease * 0.5)).min(FSRS_MAX_STABILITY)
-        };
-        entry.difficulty = difficulty;
-        entry.stability = stability;
-        let days = stability.round().max(1.0) as u64;
-        entry.next_review_at = now.saturating_add(days.saturating_mul(SECS_PER_DAY));
-    } else {
-        entry.difficulty = (previous_difficulty + 0.8).min(FSRS_MAX_DIFFICULTY);
-        entry.stability = FSRS_RELEARN_STABILITY;
-        entry.next_review_at = now.saturating_add(FSRS_LAPSE_INTERVAL_SECS);
+    match grade {
+        ReviewGrade::Good => {
+            entry.mastery = entry.mastery.saturating_add(1).min(3);
+            let difficulty = (previous_difficulty - 0.3).max(FSRS_MIN_DIFFICULTY);
+            let stability = if entry.stability <= 0.0 {
+                FSRS_INITIAL_STABILITY
+            } else {
+                let ease = (11.0 - difficulty) / 5.0;
+                (entry.stability * (1.5 + ease * 0.5)).min(FSRS_MAX_STABILITY)
+            };
+            entry.difficulty = difficulty;
+            entry.stability = stability;
+            let days = stability.round().max(1.0) as u64;
+            entry.next_review_at = now.saturating_add(days.saturating_mul(SECS_PER_DAY));
+        }
+        ReviewGrade::Hard => {
+            entry.mastery = entry.mastery.clamp(1, 3);
+            let difficulty = (previous_difficulty + 0.15).min(FSRS_MAX_DIFFICULTY);
+            let stability = if entry.stability <= 0.0 {
+                1.0
+            } else {
+                (entry.stability * 1.2).clamp(1.0, FSRS_MAX_STABILITY)
+            };
+            entry.difficulty = difficulty;
+            entry.stability = stability;
+            let days = stability.round().max(1.0) as u64;
+            entry.next_review_at = now.saturating_add(days.saturating_mul(SECS_PER_DAY));
+        }
+        ReviewGrade::Again => {
+            entry.mastery = 0;
+            entry.difficulty = (previous_difficulty + 0.8).min(FSRS_MAX_DIFFICULTY);
+            entry.stability = FSRS_RELEARN_STABILITY;
+            entry.next_review_at = now.saturating_add(FSRS_LAPSE_INTERVAL_SECS);
+        }
     }
 }
 
@@ -214,7 +241,7 @@ fn history_entry_bytes(entry: &HistoryEntry) -> usize {
 #[derive(Default)]
 struct PendingHistory {
     entries: Vec<(u64, HistoryEntry)>,
-    reviews: Vec<(u64, String, String, bool)>,
+    reviews: Vec<(u64, String, String, ReviewGrade)>,
     version: u64,
 }
 
@@ -295,7 +322,12 @@ impl PendingHistory {
         Ok(())
     }
 
-    fn save_review(&mut self, source: &str, target_lang: &str, known: bool) -> Result<(), String> {
+    fn save_review(
+        &mut self,
+        source: &str,
+        target_lang: &str,
+        grade: ReviewGrade,
+    ) -> Result<(), String> {
         let source = source.trim();
         if source.is_empty() {
             return Ok(());
@@ -312,7 +344,7 @@ impl PendingHistory {
             self.version,
             source.to_owned(),
             target_lang.to_owned(),
-            known,
+            grade,
         ));
         Ok(())
     }
@@ -479,8 +511,8 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                     for entry in batch {
                         next.record(entry);
                     }
-                    for (source, target, known) in reviews {
-                        next.record_review(&source, &target, known);
+                    for (source, target, grade) in reviews {
+                        next.record_review_grade(&source, &target, grade);
                     }
                     next.save_to(&shared.path)?;
                     Ok(Arc::new(next))
@@ -669,7 +701,17 @@ impl HistoryWriter {
         self.signal()
     }
 
+    #[cfg(test)]
     pub fn save_review(&self, source: &str, target_lang: &str, known: bool) -> Result<(), String> {
+        self.save_review_grade(source, target_lang, ReviewGrade::from_bool(known))
+    }
+
+    pub fn save_review_grade(
+        &self,
+        source: &str,
+        target_lang: &str,
+        grade: ReviewGrade,
+    ) -> Result<(), String> {
         if self.shared.failed.load(Ordering::SeqCst) {
             return Err("历史写入线程异常退出。".into());
         }
@@ -677,7 +719,7 @@ impl HistoryWriter {
             .pending
             .lock()
             .expect("pending history")
-            .save_review(source, target_lang, known)?;
+            .save_review(source, target_lang, grade)?;
         self.signal()
     }
 
@@ -1009,7 +1051,17 @@ impl HistoryStore {
         self.enforce_capacity();
     }
 
+    #[cfg(test)]
     pub fn record_review(&mut self, source: &str, target_lang: &str, known: bool) -> bool {
+        self.record_review_grade(source, target_lang, ReviewGrade::from_bool(known))
+    }
+
+    pub fn record_review_grade(
+        &mut self,
+        source: &str,
+        target_lang: &str,
+        grade: ReviewGrade,
+    ) -> bool {
         let source = source.trim();
         let Some(entry) = self
             .entries
@@ -1018,7 +1070,7 @@ impl HistoryStore {
         else {
             return false;
         };
-        apply_fsrs_review(entry, known, now_secs());
+        apply_fsrs_review(entry, grade, now_secs());
         true
     }
 
@@ -1153,7 +1205,12 @@ impl HistoryStore {
     }
 
     /// Format all starred entries into clean Obsidian/Anki-ready Markdown.
+    #[cfg(test)]
     pub fn render_starred_markdown(&self) -> String {
+        self.render_starred_markdown_with_context(true)
+    }
+
+    pub fn render_starred_markdown_with_context(&self, include_context: bool) -> String {
         let mut out = String::from("# Glosyn 生词本\n\n");
         let starred: Vec<&HistoryEntry> = self.entries.iter().filter(|e| e.starred).collect();
         if starred.is_empty() {
@@ -1173,7 +1230,7 @@ impl HistoryStore {
                 item.translation.replace('\n', "；")
             ));
             let context = item.context_sentence.trim();
-            if !context.is_empty() {
+            if include_context && !context.is_empty() {
                 out.push_str(&format!("- **语境**：{}\n", context.replace('\n', " ")));
             }
             out.push('\n');
@@ -1183,15 +1240,22 @@ impl HistoryStore {
 
     #[cfg(test)]
     pub fn export_starred_markdown(&self) -> Result<(PathBuf, String), String> {
-        self.export_starred_markdown_to(&history_path(), vocabulary_export_path())
+        self.export_starred_markdown_to_with_context(
+            &history_path(),
+            vocabulary_export_path(),
+            true,
+        )
     }
 
-    pub fn export_starred_markdown_to(
+    pub fn export_starred_markdown_to_with_context(
         &self,
         history_path: &Path,
         path: PathBuf,
+        include_context: bool,
     ) -> Result<(PathBuf, String), String> {
-        let md = self.snapshot(history_path)?.render_starred_markdown();
+        let md = self
+            .snapshot(history_path)?
+            .render_starred_markdown_with_context(include_context);
         crate::atomic_file::write_text(&path, &md, "vocabulary", "生词本 Markdown")?;
         Ok((path, md))
     }
@@ -2226,7 +2290,7 @@ mod tests {
             ..Default::default()
         };
         let mut now = 1_700_000_000;
-        apply_fsrs_review(&mut entry, true, now);
+        apply_fsrs_review(&mut entry, ReviewGrade::Good, now);
         assert_eq!(entry.review_count, 1);
         assert_eq!(entry.mastery, 1);
         assert_eq!(entry.last_reviewed_at, now);
@@ -2237,7 +2301,7 @@ mod tests {
         let mut previous_interval = entry.next_review_at - now;
         for _ in 0..6 {
             now += previous_interval;
-            apply_fsrs_review(&mut entry, true, now);
+            apply_fsrs_review(&mut entry, ReviewGrade::Good, now);
             let interval = entry.next_review_at - now;
             assert!(
                 interval > previous_interval,
@@ -2254,7 +2318,7 @@ mod tests {
 
         now += previous_interval;
         let difficulty_before_lapse = entry.difficulty;
-        apply_fsrs_review(&mut entry, false, now);
+        apply_fsrs_review(&mut entry, ReviewGrade::Again, now);
         assert_eq!(entry.review_count, 8);
         assert_eq!(entry.mastery, 0);
         assert_eq!(entry.last_reviewed_at, now);
@@ -2265,7 +2329,7 @@ mod tests {
         assert_eq!(entry.next_review_at, now + FSRS_LAPSE_INTERVAL_SECS);
 
         now += FSRS_LAPSE_INTERVAL_SECS;
-        apply_fsrs_review(&mut entry, true, now);
+        apply_fsrs_review(&mut entry, ReviewGrade::Good, now);
         assert_eq!(entry.review_count, 9);
         assert_eq!(entry.mastery, 1);
         assert!(entry.stability > FSRS_RELEARN_STABILITY);
@@ -2276,7 +2340,7 @@ mod tests {
             difficulty: 1.0,
             ..Default::default()
         };
-        apply_fsrs_review(&mut bounded, true, now);
+        apply_fsrs_review(&mut bounded, ReviewGrade::Good, now);
         assert_eq!(bounded.stability, FSRS_MAX_STABILITY);
         assert_eq!(bounded.difficulty, FSRS_MIN_DIFFICULTY);
         assert_eq!(
@@ -2716,5 +2780,49 @@ mod tests {
         for index in store.search_indices("e", false) {
             assert!(index < store.entries.len());
         }
+    }
+
+    #[test]
+    fn fsrs_three_tier_grades_order_again_hard_good_intervals() {
+        let now = 1_750_000_000u64;
+        let base = HistoryEntry {
+            source: "ephemeral".into(),
+            translation: "短暂的".into(),
+            starred: true,
+            stability: 2.0,
+            difficulty: 5.0,
+            mastery: 1,
+            ..Default::default()
+        };
+        let mut again = base.clone();
+        let mut hard = base.clone();
+        let mut good = base;
+        apply_fsrs_review(&mut again, ReviewGrade::Again, now);
+        apply_fsrs_review(&mut hard, ReviewGrade::Hard, now);
+        apply_fsrs_review(&mut good, ReviewGrade::Good, now);
+
+        assert_eq!(again.mastery, 0);
+        assert_eq!(hard.mastery, 1);
+        assert_eq!(good.mastery, 2);
+        assert!(again.next_review_at < hard.next_review_at);
+        assert!(hard.next_review_at < good.next_review_at);
+        assert!(again.difficulty > hard.difficulty && hard.difficulty > good.difficulty);
+    }
+
+    #[test]
+    fn render_starred_markdown_respects_include_context_flag() {
+        let mut store = HistoryStore::default();
+        store.record(HistoryEntry {
+            source: "ephemeral".into(),
+            translation: "短暂的".into(),
+            context_sentence: "Fame is ephemeral.".into(),
+            starred: true,
+            ..Default::default()
+        });
+        let with_ctx = store.render_starred_markdown_with_context(true);
+        let without_ctx = store.render_starred_markdown_with_context(false);
+        assert!(with_ctx.contains("Fame is ephemeral."));
+        assert!(!without_ctx.contains("Fame is ephemeral."));
+        assert!(without_ctx.contains("ephemeral"));
     }
 }

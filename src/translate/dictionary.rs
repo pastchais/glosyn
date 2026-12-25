@@ -2,24 +2,26 @@
 //! external dictionary overrides, English inflection lemmatization, verb/noun
 //! derivational family discovery, and CJK-to-English lexical reverse lookup.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use flate2::read::MultiGzDecoder as GzDecoder;
+use flate2::read::{DeflateDecoder, MultiGzDecoder as GzDecoder};
 
 use super::{DictionaryEntry, PosItem, Request, TranslateError, parse_pos_items};
 
 const EMBEDDED_MAGIC: &[u8; 8] = b"GLOSDICT";
-const EMBEDDED_VERSION: u32 = 1;
+const EMBEDDED_VERSION: u32 = 2;
 const EMBEDDED_HEADER_LEN: usize = 64;
-const EMBEDDED_ENTRY_LEN: usize = 20;
-const EMBEDDED_TERM_LEN: usize = 16;
 const EMBEDDED_CANDIDATE_LEN: usize = 8;
 const CANDIDATE_BUCKET_COUNT: usize = 34;
+const PAYLOAD_BLOCK_SIZE: usize = 128;
+const PAYLOAD_CACHE_CAPACITY: usize = 24;
+const REVERSE_CACHE_CAPACITY: usize = 12;
 const OVERLAY_FILES: [(&str, u8); 3] = [
     ("dictionary.csv", b','),
     ("custom_dict.csv", b','),
@@ -34,19 +36,19 @@ struct RawEntry {
 
 type DictMap = HashMap<String, RawEntry>;
 
-#[derive(Clone, Copy)]
 struct EntryView<'a> {
-    phonetic: &'a str,
-    meanings: &'a str,
+    phonetic: Cow<'a, str>,
+    meanings: Cow<'a, str>,
 }
 
 trait WordSource {
-    fn meanings(&self, key: &str) -> Option<&str>;
+    fn meanings(&self, key: &str) -> Option<Cow<'_, str>>;
 }
 
 impl WordSource for DictMap {
-    fn meanings(&self, key: &str) -> Option<&str> {
-        self.get(key).map(|entry| entry.meanings.as_str())
+    fn meanings(&self, key: &str) -> Option<Cow<'_, str>> {
+        self.get(key)
+            .map(|entry| Cow::Borrowed(entry.meanings.as_str()))
     }
 }
 
@@ -71,20 +73,222 @@ fn section_end(offset: usize, count: usize, item_size: usize, len: usize) -> Res
         .ok_or_else(|| "内嵌词典二进制分区越界。".to_owned())
 }
 
-/// Read-only view over `OUT_DIR/ecdict.bin`, compiled by `build.rs` and mapped
-/// straight from the executable image without allocating a heap dictionary.
+struct PayloadSlot {
+    phon_off: u32,
+    phon_len: u16,
+    mean_off: u32,
+    mean_len: u16,
+}
+
+struct PayloadBlock {
+    raw: Vec<u8>,
+    slots: Vec<PayloadSlot>,
+}
+
+const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 512 * 1024;
+
+fn inflate_bounded(compressed: &[u8], initial_cap: usize) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(initial_cap);
+    let read = DeflateDecoder::new(compressed)
+        .take(MAX_DECOMPRESSED_BLOCK_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if read > MAX_DECOMPRESSED_BLOCK_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+impl PayloadBlock {
+    fn decode(compressed: &[u8]) -> Option<Self> {
+        let raw = inflate_bounded(compressed, 4096)?;
+        let mut slots = Vec::with_capacity(PAYLOAD_BLOCK_SIZE);
+        let mut cursor = 0usize;
+        while cursor < raw.len() {
+            let phon_len = read_u16(&raw, cursor)? as usize;
+            let mean_len = read_u16(&raw, cursor.checked_add(2)?)? as usize;
+            let phon_off = cursor.checked_add(4)?;
+            let mean_off = phon_off.checked_add(phon_len)?;
+            let next = mean_off.checked_add(mean_len)?;
+            if next > raw.len() {
+                return None;
+            }
+            slots.push(PayloadSlot {
+                phon_off: phon_off as u32,
+                phon_len: phon_len as u16,
+                mean_off: mean_off as u32,
+                mean_len: mean_len as u16,
+            });
+            cursor = next;
+        }
+        Some(Self { raw, slots })
+    }
+
+    fn entry(&self, slot_idx: usize) -> Option<(&str, &str)> {
+        let slot = self.slots.get(slot_idx)?;
+        let phon = std::str::from_utf8(
+            self.raw
+                .get(slot.phon_off as usize..slot.phon_off as usize + slot.phon_len as usize)?,
+        )
+        .ok()?;
+        let mean = std::str::from_utf8(
+            self.raw
+                .get(slot.mean_off as usize..slot.mean_off as usize + slot.mean_len as usize)?,
+        )
+        .ok()?;
+        Some((phon, mean))
+    }
+
+    fn meanings(&self, slot_idx: usize) -> Option<&str> {
+        let slot = self.slots.get(slot_idx)?;
+        std::str::from_utf8(
+            self.raw
+                .get(slot.mean_off as usize..slot.mean_off as usize + slot.mean_len as usize)?,
+        )
+        .ok()
+    }
+}
+
+struct ReverseBlockEntry {
+    term_off: u32,
+    term_len: u16,
+    postings_start: u32,
+    postings_len: u16,
+}
+
+struct ReverseBlock {
+    terms_raw: Vec<u8>,
+    entries: Vec<ReverseBlockEntry>,
+    postings: Vec<u32>,
+}
+
+impl ReverseBlock {
+    fn decode(compressed: &[u8]) -> Option<Self> {
+        let raw = inflate_bounded(compressed, 2048)?;
+        let mut terms_raw = Vec::new();
+        let mut entries = Vec::with_capacity(64);
+        let mut postings = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < raw.len() {
+            let term_len = read_u16(&raw, cursor)? as usize;
+            let term_start = cursor.checked_add(2)?;
+            let term_end = term_start.checked_add(term_len)?;
+            let count = read_u16(&raw, term_end)? as usize;
+            let post_bytes_start = term_end.checked_add(2)?;
+            let post_bytes_end = post_bytes_start.checked_add(count.checked_mul(4)?)?;
+            if post_bytes_end > raw.len() {
+                return None;
+            }
+            let term_off = terms_raw.len() as u32;
+            terms_raw.extend_from_slice(&raw[term_start..term_end]);
+            let postings_start = postings.len() as u32;
+            for i in 0..count {
+                postings.push(read_u32(&raw, post_bytes_start + i * 4)?);
+            }
+            entries.push(ReverseBlockEntry {
+                term_off,
+                term_len: term_len as u16,
+                postings_start,
+                postings_len: count as u16,
+            });
+            cursor = post_bytes_end;
+        }
+        Some(Self {
+            terms_raw,
+            entries,
+            postings,
+        })
+    }
+
+    fn find(&self, target: &[u8]) -> Option<&[u32]> {
+        let (mut low, mut high) = (0usize, self.entries.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let entry = &self.entries[mid];
+            let current = &self.terms_raw
+                [entry.term_off as usize..entry.term_off as usize + entry.term_len as usize];
+            match current.cmp(target) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => {
+                    let start = entry.postings_start as usize;
+                    let end = start + entry.postings_len as usize;
+                    return self.postings.get(start..end);
+                }
+            }
+        }
+        None
+    }
+}
+
+struct BlockLru<T> {
+    capacity: usize,
+    items: VecDeque<((usize, usize), Arc<T>)>,
+}
+
+impl<T> BlockLru<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            items: VecDeque::new(),
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        key: (usize, usize),
+        decode: impl FnOnce() -> Option<T>,
+    ) -> Option<Arc<T>> {
+        if let Some(pos) = self.items.iter().position(|(k, _)| *k == key) {
+            let pair = self.items.remove(pos)?;
+            let value = pair.1.clone();
+            self.items.push_back(pair);
+            return Some(value);
+        }
+        let value = Arc::new(decode()?);
+        if self.items.len() >= self.capacity {
+            self.items.pop_front();
+        }
+        self.items.push_back((key, value.clone()));
+        Some(value)
+    }
+}
+
+fn payload_cache() -> &'static Mutex<BlockLru<PayloadBlock>> {
+    static CACHE: OnceLock<Mutex<BlockLru<PayloadBlock>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BlockLru::new(PAYLOAD_CACHE_CAPACITY)))
+}
+
+fn reverse_cache() -> &'static Mutex<BlockLru<ReverseBlock>> {
+    static CACHE: OnceLock<Mutex<BlockLru<ReverseBlock>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BlockLru::new(REVERSE_CACHE_CAPACITY)))
+}
+
+/// Read-only view over `OUT_DIR/ecdict.bin` (`GLOSDICT v2`), compiled by `build.rs`.
+/// Keys and spelling-correction candidates stay uncompressed for sub-microsecond
+/// lookups, while phonetic/meaning payloads and CJK reverse blocks are inflated
+/// on demand into tiny bounded LRU caches.
 #[derive(Clone, Copy)]
 struct EmbeddedDict {
     bytes: &'static [u8],
     entry_count: usize,
-    entries_off: usize,
+    key_offs_off: usize,
+    key_pool_off: usize,
+    key_pool_len: usize,
     buckets_off: usize,
     candidates_off: usize,
     candidate_count: usize,
-    terms_off: usize,
-    term_count: usize,
-    postings_off: usize,
-    posting_count: usize,
+    payload_block_count: usize,
+    payload_offs_off: usize,
+    payload_data_off: usize,
+    payload_data_len: usize,
+    rev_block_count: usize,
+    rev_head_offs_off: usize,
+    rev_blk_offs_off: usize,
+    rev_head_pool_off: usize,
+    rev_head_pool_len: usize,
+    rev_data_off: usize,
+    rev_data_len: usize,
 }
 
 impl EmbeddedDict {
@@ -103,103 +307,155 @@ impl EmbeddedDict {
             return Err(format!("内嵌词典二进制版本不支持：{version}"));
         }
         let entry_count = header_u32(12)? as usize;
-        let entries_off = header_u32(16)? as usize;
-        let pool_off = header_u32(20)? as usize;
-        let pool_len = header_u32(24)? as usize;
+        let key_offs_off = header_u32(16)? as usize;
+        let key_pool_off = header_u32(20)? as usize;
+        let key_pool_len = header_u32(24)? as usize;
         let buckets_off = header_u32(28)? as usize;
         let candidates_off = header_u32(32)? as usize;
         let candidate_count = header_u32(36)? as usize;
-        let terms_off = header_u32(40)? as usize;
-        let term_count = header_u32(44)? as usize;
-        let postings_off = header_u32(48)? as usize;
-        let posting_count = header_u32(52)? as usize;
-        if entries_off < EMBEDDED_HEADER_LEN || pool_off < EMBEDDED_HEADER_LEN {
+        let payload_offs_off = header_u32(40)? as usize;
+        let payload_data_off = header_u32(44)? as usize;
+        let rev_block_count = header_u32(48)? as usize;
+        let rev_head_offs_off = header_u32(52)? as usize;
+        let rev_blk_offs_off = header_u32(56)? as usize;
+        let rev_data_off = header_u32(60)? as usize;
+
+        if entry_count == 0 || key_offs_off != EMBEDDED_HEADER_LEN || rev_data_off > bytes.len() {
             return Err("内嵌词典二进制分区偏移非法。".into());
         }
-        section_end(entries_off, entry_count, EMBEDDED_ENTRY_LEN, bytes.len())?;
-        section_end(buckets_off, CANDIDATE_BUCKET_COUNT, 4, bytes.len())?;
-        section_end(
+        let payload_block_count = entry_count.div_ceil(PAYLOAD_BLOCK_SIZE);
+        let key_offs_end = section_end(key_offs_off, entry_count + 1, 4, bytes.len())?;
+        let key_pool_end = section_end(key_pool_off, key_pool_len, 1, bytes.len())?;
+        let buckets_end = section_end(buckets_off, CANDIDATE_BUCKET_COUNT, 4, bytes.len())?;
+        let candidates_end = section_end(
             candidates_off,
             candidate_count,
             EMBEDDED_CANDIDATE_LEN,
             bytes.len(),
         )?;
-        section_end(terms_off, term_count, EMBEDDED_TERM_LEN, bytes.len())?;
-        section_end(postings_off, posting_count, 4, bytes.len())?;
-        let pool_end = pool_off
-            .checked_add(pool_len)
-            .ok_or_else(|| "内嵌词典字符串池偏移溢出。".to_owned())?;
-        if pool_end != bytes.len() {
+        let payload_offs_end =
+            section_end(payload_offs_off, payload_block_count + 1, 4, bytes.len())?;
+        let rev_head_offs_end =
+            section_end(rev_head_offs_off, rev_block_count + 1, 4, bytes.len())?;
+        let rev_head_pool_off = section_end(rev_blk_offs_off, rev_block_count + 1, 4, bytes.len())?;
+        // Enforce canonical sequential, non-overlapping section layout.
+        if key_offs_end != key_pool_off
+            || key_pool_end != buckets_off
+            || buckets_end != candidates_off
+            || candidates_end != payload_offs_off
+            || payload_offs_end != payload_data_off
+            || payload_data_off > rev_head_offs_off
+            || rev_head_offs_end != rev_blk_offs_off
+            || rev_head_pool_off > rev_data_off
+        {
+            return Err("内嵌词典二进制分区顺序非法或存在重叠。".into());
+        }
+        let payload_data_len = rev_head_offs_off - payload_data_off;
+        let rev_head_pool_len = rev_data_off - rev_head_pool_off;
+        let rev_data_len = bytes.len() - rev_data_off;
+
+        // Verify sentinel offsets match exact section sizes to catch truncation or corruption.
+        let key_sentinel = read_u32(bytes, key_offs_off + entry_count * 4)
+            .ok_or_else(|| "内嵌词典键偏移表损坏。".to_owned())?
+            as usize;
+        if key_sentinel != key_pool_len {
             return Err("内嵌词典字符串池范围非法。".into());
         }
+        let payload_sentinel = read_u32(bytes, payload_offs_off + payload_block_count * 4)
+            .ok_or_else(|| "内嵌词典释义块偏移表损坏。".to_owned())?
+            as usize;
+        if payload_sentinel != payload_data_len {
+            return Err("内嵌词典释义块范围非法。".into());
+        }
+        let rev_head_sentinel = read_u32(bytes, rev_head_offs_off + rev_block_count * 4)
+            .ok_or_else(|| "内嵌词典倒排头偏移表损坏。".to_owned())?
+            as usize;
+        if rev_head_sentinel != rev_head_pool_len {
+            return Err("内嵌词典倒排头池范围非法。".into());
+        }
+        let rev_data_sentinel = read_u32(bytes, rev_blk_offs_off + rev_block_count * 4)
+            .ok_or_else(|| "内嵌词典倒排块偏移表损坏。".to_owned())?
+            as usize;
+        if rev_data_sentinel != rev_data_len {
+            return Err("内嵌词典倒排块范围非法。".into());
+        }
+
         Ok(Self {
             bytes,
             entry_count,
-            entries_off,
+            key_offs_off,
+            key_pool_off,
+            key_pool_len,
             buckets_off,
             candidates_off,
             candidate_count,
-            terms_off,
-            term_count,
-            postings_off,
-            posting_count,
+            payload_block_count,
+            payload_offs_off,
+            payload_data_off,
+            payload_data_len,
+            rev_block_count,
+            rev_head_offs_off,
+            rev_blk_offs_off,
+            rev_head_pool_off,
+            rev_head_pool_len,
+            rev_data_off,
+            rev_data_len,
         })
     }
 
-    fn entry_field_u32(&self, index: usize, field: usize) -> Option<u32> {
-        if index >= self.entry_count {
-            return None;
-        }
-        let offset = self
-            .entries_off
-            .checked_add(index.checked_mul(EMBEDDED_ENTRY_LEN)?)?
-            .checked_add(field)?;
-        read_u32(self.bytes, offset)
-    }
-
-    fn entry_field_u16(&self, index: usize, field: usize) -> Option<u16> {
-        if index >= self.entry_count {
-            return None;
-        }
-        let offset = self
-            .entries_off
-            .checked_add(index.checked_mul(EMBEDDED_ENTRY_LEN)?)?
-            .checked_add(field)?;
-        read_u16(self.bytes, offset)
-    }
-
     fn key_bytes_at(&self, index: usize) -> Option<&'static [u8]> {
-        let bytes: &'static [u8] = self.bytes;
-        let offset = self.entry_field_u32(index, 0)? as usize;
-        let len = self.entry_field_u16(index, 12)? as usize;
-        bytes.get(offset..offset.checked_add(len)?)
+        if index >= self.entry_count {
+            return None;
+        }
+        let start = read_u32(self.bytes, self.key_offs_off + index * 4)? as usize;
+        let end = read_u32(self.bytes, self.key_offs_off + (index + 1) * 4)? as usize;
+        if start > end || end > self.key_pool_len {
+            return None;
+        }
+        self.bytes
+            .get(self.key_pool_off + start..self.key_pool_off + end)
     }
 
     fn key_str_at(&self, index: usize) -> Option<&'static str> {
         std::str::from_utf8(self.key_bytes_at(index)?).ok()
     }
 
-    fn field_str(
-        &self,
-        index: usize,
-        offset_field: usize,
-        len_field: usize,
-    ) -> Option<&'static str> {
-        let bytes: &'static [u8] = self.bytes;
-        let offset = self.entry_field_u32(index, offset_field)? as usize;
-        let len = self.entry_field_u16(index, len_field)? as usize;
-        std::str::from_utf8(bytes.get(offset..offset.checked_add(len)?)?).ok()
+    fn payload_block(&self, block_index: usize) -> Option<Arc<PayloadBlock>> {
+        if block_index >= self.payload_block_count {
+            return None;
+        }
+        let key = (self.bytes.as_ptr() as usize, block_index);
+        let mut cache = payload_cache().lock().ok()?;
+        cache.get_or_insert(key, || {
+            let start = read_u32(self.bytes, self.payload_offs_off + block_index * 4)? as usize;
+            let end = read_u32(self.bytes, self.payload_offs_off + (block_index + 1) * 4)? as usize;
+            if start > end || end > self.payload_data_len {
+                return None;
+            }
+            let compressed = self
+                .bytes
+                .get(self.payload_data_off + start..self.payload_data_off + end)?;
+            PayloadBlock::decode(compressed)
+        })
     }
 
-    fn meanings_at(&self, index: usize) -> Option<&'static str> {
-        self.field_str(index, 8, 16)
+    fn meanings_at(&self, index: usize) -> Option<String> {
+        if index >= self.entry_count {
+            return None;
+        }
+        let block = self.payload_block(index / PAYLOAD_BLOCK_SIZE)?;
+        block
+            .meanings(index % PAYLOAD_BLOCK_SIZE)
+            .map(str::to_owned)
     }
 
     fn entry(&self, key: &str) -> Option<EntryView<'static>> {
         let index = self.find_key(key)?;
+        let block = self.payload_block(index / PAYLOAD_BLOCK_SIZE)?;
+        let (phonetic, meanings) = block.entry(index % PAYLOAD_BLOCK_SIZE)?;
         Some(EntryView {
-            phonetic: self.field_str(index, 4, 14)?,
-            meanings: self.meanings_at(index)?,
+            phonetic: Cow::Owned(phonetic.to_owned()),
+            meanings: Cow::Owned(meanings.to_owned()),
         })
     }
 
@@ -260,51 +516,60 @@ impl EmbeddedDict {
         (entry < self.entry_count).then_some((entry, mask))
     }
 
-    fn term_meta(&self, index: usize) -> Option<(&'static [u8], u32, u32)> {
-        let bytes: &'static [u8] = self.bytes;
-        if index >= self.term_count {
+    fn rev_head_bytes(&self, block_index: usize) -> Option<&'static [u8]> {
+        if block_index >= self.rev_block_count {
             return None;
         }
-        let offset = self
-            .terms_off
-            .checked_add(index.checked_mul(EMBEDDED_TERM_LEN)?)?;
-        let term_offset = read_u32(bytes, offset)? as usize;
-        let term_len = read_u32(bytes, offset.checked_add(4)?)? as usize;
-        let post_start = read_u32(bytes, offset.checked_add(8)?)?;
-        let post_count = read_u32(bytes, offset.checked_add(12)?)?;
-        let term = bytes.get(term_offset..term_offset.checked_add(term_len)?)?;
-        Some((term, post_start, post_count))
+        let start = read_u32(self.bytes, self.rev_head_offs_off + block_index * 4)? as usize;
+        let end = read_u32(self.bytes, self.rev_head_offs_off + (block_index + 1) * 4)? as usize;
+        if start > end || end > self.rev_head_pool_len {
+            return None;
+        }
+        self.bytes
+            .get(self.rev_head_pool_off + start..self.rev_head_pool_off + end)
     }
 
-    fn find_term(&self, term: &str) -> Option<usize> {
+    fn reverse_block(&self, block_index: usize) -> Option<Arc<ReverseBlock>> {
+        if block_index >= self.rev_block_count {
+            return None;
+        }
+        let key = (self.bytes.as_ptr() as usize, block_index);
+        let mut cache = reverse_cache().lock().ok()?;
+        cache.get_or_insert(key, || {
+            let start = read_u32(self.bytes, self.rev_blk_offs_off + block_index * 4)? as usize;
+            let end = read_u32(self.bytes, self.rev_blk_offs_off + (block_index + 1) * 4)? as usize;
+            if start > end || end > self.rev_data_len {
+                return None;
+            }
+            let compressed = self
+                .bytes
+                .get(self.rev_data_off + start..self.rev_data_off + end)?;
+            ReverseBlock::decode(compressed)
+        })
+    }
+
+    fn with_reverse_postings<R>(&self, term: &str, f: impl FnOnce(&[u32]) -> R) -> Option<R> {
+        if self.rev_block_count == 0 {
+            return None;
+        }
         let target = term.as_bytes();
-        let (mut low, mut high) = (0usize, self.term_count);
+        // Find the first block whose head term > target, then step back by 1.
+        let (mut low, mut high) = (0usize, self.rev_block_count);
         while low < high {
-            let middle = low + (high - low) / 2;
-            let (current, _, _) = self.term_meta(middle)?;
-            match current.cmp(target) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Some(middle),
+            let mid = low + (high - low) / 2;
+            let head = self.rev_head_bytes(mid)?;
+            if head <= target {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
         }
-        None
-    }
-
-    fn posting(&self, index: usize) -> Option<u32> {
-        if index >= self.posting_count {
+        if low == 0 {
             return None;
         }
-        read_u32(
-            self.bytes,
-            self.postings_off.checked_add(index.checked_mul(4)?)?,
-        )
-    }
-
-    fn posting_range(&self, post_start: u32, post_count: u32) -> Option<std::ops::Range<usize>> {
-        let start = post_start as usize;
-        let end = start.checked_add(post_count as usize)?;
-        (end <= self.posting_count).then_some(start..end)
+        let block = self.reverse_block(low - 1)?;
+        let postings = block.find(target)?;
+        Some(f(postings))
     }
 }
 
@@ -347,15 +612,15 @@ impl Dictionary {
     fn entry<'a>(&'a self, key: &str) -> Option<EntryView<'a>> {
         if let Some(raw) = self.overlay.get(key) {
             return Some(EntryView {
-                phonetic: &raw.phonetic,
-                meanings: &raw.meanings,
+                phonetic: Cow::Borrowed(&raw.phonetic),
+                meanings: Cow::Borrowed(&raw.meanings),
             });
         }
         match &self.base {
             BaseDictionary::Embedded(embedded) => embedded.entry(key),
             BaseDictionary::External(external) => external.words.get(key).map(|raw| EntryView {
-                phonetic: &raw.phonetic,
-                meanings: &raw.meanings,
+                phonetic: Cow::Borrowed(&raw.phonetic),
+                meanings: Cow::Borrowed(&raw.meanings),
             }),
         }
     }
@@ -419,7 +684,7 @@ impl Dictionary {
 }
 
 impl WordSource for Dictionary {
-    fn meanings(&self, key: &str) -> Option<&str> {
+    fn meanings(&self, key: &str) -> Option<Cow<'_, str>> {
         self.entry(key).map(|entry| entry.meanings)
     }
 }
@@ -718,9 +983,13 @@ fn prefix_completions_embedded(
     if limit == 0 || !valid_ascii_word(prefix, 3, 24) {
         return Vec::new();
     }
+    enum Source<'a> {
+        Embedded(usize),
+        Overlay(&'a str),
+    }
     let prefix = prefix.to_ascii_lowercase();
     let prefix_bytes = prefix.as_bytes();
-    let mut matches = Vec::new();
+    let mut candidates: Vec<(&str, Source<'_>)> = Vec::new();
     if let Some(start) = embedded.lower_bound(prefix_bytes) {
         for index in start..embedded.entry_count {
             let Some(key_bytes) = embedded.key_bytes_at(index) else {
@@ -738,10 +1007,7 @@ fn prefix_completions_embedded(
             if overlay.is_some_and(|overlay| overlay.contains_key(key)) {
                 continue;
             }
-            let Some(meanings) = embedded.meanings_at(index) else {
-                continue;
-            };
-            matches.push((key.to_owned(), first_meaning(meanings)));
+            candidates.push((key, Source::Embedded(index)));
         }
     }
     if let Some(overlay) = overlay {
@@ -750,17 +1016,27 @@ fn prefix_completions_embedded(
                 && key.bytes().all(|byte| byte.is_ascii_alphabetic())
                 && key.starts_with(&prefix)
             {
-                matches.push((key.clone(), first_meaning(&entry.meanings)));
+                candidates.push((key.as_str(), Source::Overlay(&entry.meanings)));
             }
         }
     }
-    matches.sort_by(|left, right| {
+    candidates.sort_by(|left, right| {
         left.0
             .len()
             .cmp(&right.0.len())
-            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.0.cmp(right.0))
     });
-    matches.into_iter().take(limit).collect()
+    candidates
+        .into_iter()
+        .take(limit)
+        .filter_map(|(key, source)| match source {
+            Source::Embedded(index) => {
+                let meanings = embedded.meanings_at(index)?;
+                Some((key.to_owned(), first_meaning(&meanings)))
+            }
+            Source::Overlay(meanings) => Some((key.to_owned(), first_meaning(meanings))),
+        })
+        .collect()
 }
 
 pub fn prefix_completions(prefix: &str, limit: usize) -> Vec<(String, String)> {
@@ -1311,7 +1587,7 @@ fn discover_offline_derivatives<W: WordSource + ?Sized>(
         let Some(meanings) = map.meanings(&cand) else {
             continue;
         };
-        let items = parse_pos_items(meanings);
+        let items = parse_pos_items(&meanings);
         if let Some(first_pos) = items.iter().find(|i| !i.pos.is_empty()) {
             let brief = first_pos
                 .meaning
@@ -1353,7 +1629,7 @@ fn discover_offline_word_forms<W: WordSource + ?Sized>(
     let mut add = |label: &str, candidates: Vec<String>| {
         if let Some(word) = candidates.into_iter().find(|candidate| {
             map.meanings(candidate).is_some_and(|meanings| {
-                extract_stub_lemma(meanings).is_none_or(|base| base == lemma)
+                extract_stub_lemma(&meanings).is_none_or(|base| base == lemma)
             })
         }) {
             forms.push((label.to_owned(), word));
@@ -1413,8 +1689,8 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     let dictionary = entries()?;
 
     if let Some(exact) = dictionary.entry(&key) {
-        let mut meanings = exact.meanings.to_owned();
-        let mut phonetic = exact.phonetic.to_owned();
+        let mut meanings = exact.meanings.into_owned();
+        let mut phonetic = exact.phonetic.into_owned();
         let mut base_lemma = None;
         let mut pos_items = parse_pos_items(&meanings);
         let has_real_pos = pos_items.iter().any(|i| !i.pos.is_empty());
@@ -1426,7 +1702,7 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         {
             base_lemma = Some(lemma);
             if phonetic.is_empty() {
-                phonetic = base.phonetic.to_owned();
+                phonetic = base.phonetic.into_owned();
             }
             meanings = format!("{meanings}\n{}", base.meanings);
             pos_items = parse_pos_items(&meanings);
@@ -1451,7 +1727,7 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     // Fallback to morphological lemmatization (`configured` -> `configure`, `runs` -> `run`).
     for (lemma, relation) in lemma_candidates(&key) {
         if let Some(base) = dictionary.entry(&lemma) {
-            let base_meanings = base.meanings.to_owned();
+            let base_meanings = base.meanings.into_owned();
             let pos_items = parse_pos_items(&base_meanings);
             let mut word_forms = vec![(relation.to_owned(), cleaned.clone())];
             for (lbl, wf) in discover_offline_word_forms(&lemma, dictionary.as_ref()) {
@@ -1465,7 +1741,7 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
                 base_lemma: Some(lemma),
                 meanings: base_meanings,
                 pos_items,
-                phonetic: base.phonetic.to_owned(),
+                phonetic: base.phonetic.into_owned(),
                 uk_phonetic: String::new(),
                 us_phonetic: String::new(),
                 word_forms,
@@ -1586,43 +1862,42 @@ where
 }
 
 fn embedded_reverse_entry(embedded: &EmbeddedDict, term: &str) -> Option<DictionaryEntry> {
-    let term_index = embedded.find_term(term)?;
-    let (_, post_start, post_count) = embedded.term_meta(term_index)?;
-    let range = embedded.posting_range(post_start, post_count)?;
-    let mut pos_items = Vec::new();
-    let mut lines = Vec::new();
-    let mut index = range.start;
-    while index < range.end {
-        let first = embedded.posting(index)?;
-        let rank = (first >> 24) as u8;
-        let pos = *REVERSE_POS.get(rank as usize)?;
-        let mut words = Vec::with_capacity(5);
-        while index < range.end && words.len() < 5 {
-            let posting = embedded.posting(index)?;
-            if (posting >> 24) as u8 != rank {
-                break;
+    embedded.with_reverse_postings(term, |postings| {
+        let mut pos_items = Vec::new();
+        let mut lines = Vec::new();
+        let mut index = 0usize;
+        while index < postings.len() {
+            let first = postings[index];
+            let rank = (first >> 24) as u8;
+            let pos = *REVERSE_POS.get(rank as usize)?;
+            let mut words = Vec::with_capacity(5);
+            while index < postings.len() && words.len() < 5 {
+                let posting = postings[index];
+                if (posting >> 24) as u8 != rank {
+                    break;
+                }
+                let entry_index = (posting & 0x00FF_FFFF) as usize;
+                words.push(embedded.key_str_at(entry_index)?);
+                index += 1;
             }
-            let entry_index = (posting & 0x00FF_FFFF) as usize;
-            words.push(embedded.key_str_at(entry_index)?);
-            index += 1;
-        }
-        while index < range.end {
-            let posting = embedded.posting(index)?;
-            if (posting >> 24) as u8 != rank {
-                break;
+            while index < postings.len() {
+                let posting = postings[index];
+                if (posting >> 24) as u8 != rank {
+                    break;
+                }
+                index += 1;
             }
-            index += 1;
+            let joined = words.join(" / ");
+            lines.push(format!("{pos} {joined}"));
+            pos_items.push(PosItem::simple(pos, joined));
         }
-        let joined = words.join(" / ");
-        lines.push(format!("{pos} {joined}"));
-        pos_items.push(PosItem::simple(pos, joined));
-    }
-    Some(DictionaryEntry {
-        headword: term.to_owned(),
-        meanings: lines.join("\n"),
-        pos_items,
-        ..Default::default()
-    })
+        Some(DictionaryEntry {
+            headword: term.to_owned(),
+            meanings: lines.join("\n"),
+            pos_items,
+            ..Default::default()
+        })
+    })?
 }
 
 fn merged_reverse_entry(
@@ -1631,19 +1906,19 @@ fn merged_reverse_entry(
     term: &str,
 ) -> Option<DictionaryEntry> {
     let mut hits: Vec<(u8, String)> = Vec::new();
-    if let Some(term_index) = embedded.find_term(term) {
-        let (_, post_start, post_count) = embedded.term_meta(term_index)?;
-        for index in embedded.posting_range(post_start, post_count)? {
-            let posting = embedded.posting(index)?;
+    let _ = embedded.with_reverse_postings(term, |postings| {
+        for &posting in postings {
             let rank = (posting >> 24) as u8;
             let entry_index = (posting & 0x00FF_FFFF) as usize;
-            let word = embedded.key_str_at(entry_index)?;
+            let Some(word) = embedded.key_str_at(entry_index) else {
+                continue;
+            };
             if dictionary.overlay.contains_key(word) {
                 continue;
             }
             hits.push((rank, word.to_owned()));
         }
-    }
+    });
     if let Some(overlay_hits) = dictionary.overlay_reverse().get(term) {
         hits.extend(overlay_hits.iter().cloned());
     }
@@ -1953,12 +2228,14 @@ mod tests {
         assert_eq!(
             dictionary
                 .entry("glosyn_custom_term")
-                .map(|entry| entry.meanings),
-            Some("n. 自定义词库测试释义")
+                .map(|entry| entry.meanings.into_owned()),
+            Some("n. 自定义词库测试释义".to_owned())
         );
         assert_eq!(
-            dictionary.entry("hello").map(|entry| entry.meanings),
-            Some("int. 自定义覆盖问候")
+            dictionary
+                .entry("hello")
+                .map(|entry| entry.meanings.into_owned()),
+            Some("int. 自定义覆盖问候".to_owned())
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2026,6 +2303,189 @@ mod tests {
         let pool_len = u32::from_le_bytes(original[24..28].try_into().unwrap());
         bad_pool[24..28].copy_from_slice(&(pool_len - 1).to_le_bytes());
         assert!(EmbeddedDict::parse(leak(bad_pool)).is_err());
+
+        // Overlapping section offsets must be rejected.
+        let mut overlapping = original.to_vec();
+        let key_offs_off = u32::from_le_bytes(original[16..20].try_into().unwrap());
+        overlapping[20..24].copy_from_slice(&key_offs_off.to_le_bytes());
+        assert!(
+            EmbeddedDict::parse(leak(overlapping))
+                .err()
+                .unwrap()
+                .contains("重叠")
+        );
+    }
+
+    fn build_synthetic_v2(
+        entries: &[(String, String, String)],
+        reverse: &[(String, Vec<u32>)],
+    ) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let compress = |raw: &[u8]| -> Vec<u8> {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let mut key_pool = Vec::new();
+        let mut key_offs = Vec::with_capacity(entries.len() + 1);
+        for (k, _, _) in entries {
+            key_offs.push(key_pool.len() as u32);
+            key_pool.extend_from_slice(k.as_bytes());
+        }
+        key_offs.push(key_pool.len() as u32);
+
+        let mut payload_offs = Vec::new();
+        let mut payload_data = Vec::new();
+        for chunk in entries.chunks(PAYLOAD_BLOCK_SIZE) {
+            payload_offs.push(payload_data.len() as u32);
+            let mut raw = Vec::new();
+            for (_, phon, mean) in chunk {
+                raw.extend_from_slice(&(phon.len() as u16).to_le_bytes());
+                raw.extend_from_slice(&(mean.len() as u16).to_le_bytes());
+                raw.extend_from_slice(phon.as_bytes());
+                raw.extend_from_slice(mean.as_bytes());
+            }
+            payload_data.extend_from_slice(&compress(&raw));
+        }
+        payload_offs.push(payload_data.len() as u32);
+
+        let rev_chunks: Vec<_> = reverse.chunks(PAYLOAD_BLOCK_SIZE).collect();
+        let mut rev_head_offs = Vec::with_capacity(rev_chunks.len() + 1);
+        let mut rev_head_pool = Vec::new();
+        let mut rev_blk_offs = Vec::with_capacity(rev_chunks.len() + 1);
+        let mut rev_data = Vec::new();
+        for chunk in &rev_chunks {
+            rev_head_offs.push(rev_head_pool.len() as u32);
+            rev_head_pool.extend_from_slice(chunk[0].0.as_bytes());
+            rev_blk_offs.push(rev_data.len() as u32);
+            let mut raw = Vec::new();
+            for (term, posts) in *chunk {
+                raw.extend_from_slice(&(term.len() as u16).to_le_bytes());
+                raw.extend_from_slice(term.as_bytes());
+                raw.extend_from_slice(&(posts.len() as u16).to_le_bytes());
+                for &p in posts {
+                    raw.extend_from_slice(&p.to_le_bytes());
+                }
+            }
+            rev_data.extend_from_slice(&compress(&raw));
+        }
+        rev_head_offs.push(rev_head_pool.len() as u32);
+        rev_blk_offs.push(rev_data.len() as u32);
+
+        let key_offs_off = EMBEDDED_HEADER_LEN;
+        let key_pool_off = key_offs_off + key_offs.len() * 4;
+        let buckets_off = key_pool_off + key_pool.len();
+        let candidates_off = buckets_off + CANDIDATE_BUCKET_COUNT * 4;
+        let payload_offs_off = candidates_off;
+        let payload_data_off = payload_offs_off + payload_offs.len() * 4;
+        let rev_head_offs_off = payload_data_off + payload_data.len();
+        let rev_blk_offs_off = rev_head_offs_off + rev_head_offs.len() * 4;
+        let rev_head_pool_off = rev_blk_offs_off + rev_blk_offs.len() * 4;
+        let rev_data_off = rev_head_pool_off + rev_head_pool.len();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(EMBEDDED_MAGIC);
+        out.extend_from_slice(&EMBEDDED_VERSION.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(key_offs_off as u32).to_le_bytes());
+        out.extend_from_slice(&(key_pool_off as u32).to_le_bytes());
+        out.extend_from_slice(&(key_pool.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(buckets_off as u32).to_le_bytes());
+        out.extend_from_slice(&(candidates_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(payload_offs_off as u32).to_le_bytes());
+        out.extend_from_slice(&(payload_data_off as u32).to_le_bytes());
+        out.extend_from_slice(&(rev_chunks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(rev_head_offs_off as u32).to_le_bytes());
+        out.extend_from_slice(&(rev_blk_offs_off as u32).to_le_bytes());
+        out.extend_from_slice(&(rev_data_off as u32).to_le_bytes());
+        for v in key_offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&key_pool);
+        for _ in 0..CANDIDATE_BUCKET_COUNT {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for v in payload_offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&payload_data);
+        for v in rev_head_offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in rev_blk_offs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&rev_head_pool);
+        out.extend_from_slice(&rev_data);
+        out
+    }
+
+    #[test]
+    fn glosdict_v2_handles_127_128_129_blocks_reverse_boundaries_and_corrupt_deflate() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let leak = |bytes: Vec<u8>| -> &'static [u8] { Box::leak(bytes.into_boxed_slice()) };
+
+        // 1. Test exact 127, 128, and 129 entry block boundaries.
+        for count in [127usize, 128, 129] {
+            let entries: Vec<_> = (0..count)
+                .map(|i| {
+                    (
+                        format!("w{i:04}"),
+                        format!("p{i}"),
+                        format!("n. meaning-{i}"),
+                    )
+                })
+                .collect();
+            let blob = leak(build_synthetic_v2(&entries, &[]));
+            let dict = EmbeddedDict::parse(blob).unwrap();
+            for check in [0, count - 2, count - 1] {
+                let key = format!("w{check:04}");
+                let idx = dict.find_key(&key).expect("key exists");
+                assert_eq!(idx, check);
+                let view = dict.entry(&key).expect("payload decodes");
+                assert_eq!(view.phonetic.as_ref(), format!("p{check}"));
+                assert_eq!(view.meanings.as_ref(), format!("n. meaning-{check}"));
+            }
+        }
+
+        // 2. Test multi-block reverse lookup across 3 blocks (260 terms: [0..128), [128..256), [256..260)).
+        let entries: Vec<_> = (0..10)
+            .map(|i| (format!("word{i:02}"), String::new(), "n. x".into()))
+            .collect();
+        let reverse: Vec<_> = (0..260usize)
+            .map(|i| (format!("t{i:04}"), vec![(1u32 << 24) | (i % 10) as u32]))
+            .collect();
+        let rev_blob = leak(build_synthetic_v2(&entries, &reverse));
+        let rev_dict = EmbeddedDict::parse(rev_blob).unwrap();
+        for idx in [0usize, 127, 128, 255, 256, 259] {
+            let term = format!("t{idx:04}");
+            let got = rev_dict
+                .with_reverse_postings(&term, |p| p.to_vec())
+                .expect("term found across reverse blocks");
+            assert_eq!(got, vec![(1u32 << 24) | (idx % 10) as u32]);
+        }
+        assert!(rev_dict.with_reverse_postings("a0000", |_| ()).is_none());
+        assert!(rev_dict.with_reverse_postings("z9999", |_| ()).is_none());
+
+        // 3. Corrupted deflate bytes return None cleanly instead of panicking.
+        assert!(PayloadBlock::decode(&[0xff, 0x00, 0xde, 0xad]).is_none());
+        assert!(ReverseBlock::decode(&[0xff, 0x00, 0xde, 0xad]).is_none());
+
+        // 4. Oversized deflate payload exceeding MAX_DECOMPRESSED_BLOCK_BYTES is rejected.
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&vec![0u8; MAX_DECOMPRESSED_BLOCK_BYTES + 1024])
+            .unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(PayloadBlock::decode(&bomb).is_none());
+        assert!(ReverseBlock::decode(&bomb).is_none());
     }
 
     #[test]
@@ -2071,9 +2531,9 @@ mod tests {
     #[test]
     fn embedded_overlay_applies_to_lookup_reverse_completion_and_corrections() {
         let embedded = embedded().unwrap();
-        let term_index = embedded.find_term("记录").expect("reverse term 记录");
-        let (_, post_start, _) = embedded.term_meta(term_index).unwrap();
-        let posting = embedded.posting(post_start as usize).unwrap();
+        let posting = embedded
+            .with_reverse_postings("记录", |postings| postings[0])
+            .expect("reverse term 记录");
         let overridden = embedded
             .key_str_at((posting & 0x00FF_FFFF) as usize)
             .unwrap()

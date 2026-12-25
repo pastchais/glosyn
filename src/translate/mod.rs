@@ -431,6 +431,7 @@ impl Service {
             return name;
         }
         match self {
+            Self::IndexTranslate => crate::config::INDEX_TRANSLATE_MODEL,
             Self::OpenAI => crate::config::OPENAI_MODEL,
             Self::SiliconFlow => crate::config::SILICONFLOW_MODEL,
             Self::Zhipu => crate::config::ZHIPU_MODEL,
@@ -1032,6 +1033,61 @@ pub struct GlossaryRule {
     pub target: Option<String>,
 }
 
+struct CompiledGlossaryRule {
+    source: String,
+    lower_source: String,
+    bounded_start: bool,
+    bounded_end: bool,
+    target: Option<String>,
+}
+
+struct CachedGlossary {
+    raw: String,
+    rules: std::sync::Arc<[CompiledGlossaryRule]>,
+}
+
+fn is_glossary_word_char(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric() || (c.is_alphabetic() && (c as u32) <= 0x024f)
+}
+
+fn compiled_glossary(raw_glossary: &str) -> std::sync::Arc<[CompiledGlossaryRule]> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CachedGlossary>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CachedGlossary {
+            raw: String::new(),
+            rules: std::sync::Arc::from([]),
+        })
+    });
+    if let Ok(guard) = cache.lock()
+        && guard.raw == raw_glossary
+    {
+        return guard.rules.clone();
+    }
+    let rules: std::sync::Arc<[CompiledGlossaryRule]> = parse_glossary(raw_glossary)
+        .into_iter()
+        .map(|rule| {
+            let lower_source = rule.source.to_lowercase();
+            let bounded_start = lower_source.starts_with(is_glossary_word_char);
+            let bounded_end = lower_source.ends_with(is_glossary_word_char);
+            CompiledGlossaryRule {
+                source: rule.source,
+                lower_source,
+                bounded_start,
+                bounded_end,
+                target: rule.target,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    if let Ok(mut guard) = cache.lock() {
+        guard.raw.clear();
+        guard.raw.push_str(raw_glossary);
+        guard.rules = rules.clone();
+    }
+    rules
+}
+
 /// Parse user glossary lines (`source = target`, `source => target`, `source -> target`,
 /// or bare `term` meaning keep original term untranslated).
 pub fn parse_glossary(raw: &str) -> Vec<GlossaryRule> {
@@ -1075,23 +1131,25 @@ pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) ->
     if raw_glossary.trim().is_empty() {
         return String::new();
     }
+    let rules = compiled_glossary(raw_glossary);
+    if rules.is_empty() {
+        return String::new();
+    }
     let lower_text = text.to_lowercase();
     let mut mappings = Vec::new();
     let mut keep_terms = Vec::new();
-    for rule in parse_glossary(raw_glossary) {
-        let term = rule.source.to_lowercase();
-        let word_char = |c: char| {
-            c == '_' || c.is_ascii_alphanumeric() || (c.is_alphabetic() && (c as u32) <= 0x024f)
-        };
-        let bounded_start = term.starts_with(word_char);
-        let bounded_end = term.ends_with(word_char);
-        if !lower_text.match_indices(&term).any(|(i, matched)| {
-            !(bounded_start && lower_text[..i].ends_with(word_char)
-                || bounded_end && lower_text[i + matched.len()..].starts_with(word_char))
-        }) {
+    for rule in rules.iter() {
+        if !lower_text
+            .match_indices(&rule.lower_source)
+            .any(|(i, matched)| {
+                !(rule.bounded_start && lower_text[..i].ends_with(is_glossary_word_char)
+                    || rule.bounded_end
+                        && lower_text[i + matched.len()..].starts_with(is_glossary_word_char))
+            })
+        {
             continue;
         }
-        match rule.target {
+        match &rule.target {
             Some(dst) => mappings.push(format!("`{}` -> `{}`", rule.source, dst)),
             None => keep_terms.push(format!("`{}`", rule.source)),
         }
@@ -1136,10 +1194,14 @@ pub fn prepare_source(text: &str, cfg: &Settings) -> Result<String, TranslateErr
             "原始文本超过 256 KiB，请分段翻译。".into(),
         ));
     }
-    let protected: Vec<String> = parse_glossary(&cfg.glossary)
-        .into_iter()
-        .map(|r| r.source)
-        .collect();
+    let protected: Vec<String> = if cfg.glossary.trim().is_empty() {
+        Vec::new()
+    } else {
+        compiled_glossary(&cfg.glossary)
+            .iter()
+            .map(|r| r.source.clone())
+            .collect()
+    };
     let prepared = source::prepare_with_protected(text, &cfg.identifier, &protected);
     validate_input(&prepared)?;
     Ok(prepared)
