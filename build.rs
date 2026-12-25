@@ -5,6 +5,7 @@ use std::process::Command;
 mod build_dict;
 
 fn compile_ecdict() {
+    println!("cargo:rerun-if-changed=build_dict.rs");
     println!("cargo:rerun-if-changed=assets/ecdict.csv.gz");
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
         return;

@@ -1994,6 +1994,7 @@ impl Panel {
         }
         self.fields.retain(|name, _| !name.starts_with("refine-"));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入微调指令，回车提交"));
+        let submit_key = key.clone();
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -2005,6 +2006,7 @@ impl Panel {
                 if instruction.trim().is_empty() {
                     return;
                 }
+                this.fields.remove(&submit_key);
                 this.model.update(cx, |app, _| {
                     if app
                         .bubble

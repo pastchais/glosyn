@@ -746,7 +746,9 @@ fn badge_frame(size: u32, dark: bool) -> Vec<u8> {
 
 fn register_badge_class() -> Result<(), String> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDC_HAND, LoadCursorW, RegisterClassW, WNDCLASSW,
+    };
     use windows::core::PCWSTR;
 
     if BADGE_CLASS.get().is_some() {
@@ -761,6 +763,7 @@ fn register_badge_class() -> Result<(), String> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(native_badge_window_proc),
         hInstance: module.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_HAND) }.unwrap_or_default(),
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
