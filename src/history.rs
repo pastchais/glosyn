@@ -1613,6 +1613,136 @@ mod tests {
         assert_eq!(entry.last_reviewed_at, 90);
     }
 
+    fn overlapping_review_histories() -> (HistoryStore, HistoryStore) {
+        let mut destination = HistoryStore::default();
+        destination.entries.push(HistoryEntry {
+            source: "reviewed".into(),
+            translation: "destination translation".into(),
+            lookup_count: 10,
+            review_count: 9,
+            mastery: 3,
+            last_reviewed_at: 100,
+            stability: 40.0,
+            difficulty: 3.0,
+            next_review_at: 100_000,
+            ..Default::default()
+        });
+        let mut source = HistoryStore::default();
+        source.entries.push(HistoryEntry {
+            source: "reviewed".into(),
+            translation: "source translation".into(),
+            lookup_count: 5,
+            starred: true,
+            review_count: 4,
+            mastery: 1,
+            last_reviewed_at: 200,
+            stability: 6.5,
+            difficulty: 7.0,
+            next_review_at: 2_000,
+            ..Default::default()
+        });
+        (source, destination)
+    }
+
+    fn assert_newest_review(store: &HistoryStore, term: &str, lookup_count: u32) {
+        let entry = store.lookup(term, "zh-HANS").unwrap();
+        assert!(entry.starred);
+        assert_eq!(entry.lookup_count, lookup_count);
+        assert_eq!(
+            (
+                entry.review_count,
+                entry.mastery,
+                entry.last_reviewed_at,
+                entry.stability,
+                entry.difficulty,
+                entry.next_review_at,
+            ),
+            (4, 1, 200, 6.5, 7.0, 2_000)
+        );
+    }
+
+    #[test]
+    fn merge_missing_from_keeps_the_newest_review_as_a_complete_snapshot() {
+        let (source, destination) = overlapping_review_histories();
+        for (mut target, incoming) in [
+            (destination.clone(), &source),
+            (source.clone(), &destination),
+        ] {
+            target.merge_missing_from(incoming);
+            assert_newest_review(&target, "reviewed", 10);
+        }
+    }
+
+    #[test]
+    fn migration_merges_the_newest_review_as_a_complete_snapshot() {
+        const CHILD: &str = "GLOSYN_TEST_ISOLATED_REVIEW_MIGRATION";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated migration test failed: {status}");
+            return;
+        }
+
+        config::isolate_data_dir();
+        let root = config::default_data_dir();
+        let paths = |name: &str| config::StoragePaths {
+            data_dir: root.join(name).display().to_string(),
+            ..Default::default()
+        };
+        let old = paths("old-data");
+        let new = paths("new-data");
+        let old_dir = old.effective_data_dir();
+        let new_dir = new.effective_data_dir();
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let old_path = old_dir.join("history.json");
+        let new_path = new_dir.join("history.json");
+        let (mut source, destination) = overlapping_review_histories();
+        let source_only = HistoryEntry {
+            source: "source only".into(),
+            translation: "source-only translation".into(),
+            lookup_count: 3,
+            ..source.entries[0].clone()
+        };
+        source.entries.push(source_only);
+        source.save_to(&old_path).unwrap();
+        destination.save_to(&new_path).unwrap();
+        fs::write(old_dir.join("vocabulary.md"), "# Vocabulary\n").unwrap();
+
+        let source = HistoryStore::try_load_from(&old_path).unwrap();
+        let migrated = config::save_migrated_settings(
+            &old,
+            &new,
+            &config::Settings::default(),
+            &source,
+        )
+        .unwrap()
+        .unwrap();
+
+        let bootstrap = fs::read_to_string(config::bootstrap_path()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<config::StoragePaths>(&bootstrap).unwrap(),
+            new
+        );
+        assert_eq!(history_path(), new_path);
+        assert_eq!(
+            fs::read_to_string(new_dir.join("vocabulary.md")).unwrap(),
+            "# Vocabulary\n"
+        );
+        let saved = HistoryStore::try_load_from(&new_path).unwrap();
+        for store in [&saved, &migrated] {
+            assert_newest_review(store, "source only", 3);
+            assert_newest_review(store, "reviewed", 10);
+        }
+    }
+
     #[test]
     fn pending_lookup_dedup_preserves_review_metadata() {
         let mut pending = PendingHistory::default();

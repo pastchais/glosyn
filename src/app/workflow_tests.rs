@@ -1067,6 +1067,81 @@ fn history_writes_once_for_completed_and_interrupted_runs() {
 }
 
 #[test]
+fn flashcard_review_survives_a_background_history_edit_snapshot() {
+    let mut app = GlosynApp::for_test();
+    let path = crate::history::history_path();
+    let mut initial = HistoryStore::default();
+    initial.record(HistoryEntry {
+        source: "reviewed".into(),
+        translation: "reviewed translation".into(),
+        starred: true,
+        review_count: 2,
+        mastery: 1,
+        last_reviewed_at: 10,
+        stability: 2.0,
+        difficulty: 5.0,
+        next_review_at: 20,
+        ..Default::default()
+    });
+    initial.record(HistoryEntry {
+        source: "unstarred".into(),
+        translation: "cleared translation".into(),
+        ..Default::default()
+    });
+    initial.save_to(&path).unwrap();
+    app.history = Arc::new(initial);
+    app.history_writer =
+        Some(HistoryWriter::new(path.clone(), app.history.clone(), || {}).unwrap());
+
+    let (cleared, wait_for_clear) = std_mpsc::channel();
+    let (commit, wait_for_commit) = std_mpsc::channel();
+    app.edit_history(move |snapshot| {
+        snapshot.clear_unstarred();
+        cleared.send(()).unwrap();
+        wait_for_commit
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release the background cleanup before it saves");
+    });
+    wait_for_clear
+        .recv_timeout(Duration::from_secs(3))
+        .expect("cleanup finished editing its snapshot");
+
+    app.record_flashcard_review_grade(
+        "reviewed",
+        "zh-HANS",
+        crate::history::ReviewGrade::Good,
+    );
+    app.record_flashcard_review_grade(
+        "reviewed",
+        "zh-HANS",
+        crate::history::ReviewGrade::Again,
+    );
+    commit.send(()).unwrap();
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        &event,
+        AppEvent::HistoryFinished {
+            result: Ok(HistoryTaskOutcome::Edited),
+            ..
+        }
+    ));
+    app.handle_app_event(event);
+    app.flush_history().unwrap();
+
+    let saved = HistoryStore::try_load_from(&path).unwrap();
+    for history in [&saved, app.history.as_ref()] {
+        assert!(history.lookup("unstarred", "zh-HANS").is_none());
+        let reviewed = history.lookup("reviewed", "zh-HANS").unwrap();
+        assert!(reviewed.starred);
+        assert_eq!(reviewed.review_count, 4);
+        assert_eq!(reviewed.mastery, 0);
+        assert_eq!(reviewed.stability, 0.5);
+        assert!(reviewed.last_reviewed_at > 10);
+        assert_eq!(reviewed.next_review_at, reviewed.last_reviewed_at + 600);
+    }
+}
+
+#[test]
 fn slow_history_save_keeps_exit_nonblocking_and_preserves_the_current_result() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();

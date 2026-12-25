@@ -819,6 +819,20 @@ mod tests {
         app
     }
 
+    #[test]
+    fn changed_paste_fallback_keeps_the_translation_copyable() {
+        let mut app = preview_for("See you soon", Some(Target::paste_fallback_for_test()));
+        complete(&mut app, Service::Google, "再见");
+        assert!(app.replacement_uses_paste_fallback());
+        assert_eq!(app.replacement_text(), Some("再见"));
+
+        assert!(app.take_replacement_write().is_some());
+        app.finish_replacement(Err("原窗口、选区或内容已变化，请复制译文。"));
+
+        assert_eq!(app.replacement_text(), Some("再见"));
+        assert!(app.replacement_copy_only());
+    }
+
     fn complete(app: &mut GlosynApp, service: Service, text: &str) {
         let card = app
             .bubble

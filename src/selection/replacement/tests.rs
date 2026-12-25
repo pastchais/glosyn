@@ -2,7 +2,10 @@ use super::*;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use windows::Win32::UI::Controls::{EM_GETPASSWORDCHAR, EM_SETREADONLY, EM_SETSEL, EM_UNDO};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowTextW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DispatchMessageW, FindWindowW, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW,
+    SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WS_OVERLAPPEDWINDOW,
+};
 
 const SAMPLE: &str = "left  hello  right hello";
 
@@ -134,6 +137,181 @@ impl TestEditor {
     }
 }
 
+struct TestWindow(isize);
+
+impl TestWindow {
+    fn new(class: windows::core::PCWSTR, title: windows::core::PCWSTR) -> Self {
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                title,
+                WS_OVERLAPPEDWINDOW,
+                80,
+                80,
+                320,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create a hidden test window");
+        Self(window.0 as isize)
+    }
+
+    fn preview() -> Self {
+        Self::new(
+            windows::core::w!("STATIC"),
+            windows::core::w!("glosyn-paste-preview"),
+        )
+    }
+
+    fn confirm(&self, target: Target, translation: &'static str) -> Result<WriteResult, &'static str> {
+        unsafe {
+            let _ = ShowWindow(HWND(self.0 as *mut _), SW_SHOW);
+        }
+        assert_eq!(
+            wait_window(std::process::id(), "glosyn-paste-preview").0,
+            self.0
+        );
+        let hwnd = self.0;
+        let (finished, completion) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = target.write(translation, hwnd, &CaptureCancellation::default());
+            finished.send(result).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            match completion.recv_timeout(Duration::from_millis(15)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "paste confirmation timed out");
+                }
+                Err(error) => panic!("paste confirmation did not finish: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        platform::destroy_window(self.0);
+    }
+}
+
+#[test]
+fn paste_fallback_target_keeps_the_captured_selection() {
+    let owner = TestWindow::preview();
+    let editor = TestWindow::new(windows::core::w!("EDIT"), windows::core::w!("hello hello"));
+    message(editor.0, EM_SETSEL, 6, 11).unwrap();
+
+    let original = read_native_selection(editor.0, false).unwrap();
+    assert_eq!(original, "hello");
+    let target = paste_fallback_target(editor.0, owner.0, std::process::id(), editor.0, None, &original)
+        .expect("capture the original selection for clipboard paste");
+    assert!(matches!(
+        &target.editor,
+        Editor::PasteFallback { original_text, .. } if original_text == "hello"
+    ));
+    assert_eq!(target.range, 6..11);
+}
+
+fn capture_native_selection_as_paste_fallback(editor: &TestEditor, owner: isize) -> Target {
+    editor.select(6, 11);
+    let token = CaptureCancellation::default();
+    let epoch = crate::trigger::foreground_epoch();
+    let selected = capture(editor.root, owner, epoch, &token).unwrap();
+    assert_eq!(selected.text, "hello");
+    paste_fallback_target(
+        editor.root,
+        owner,
+        platform::window_process_id(editor.root),
+        editor.control,
+        epoch,
+        &selected.text,
+    )
+    .expect("capture the clipboard paste target")
+}
+
+#[test]
+#[ignore = "opens an isolated Chromium profile and uses the system clipboard"]
+fn paste_fallback_pastes_the_unchanged_selection() {
+    let preview = TestWindow::preview();
+    let dir = tempfile::tempdir().unwrap();
+    let token = CaptureCancellation::default();
+    let (browser, root, control) = browser_with_selection(dir.path(), 6..11, &token);
+    let _clipboard = super::super::preserve_clipboard_for_test(browser.0.id());
+    let selected = capture(root, preview.0, crate::trigger::foreground_epoch(), &token).unwrap();
+    assert_eq!(selected.text, "hello");
+    let target = selected.target.expect("capture the partial browser selection");
+    assert!(target.is_paste_fallback());
+
+    write_clipboard_text(preview.0, "clipboard before paste").unwrap();
+    assert_eq!(preview.confirm(target, "你好"), Ok(WriteResult { warning: None }));
+    let expected = "left  你好  right hello";
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let actual = loop {
+        let doc = document(root, control, &token).unwrap().unwrap();
+        let text = String::from_utf16(&doc.units).unwrap();
+        if text == expected || Instant::now() >= deadline {
+            break text;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(
+        arboard::Clipboard::new().unwrap().get_text().unwrap(),
+        "clipboard before paste"
+    );
+}
+
+#[test]
+#[ignore = "opens isolated Windows editors and uses the system clipboard"]
+fn paste_fallback_rejects_the_same_text_at_a_different_position() {
+    let preview = TestWindow::preview();
+    let editor = TestEditor::new(SAMPLE, false);
+    let _clipboard = super::super::preserve_clipboard_for_test(editor._process.0.id());
+    let target = capture_native_selection_as_paste_fallback(&editor, preview.0);
+    editor.select(19, 24);
+    assert_eq!(native_document(editor.control, false).unwrap().range, 19..24);
+    let clipboard = ClipboardStamp::current();
+    assert_eq!(preview.confirm(target, "误写"), Err(CHANGED));
+    assert_eq!(editor.text(), SAMPLE);
+    assert_eq!(ClipboardStamp::current(), clipboard);
+}
+
+#[test]
+#[ignore = "opens isolated Windows editors and uses the system clipboard"]
+fn paste_fallback_rejects_changed_text_at_the_same_position() {
+    let preview = TestWindow::preview();
+    let editor = TestEditor::new(SAMPLE, false);
+    let _clipboard = super::super::preserve_clipboard_for_test(editor._process.0.id());
+    let target = capture_native_selection_as_paste_fallback(&editor, preview.0);
+    let changed_text = windows::core::w!("world");
+    message(
+        editor.control,
+        EM_REPLACESEL,
+        1,
+        changed_text.as_ptr() as isize,
+    )
+    .unwrap();
+    editor.select(6, 11);
+    assert_eq!(editor.text(), "left  world  right hello");
+    let clipboard = ClipboardStamp::current();
+    assert_eq!(preview.confirm(target, "误写"), Err(CHANGED));
+    assert_eq!(editor.text(), "left  world  right hello");
+    assert_eq!(ClipboardStamp::current(), clipboard);
+}
+
 #[test]
 #[ignore = "opens an isolated Windows Forms editor"]
 fn native_replacement_checks_selection_and_undo() {
@@ -219,23 +397,33 @@ fn notepad_replacement_and_undo() {
     assert_eq!(replaced, "left  你好  right hello");
 }
 
-#[test]
-#[ignore = "opens an isolated Chromium profile with a single test field"]
-fn browser_replacement_targets_only_a_verified_field() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("field.html");
+fn browser_with_selection(
+    dir: &std::path::Path,
+    range: Range<usize>,
+    token: &CaptureCancellation,
+) -> (Fixture, isize, isize) {
+    let path = dir.join("field.html");
     let name = format!("glosyn-{}", uuid::Uuid::new_v4());
-    std::fs::write(&path, format!(r#"<!doctype html><meta charset=utf-8><title>{name}</title><input autofocus value="{SAMPLE}"><input value="untouched"><script>
-        const field=document.querySelector('input'); field.focus(); field.select();
-        field.oninput=()=>{{ if (field.nextElementSibling.value!=='untouched') document.title='wrong field' }}
-    </script>"#)).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"<!doctype html><meta charset=utf-8><title>{name}</title><input autofocus value="{SAMPLE}"><input value="untouched"><script>
+                const field = document.querySelector('input');
+                field.focus();
+                field.setSelectionRange({}, {});
+                field.oninput = () => {{ if (field.nextElementSibling.value !== 'untouched') document.title = 'wrong field' }};
+            </script>"#,
+            range.start, range.end,
+        ),
+    )
+    .unwrap();
     let exe = std::env::var("GLOSYN_TEST_BROWSER")
         .unwrap_or_else(|_| r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned());
     let fixture = Fixture(
         Command::new(exe)
             .arg(format!(
                 "--user-data-dir={}",
-                dir.path().join("profile").display()
+                dir.join("profile").display()
             ))
             .args([
                 "--no-first-run",
@@ -251,14 +439,10 @@ fn browser_replacement_targets_only_a_verified_field() {
             .unwrap(),
     );
     let (root, control) = wait_window(fixture.0.id(), &name);
-    let token = CaptureCancellation::default();
-    let stamp = ClipboardStamp::current();
     let start = Instant::now();
     loop {
-        if document(root, control, &token)
-            .is_ok_and(|doc| doc.is_some_and(|d| d.range == (0..SAMPLE.len())))
-        {
-            break;
+        if document(root, control, token).is_ok_and(|doc| doc.is_some_and(|doc| doc.range == range)) {
+            return (fixture, root, control);
         }
         assert!(
             start.elapsed() < Duration::from_secs(5),
@@ -266,6 +450,15 @@ fn browser_replacement_targets_only_a_verified_field() {
         );
         thread::sleep(Duration::from_millis(80));
     }
+}
+
+#[test]
+#[ignore = "opens an isolated Chromium profile with a single test field"]
+fn browser_replacement_targets_only_a_verified_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = CaptureCancellation::default();
+    let (_browser, root, control) = browser_with_selection(dir.path(), 0..SAMPLE.len(), &token);
+    let stamp = ClipboardStamp::current();
     let selected = capture(root, 0, None, &token).unwrap();
     assert_eq!(selected.text, SAMPLE);
     let target = selected.target.expect("browser selection must be editable");
