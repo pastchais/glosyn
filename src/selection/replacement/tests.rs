@@ -168,7 +168,11 @@ impl TestWindow {
         )
     }
 
-    fn confirm(&self, target: Target, translation: &'static str) -> Result<WriteResult, &'static str> {
+    fn confirm(
+        &self,
+        target: Target,
+        translation: &'static str,
+    ) -> Result<WriteResult, &'static str> {
         unsafe {
             let _ = ShowWindow(HWND(self.0 as *mut _), SW_SHOW);
         }
@@ -216,8 +220,15 @@ fn paste_fallback_target_keeps_the_captured_selection() {
 
     let original = read_native_selection(editor.0, false).unwrap();
     assert_eq!(original, "hello");
-    let target = paste_fallback_target(editor.0, owner.0, std::process::id(), editor.0, None, &original)
-        .expect("capture the original selection for clipboard paste");
+    let target = paste_fallback_target(
+        editor.0,
+        owner.0,
+        std::process::id(),
+        editor.0,
+        None,
+        &original,
+    )
+    .expect("capture the original selection for clipboard paste");
     assert!(matches!(
         &target.editor,
         Editor::PasteFallback { original_text, .. } if original_text == "hello"
@@ -252,11 +263,16 @@ fn paste_fallback_pastes_the_unchanged_selection() {
     let _clipboard = super::super::preserve_clipboard_for_test(browser.0.id());
     let selected = capture(root, preview.0, crate::trigger::foreground_epoch(), &token).unwrap();
     assert_eq!(selected.text, "hello");
-    let target = selected.target.expect("capture the partial browser selection");
+    let target = selected
+        .target
+        .expect("capture the partial browser selection");
     assert!(target.is_paste_fallback());
 
     write_clipboard_text(preview.0, "clipboard before paste").unwrap();
-    assert_eq!(preview.confirm(target, "你好"), Ok(WriteResult { warning: None }));
+    assert_eq!(
+        preview.confirm(target, "你好"),
+        Ok(WriteResult { warning: None })
+    );
     let expected = "left  你好  right hello";
     let deadline = Instant::now() + Duration::from_secs(2);
     let actual = loop {
@@ -282,7 +298,10 @@ fn paste_fallback_rejects_the_same_text_at_a_different_position() {
     let _clipboard = super::super::preserve_clipboard_for_test(editor._process.0.id());
     let target = capture_native_selection_as_paste_fallback(&editor, preview.0);
     editor.select(19, 24);
-    assert_eq!(native_document(editor.control, false).unwrap().range, 19..24);
+    assert_eq!(
+        native_document(editor.control, false).unwrap().range,
+        19..24
+    );
     let clipboard = ClipboardStamp::current();
     assert_eq!(preview.confirm(target, "误写"), Err(CHANGED));
     assert_eq!(editor.text(), SAMPLE);
@@ -421,10 +440,7 @@ fn browser_with_selection(
         .unwrap_or_else(|_| r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned());
     let fixture = Fixture(
         Command::new(exe)
-            .arg(format!(
-                "--user-data-dir={}",
-                dir.join("profile").display()
-            ))
+            .arg(format!("--user-data-dir={}", dir.join("profile").display()))
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -441,7 +457,8 @@ fn browser_with_selection(
     let (root, control) = wait_window(fixture.0.id(), &name);
     let start = Instant::now();
     loop {
-        if document(root, control, token).is_ok_and(|doc| doc.is_some_and(|doc| doc.range == range)) {
+        if document(root, control, token).is_ok_and(|doc| doc.is_some_and(|doc| doc.range == range))
+        {
             return (fixture, root, control);
         }
         assert!(

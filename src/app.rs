@@ -15,7 +15,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 use crate::audio;
 use crate::config::{self, Settings};
 use crate::diagnostics;
-use crate::history::{HistoryEntry, HistoryStore, HistoryWriter};
+use crate::history::{HistoryEntry, HistoryStore, HistoryWriter, ReviewGrade};
 use crate::keys::Credentials;
 use crate::langdetect;
 use crate::languages;
@@ -617,6 +617,7 @@ pub struct GlosynApp {
     pub history: Arc<HistoryStore>,
     history_dirty: bool,
     history_writer: Option<HistoryWriter>,
+    deferred_flashcard_reviews: Vec<(String, String, ReviewGrade)>,
     history_busy: bool,
     history_exit_ready: bool,
     history_exit_requested: bool,
@@ -839,6 +840,7 @@ impl GlosynApp {
             history: Arc::new(history),
             history_dirty: false,
             history_writer: None,
+            deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
             history_exit_ready: false,
             history_exit_requested: false,
@@ -983,6 +985,7 @@ impl GlosynApp {
             history: Arc::default(),
             history_dirty: false,
             history_writer: None,
+            deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
             history_exit_ready: false,
             history_exit_requested: false,
@@ -1585,29 +1588,50 @@ impl GlosynApp {
         &mut self,
         source: &str,
         target_lang: &str,
-        grade: crate::history::ReviewGrade,
+        grade: ReviewGrade,
     ) {
-        if let Some(writer) = &self.history_writer {
-            if let Err(error) = writer.save_review_grade(source, target_lang, grade) {
-                self.notify(error, true);
-            }
+        if self.history_busy
+            || matches!(
+                self.update_state,
+                crate::updater::UpdateState::SavingHistory { .. }
+            )
+        {
+            self.deferred_flashcard_reviews.push((
+                source.to_owned(),
+                target_lang.to_owned(),
+                grade,
+            ));
             return;
         }
-        let path = crate::history::history_path();
-        let mut next = match self.history.snapshot(&path) {
-            Ok(next) => next,
-            Err(error) => {
-                self.notify(error, true);
-                return;
-            }
-        };
-        if !next.record_review_grade(source, target_lang, grade) {
+        if self.history_exit_ready || self.update_state.blocks_work() {
+            self.notify("正在退出或安装更新，本次闪卡评分未保存。".into(), true);
             return;
         }
-        match next.save_to(&path) {
-            Ok(()) => self.history = Arc::new(next),
-            Err(error) => self.notify(error, true),
+        if let Err(error) = self
+            .ensure_history_writer()
+            .and_then(|writer| writer.save_review_grade(source, target_lang, grade))
+        {
+            self.notify(error, true);
         }
+    }
+
+    fn enqueue_deferred_flashcard_reviews(&mut self) -> Result<bool, String> {
+        let reviews = std::mem::take(&mut self.deferred_flashcard_reviews);
+        if reviews.is_empty() {
+            return Ok(false);
+        }
+        let writer = self
+            .ensure_history_writer()
+            .map_err(|error| format!("有闪卡评分未能保存：{error}"))?;
+        let mut failure = None;
+        for (source, target_lang, grade) in reviews {
+            if let Err(error) = writer.save_review_grade(&source, &target_lang, grade) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(true), |error| {
+            Err(format!("有闪卡评分未能保存：{error}"))
+        })
     }
 
     #[cfg(test)]
@@ -3635,19 +3659,24 @@ impl GlosynApp {
             self.history_dirty = false;
             return Ok(());
         };
-        let writer = if let Some(writer) = &self.history_writer {
-            writer
-        } else {
+        self.ensure_history_writer()?.record(entry)?;
+        self.history_dirty = false;
+        Ok(())
+    }
+
+    fn ensure_history_writer(&mut self) -> Result<&HistoryWriter, String> {
+        if self.history_writer.is_none() {
             let wake = self.wake.clone();
-            self.history_writer.insert(HistoryWriter::new(
+            self.history_writer = Some(HistoryWriter::new(
                 crate::history::history_path(),
                 self.history.clone(),
                 move || wake.send(),
-            )?)
-        };
-        writer.record(entry)?;
-        self.history_dirty = false;
-        Ok(())
+            )?);
+        }
+        Ok(self
+            .history_writer
+            .as_ref()
+            .expect("history writer initialized"))
     }
 
     fn begin_history_task(
@@ -3937,13 +3966,13 @@ impl GlosynApp {
                 {
                     run.history_removed = true;
                 }
+                let exit_flushed = matches!(&result, Ok(HistoryTaskOutcome::Exit));
+                let operation_error = result.as_ref().err().cloned();
+                let mut close_settings = false;
                 match result {
-                    Ok(HistoryTaskOutcome::Exit) => {
-                        self.history_exit_ready = true;
-                        self.quitting = true;
-                    }
+                    Ok(HistoryTaskOutcome::Exit) => (),
                     Ok(HistoryTaskOutcome::Settings(save)) => {
-                        self.finish_settings_save(&save);
+                        close_settings = self.finish_settings_save(&save);
                     }
                     Ok(HistoryTaskOutcome::Starred(starred)) => self.notify(
                         if starred {
@@ -3973,8 +4002,32 @@ impl GlosynApp {
                         self.notify(error, true);
                     }
                 }
-                if !self.history_exit_ready {
+                let reviews = self.enqueue_deferred_flashcard_reviews();
+                if !exit_flushed {
                     self.record_finished_history();
+                }
+                match reviews {
+                    Ok(queued) if exit_flushed => {
+                        self.history_exit_ready = !queued;
+                        self.quitting = true;
+                    }
+                    Err(error) => {
+                        if exit_flushed {
+                            self.quitting = false;
+                            if !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings) {
+                                self.show_bubble(None);
+                            }
+                        }
+                        self.notify(
+                            operation_error.map_or_else(
+                                || error.clone(),
+                                |operation_error| format!("{operation_error}\n{error}"),
+                            ),
+                            true,
+                        );
+                    }
+                    Ok(_) if close_settings => self.close_settings(),
+                    Ok(_) => (),
                 }
             }
             AppEvent::ClipboardRestored(result) => {
@@ -5290,14 +5343,32 @@ impl GlosynApp {
             // The barrier supersedes earlier write errors, but retain its committed snapshot.
             let _ = writer.poll(&mut self.history);
         }
-        if let Err(error) = result {
-            self.update_state = crate::updater::UpdateState::ReadyToRestart { info, staged };
-            self.refresh_tray_state();
-            self.notify(
-                format!("更新前保存历史失败，请解除文件占用后重试：{error}"),
-                true,
-            );
-            return;
+        let result = match (result, self.enqueue_deferred_flashcard_reviews()) {
+            (Ok(()), Ok(true)) => self
+                .ensure_history_writer()
+                .and_then(HistoryWriter::begin_flush)
+                .map(Some),
+            (Ok(()), Ok(false)) => Ok(None),
+            (Err(barrier_error), Err(review_error)) => {
+                Err(format!("{barrier_error}\n{review_error}"))
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        match result {
+            Ok(None) => (),
+            Ok(Some(barrier)) => {
+                self.update_history_flush = Some(barrier);
+                return;
+            }
+            Err(error) => {
+                self.update_state = crate::updater::UpdateState::ReadyToRestart { info, staged };
+                self.refresh_tray_state();
+                self.notify(
+                    format!("更新前保存历史失败，请解除文件占用后重试：{error}"),
+                    true,
+                );
+                return;
+            }
         }
         self.update_state = crate::updater::UpdateState::Installing;
         self.refresh_tray_state();
@@ -5415,24 +5486,21 @@ impl GlosynApp {
         }
     }
 
-    fn finish_settings_save(&mut self, save: &SettingsSave) {
+    fn finish_settings_save(&mut self, save: &SettingsSave) -> bool {
         let close = std::mem::take(&mut self.close_settings_after_save);
         let Some(ui) = &self.settings_ui else {
-            return;
+            return false;
         };
         if !save.is_current(ui) {
             self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
-            return;
+            return false;
         }
         self.persist_settings();
-        if close
+        close
             && self
                 .settings_ui
                 .as_ref()
                 .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
-        {
-            self.close_settings();
-        }
     }
 
     fn persist_settings(&mut self) {

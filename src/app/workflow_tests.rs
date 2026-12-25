@@ -1106,16 +1106,8 @@ fn flashcard_review_survives_a_background_history_edit_snapshot() {
         .recv_timeout(Duration::from_secs(3))
         .expect("cleanup finished editing its snapshot");
 
-    app.record_flashcard_review_grade(
-        "reviewed",
-        "zh-HANS",
-        crate::history::ReviewGrade::Good,
-    );
-    app.record_flashcard_review_grade(
-        "reviewed",
-        "zh-HANS",
-        crate::history::ReviewGrade::Again,
-    );
+    app.record_flashcard_review_grade("reviewed", "zh-HANS", crate::history::ReviewGrade::Good);
+    app.record_flashcard_review_grade("reviewed", "zh-HANS", crate::history::ReviewGrade::Again);
     commit.send(()).unwrap();
     let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(matches!(

@@ -941,8 +941,8 @@ impl HistoryStore {
         self.entries.get(position)
     }
 
-    /// Merge entries from `other` that are not already present, preserving any
-    /// starred status on matching items.
+    /// Merge missing entries, keeping starred status and the latest review
+    /// snapshot on matching items. Equal review times keep the destination.
     pub fn merge_missing_from(&mut self, other: &Self) {
         for item in &other.entries {
             if let Some(existing) = self.entries.iter_mut().find(|e| {
@@ -950,16 +950,14 @@ impl HistoryStore {
             }) {
                 existing.starred |= item.starred;
                 existing.lookup_count = existing.lookup_count.max(item.lookup_count);
-                existing.review_count = existing.review_count.max(item.review_count);
-                existing.mastery = existing.mastery.max(item.mastery);
-                existing.last_reviewed_at = existing.last_reviewed_at.max(item.last_reviewed_at);
-                if existing.stability == 0.0 {
+                if item.last_reviewed_at > existing.last_reviewed_at {
+                    existing.review_count = item.review_count;
+                    existing.mastery = item.mastery;
+                    existing.last_reviewed_at = item.last_reviewed_at;
                     existing.stability = item.stability;
-                }
-                if existing.difficulty == 0.0 {
                     existing.difficulty = item.difficulty;
+                    existing.next_review_at = item.next_review_at;
                 }
-                existing.next_review_at = existing.next_review_at.max(item.next_review_at);
                 if existing.source_app.is_empty() && !item.source_app.is_empty() {
                     existing.source_app.clone_from(&item.source_app);
                 }
@@ -1717,14 +1715,10 @@ mod tests {
         fs::write(old_dir.join("vocabulary.md"), "# Vocabulary\n").unwrap();
 
         let source = HistoryStore::try_load_from(&old_path).unwrap();
-        let migrated = config::save_migrated_settings(
-            &old,
-            &new,
-            &config::Settings::default(),
-            &source,
-        )
-        .unwrap()
-        .unwrap();
+        let migrated =
+            config::save_migrated_settings(&old, &new, &config::Settings::default(), &source)
+                .unwrap()
+                .unwrap();
 
         let bootstrap = fs::read_to_string(config::bootstrap_path()).unwrap();
         assert_eq!(

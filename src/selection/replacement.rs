@@ -1,6 +1,6 @@
 //! A replacement is bound to one document revision, control and selection.
-//! Only the selected text leaves this module. Windows messages and UIA writes
-//! are addressed to the verified control, never to the global input queue.
+//! Only the selected text leaves this module. The paste fallback verifies the
+//! selection again before sending input to the foreground window.
 
 use super::*;
 #[cfg(test)]
@@ -41,21 +41,34 @@ pub(crate) struct WriteResult {
 }
 
 #[derive(PartialEq, Eq)]
-enum Editor {
+enum DocumentEditor {
     Edit {
         rich: bool,
         multiline: bool,
         limit: usize,
     },
     Browser(Vec<i32>),
+}
+
+enum Editor {
+    Verified(DocumentEditor),
     PasteFallback {
         owner: isize,
         original_text: String,
+        source: DocumentEditor,
     },
 }
 
+impl Editor {
+    fn source(&self) -> &DocumentEditor {
+        match self {
+            Self::Verified(source) | Self::PasteFallback { source, .. } => source,
+        }
+    }
+}
+
 struct Document {
-    editor: Editor,
+    editor: DocumentEditor,
     units: Vec<u16>,
     range: Range<usize>,
     writable: bool,
@@ -131,7 +144,7 @@ fn native_document(control: isize, rich: bool) -> Option<Document> {
         (&raw mut end) as isize,
     )?;
     Some(Document {
-        editor: Editor::Edit {
+        editor: DocumentEditor::Edit {
             rich,
             multiline: style & ES_MULTILINE != 0,
             limit,
@@ -196,6 +209,12 @@ fn browser_document(
     unsafe {
         if element.CurrentControlType().ok()? != UIA_EditControlTypeId
             || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || !element
+                .CurrentAriaProperties()
+                .ok()?
+                .to_string()
+                .split(';')
+                .any(|property| property == "multiline=false")
         {
             return None;
         }
@@ -224,7 +243,10 @@ fn browser_document(
         let selection = selections.GetElement(0).ok()?;
         let document = pattern.DocumentRange().ok()?;
         let units = document.GetText((MAX_UNITS + 1) as i32).ok()?.to_vec();
-        if units.len() > MAX_UNITS || units != value.CurrentValue().ok()?.as_ref() {
+        if units.len() > MAX_UNITS
+            || units.iter().any(|&unit| matches!(unit, 0x0A | 0x0D))
+            || units != value.CurrentValue().ok()?.as_ref()
+        {
             return None;
         }
         document
@@ -240,13 +262,18 @@ fn browser_document(
         if !units.starts_with(&prefix) || units.get(range.clone())? != selected.as_ref() {
             return None;
         }
+        let editor = DocumentEditor::Browser(runtime_id(element)?);
+        let writable = element.CurrentIsEnabled().ok()?.as_bool()
+            && !value.CurrentIsReadOnly().ok()?.as_bool();
+        if !element.CurrentHasKeyboardFocus().ok()?.as_bool() {
+            return None;
+        }
         Some((
             Document {
-                editor: Editor::Browser(runtime_id(element)?),
+                editor,
                 units,
                 range,
-                writable: element.CurrentIsEnabled().ok()?.as_bool()
-                    && !value.CurrentIsReadOnly().ok()?.as_bool(),
+                writable,
             },
             value,
         ))
@@ -377,6 +404,7 @@ pub(crate) fn capture(
     let probe = probe_document(root, control, cancelled)?;
     if let DocumentProbe::Document(doc) = probe {
         if root != platform::foreground_window()
+            || platform::window_process_id(root) != pid
             || focused_control(root) != Some(control)
             || cancelled.is_cancelled()
         {
@@ -388,39 +416,24 @@ pub(crate) fn capture(
             .and_then(|s| String::from_utf16(s).ok())
             .filter(|s| !s.trim().is_empty())
             .ok_or("请先选中需要翻译的文字。")?;
-        let exact_writable = doc.writable
-            && (matches!(doc.editor, Editor::Edit { .. }) || doc.range == (0..doc.units.len()))
-            && epoch == crate::trigger::foreground_epoch();
-        if exact_writable {
-            let target = Target {
-                epoch,
-                root,
-                pid,
-                control,
-                editor: doc.editor,
-                range: doc.range,
-                digest: digest(&doc.units),
-            };
-            return Ok(Captured {
-                text,
-                target: Some(target),
-                warning: None,
-            });
-        }
-        if matches!(doc.editor, Editor::Browser(_))
-            && doc.writable
+        let target = if doc.writable
+            && platform::window_process_id(control) == pid
             && epoch == crate::trigger::foreground_epoch()
         {
-            let target = paste_fallback_target(root, owner, pid, control, epoch, &text);
-            return Ok(Captured {
-                text,
-                target,
-                warning: None,
-            });
-        }
+            let partial_browser = matches!(doc.editor, DocumentEditor::Browser(_))
+                && doc.range != (0..doc.units.len());
+            let target = Target::from_document(root, pid, control, epoch, doc);
+            if partial_browser {
+                target.into_paste_fallback(owner, &text)
+            } else {
+                Some(target)
+            }
+        } else {
+            None
+        };
         return Ok(Captured {
             text,
-            target: None,
+            target,
             warning: None,
         });
     }
@@ -438,19 +451,14 @@ pub(crate) fn capture(
             "readonly": matches!(probe, DocumentProbe::ReadOnly),
         }),
     );
-    let target =
-        if matches!(probe, DocumentProbe::ReadOnly) || captured.warning.is_some() || has_backup() {
-            None
-        } else {
-            paste_fallback_target(root, owner, pid, control, epoch, &text)
-        };
     Ok(Captured {
         text,
-        target,
+        target: None,
         warning: captured.warning,
     })
 }
 
+#[cfg(test)]
 fn paste_fallback_target(
     root: isize,
     owner: isize,
@@ -459,24 +467,11 @@ fn paste_fallback_target(
     epoch: Option<u64>,
     text: &str,
 ) -> Option<Target> {
-    if owner == 0 || text.trim().is_empty() {
+    let doc = document(root, control, &CaptureCancellation::default()).ok()??;
+    if !doc.writable || !doc.selection_is(text) {
         return None;
     }
-    if platform::window_integrity_relation(root) == platform::IntegrityRelation::ElevatedTarget {
-        return None;
-    }
-    Some(Target {
-        epoch,
-        root,
-        pid,
-        control,
-        editor: Editor::PasteFallback {
-            owner,
-            original_text: text.to_owned(),
-        },
-        range: 0..0,
-        digest: [0; 32],
-    })
+    Target::from_document(root, pid, control, epoch, doc).into_paste_fallback(owner, text)
 }
 
 fn window_alive(hwnd: isize) -> bool {
@@ -494,7 +489,53 @@ fn preserve_spacing(original: &str, translation: &str, newline: &str) -> String 
     format!("{leading}{body}{trailing}")
 }
 
+impl Document {
+    fn selection_is(&self, text: &str) -> bool {
+        self.units
+            .get(self.range.clone())
+            .is_some_and(|selected| selected.iter().copied().eq(text.encode_utf16()))
+    }
+}
+
 impl Target {
+    fn from_document(
+        root: isize,
+        pid: u32,
+        control: isize,
+        epoch: Option<u64>,
+        doc: Document,
+    ) -> Self {
+        Self {
+            epoch,
+            root,
+            pid,
+            control,
+            editor: Editor::Verified(doc.editor),
+            range: doc.range,
+            digest: digest(&doc.units),
+        }
+    }
+
+    fn into_paste_fallback(mut self, owner: isize, text: &str) -> Option<Self> {
+        if owner == 0 || text.trim().is_empty() || self.range.is_empty() {
+            return None;
+        }
+        if platform::window_integrity_relation(self.root)
+            == platform::IntegrityRelation::ElevatedTarget
+        {
+            return None;
+        }
+        let Editor::Verified(source) = self.editor else {
+            return None;
+        };
+        self.editor = Editor::PasteFallback {
+            owner,
+            original_text: text.to_owned(),
+            source,
+        };
+        Some(self)
+    }
+
     #[cfg(test)]
     pub fn browser_for_test() -> Self {
         Self {
@@ -502,7 +543,7 @@ impl Target {
             root: 1,
             pid: 1,
             control: 1,
-            editor: Editor::Browser(Vec::new()),
+            editor: Editor::Verified(DocumentEditor::Browser(Vec::new())),
             range: 0..0,
             digest: [0; 32],
         }
@@ -518,6 +559,7 @@ impl Target {
             editor: Editor::PasteFallback {
                 owner: 1,
                 original_text: " hello\n".into(),
+                source: DocumentEditor::Browser(Vec::new()),
             },
             range: 0..0,
             digest: [0; 32],
@@ -525,12 +567,13 @@ impl Target {
     }
 
     pub fn supports_direct(&self) -> bool {
-        !self.is_paste_fallback()
-            && self.epoch.is_some()
-            && (matches!(self.editor, Editor::Edit { rich: false, .. })
-                || matches!(self.editor, Editor::Edit { rich: true, .. })
-                    && platform::process_executable_name(self.root)
-                        .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe")))
+        let Editor::Verified(DocumentEditor::Edit { rich, .. }) = self.editor else {
+            return false;
+        };
+        self.epoch.is_some()
+            && (!rich
+                || platform::process_executable_name(self.root)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe")))
     }
 
     pub fn is_paste_fallback(&self) -> bool {
@@ -541,6 +584,14 @@ impl Target {
         platform::foreground_window() == self.root
             && platform::window_process_id(self.root) == self.pid
             && focused_control(self.root) == Some(self.control)
+            && platform::window_process_id(self.control) == self.pid
+    }
+
+    fn matches_document(&self, doc: &Document) -> bool {
+        doc.writable
+            && &doc.editor == self.editor.source()
+            && doc.range == self.range
+            && digest(&doc.units) == self.digest
     }
 
     pub fn write(
@@ -549,15 +600,13 @@ impl Target {
         preview: isize,
         cancelled: &CaptureCancellation,
     ) -> Result<WriteResult, &'static str> {
-        if self.is_paste_fallback() {
-            let Editor::PasteFallback {
-                owner,
-                ref original_text,
-            } = self.editor
-            else {
-                unreachable!("paste fallback editor");
-            };
-            return self.write_paste(owner, original_text, translation, preview, cancelled);
+        if let Editor::PasteFallback {
+            owner,
+            original_text,
+            ..
+        } = &self.editor
+        {
+            return self.write_paste(*owner, original_text, translation, preview, cancelled);
         }
         if !wait_for_input_release(Duration::from_millis(900), cancelled)
             || cancelled.is_cancelled()
@@ -588,19 +637,14 @@ impl Target {
             return Err(CHANGED);
         }
         let mut doc = document(self.root, self.control, cancelled)?.ok_or(CHANGED)?;
-        if !doc.writable
-            || doc.editor != self.editor
-            || doc.range != self.range
-            || digest(&doc.units) != self.digest
-        {
+        if !self.matches_document(&doc) {
             return Err(CHANGED);
         }
         let original = String::from_utf16(&doc.units[self.range.clone()]).map_err(|_| CHANGED)?;
-        let newline = match self.editor {
-            Editor::Edit { rich: true, .. } => "\r",
-            Editor::Edit { .. } => "\r\n",
-            Editor::Browser(_) => "\n",
-            Editor::PasteFallback { .. } => "\n",
+        let newline = match self.editor.source() {
+            DocumentEditor::Edit { rich: true, .. } => "\r",
+            DocumentEditor::Edit { .. } => "\r\n",
+            DocumentEditor::Browser(_) => "\n",
         };
         if translation.trim().is_empty() || translation.contains('\0') {
             return Err("译文内容无效，请核对后复制。");
@@ -618,8 +662,8 @@ impl Target {
         {
             return Err(CHANGED);
         }
-        match self.editor {
-            Editor::Edit {
+        match *self.editor.source() {
+            DocumentEditor::Edit {
                 multiline, limit, ..
             } => {
                 if (limit > 0 && doc.units.len() > limit)
@@ -631,7 +675,7 @@ impl Target {
                 message(self.control, EM_REPLACESEL, 1, units.as_ptr() as isize)
                     .ok_or(UNCERTAIN)?;
             }
-            Editor::Browser(_) => {
+            DocumentEditor::Browser(_) => {
                 // ValuePattern writes the full field. Never rewrite unselected text.
                 if doc.units != units || replacement.chars().any(char::is_control) {
                     return Err("请选中输入框中的全部单行文字，或复制译文。");
@@ -640,12 +684,11 @@ impl Target {
                     .write_browser(replacement, cancelled)
                     .map(|()| WriteResult { warning: None });
             }
-            Editor::PasteFallback { .. } => return Err(CHANGED),
         }
         if self.focused()
             && !cancelled.is_cancelled()
             && let Ok(Some(after)) = document(self.root, self.control, cancelled)
-            && after.editor == self.editor
+            && &after.editor == self.editor.source()
             && after.units == doc.units
         {
             return Ok(WriteResult { warning: None });
@@ -695,41 +738,51 @@ impl Target {
         if replacement.trim().is_empty() || replacement.contains('\0') {
             return Err("译文内容无效，请核对后复制。");
         }
-        if !platform::focus_window(self.root) {
-            return Err(CHANGED);
-        }
-        let settled_epoch = crate::trigger::foreground_epoch();
-        thread::sleep(Duration::from_millis(65));
-        if platform::foreground_window() != self.root
-            || platform::window_process_id(self.root) != self.pid
-            || !window_alive(self.root)
-            || settled_epoch != crate::trigger::foreground_epoch()
-            || cancelled.is_cancelled()
+        if matches!(self.editor.source(), DocumentEditor::Browser(_))
+            && replacement.chars().any(char::is_control)
         {
-            return Err(CHANGED);
-        }
-        if ClipboardStamp::current().sequence != backup.sequence {
-            return Err(CHANGED);
+            return Err("译文超出输入框限制，请复制译文。");
         }
         let replacement = replacement
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .replace('\n', "\r\n");
-        let own_window = HWND(owner as *mut _);
-        if cancelled.is_cancelled()
-            || keys_held()
-            || platform::foreground_window() != self.root
-            || platform::window_process_id(self.root) != self.pid
-        {
+        if !platform::focus_window(self.root) {
             return Err(CHANGED);
         }
+        thread::sleep(Duration::from_millis(65));
+        let settled_epoch = crate::trigger::foreground_epoch();
+        let ready = || {
+            !cancelled.is_cancelled()
+                && !keys_held()
+                && self.focused()
+                && settled_epoch == crate::trigger::foreground_epoch()
+        };
+        let selection_matches = || {
+            ready()
+                && document(self.root, self.control, cancelled).is_ok_and(|doc| {
+                    doc.is_some_and(|doc| self.matches_document(&doc) && doc.selection_is(original))
+                })
+                && ready()
+        };
+        if !selection_matches() || ClipboardStamp::current().sequence != backup.sequence {
+            return Err(CHANGED);
+        }
+        let own_window = HWND(owner as *mut _);
+        let owns_clipboard = || unsafe { GetClipboardOwner().ok() } == Some(own_window);
         let stamp = match write_clipboard_text(owner, &replacement) {
-            Ok(stamp) => stamp,
+            Ok(_) => {
+                let closed_stamp = ClipboardStamp::current();
+                if closed_stamp.owner_pid != std::process::id() || !owns_clipboard() {
+                    return Err("剪贴板在替换前发生变化，请复制译文。");
+                }
+                closed_stamp
+            }
             Err(_) => {
                 let current = ClipboardStamp::current();
                 let restore = if current.sequence == backup.sequence {
                     restore_clipboard_force(&backup, own_window)
-                } else if current.owner_pid == self.pid {
+                } else if current.owner_pid == std::process::id() && owns_clipboard() {
                     restore_clipboard(&backup, current, own_window)
                 } else {
                     Err("剪贴板已被其他应用修改。".into())
@@ -740,11 +793,7 @@ impl Target {
                 return Err("无法写入剪贴板，已取消替换。");
             }
         };
-        if cancelled.is_cancelled()
-            || keys_held()
-            || platform::foreground_window() != self.root
-            || platform::window_process_id(self.root) != self.pid
-        {
+        if !selection_matches() || ClipboardStamp::current() != stamp || !owns_clipboard() {
             if ClipboardStamp::current() == stamp
                 && restore_clipboard(&backup, stamp, own_window).is_err()
             {
@@ -800,10 +849,7 @@ impl Target {
                     return Some(Err(PASSWORD));
                 }
                 let (doc, value) = browser_document(self.root, &uia, &element)?;
-                if !doc.writable
-                    || self.editor != doc.editor
-                    || self.range != doc.range
-                    || digest(&doc.units) != self.digest
+                if !self.matches_document(&doc)
                     || !self.focused()
                     || keys_held()
                     || token.is_cancelled()
