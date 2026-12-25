@@ -1307,7 +1307,6 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     })
-                    .child(self.cheatsheet_button(cx).flex_shrink_0())
                     .child(
                         pin(m.minimal.pinned, cx)
                             .flex_shrink_0()
@@ -1474,7 +1473,7 @@ impl Panel {
                     .gap_1()
                     .px(px(12.))
                     .py(px(7.))
-                    .rounded(px(12.))
+                    .rounded(px(8.))
                     .bg(cx.theme().muted)
                     .border_1()
                     .border_color(cx.theme().border)
@@ -1793,15 +1792,11 @@ impl Panel {
         } else {
             languages::short_name(&m.bubble.source_lang).to_owned()
         };
-        let route = style::pill(cx)
-            .flex()
-            .flex_row()
+        let route = row()
             .gap_0()
-            .h(rems(2.3))
+            .h(rems(2.1))
             .flex_shrink_0()
             .items_center()
-            .px_1()
-            .py_0()
             .child(choice(
                 command("source-language", source).min_w(rems(4.8)).px_1(),
                 opts(true),
@@ -2007,6 +2002,7 @@ impl Panel {
                     return;
                 }
                 this.fields.remove(&submit_key);
+                this.expanded_refine = None;
                 this.model.update(cx, |app, _| {
                     if app
                         .bubble
@@ -2032,27 +2028,31 @@ impl Panel {
         let run_id = card.run_id;
         let id = service.name();
         let field = self.fields.get(&format!("refine-{id}-{run_id}"));
-        let mut actions = row().gap(px(4.)).flex_wrap();
+        let mut actions = row().gap_1().flex_wrap();
         for instruction in ["更简洁", "更正式", "更地道", "解释难点"] {
             actions = actions.child(
                 command(format!("refine-{id}-{instruction}"), instruction)
-                    .ghost()
-                    .rounded_full()
-                    .bg(cx.theme().secondary)
+                    .secondary()
                     .text_xs()
-                    .h(rems(1.6))
+                    .h(rems(1.65))
                     .px_2()
-                    .on_click(action(&self.model, move |app| {
-                        app.refine_card(service, instruction.to_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded_refine = None;
+                        this.fields.retain(|name, _| !name.starts_with("refine-"));
+                        this.model.update(cx, |app, _| {
+                            app.refine_card(service, instruction.to_owned());
+                            app.wake.send();
+                        });
+                        cx.notify();
                     })),
             );
         }
         actions = actions.child(
-            command(format!("refine-custom-{id}"), "自定义")
+            command(format!("refine-custom-{id}"), "自定义…")
                 .ghost()
                 .text_xs()
-                .h(rems(1.6))
-                .px_1()
+                .h(rems(1.65))
+                .px_2()
                 .selected(field.is_some())
                 .aria_expanded(field.is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2061,6 +2061,9 @@ impl Panel {
         );
         v_flex()
             .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
             .child(actions)
             .when_some(field, |body, (input, _, _)| {
                 body.child(Input::new(input).small().w_full())
@@ -2137,6 +2140,30 @@ impl Panel {
                             .child(format!("{} ms", elapsed.as_millis())),
                     )
                 });
+            let can_refine = card.complete() && svc.supports_polish() && !m.bubble.dirty;
+            let refine_open = can_refine && self.expanded_refine == Some((svc, card.run_id));
+            if can_refine {
+                let run_id = card.run_id;
+                secondary = secondary.child(
+                    command(format!("refine-toggle-{id}"), "微调")
+                        .ghost()
+                        .px_1()
+                        .text_xs()
+                        .selected(refine_open)
+                        .aria_expanded(refine_open)
+                        .tooltip("微调当前译文")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.expanded_refine == Some((svc, run_id)) {
+                                this.expanded_refine = None;
+                                this.fields.retain(|name, _| !name.starts_with("refine-"));
+                                this.focus.focus(window, cx);
+                            } else {
+                                this.expanded_refine = Some((svc, run_id));
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             if let Some(value) = derived
                 && !value.plain.is_empty()
             {
@@ -2295,7 +2322,7 @@ impl Panel {
                             )),
                     );
                 }
-                if card.complete() && svc.supports_polish() && !m.bubble.dirty {
+                if refine_open {
                     body = body.child(self.refine_actions(card, cx));
                 }
             }

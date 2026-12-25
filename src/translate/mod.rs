@@ -560,7 +560,7 @@ pub enum RunEvent {
     },
 }
 
-const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(28);
+const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_STREAM_FRAME_BYTES: usize = 8 * 1024;
 
 #[derive(Default)]
@@ -570,10 +570,6 @@ struct StreamCoalescer {
 }
 
 impl StreamCoalescer {
-    fn push(&mut self, offset: usize, text: String, mut send: impl FnMut(usize, String)) {
-        self.push_at(offset, text, Instant::now(), &mut send);
-    }
-
     fn push_at(
         &mut self,
         offset: usize,
@@ -626,6 +622,145 @@ impl StreamCoalescer {
         self.last_flush_at.is_none_or(|last_flush_at| {
             now.saturating_duration_since(last_flush_at) >= STREAM_FRAME_INTERVAL
         })
+    }
+
+    fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        self.pending.as_ref()?;
+        Some(match self.last_flush_at {
+            Some(last_flush_at) => {
+                STREAM_FRAME_INTERVAL.saturating_sub(now.saturating_duration_since(last_flush_at))
+            }
+            None => Duration::ZERO,
+        })
+    }
+}
+
+#[derive(Default)]
+struct StreamPacerState {
+    coalescer: StreamCoalescer,
+    flush_task: Option<tokio::task::JoinHandle<()>>,
+    closed: bool,
+}
+
+/// Coalesces sub-frame streaming bursts at ~60 Hz while arming a trailing timer
+/// so buffered tokens are never stranded during upstream SSE pauses.
+struct StreamPacer {
+    state: std::sync::Arc<std::sync::Mutex<StreamPacerState>>,
+    tx: UnboundedSender<RunEvent>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    run_id: u64,
+    service: Service,
+}
+
+impl StreamPacer {
+    fn new(
+        tx: UnboundedSender<RunEvent>,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+        run_id: u64,
+        service: Service,
+    ) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(StreamPacerState::default())),
+            tx,
+            wake,
+            run_id,
+            service,
+        }
+    }
+
+    fn push(&self, offset: usize, text: String) {
+        let sent = {
+            let mut state = self.state.lock().expect("stream coalescer mutex poisoned");
+            if state.closed {
+                return;
+            }
+            let now = Instant::now();
+            let mut sent = false;
+            state.coalescer.push_at(offset, text, now, |offset, text| {
+                let _ = self.tx.send(RunEvent::Streaming {
+                    run_id: self.run_id,
+                    service: self.service,
+                    offset,
+                    text,
+                });
+                sent = true;
+            });
+            if state.flush_task.is_none()
+                && let Some(delay) = state.coalescer.next_flush_delay(now)
+            {
+                let state_arc = self.state.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                let run_id = self.run_id;
+                let service = self.service;
+                state.flush_task = Some(tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let flushed = {
+                        let mut guard = state_arc.lock().expect("stream coalescer mutex poisoned");
+                        guard.flush_task = None;
+                        if guard.closed {
+                            false
+                        } else {
+                            let mut did_send = false;
+                            guard.coalescer.flush_at(Instant::now(), |offset, text| {
+                                let _ = tx.send(RunEvent::Streaming {
+                                    run_id,
+                                    service,
+                                    offset,
+                                    text,
+                                });
+                                did_send = true;
+                            });
+                            did_send
+                        }
+                    };
+                    if flushed {
+                        wake();
+                    }
+                }));
+            }
+            sent
+        };
+        if sent {
+            (self.wake)();
+        }
+    }
+
+    fn finish(&self) {
+        let sent = {
+            let mut state = self.state.lock().expect("stream coalescer mutex poisoned");
+            state.closed = true;
+            if let Some(handle) = state.flush_task.take() {
+                handle.abort();
+            }
+            let mut sent = false;
+            state.coalescer.flush(|offset, text| {
+                let _ = self.tx.send(RunEvent::Streaming {
+                    run_id: self.run_id,
+                    service: self.service,
+                    offset,
+                    text,
+                });
+                sent = true;
+            });
+            sent
+        };
+        if sent {
+            (self.wake)();
+        }
+    }
+}
+
+impl Drop for StreamPacer {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            if let Some(handle) = state.flush_task.take() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -1348,22 +1483,16 @@ pub fn run_refine(
     }
     Some(tokio::spawn(async move {
         let _ = tx.send(RunEvent::Started { run_id, service });
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
         wake();
-        let coalescer = std::sync::Mutex::new(StreamCoalescer::default());
-        let send = |offset, text| send_streaming_event(&tx, &wake, run_id, service, offset, text);
+        let pacer = StreamPacer::new(tx.clone(), wake.clone(), run_id, service);
         let emit = |offset, text: String| {
             if !text.is_empty() {
-                coalescer
-                    .lock()
-                    .expect("stream coalescer mutex poisoned")
-                    .push(offset, text, send);
+                pacer.push(offset, text);
             }
         };
         let result = providers::refine(service, &req, &settings, &creds, &emit).await;
-        coalescer
-            .lock()
-            .expect("stream coalescer mutex poisoned")
-            .flush(send);
+        pacer.finish();
         let event = match result {
             Ok(result) => RunEvent::Done {
                 run_id,
@@ -1440,7 +1569,7 @@ pub fn run(
                     };
                     let start = completed.len();
                     let separator = if start == 0 { "" } else { before.as_str() };
-                    let coalescer = std::sync::Mutex::new(StreamCoalescer::default());
+                    let pacer = StreamPacer::new(tx.clone(), wake.clone(), run_id, service);
                     let emit = |offset: usize, mut text: String| {
                         if text.is_empty() {
                             return;
@@ -1456,17 +1585,11 @@ pub fn run(
                         }
                         let len = truncate_utf8(&text, MAX_RESULT_BYTES - offset).len();
                         text.truncate(len);
-                        coalescer
-                            .lock()
-                            .expect("stream coalescer mutex poisoned")
-                            .push(offset, text, send);
+                        pacer.push(offset, text);
                     };
                     let result =
                         providers::translate(service, &chunk_req, &settings, &creds, &emit).await;
-                    coalescer
-                        .lock()
-                        .expect("stream coalescer mutex poisoned")
-                        .flush(send);
+                    pacer.finish();
                     match result {
                         Ok(result) => {
                             if !result.detected_lang.is_empty() {
@@ -1811,6 +1934,52 @@ mod tests {
             sent,
             vec![(0, "aa".into()), (2, "bb".into()), (7, "cc".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn stream_pacer_flushes_buffered_delta_during_upstream_pause() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let pacer = StreamPacer::new(
+            tx,
+            std::sync::Arc::new(move || {
+                wake_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            99,
+            Service::IndexTranslate,
+        );
+
+        pacer.push(0, "第一".into());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RunEvent::Streaming {
+                run_id: 99,
+                service: Service::IndexTranslate,
+                offset: 0,
+                text,
+            }) if text == "第一"
+        ));
+
+        // Arrives immediately after the first frame: buffered, then auto-flushed by timer.
+        pacer.push(6, "帧".into());
+        assert!(rx.try_recv().is_err());
+
+        let flushed = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .expect("trailing timer must flush buffered token without a subsequent token")
+            .expect("channel still open");
+        assert!(matches!(
+            flushed,
+            RunEvent::Streaming {
+                run_id: 99,
+                service: Service::IndexTranslate,
+                offset: 6,
+                text,
+            } if text == "帧"
+        ));
+        assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        pacer.finish();
     }
 
     #[test]

@@ -530,7 +530,7 @@ fn hud() -> Div {
         .bg(rgba(0x0f1116ee))
         .border_1()
         .border_color(rgba(0xffffff2a))
-        .rounded(px(7.))
+        .rounded(px(6.))
         .text_color(rgb(0xf2f3f6))
         .text_xs()
 }

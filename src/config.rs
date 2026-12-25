@@ -284,8 +284,8 @@ fn default_dict_sense_limit() -> usize {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropStyle {
-    Solid,
     #[default]
+    Solid,
     Mica,
     Acrylic,
 }
@@ -1611,7 +1611,7 @@ mod tests {
         assert_eq!(settings.ui_scale, 1.1);
         assert_eq!(settings.hotkeys.panel, "Alt+Space");
         assert!(settings.service_enabled("dictionary"));
-        assert_eq!(settings.backdrop_style, BackdropStyle::Mica);
+        assert_eq!(settings.backdrop_style, BackdropStyle::Solid);
         assert!(settings.merge_dictionary_cards);
         assert!(!settings.onboarding_dismissed);
 
@@ -1619,7 +1619,7 @@ mod tests {
         let restored = load_from(&path).unwrap().unwrap();
         assert_eq!(restored, settings);
         let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("\"backdropStyle\": \"mica\""));
+        assert!(written.contains("\"backdropStyle\": \"solid\""));
         assert!(written.contains("\"mergeDictionaryCards\": true"));
         assert!(written.contains("\"onboardingDismissed\": false"));
     }
@@ -1634,7 +1634,7 @@ mod tests {
             assert_eq!(serde_json::to_string(&style).unwrap(), wire);
             assert_eq!(serde_json::from_str::<BackdropStyle>(wire).unwrap(), style);
         }
-        assert_eq!(BackdropStyle::default(), BackdropStyle::Mica);
+        assert_eq!(BackdropStyle::default(), BackdropStyle::Solid);
 
         let mut settings = Settings::default();
         for style in [

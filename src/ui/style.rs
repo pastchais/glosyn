@@ -80,20 +80,79 @@ impl AssetSource for Assets {
 }
 
 fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x131417 } else { 0xf0efec });
+    let mut color = rgb(if dark { 0x131417 } else { 0xf5f6f8 });
     color.a = match style {
         BackdropStyle::Solid => 1.,
-        BackdropStyle::Mica => 0.985,
-        BackdropStyle::Acrylic => 0.93,
+        BackdropStyle::Mica => {
+            if dark {
+                0.42
+            } else {
+                0.52
+            }
+        }
+        BackdropStyle::Acrylic => {
+            if dark {
+                0.56
+            } else {
+                0.62
+            }
+        }
+    };
+    color
+}
+
+fn sidebar_color(dark: bool, style: BackdropStyle) -> Rgba {
+    match style {
+        BackdropStyle::Solid => rgb(if dark { 0x0f1013 } else { 0xeceef2 }),
+        // Painted on top of Root's translucent backdrop (and over popover in segmented
+        // tracks), so use a light veil rather than a second opaque layer.
+        BackdropStyle::Mica => rgba(if dark { 0x00000024 } else { 0x0f172a0c }),
+        BackdropStyle::Acrylic => rgba(if dark { 0x0000002b } else { 0x0f172a0f }),
+    }
+}
+
+fn surface_color(dark: bool, style: BackdropStyle) -> Rgba {
+    let mut color = rgb(if dark { 0x1a1c21 } else { 0xffffff });
+    color.a = match style {
+        BackdropStyle::Solid => 1.,
+        BackdropStyle::Mica => {
+            if dark {
+                0.86
+            } else {
+                0.88
+            }
+        }
+        BackdropStyle::Acrylic => {
+            if dark {
+                0.88
+            } else {
+                0.90
+            }
+        }
+    };
+    color
+}
+
+fn well_color(dark: bool, style: BackdropStyle) -> Rgba {
+    let mut color = rgb(if dark { 0x20232a } else { 0xe9ecf0 });
+    color.a = match style {
+        BackdropStyle::Solid => 1.,
+        BackdropStyle::Mica | BackdropStyle::Acrylic => {
+            if dark {
+                0.72
+            } else {
+                0.76
+            }
+        }
     };
     color
 }
 
 fn text_colors(dark: bool) -> (Rgba, Rgba) {
     if dark {
-        (rgb(0xf4f5f7), rgb(0xb3b7c2))
+        (rgb(0xf3f4f6), rgb(0xa6acb8))
     } else {
-        (rgb(0x191a20), rgb(0x505362))
+        (rgb(0x17191e), rgb(0x555b68))
     }
 }
 
@@ -133,29 +192,29 @@ pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx:
         t.scrollbar_mode = ScrollbarMode::Always;
         let c = &mut t.colors;
         c.background = backdrop_color(dark, backdrop_style).into();
-        c.sidebar = color(0x14161a, 0xefeff2);
-        c.popover = color(0x22242b, 0xffffff);
+        c.sidebar = sidebar_color(dark, backdrop_style).into();
+        c.popover = surface_color(dark, backdrop_style).into();
         let (foreground, muted) = text_colors(dark);
         c.foreground = foreground.into();
         c.muted_foreground = muted.into();
         c.sidebar_foreground = c.foreground;
         c.popover_foreground = c.foreground;
-        c.primary = color(0x70b1ff, 0x1d52c4);
-        c.primary_hover = color(0x66a9ff, 0x1d55d8);
-        c.primary_active = color(0x3689f5, 0x194bbf);
+        c.primary = color(0x4c9aff, 0x2563eb);
+        c.primary_hover = color(0x66a9ff, 0x1d4ed8);
+        c.primary_active = color(0x3689f5, 0x1e40af);
         c.primary_foreground = color(0x0d0e11, 0xffffff);
-        c.accent = overlay(0x4c9aff24, 0x2563eb1a);
-        c.accent_foreground = color(0x7cb5ff, 0x1d4ed8);
+        c.accent = overlay(0x4c9aff22, 0x2563eb18);
+        c.accent_foreground = color(0x7bb5ff, 0x1d4ed8);
         c.sidebar_accent = c.accent;
         c.sidebar_accent_foreground = c.accent_foreground;
-        c.border = overlay(0xffffff16, 0x1c191718);
+        c.border = overlay(0xffffff14, 0x0f172a16);
         c.sidebar_border = c.border;
         c.input = c.border;
         c.ring = overlay(0x4c9aff5c, 0x2563eb4e);
         c.selection = c.ring;
-        c.secondary = overlay(0xffffff12, 0x18181b10);
+        c.secondary = overlay(0xffffff10, 0x0f172a0d);
         c.secondary_foreground = c.muted_foreground;
-        c.secondary_hover = overlay(0xffffff1c, 0x18181b19);
+        c.secondary_hover = overlay(0xffffff19, 0x0f172a16);
         c.secondary_active = c.accent;
         c.button = c.secondary;
         c.button_hover = c.secondary_hover;
@@ -165,12 +224,12 @@ pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx:
         c.button_primary_hover = c.primary_hover;
         c.button_primary_active = c.primary_active;
         c.button_primary_foreground = c.primary_foreground;
-        c.muted = color(0x191b20, 0xededf1);
-        c.switch = overlay(0xffffff28, 0x18181b28);
+        c.muted = well_color(dark, backdrop_style).into();
+        c.switch = overlay(0xffffff26, 0x0f172a26);
         c.list_active = c.accent;
         c.list_hover = c.secondary_hover;
-        c.danger = color(0xff8989, 0xb91c1c);
-        c.success = color(0x45d6a2, 0x056847);
+        c.danger = color(0xf87171, 0xb91c1c);
+        c.success = color(0x34d399, 0x056847);
     });
 }
 
@@ -194,29 +253,10 @@ pub(super) fn logo(dark: bool, sz: f32) -> Img {
 }
 pub(super) fn surface(cx: &App) -> Div {
     div()
-        .relative()
         .bg(cx.theme().popover)
         .border_1()
         .border_color(cx.theme().border)
-        .rounded(px(10.))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_2()
-                .right_2()
-                .h(px(1.))
-                .bg(rgba(0xffffff19)),
-        )
-}
-pub(super) fn pill(cx: &App) -> Div {
-    div()
-        .px_2()
-        .py_1()
-        .rounded_full()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
+        .rounded(px(8.))
 }
 pub(super) fn kbd(label: impl Into<SharedString>, cx: &App) -> Div {
     let label = label.into();
@@ -227,7 +267,6 @@ pub(super) fn kbd(label: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(cx.theme().muted_foreground)
         .bg(cx.theme().secondary)
         .border_1()
-        .border_b_2()
         .border_color(cx.theme().border)
         .rounded(px(4.))
         .px_1()
@@ -277,21 +316,34 @@ pub(super) fn service_color(service: Service) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackdropStyle, Rgba, backdrop_color, text_colors};
+    use super::{BackdropStyle, Rgba, backdrop_color, sidebar_color, surface_color, text_colors};
 
     #[test]
-    fn material_opacity_preserves_readability_in_both_themes() {
+    fn material_opacity_separates_solid_mica_and_acrylic_while_keeping_cards_crisp() {
         for dark in [false, true] {
             let solid = backdrop_color(dark, BackdropStyle::Solid);
             let mica = backdrop_color(dark, BackdropStyle::Mica);
             let acrylic = backdrop_color(dark, BackdropStyle::Acrylic);
             assert_eq!(solid.a, 1.);
-            assert!(solid.a > mica.a && mica.a > acrylic.a && acrylic.a >= 0.9);
+            assert!(
+                (0.35..=0.60).contains(&mica.a),
+                "dark={dark}, mica={}",
+                mica.a
+            );
+            assert!(
+                acrylic.a > mica.a && acrylic.a <= 0.70,
+                "dark={dark}, acrylic={}",
+                acrylic.a
+            );
+            assert!(sidebar_color(dark, BackdropStyle::Mica).a < 0.25);
+            assert!(sidebar_color(dark, BackdropStyle::Acrylic).a < 0.25);
+            assert!(surface_color(dark, BackdropStyle::Mica).a >= 0.85);
+            assert!(surface_color(dark, BackdropStyle::Acrylic).a >= 0.85);
         }
     }
 
     #[test]
-    fn primary_and_secondary_text_meet_aa_against_worst_case_backdrop() {
+    fn primary_and_secondary_text_meet_aa_on_solid_and_frosted_surfaces() {
         fn luminance(color: Rgba) -> f32 {
             let linear = |channel: f32| {
                 if channel <= 0.04045 {
@@ -302,14 +354,12 @@ mod tests {
             };
             0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
         }
-        for dark in [false, true] {
-            let base = backdrop_color(dark, BackdropStyle::Acrylic);
-            let desktop = if dark { 1. } else { 0. };
-            let blend = |channel: f32| channel * base.a + desktop * (1. - base.a);
+        fn check_contrast(dark: bool, bg: Rgba, behind: f32) {
+            let blend = |channel: f32| channel * bg.a + behind * (1. - bg.a);
             let background = luminance(Rgba {
-                r: blend(base.r),
-                g: blend(base.g),
-                b: blend(base.b),
+                r: blend(bg.r),
+                g: blend(bg.g),
+                b: blend(bg.b),
                 a: 1.,
             });
             let (primary, secondary) = text_colors(dark);
@@ -318,6 +368,38 @@ mod tests {
                 let ratio = (text.max(background) + 0.05) / (text.min(background) + 0.05);
                 assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
             }
+        }
+        for dark in [false, true] {
+            let worst_case_desktop = if dark { 1. } else { 0. };
+            // Solid window canvas must pass AA directly.
+            check_contrast(
+                dark,
+                backdrop_color(dark, BackdropStyle::Solid),
+                worst_case_desktop,
+            );
+            // Content cards (popover) must pass AA even over worst-case opposite desktop.
+            check_contrast(
+                dark,
+                surface_color(dark, BackdropStyle::Mica),
+                worst_case_desktop,
+            );
+            check_contrast(
+                dark,
+                surface_color(dark, BackdropStyle::Acrylic),
+                worst_case_desktop,
+            );
+            // Translucent window chrome sits over Win11's own dark/light DWM luminosity tint.
+            let win11_dwm_tint = if dark { 0.16 } else { 0.94 };
+            check_contrast(
+                dark,
+                backdrop_color(dark, BackdropStyle::Mica),
+                win11_dwm_tint,
+            );
+            check_contrast(
+                dark,
+                backdrop_color(dark, BackdropStyle::Acrylic),
+                win11_dwm_tint,
+            );
         }
     }
 }

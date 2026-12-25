@@ -46,101 +46,36 @@ fn run_naming_demo(m: &mut GlosynApp) {
     m.submit();
 }
 
-fn guide_card(
-    id: &'static str,
-    step: &'static str,
-    heading: &'static str,
-    detail: String,
-    cx: &App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .flex_1()
-        .min_w(rems(9.5))
-        .items_start()
-        .gap_2()
-        .p_2()
-        .rounded(px(10.))
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(cx.theme().secondary_hover)
-                .border_color(cx.theme().primary.opacity(0.45))
-        })
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(cx.theme().accent)
-                .font_family("Consolas")
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().accent_foreground)
-                .child(step),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(heading),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(detail),
-                ),
-        )
-}
-
 pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &App) -> Option<Div> {
     if !onboarding_visible(&m.settings) {
         return None;
     }
     let hotkeys = &m.settings.hotkeys;
-    let mut guide = v_flex()
+    let mut guide = style::surface(cx)
+        .flex()
+        .flex_col()
         .w_full()
         .gap_2()
-        .p_3()
-        .rounded(px(12.))
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border)
+        .px_3()
+        .py_2()
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
                 .child(
                     div()
-                        .w(px(3.))
-                        .h(px(15.))
-                        .rounded_full()
-                        .bg(cx.theme().primary),
-                )
-                .child(title("快速上手").text_sm())
-                .child(
-                    div()
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().muted_foreground)
-                        .child("30 秒体验核心能力"),
+                        .child("快速体验"),
                 )
                 .child(div().flex_1())
                 .child(
                     command("onboarding-dismiss", "不再提示")
                         .ghost()
+                        .text_xs()
+                        .h(rems(1.6))
+                        .px_1()
                         .on_click(action(model, |m| {
                             m.apply_instant_setting(|s| s.onboarding_dismissed = true);
                         })),
@@ -150,32 +85,26 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
             h_flex()
                 .w_full()
                 .flex_wrap()
-                .items_stretch()
-                .gap_2()
-                .child(guide_card(
-                    "onboarding-example",
-                    "1",
-                    "示例翻译",
-                    format!("点一下翻译 {EXAMPLE_QUERY}，对照离线词典与在线译文"),
-                    cx,
-                    action(model, run_example_translation),
-                ))
-                .child(guide_card(
-                    "onboarding-ocr",
-                    "2",
-                    "截图 OCR 提字",
-                    ocr_hint(hotkeys),
-                    cx,
-                    action(model, |m| m.begin_snip()),
-                ))
-                .child(guide_card(
-                    "onboarding-naming",
-                    "3",
-                    "命名转换与原地替换",
-                    naming_hint(hotkeys),
-                    cx,
-                    action(model, run_naming_demo),
-                )),
+                .items_center()
+                .gap_1()
+                .child(
+                    command("onboarding-example", format!("示例查词 · {EXAMPLE_QUERY}"))
+                        .secondary()
+                        .tooltip("点一下翻译示例词，对照离线词典与在线译文")
+                        .on_click(action(model, run_example_translation)),
+                )
+                .child(
+                    command("onboarding-ocr", "截图 OCR")
+                        .secondary()
+                        .tooltip(ocr_hint(hotkeys))
+                        .on_click(action(model, |m| m.begin_snip())),
+                )
+                .child(
+                    command("onboarding-naming", "命名转换")
+                        .secondary()
+                        .tooltip(naming_hint(hotkeys))
+                        .on_click(action(model, run_naming_demo)),
+                ),
         );
     if let Some(pair) = onboarding_suggested_pair(&m.settings) {
         let enable = pair.clone();
@@ -192,32 +121,19 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("当前语言方向"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
                         .child(format!(
-                            "{} ↔ {}",
+                            "推荐方向：{} ↔ {}",
                             languages::name(&pair.native),
                             languages::name(&pair.foreign)
                         )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("（系统推荐）"),
-                )
                 .child(div().flex_1())
                 .child(
-                    command("onboarding-pair-enable", "一键启用").on_click(action(
-                        model,
-                        move |m| {
+                    command("onboarding-pair-enable", "启用")
+                        .secondary()
+                        .on_click(action(model, move |m| {
                             m.apply_instant_setting(|s| s.language_pair = Some(enable.clone()));
-                        },
-                    )),
+                        })),
                 )
                 .child(
                     command("onboarding-pair-custom", "自定义…")
@@ -436,7 +352,7 @@ fn keycap(label: &str, cx: &App) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(px(4.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
@@ -502,28 +418,19 @@ pub(super) fn shortcut_cheatsheet(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
-    let mut card = v_flex()
+    let mut card = style::surface(cx)
+        .flex()
+        .flex_col()
         .w(px(560.))
         .max_w_full()
         .gap_3()
         .p_4()
-        .rounded(px(14.))
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border)
         .shadow_sm()
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .w(px(3.))
-                        .h(px(17.))
-                        .rounded_full()
-                        .bg(cx.theme().primary),
-                )
-                .child(title("快捷键速查").text_size(rems(1.12)))
+                .child(title("快捷键速查").text_size(rems(1.08)))
                 .child(
                     div()
                         .text_xs()

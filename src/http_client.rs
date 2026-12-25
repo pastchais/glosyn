@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 pub(crate) fn build(
     mut builder: reqwest::ClientBuilder,

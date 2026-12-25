@@ -20,7 +20,16 @@ const DEFAULT_WARM_WINDOW_GRACE: Duration = Duration::from_secs(60);
 #[cfg(test)]
 static TEST_WARM_WINDOW_GRACE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(60_000);
-static LAST_FIT_RESIZE: OnceLock<Mutex<Option<(isize, Instant)>>> = OnceLock::new();
+const STREAMING_RESIZE_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Default)]
+struct FitResizeState {
+    last: Option<(isize, Instant)>,
+    pending: Option<(isize, u64, i32, i32)>,
+    scheduled: bool,
+}
+
+static FIT_RESIZE_STATE: OnceLock<Mutex<FitResizeState>> = OnceLock::new();
 
 #[cfg(test)]
 fn warm_window_grace() -> Duration {
@@ -67,7 +76,10 @@ fn application() -> Application {
 }
 
 fn panel_backdrop(mode: Mode, requested: BackdropStyle) -> BackdropStyle {
-    if mode == Mode::Snip || !platform::supports_system_backdrop() {
+    if mode == Mode::Snip
+        || !platform::supports_system_backdrop()
+        || !platform::system_transparency_enabled()
+    {
         return BackdropStyle::Solid;
     }
     requested
@@ -76,7 +88,8 @@ fn panel_backdrop(mode: Mode, requested: BackdropStyle) -> BackdropStyle {
 fn apply_panel_frame(window: &Window, mode: Mode, dark: bool, backdrop: BackdropStyle) {
     let background = match backdrop {
         BackdropStyle::Solid => WindowBackgroundAppearance::Opaque,
-        BackdropStyle::Mica | BackdropStyle::Acrylic => WindowBackgroundAppearance::MicaBackdrop,
+        BackdropStyle::Mica => WindowBackgroundAppearance::MicaBackdrop,
+        BackdropStyle::Acrylic => WindowBackgroundAppearance::Blurred,
     };
     window.set_background_appearance(background);
     platform::apply_dwm_panel_frame(platform::main_window(), mode != Mode::Snip, dark, backdrop);
@@ -246,6 +259,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         if let Some((_, handle)) = active {
                             let _ = handle.update(cx, |_, window, _| {
                                 apply_panel_frame(window, mode, dark, backdrop_style);
+                                window.refresh();
                             });
                         }
                         theme = Some(appearance);
@@ -312,6 +326,25 @@ fn dimensions(m: &GlosynApp) -> (f32, f32) {
     }
 }
 
+fn apply_fit_height(hwnd: isize, measured_width: i32, height: i32) {
+    let Some((left, top, right, bottom)) = platform::window_rect(hwnd) else {
+        return;
+    };
+    let width = right - left;
+    // A drag or a new viewport can overtake this deferred measurement.
+    if (width - measured_width).abs() > 1 || (bottom - top - height).abs() <= 2 {
+        return;
+    }
+    let Some(mon) = screen::monitor_at_point((left + right) / 2, (top + bottom) / 2) else {
+        return;
+    };
+    let top = top.clamp(
+        mon.work_y,
+        (mon.work_y + mon.work_height as i32 - height).max(mon.work_y),
+    );
+    platform::place_window(hwnd, left, top, width, height);
+}
+
 pub(crate) fn fit_translation_height(
     model: &Entity<GlosynApp>,
     revision: u64,
@@ -344,34 +377,52 @@ pub(crate) fn fit_translation_height(
         .cards
         .iter()
         .any(|card| card.streaming);
-    if streaming {
-        let last = LAST_FIT_RESIZE.get_or_init(|| Mutex::new(None));
-        if let Ok(mut last) = last.lock() {
-            if last.is_some_and(|(previous_hwnd, at)| {
-                previous_hwnd == hwnd && at.elapsed() < Duration::from_millis(48)
-            }) {
-                return;
+    let fit_state = FIT_RESIZE_STATE.get_or_init(|| Mutex::new(FitResizeState::default()));
+    if let Ok(mut state) = fit_state.lock() {
+        let now = Instant::now();
+        if streaming
+            && let Some((previous_hwnd, at)) = state.last
+            && previous_hwnd == hwnd
+            && now.saturating_duration_since(at) < STREAMING_RESIZE_INTERVAL
+        {
+            let wait = STREAMING_RESIZE_INTERVAL.saturating_sub(now.saturating_duration_since(at));
+            state.pending = Some((hwnd, revision, measured_width, height));
+            if !state.scheduled {
+                state.scheduled = true;
+                let model = model.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    let next = FIT_RESIZE_STATE
+                        .get_or_init(|| Mutex::new(FitResizeState::default()))
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| {
+                            s.scheduled = false;
+                            let item = s.pending.take()?;
+                            s.last = Some((item.0, Instant::now()));
+                            Some(item)
+                        });
+                    let Some((hwnd, revision, measured_width, height)) = next else {
+                        return;
+                    };
+                    if platform::main_window() != hwnd
+                        || model.read_with(cx, |m, _| {
+                            m.window_revision != revision || m.bubble_resizing
+                        })
+                    {
+                        return;
+                    }
+                    apply_fit_height(hwnd, measured_width, height);
+                })
+                .detach();
             }
-            *last = Some((hwnd, Instant::now()));
+            return;
         }
+        state.pending = None;
+        state.last = Some((hwnd, now));
     }
     update_native_window(model, revision, hwnd, cx, move || {
-        let Some((left, top, right, bottom)) = platform::window_rect(hwnd) else {
-            return;
-        };
-        let width = right - left;
-        // A drag or a new viewport can overtake this deferred measurement.
-        if (width - measured_width).abs() > 1 || (bottom - top - height).abs() <= 2 {
-            return;
-        }
-        let Some(mon) = screen::monitor_at_point((left + right) / 2, (top + bottom) / 2) else {
-            return;
-        };
-        let top = top.clamp(
-            mon.work_y,
-            (mon.work_y + mon.work_height as i32 - height).max(mon.work_y),
-        );
-        platform::place_window(hwnd, left, top, width, height);
+        apply_fit_height(hwnd, measured_width, height);
     });
 }
 
@@ -438,8 +489,11 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
         }
         let hwnd = platform::main_window();
         let mode = m.mode;
+        let dark = m.dark;
+        let backdrop = panel_backdrop(mode, m.settings.backdrop_style);
         update_native_window(model, m.window_revision, hwnd, cx, move || {
             platform::show_panel(hwnd, mode, x, y, width, height);
+            platform::apply_dwm_panel_frame(hwnd, mode != Mode::Snip, dark, backdrop);
             // Moving onto a monitor with a different DPI can make GPUI apply the
             // scale a second time inside WM_DPICHANGED. Lock the physical bounds.
             if let Some((left, top, right, bottom)) = platform::window_rect(hwnd)

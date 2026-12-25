@@ -57,49 +57,6 @@ fn connection_status(test: &TestState, cx: &App) -> (&'static str, Hsla) {
     }
 }
 
-/// Compact sub-group pills at the top of the General page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GeneralSection {
-    All,
-    Appearance,
-    Selection,
-    Storage,
-    Style,
-}
-
-impl GeneralSection {
-    const ALL: [Self; 5] = [
-        Self::All,
-        Self::Appearance,
-        Self::Selection,
-        Self::Storage,
-        Self::Style,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "全部",
-            Self::Appearance => "外观与浮窗",
-            Self::Selection => "划词与替换",
-            Self::Storage => "词典与存储",
-            Self::Style => "风格与规则",
-        }
-    }
-
-    fn includes(self, group: GeneralGroup) -> bool {
-        match self {
-            Self::All => true,
-            Self::Appearance => matches!(group, GeneralGroup::Appearance | GeneralGroup::Popup),
-            Self::Selection => matches!(group, GeneralGroup::Selection | GeneralGroup::Preprocess),
-            Self::Storage => matches!(group, GeneralGroup::Storage),
-            Self::Style => matches!(
-                group,
-                GeneralGroup::Style | GeneralGroup::Scene | GeneralGroup::Naming
-            ),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GeneralGroup {
     Appearance,
@@ -314,12 +271,8 @@ fn matches_setting_query(query: &str, haystack: &str) -> bool {
     })
 }
 
-fn general_group_visible(section: GeneralSection, group: GeneralGroup, query: &str) -> bool {
-    if query.trim().is_empty() {
-        section.includes(group)
-    } else {
-        matches_setting_query(query, group.search_haystack())
-    }
+fn general_group_visible(group: GeneralGroup, query: &str) -> bool {
+    matches_setting_query(query, group.search_haystack())
 }
 
 const ABOUT_BRAND_SEARCH: &str = "关于 关于本应用 应用信息 应用 glosyn github 项目 发布页 releases 许可证 license mit gpui rustc 版本信息 whats new changelog";
@@ -483,26 +436,6 @@ fn hotkey_binding_matches(
     matches_setting_query(query, &haystack)
 }
 
-thread_local! {
-    /// General-page sub-section per open settings session. `Panel` is recreated
-    /// when the settings window reopens, so a new entity id resets to `All`.
-    static GENERAL_SECTION: std::cell::RefCell<(u64, GeneralSection)> =
-        const { std::cell::RefCell::new((0, GeneralSection::All)) };
-}
-
-fn current_general_section(cx: &Context<Panel>) -> GeneralSection {
-    let id = cx.entity_id().as_non_zero_u64().get();
-    GENERAL_SECTION.with(|cell| match *cell.borrow() {
-        (remembered, section) if remembered == id => section,
-        _ => GeneralSection::All,
-    })
-}
-
-fn remember_general_section(cx: &Context<Panel>, section: GeneralSection) {
-    let id = cx.entity_id().as_non_zero_u64().get();
-    GENERAL_SECTION.with(|cell| *cell.borrow_mut() = (id, section));
-}
-
 fn setting(label: &str, control: impl IntoElement) -> Div {
     row()
         .flex_wrap()
@@ -518,12 +451,7 @@ fn page() -> Div {
 }
 
 fn group(heading: impl IntoElement, rows: impl IntoIterator<Item = Div>, cx: &App) -> Div {
-    let mut card = style::surface(cx)
-        .flex()
-        .flex_col()
-        .rounded(px(12.))
-        .px(px(15.))
-        .py(px(3.));
+    let mut card = style::surface(cx).flex().flex_col().px(px(15.)).py(px(3.));
     for (i, row) in rows.into_iter().enumerate() {
         card = card.child(row.when(i > 0, |r| r.border_t_1().border_color(cx.theme().border)));
     }
@@ -808,41 +736,6 @@ impl Panel {
         }
         self.model.update(cx, |m, _| m.wake.send());
         cx.notify();
-    }
-
-    fn general_section_pills(&self, active: GeneralSection, cx: &mut Context<Self>) -> Div {
-        let mut strip = row().flex_wrap().gap_1();
-        for section in GeneralSection::ALL {
-            let selected = section == active;
-            let variant = ButtonCustomVariant::new(cx)
-                .color(if selected {
-                    cx.theme().accent
-                } else {
-                    transparent_black()
-                })
-                .foreground(if selected {
-                    cx.theme().accent_foreground
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .hover(cx.theme().secondary_hover);
-            strip = strip.child(
-                command(("general-section", section as usize), section.label())
-                    .custom(variant)
-                    .px_3()
-                    .h(px(26.))
-                    .rounded(px(13.))
-                    .when(selected, |b| {
-                        b.border_1().border_color(cx.theme().primary.opacity(0.45))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        remember_general_section(cx, section);
-                        this.model.update(cx, |m, _| m.wake.send());
-                        cx.notify();
-                    })),
-            );
-        }
-        strip
     }
 
     fn search_empty_state(&self, tab: SettingsTab, query: &str, cx: &mut Context<Self>) -> Div {
@@ -1217,10 +1110,42 @@ impl Panel {
             |m, v| m.apply_instant_setting(|s| s.backdrop_style = v),
             cx,
         );
+        let mut material_row = v_flex().child(setting("窗口材质", material));
+        if d.backdrop_style != BackdropStyle::Solid {
+            if !platform::supports_system_backdrop() {
+                material_row = material_row.child(
+                    div()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("当前 Windows 版本不支持云母 / 亚克力，将保持纯净背景。"),
+                );
+            } else if !platform::system_transparency_enabled() {
+                material_row = material_row.child(
+                    row()
+                        .pb_2()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Windows 系统「透明效果」已关闭，当前将回退为纯净背景。"),
+                        )
+                        .child(
+                            command("open-win-transparency", "打开系统设置")
+                                .ghost()
+                                .text_xs()
+                                .on_click(|_, _, cx| cx.open_url("ms-settings:colors")),
+                        ),
+                );
+            }
+        }
         let mut appearance_rows = vec![
             setting("外观主题", theme),
             setting("界面字号缩放", scale),
-            setting("窗口材质", material),
+            material_row,
         ];
         if d.onboarding_dismissed {
             appearance_rows.push(setting(
@@ -1247,7 +1172,7 @@ impl Panel {
             div()
                 .w(px(156.))
                 .bg(cx.theme().secondary)
-                .rounded(px(7.))
+                .rounded(px(6.))
                 .child(choice(
                     command(id, languages::name(value)),
                     languages::list()
@@ -1362,7 +1287,7 @@ impl Panel {
                     div()
                         .w(px(176.))
                         .bg(cx.theme().secondary)
-                        .rounded(px(7.))
+                        .rounded(px(6.))
                         .child(choice(
                             command("ocr-lang", m.read(cx).ocr_language_display()),
                             s.ocr_languages.clone(),
@@ -1560,15 +1485,10 @@ impl Panel {
             cx,
         );
         let naming_group = group("开发者标识符转换", [styles.py_2()], cx);
-        let section = current_general_section(cx);
         let searching = !query.trim().is_empty();
         let mut body = page();
-        if searching {
-            if let Some(strip) = search_jump_strip(SettingsTab::General, query, &m, cx) {
-                body = body.child(strip);
-            }
-        } else {
-            body = body.child(self.general_section_pills(section, cx));
+        if searching && let Some(strip) = search_jump_strip(SettingsTab::General, query, &m, cx) {
+            body = body.child(strip);
         }
         let groups = [
             (GeneralGroup::Appearance, appearance),
@@ -1582,7 +1502,7 @@ impl Panel {
         ];
         let mut shown = 0usize;
         for (id, content) in groups {
-            if general_group_visible(section, id, query) {
+            if general_group_visible(id, query) {
                 shown += 1;
                 body = body.child(content);
             }
@@ -1664,7 +1584,7 @@ impl Panel {
                                 .flex_shrink_0()
                                 .px_2()
                                 .py(px(1.))
-                                .rounded(px(5.))
+                                .rounded(px(4.))
                                 .bg(cx.theme().secondary)
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
@@ -2434,7 +2354,6 @@ impl Panel {
                 .relative()
                 .flex()
                 .flex_col()
-                .rounded(px(12.))
                 .px(px(15.))
                 .py_1()
                 .gap_1();
@@ -2534,7 +2453,7 @@ impl Panel {
                             .gap_1()
                             .px_2()
                             .py(px(2.))
-                            .rounded(px(5.))
+                            .rounded(px(4.))
                             .bg(color.opacity(0.12))
                             .text_xs()
                             .text_color(color)
@@ -3219,7 +3138,7 @@ impl Panel {
                     div()
                         .px_2()
                         .py(px(1.))
-                        .rounded(px(5.))
+                        .rounded(px(4.))
                         .bg(cx.theme().accent)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
@@ -3231,7 +3150,7 @@ impl Panel {
                         div()
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(5.))
+                            .rounded(px(4.))
                             .bg(rgb(0xc98719).opacity(0.16))
                             .text_xs()
                             .text_color(rgb(0xc98719))
@@ -3299,7 +3218,7 @@ impl Panel {
                 .my_2()
                 .p_3()
                 .gap_2()
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(cx.theme().muted)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -3581,7 +3500,7 @@ mod tests {
     // Explicit imports: `use super::*` would also pull in gpui's `#[test]` attribute
     // macro and shadow the built-in test attribute.
     use super::{
-        GLOBAL_HOTKEY_SEARCH, GeneralGroup, GeneralSection, ServiceTone, general_group_visible,
+        GLOBAL_HOTKEY_SEARCH, GeneralGroup, ServiceTone, general_group_visible,
         hotkey_binding_matches, matches_setting_query, other_tab_matches, service_matches_query,
         service_tone, tab_haystack,
     };
@@ -3598,93 +3517,29 @@ mod tests {
         GeneralGroup::Naming,
     ];
 
-    fn visible(section: GeneralSection, query: &str) -> Vec<GeneralGroup> {
+    fn visible(query: &str) -> Vec<GeneralGroup> {
         GROUPS
             .into_iter()
-            .filter(|&group| general_group_visible(section, group, query))
+            .filter(|&group| general_group_visible(group, query))
             .collect()
     }
 
     #[test]
     fn general_search_matches_groups_across_languages_and_synonyms() {
-        assert_eq!(visible(GeneralSection::All, ""), GROUPS);
-        assert_eq!(visible(GeneralSection::All, "OCR"), [GeneralGroup::Popup]);
-        assert_eq!(
-            visible(GeneralSection::All, "Mica"),
-            [GeneralGroup::Appearance]
-        );
-        assert_eq!(
-            visible(GeneralSection::All, "亚克力"),
-            [GeneralGroup::Appearance]
-        );
-        assert_eq!(visible(GeneralSection::All, "LLM"), [GeneralGroup::Style]);
-        assert_eq!(
-            visible(GeneralSection::All, "Anki"),
-            [GeneralGroup::Storage]
-        );
-        assert_eq!(
-            visible(GeneralSection::All, "生词本"),
-            [GeneralGroup::Storage]
-        );
-        assert_eq!(
-            visible(GeneralSection::All, "camel"),
-            [GeneralGroup::Naming]
-        );
-        assert_eq!(
-            visible(GeneralSection::All, "原地替换"),
-            [GeneralGroup::Selection]
-        );
-        assert_eq!(
-            visible(GeneralSection::All, "markdown"),
-            [GeneralGroup::Preprocess]
-        );
-        assert_eq!(visible(GeneralSection::All, "截图"), [GeneralGroup::Popup]);
-        assert_eq!(
-            visible(GeneralSection::All, "术语表"),
-            [GeneralGroup::Style]
-        );
-        assert!(visible(GeneralSection::All, "不存在关键词").is_empty());
-        assert_eq!(
-            visible(GeneralSection::All, "深色 mica"),
-            [GeneralGroup::Appearance]
-        );
-    }
-
-    #[test]
-    fn general_section_pills_partition_groups_until_a_search_takes_over() {
-        assert_eq!(visible(GeneralSection::All, ""), GROUPS);
-        assert_eq!(
-            visible(GeneralSection::Appearance, ""),
-            [GeneralGroup::Appearance, GeneralGroup::Popup]
-        );
-        assert_eq!(
-            visible(GeneralSection::Selection, ""),
-            [GeneralGroup::Selection, GeneralGroup::Preprocess]
-        );
-        assert_eq!(
-            visible(GeneralSection::Storage, ""),
-            [GeneralGroup::Storage]
-        );
-        assert_eq!(
-            visible(GeneralSection::Style, ""),
-            [
-                GeneralGroup::Style,
-                GeneralGroup::Scene,
-                GeneralGroup::Naming
-            ]
-        );
-        for group in GROUPS {
-            let owners = GeneralSection::ALL
-                .iter()
-                .filter(|section| **section != GeneralSection::All && section.includes(group))
-                .count();
-            assert_eq!(owners, 1, "{group:?} must belong to exactly one pill");
-        }
-        assert_eq!(
-            visible(GeneralSection::Appearance, "camel"),
-            [GeneralGroup::Naming]
-        );
-        assert!(visible(GeneralSection::Style, "不存在").is_empty());
+        assert_eq!(visible(""), GROUPS);
+        assert_eq!(visible("OCR"), [GeneralGroup::Popup]);
+        assert_eq!(visible("Mica"), [GeneralGroup::Appearance]);
+        assert_eq!(visible("亚克力"), [GeneralGroup::Appearance]);
+        assert_eq!(visible("LLM"), [GeneralGroup::Style]);
+        assert_eq!(visible("Anki"), [GeneralGroup::Storage]);
+        assert_eq!(visible("生词本"), [GeneralGroup::Storage]);
+        assert_eq!(visible("camel"), [GeneralGroup::Naming]);
+        assert_eq!(visible("原地替换"), [GeneralGroup::Selection]);
+        assert_eq!(visible("markdown"), [GeneralGroup::Preprocess]);
+        assert_eq!(visible("截图"), [GeneralGroup::Popup]);
+        assert_eq!(visible("术语表"), [GeneralGroup::Style]);
+        assert!(visible("不存在关键词").is_empty());
+        assert_eq!(visible("深色 mica"), [GeneralGroup::Appearance]);
     }
 
     #[test]

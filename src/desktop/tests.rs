@@ -508,8 +508,8 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     };
     let hwnd = platform::main_window();
     for (x, dark) in [(660., false), (617., true)] {
-        pointer(WM_LBUTTONDOWN, 1, x, 158.);
-        pointer(WM_LBUTTONUP, 0, x, 158.);
+        pointer(WM_LBUTTONDOWN, 1, x, 114.);
+        pointer(WM_LBUTTONUP, 0, x, 114.);
         wait_for(cx, "live color scheme", |cx| model.read(cx).dark == dark).await;
         assert_eq!(platform::main_window(), hwnd);
         let mut color = 0u32;
@@ -1012,17 +1012,21 @@ async fn check_window_when(
             "{name} outside monitor: {bounds:?}"
         );
         let image = mon.capture_region(x, y, w, h).unwrap();
-        let expected = model.read_with(cx, |m, _| {
-            if m.dark {
+        let (expected, translucent) = model.read_with(cx, |m, _| {
+            let expected = if m.dark {
                 [19u8, 20, 23]
             } else {
-                [240, 239, 236]
-            }
+                [245, 246, 248]
+            };
+            let translucent = super::panel_backdrop(mode, m.settings.backdrop_style)
+                != crate::config::BackdropStyle::Solid;
+            (expected, translucent)
         });
+        let bg_tolerance = if translucent { 96 } else { 4 };
         let mut background = 0;
         let mut text = 0;
         for pixel in image.pixels().step_by(7) {
-            if (0..3).all(|i| expected[i].abs_diff(pixel[i]) <= 4) {
+            if (0..3).all(|i| expected[i].abs_diff(pixel[i]) <= bg_tolerance) {
                 background += 1;
             }
             if (0..3).all(|i| expected[i].abs_diff(pixel[i]) >= 100) {
@@ -2006,6 +2010,103 @@ fn native_panels_and_tray_lifecycle() {
             })
             .await;
             check_local_snip(&model, sample.unwrap(), cx).await;
+            model.update(cx, |m, _| {
+                m.quitting = true;
+                m.wake.send();
+            });
+            result.set(true);
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
+#[test]
+#[ignore = "captures Solid / Mica / Acrylic material screenshots on an interactive Windows desktop"]
+fn native_backdrop_materials_visual_check() {
+    use crate::config::BackdropStyle;
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            let mut m = GlosynApp::for_test();
+            m.wake = wake;
+            m.settings.history_enabled = false;
+            m.settings.bubble.auto_hide = false;
+            m.settings.update.auto_check = false;
+            m.mode = Mode::Hidden;
+            m
+        });
+        drive(model.clone(), rx, cx);
+        cx.spawn(async move |cx| {
+            for (dark, theme_label) in [(true, "dark"), (false, "light")] {
+                let mut captures = Vec::new();
+                for (style, mat_label) in [
+                    (BackdropStyle::Solid, "solid"),
+                    (BackdropStyle::Mica, "mica"),
+                    (BackdropStyle::Acrylic, "acrylic"),
+                ] {
+                    model.update(cx, |m, _| {
+                        m.settings.dark_mode = Some(dark);
+                        m.dark = dark;
+                        m.settings.backdrop_style = style;
+                        m.open_settings();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let settings_img = check_window(
+                        &model,
+                        Mode::Settings,
+                        &format!("mat-settings-{theme_label}-{mat_label}"),
+                        cx,
+                    )
+                    .await;
+                    captures.push((mat_label, settings_img));
+
+                    model.update(cx, |m, _| {
+                        m.show_bubble(Some("ephemeral".into()));
+                        let mut bilibili = crate::app::CardState::new(Service::IndexTranslate);
+                        bilibili.text = "短暂的；瞬息的；朝生暮死的。".into();
+                        bilibili.finished = true;
+                        bilibili.elapsed = Some(Duration::from_millis(142));
+                        let mut dict = crate::app::CardState::new(Service::Dictionary);
+                        dict.dictionary = crate::translate::dictionary::lookup("ephemeral").ok();
+                        dict.text = "短暂的".into();
+                        dict.finished = true;
+                        m.bubble.cards = vec![bilibili, dict];
+                        m.bubble.dirty = false;
+                        m.wake.send();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    check_window(
+                        &model,
+                        Mode::Bubble,
+                        &format!("mat-bubble-{theme_label}-{mat_label}"),
+                        cx,
+                    )
+                    .await;
+                }
+                if platform::supports_system_backdrop() && platform::system_transparency_enabled() {
+                    assert_ne!(
+                        captures[0].1, captures[1].1,
+                        "{theme_label}: Solid and Mica must render visibly distinct frames"
+                    );
+                    assert_ne!(
+                        captures[0].1, captures[2].1,
+                        "{theme_label}: Solid and Acrylic must render visibly distinct frames"
+                    );
+                    assert_ne!(
+                        captures[1].1, captures[2].1,
+                        "{theme_label}: Mica and Acrylic must render visibly distinct frames"
+                    );
+                }
+            }
             model.update(cx, |m, _| {
                 m.quitting = true;
                 m.wake.send();

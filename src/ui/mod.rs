@@ -46,6 +46,7 @@ pub struct Panel {
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
+    expanded_refine: Option<(crate::translate::Service, u64)>,
     expanded_release_notes: bool,
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
@@ -176,6 +177,7 @@ impl Panel {
                     {
                         let source = this.model.read(cx).bubble.source.clone();
                         this.style_bar_expanded = false;
+                        this.expanded_refine = None;
                         this.selected_card = None;
                         this.copy_feedback_until.clear();
                         editor.update(cx, |input, c| input.set_value(source, win, c));
@@ -232,6 +234,7 @@ impl Panel {
                         this.model.update(cx, |m, _| {
                             if value != m.bubble.source {
                                 this.style_bar_expanded = false;
+                                this.expanded_refine = None;
                                 this.selected_card = None;
                                 this.copy_feedback_until.clear();
                                 m.on_source_edited(value);
@@ -272,6 +275,7 @@ impl Panel {
             fields: HashMap::new(),
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
+            expanded_refine: None,
             expanded_release_notes: false,
             expanded_custom_style: None,
             expanded_scene_rule: None,
@@ -1825,17 +1829,32 @@ impl Render for Panel {
                 )));
         }
         if self.show_cheatsheet {
-            let close = cx
+            let close_scrim = cx
+                .listener(|panel, _: &ClickEvent, window, cx| panel.toggle_cheatsheet(window, cx));
+            let close_button = cx
                 .listener(|panel, _: &ClickEvent, window, cx| panel.toggle_cheatsheet(window, cx));
             root = root.child(
                 div()
+                    .id("shortcut-cheatsheet-scrim")
                     .absolute()
                     .inset_0()
-                    .child(onboarding::shortcut_cheatsheet(
-                        self.model.read(cx),
-                        close,
-                        cx,
-                    )),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .bg(rgba(0x00000055))
+                    .on_click(close_scrim)
+                    .child(
+                        div()
+                            .id("shortcut-cheatsheet-card")
+                            .max_w_full()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(onboarding::shortcut_cheatsheet(
+                                self.model.read(cx),
+                                close_button,
+                                cx,
+                            )),
+                    ),
             );
         }
         root

@@ -3124,7 +3124,7 @@ fn legacy_v051_settings_and_history_upgrade_with_wave2_roundtrip() {
     assert!(!settings.history_enabled);
     assert_eq!(settings.glossary, "legacy = 旧版");
     assert_eq!(settings.hotkeys.panel, "Alt+Space");
-    assert_eq!(settings.backdrop_style, config::BackdropStyle::Mica);
+    assert_eq!(settings.backdrop_style, config::BackdropStyle::Solid);
     assert!(settings.merge_dictionary_cards);
     assert!(!settings.onboarding_dismissed);
 

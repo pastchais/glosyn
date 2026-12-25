@@ -102,7 +102,7 @@ fn brand_tile(dark: bool, size: f32, cx: &App) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(10.))
+        .rounded(px(8.))
         .bg(cx.theme().accent)
         .child(style::logo(dark, size))
 }
@@ -112,7 +112,7 @@ fn version_badge(text: impl Into<SharedString>, accent: bool, cx: &App) -> Div {
         .flex_shrink_0()
         .px_2()
         .py(px(1.))
-        .rounded_full()
+        .rounded(px(4.))
         .font_family("Consolas")
         .text_xs()
         .font_weight(FontWeight::MEDIUM);

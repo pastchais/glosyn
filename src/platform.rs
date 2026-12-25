@@ -94,6 +94,11 @@ pub fn is_system_dark_mode() -> bool {
     system_state().system_dark.load(Ordering::Relaxed)
 }
 
+/// Whether Windows "Transparency effects" (`EnableTransparency`) is enabled.
+pub fn system_transparency_enabled() -> bool {
+    system_state().transparency.load(Ordering::Relaxed)
+}
+
 /// Returns `true` when any standard HTTP/HTTPS proxy environment variable is configured.
 pub fn has_env_proxy() -> bool {
     [
@@ -145,6 +150,7 @@ fn read_system_proxy_url() -> Option<String> {
 struct SystemStateCache {
     apps_dark: AtomicBool,
     system_dark: AtomicBool,
+    transparency: AtomicBool,
     proxy: RwLock<Option<String>>,
 }
 
@@ -153,10 +159,11 @@ static SYSTEM_STATE_LISTENER: OnceLock<()> = OnceLock::new();
 
 fn system_state() -> &'static SystemStateCache {
     let state = SYSTEM_STATE.get_or_init(|| {
-        let (apps_dark, system_dark) = read_theme_state();
+        let (apps_dark, system_dark, transparency) = read_theme_state();
         SystemStateCache {
             apps_dark: AtomicBool::new(apps_dark),
             system_dark: AtomicBool::new(system_dark),
+            transparency: AtomicBool::new(transparency),
             proxy: RwLock::new(read_system_proxy_url()),
         }
     });
@@ -164,7 +171,7 @@ fn system_state() -> &'static SystemStateCache {
     state
 }
 
-fn read_theme_state() -> (bool, bool) {
+fn read_theme_state() -> (bool, bool, bool) {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 
@@ -180,7 +187,12 @@ fn read_theme_state() -> (bool, bool) {
         .ok()
         .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme").ok())
         .is_none_or(|light| light == 0);
-    (apps_dark, system_dark)
+    let transparency = key
+        .as_ref()
+        .ok()
+        .and_then(|key| key.get_value::<u32, _>("EnableTransparency").ok())
+        .is_none_or(|enabled| enabled != 0);
+    (apps_dark, system_dark, transparency)
 }
 
 fn spawn_system_state_listener() {
@@ -264,9 +276,10 @@ fn spawn_system_state_listener() {
                         *proxy = read_system_proxy_url();
                     }
                 } else {
-                    let (apps_dark, system_dark) = read_theme_state();
+                    let (apps_dark, system_dark, transparency) = read_theme_state();
                     state.apps_dark.store(apps_dark, Ordering::Relaxed);
                     state.system_dark.store(system_dark, Ordering::Relaxed);
+                    state.transparency.store(transparency, Ordering::Relaxed);
                 }
             } else {
                 break;
@@ -1089,8 +1102,9 @@ pub fn apply_dwm_panel_frame(
         DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR,
         DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-        DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
+    use windows::Win32::UI::Controls::MARGINS;
     if hwnd == 0 {
         return false;
     }
@@ -1112,6 +1126,25 @@ pub fn apply_dwm_panel_frame(
             &dark_flag as *const _ as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
+        // Borderless WS_POPUP windows must extend the DWM glass sheet into the
+        // client area for Mica / Acrylic system backdrops to render behind DX.
+        let extend = rounded && backdrop_style != crate::config::BackdropStyle::Solid;
+        let margins = if extend {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        };
+        let _ = DwmExtendFrameIntoClientArea(w, &margins);
         let backdrop = dwm_backdrop_type(backdrop_style);
         let _ = DwmSetWindowAttribute(
             w,
@@ -1847,6 +1880,7 @@ mod tests {
         let state = SystemStateCache {
             apps_dark: AtomicBool::new(true),
             system_dark: AtomicBool::new(false),
+            transparency: AtomicBool::new(true),
             proxy: RwLock::new(Some("http://127.0.0.1:8080".into())),
         };
         assert_eq!(
@@ -1855,14 +1889,17 @@ mod tests {
         );
         assert!(state.apps_dark.load(Ordering::Relaxed));
         assert!(!state.system_dark.load(Ordering::Relaxed));
+        assert!(state.transparency.load(Ordering::Relaxed));
 
         *state.proxy.write().unwrap() = Some("http://127.0.0.1:9090".into());
         state.apps_dark.store(false, Ordering::Relaxed);
+        state.transparency.store(false, Ordering::Relaxed);
         assert_eq!(
             cached_system_proxy_url(&state),
             Some("http://127.0.0.1:9090".into())
         );
         assert!(!state.apps_dark.load(Ordering::Relaxed));
+        assert!(!state.transparency.load(Ordering::Relaxed));
     }
 
     #[test]
