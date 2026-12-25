@@ -862,8 +862,7 @@ impl Target {
                     return Some(Err(UNCERTAIN));
                 }
                 while Instant::now() < deadline && !token.is_cancelled() {
-                    if value.CurrentValue().ok()? == text && self.focused() && !token.is_cancelled()
-                    {
+                    if value.CurrentValue().ok()? == text && !token.is_cancelled() {
                         return Some(Ok(()));
                     }
                     thread::sleep(Duration::from_millis(30));
