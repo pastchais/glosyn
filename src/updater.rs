@@ -8,12 +8,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use flate2::read::DeflateDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{config, diagnostics, platform};
 
+mod archive;
 mod handoff;
 pub(crate) mod signature;
 
@@ -1776,39 +1776,52 @@ fn verify_streamed_payload(
     exe_hash: Option<&str>,
     min_payload_bytes: u64,
 ) -> Result<String, String> {
+    verify_download(
+        streamed.file.as_file_mut(),
+        &streamed.asset_sha256,
+        asset_hash,
+        exe_hash,
+        min_payload_bytes,
+    )
+}
+
+fn verify_download(
+    source: &mut (impl Read + Seek),
+    actual_hash: &str,
+    asset_hash: Option<&str>,
+    exe_hash: Option<&str>,
+    min_payload_bytes: u64,
+) -> Result<String, String> {
     if asset_hash.is_none() && exe_hash.is_none() {
         return Err("发布方未提供独立的 SHA-256 校验值。".into());
     }
-    if asset_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&streamed.asset_sha256)) {
+    if asset_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(actual_hash)) {
         return Err("更新文件 SHA-256 校验不匹配。".into());
     }
-    if !streamed.is_zip {
-        if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&streamed.asset_sha256)) {
-            return Err("程序 SHA-256 校验不匹配。".into());
-        }
-        if streamed.size < min_payload_bytes {
-            return Err("发布包中的 Windows 程序无效。".into());
-        }
-        return Ok(streamed.asset_sha256.clone());
-    }
-    streamed
-        .file
+    let mut magic = [0; 2];
+    source
         .rewind()
-        .map_err(|e| format!("定位暂存压缩包失败：{e}"))?;
-    let mut zip_bytes = Vec::with_capacity(streamed.size as usize);
-    streamed
-        .file
-        .as_file_mut()
-        .take(MAX_ZIP_BYTES as u64 + 1)
-        .read_to_end(&mut zip_bytes)
-        .map_err(|e| format!("读取暂存压缩包失败：{e}"))?;
-    let bytes = extract_file_from_zip(&zip_bytes, "glosyn.exe")?;
-    let digest = sha256_hex(&bytes);
+        .and_then(|()| source.read_exact(&mut magic))
+        .map_err(|error| format!("读取暂存更新包失败：{error}"))?;
+    let (digest, size) = match &magic {
+        b"PK" => {
+            let mut hasher = Sha256::new();
+            let size = archive::extract_executable(source, &mut hasher)?;
+            (hex::encode(hasher.finalize()), size)
+        }
+        b"MZ" => {
+            let size = source
+                .seek(std::io::SeekFrom::End(0))
+                .map_err(|error| format!("读取暂存程序大小失败：{error}"))?;
+            (actual_hash.to_owned(), size)
+        }
+        _ => return Err("发布包中的 Windows 程序无效。".into()),
+    };
+    if !(min_payload_bytes..=MAX_ZIP_BYTES as u64).contains(&size) {
+        return Err("发布包中的 Windows 程序体积无效。".into());
+    }
     if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
         return Err("程序 SHA-256 校验不匹配。".into());
-    }
-    if (bytes.len() as u64) < min_payload_bytes || !bytes.starts_with(b"MZ") {
-        return Err("发布包中的 Windows 程序无效。".into());
     }
     Ok(digest)
 }
@@ -2201,12 +2214,15 @@ async fn release_hashes(
     Ok((asset, exe))
 }
 
-pub(crate) fn extract_executable_bytes(payload: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn extract_executable_bytes(
+    payload: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     if payload.starts_with(b"MZ") {
-        Ok(payload.to_vec())
-    } else {
-        extract_file_from_zip(payload, "glosyn.exe")
+        return Ok(std::borrow::Cow::Borrowed(payload));
     }
+    let mut bytes = Vec::new();
+    archive::extract_executable(&mut std::io::Cursor::new(payload), &mut bytes)?;
+    Ok(std::borrow::Cow::Owned(bytes))
 }
 
 fn verified_hash(
@@ -2214,32 +2230,13 @@ fn verified_hash(
     asset_hash: Option<&str>,
     exe_hash: Option<&str>,
 ) -> Result<String, String> {
-    if asset_hash.is_none() && exe_hash.is_none() {
-        return Err("发布方未提供独立的 SHA-256 校验值。".into());
-    }
-    if asset_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256_hex(payload))) {
-        return Err("更新文件 SHA-256 校验不匹配。".into());
-    }
-    let bytes = extract_executable_bytes(payload)?;
-    let digest = sha256_hex(&bytes);
-    if exe_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
-        return Err("程序 SHA-256 校验不匹配。".into());
-    }
-    if bytes.len() < 128 * 1024 || !bytes.starts_with(b"MZ") {
-        return Err("发布包中的 Windows 程序无效。".into());
-    }
-    Ok(digest)
-}
-
-fn read_archive(path: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(MAX_ZIP_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("读取暂存更新包失败：{e}"))?;
-    if bytes.len() > MAX_ZIP_BYTES {
-        return Err("暂存包超过大小上限。".into());
-    }
-    Ok(bytes)
+    verify_download(
+        &mut std::io::Cursor::new(payload),
+        &sha256_hex(payload),
+        asset_hash,
+        exe_hash,
+        128 * 1024,
+    )
 }
 
 pub fn apply_staged_and_restart(
@@ -2273,14 +2270,9 @@ pub fn apply_staged_and_restart(
             launch,
         );
     }
-    if staged.is_zip {
-        let bytes = extract_executable_bytes(&read_archive(&staged.archive)?)?;
-        install_verified(&cur_exe, &bytes, &staged.exe_hash, launch)
-    } else {
-        let file =
-            fs::File::open(&*staged.archive).map_err(|e| format!("读取暂存更新包失败：{e}"))?;
-        install_verified_reader(&cur_exe, file, &staged.exe_hash, launch)
-    }
+    let file =
+        fs::File::open(&*staged.archive).map_err(|error| format!("读取暂存更新包失败：{error}"))?;
+    install_verified_reader(&cur_exe, file, staged.is_zip, &staged.exe_hash, launch)
 }
 
 fn install_verified(
@@ -2289,12 +2281,19 @@ fn install_verified(
     expected: &str,
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    install_verified_reader(current, std::io::Cursor::new(bytes), expected, launch)
+    install_verified_reader(
+        current,
+        std::io::Cursor::new(bytes),
+        false,
+        expected,
+        launch,
+    )
 }
 
 fn install_verified_reader(
     current: &Path,
-    mut source: impl Read,
+    mut source: impl Read + Seek,
+    is_zip: bool,
     expected: &str,
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -2312,11 +2311,15 @@ fn install_verified_reader(
     let mut candidate = tempfile::NamedTempFile::new_in(current.parent().ok_or("缺少安装目录")?)
         .map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
-    let copied = std::io::copy(
-        &mut source.by_ref().take(MAX_ZIP_BYTES as u64 + 1),
-        &mut candidate,
-    )
-    .map_err(|e| format!("暂存新版程序失败：{e}"))?;
+    let copied = if is_zip {
+        archive::extract_executable(&mut source, &mut candidate)?
+    } else {
+        std::io::copy(
+            &mut source.by_ref().take(MAX_ZIP_BYTES as u64 + 1),
+            &mut candidate,
+        )
+        .map_err(|error| format!("暂存新版程序失败：{error}"))?
+    };
     if copied as usize > MAX_ZIP_BYTES {
         return Err("暂存包超过大小上限。".into());
     }
@@ -2513,6 +2516,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+#[cfg(test)]
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &b in bytes {
@@ -2523,106 +2527,6 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
-}
-
-fn u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
-}
-
-/// Safe, zero-unsafe ZIP Central Directory extractor supporting Store (0) and
-/// Deflate (8) entries with full IEEE CRC-32 and uncompressed length verification.
-pub fn extract_file_from_zip(zip: &[u8], target_basename: &str) -> Result<Vec<u8>, String> {
-    if zip.len() < 22 {
-        return Err("ZIP 归档格式无效（体积过小）".into());
-    }
-    let min_eocd = zip.len().saturating_sub(65_557);
-    let mut eocd_pos = None;
-    for pos in (min_eocd..=zip.len() - 22).rev() {
-        if u32_le(zip, pos) == Some(0x0605_4B50) {
-            eocd_pos = Some(pos);
-            break;
-        }
-    }
-    let eocd = eocd_pos.ok_or_else(|| "ZIP 归档缺少中央目录尾记录".to_owned())?;
-    let entry_count = u16_le(zip, eocd + 10).ok_or("ZIP 元数据损坏")? as usize;
-    let cd_offset = u32_le(zip, eocd + 16).ok_or("ZIP 中央目录偏移无效")? as usize;
-
-    let needle = target_basename.to_ascii_lowercase();
-    let mut cursor = cd_offset;
-
-    for _ in 0..entry_count {
-        if u32_le(zip, cursor) != Some(0x0201_4B50) {
-            return Err("ZIP 中央目录条目签名无效".into());
-        }
-        let method = u16_le(zip, cursor + 10).ok_or("ZIP 压缩方式字段损坏")?;
-        let expected_crc = u32_le(zip, cursor + 16).ok_or("ZIP CRC 字段损坏")?;
-        let comp_size = u32_le(zip, cursor + 20).ok_or("ZIP 压缩大小损坏")? as usize;
-        let uncomp_size = u32_le(zip, cursor + 24).ok_or("ZIP 解压大小损坏")? as usize;
-        let name_len = u16_le(zip, cursor + 28).ok_or("ZIP 文件名长度损坏")? as usize;
-        let extra_len = u16_le(zip, cursor + 30).ok_or("ZIP 扩展字段损坏")? as usize;
-        let comment_len = u16_le(zip, cursor + 32).ok_or("ZIP 注释字段损坏")? as usize;
-        let local_off = u32_le(zip, cursor + 42).ok_or("ZIP 本地头偏移损坏")? as usize;
-
-        let name_bytes = zip
-            .get(cursor + 46..cursor + 46 + name_len)
-            .ok_or("ZIP 文件名越界")?;
-        let raw_name = String::from_utf8_lossy(name_bytes);
-        let base = raw_name
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&raw_name)
-            .to_ascii_lowercase();
-
-        cursor = cursor
-            .checked_add(46 + name_len + extra_len + comment_len)
-            .ok_or("ZIP 目录偏移溢出")?;
-
-        if base != needle || raw_name.ends_with('/') || raw_name.ends_with('\\') {
-            continue;
-        }
-        if uncomp_size > MAX_ZIP_BYTES {
-            return Err("目标文件解压体积超出安全上限".into());
-        }
-        if u32_le(zip, local_off) != Some(0x0403_4B50) {
-            return Err("ZIP 本地文件头签名无效".into());
-        }
-        let local_name_len = u16_le(zip, local_off + 26).ok_or("ZIP 本地头损坏")? as usize;
-        let local_extra_len = u16_le(zip, local_off + 28).ok_or("ZIP 本地头损坏")? as usize;
-        let data_start = local_off
-            .checked_add(30 + local_name_len + local_extra_len)
-            .ok_or("ZIP 数据偏移溢出")?;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .ok_or("ZIP 压缩数据长度溢出")?;
-        let comp_slice = zip.get(data_start..data_end).ok_or("ZIP 压缩数据越界")?;
-
-        let out = match method {
-            0 => comp_slice.to_vec(),
-            8 => {
-                let mut decoder = DeflateDecoder::new(comp_slice).take((uncomp_size as u64) + 1);
-                let mut buf = Vec::with_capacity(uncomp_size);
-                decoder
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("解压 {target_basename} 失败：{e}"))?;
-                buf
-            }
-            other => return Err(format!("不支持的 ZIP 压缩算法（method={other}）")),
-        };
-
-        if out.len() != uncomp_size {
-            return Err("ZIP 解压后文件大小与记录不符".into());
-        }
-        if crc32_ieee(&out) != expected_crc {
-            return Err("ZIP 文件 CRC-32 校验失败".into());
-        }
-        return Ok(out);
-    }
-
-    Err(format!("压缩包中未找到 {target_basename}"))
 }
 
 #[cfg(test)]
@@ -2670,9 +2574,17 @@ mod tests {
     use flate2::write::DeflateEncoder;
 
     fn build_minimal_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(payload).unwrap();
-        let comp = enc.finish().unwrap();
+        build_zip(entry_name, payload, 8)
+    }
+
+    fn build_zip(entry_name: &str, payload: &[u8], method: u16) -> Vec<u8> {
+        let comp = if method == 0 {
+            payload.to_vec()
+        } else {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap()
+        };
         let crc = crc32_ieee(payload);
         let name_b = entry_name.as_bytes();
 
@@ -2681,7 +2593,7 @@ mod tests {
         zip.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
         zip.extend_from_slice(&20_u16.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
-        zip.extend_from_slice(&8_u16.to_le_bytes()); // Deflate
+        zip.extend_from_slice(&method.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
         zip.extend_from_slice(&crc.to_le_bytes());
@@ -2698,7 +2610,7 @@ mod tests {
         zip.extend_from_slice(&20_u16.to_le_bytes());
         zip.extend_from_slice(&20_u16.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
-        zip.extend_from_slice(&8_u16.to_le_bytes());
+        zip.extend_from_slice(&method.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
         zip.extend_from_slice(&0_u16.to_le_bytes());
         zip.extend_from_slice(&crc.to_le_bytes());
@@ -2788,13 +2700,85 @@ mod tests {
         let entry_name = "Glosyn-v0.1.0-windows-x64/glosyn.exe";
         let original = b"MZ-mock-pe-payload-for-glosyn-self-updater-verification";
         let zip = build_minimal_zip(entry_name, original);
-        let extracted = extract_file_from_zip(&zip, "glosyn.exe").unwrap();
-        assert_eq!(extracted, original);
+        let extracted = extract_executable_bytes(&zip).unwrap();
+        assert_eq!(extracted.as_ref(), original);
 
         // Corrupting a compressed payload byte (after 30-byte local header + filename) must fail
         let mut corrupted = zip.clone();
         corrupted[30 + entry_name.len() + 2] ^= 0xFF;
-        assert!(extract_file_from_zip(&corrupted, "glosyn.exe").is_err());
+        assert!(extract_executable_bytes(&corrupted).is_err());
+    }
+
+    #[test]
+    fn zip_rejects_disagreeing_headers_and_invalid_windows_payloads() {
+        let zip = build_minimal_zip("folder/glosyn.exe", b"MZtest");
+        for offset in [6, 8, 30] {
+            let mut damaged = zip.clone();
+            damaged[offset] ^= 1;
+            assert!(
+                extract_executable_bytes(&damaged).is_err(),
+                "unexpected acceptance after local header change at {offset}"
+            );
+        }
+        let invalid = build_minimal_zip("glosyn.exe", b"not a Windows program");
+        assert!(extract_executable_bytes(&invalid).is_err());
+        assert!(extract_executable_bytes(&zip[..zip.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn zip_streams_stored_or_deflated_entries_and_propagates_write_failure() {
+        use std::io::Cursor;
+
+        let mut program = vec![0x42; 300_000];
+        program[..2].copy_from_slice(b"MZ");
+        let digest = sha256_hex(&program);
+        for method in [0, 8] {
+            let mut zip = build_zip("Nested\\Glosyn.EXE", &program, method);
+            let length = zip.len();
+            zip[length - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
+            zip.resize(length + u16::MAX as usize, 0);
+            let asset_hash = sha256_hex(&zip);
+            assert_eq!(
+                verified_hash(&zip, Some(&asset_hash), Some(&digest)).unwrap(),
+                digest
+            );
+            assert!(verified_hash(&zip, Some(&asset_hash), Some(&asset_hash)).is_err());
+            let mut short = [0; 32];
+            let result = archive::extract_executable(&mut Cursor::new(&zip), &mut &mut short[..]);
+            assert!(result.is_err());
+            assert_eq!(short, program[..short.len()]);
+        }
+    }
+
+    #[test]
+    fn zip_enforces_declared_size_and_crc_before_installation() {
+        use std::io::Cursor;
+
+        let name = "glosyn.exe";
+        let program = b"MZverified";
+        let zip = build_minimal_zip(name, program);
+        let central = zip.len() - 22 - 46 - name.len();
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(name);
+        fs::write(&current, b"MZold").unwrap();
+        let digest = sha256_hex(program);
+        for (field, value) in [(14, 0_u32), (22, 3), (22, 11), (22, u32::MAX)] {
+            let mut damaged = zip.clone();
+            for offset in [field, central + field + 2] {
+                damaged[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let result =
+                install_verified_reader(&current, Cursor::new(damaged), true, &digest, || {
+                    panic!("damaged package must not be installed")
+                });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&current).unwrap(), b"MZold");
+        }
+        install_verified_reader(&current, Cursor::new(zip), true, &digest, || {
+            assert_eq!(fs::read(&current).unwrap(), program);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
