@@ -647,7 +647,11 @@ fn native_replacement_preview_and_direct_mode() {
             check_window(&model, Mode::Minimal, "replacement-first-use", cx).await;
             assert!(model.read_with(cx, |m, _| m.suggested_pair().is_some()));
             press("escape", cx);
-            wait_for(cx, "cancel returns to editor", |cx| cx.windows().is_empty() && editor.focused()).await;
+            wait_for(cx, "cancel returns to editor", |cx| {
+                let state = model.read(cx);
+                state.mode == Mode::Hidden && !state.replacing() && editor.focused()
+            })
+            .await;
             assert_eq!(editor.text(), SAMPLE);
             model.update(cx, |m, _| {
                 m.settings.language_pair = Some(crate::languages::LanguagePair { native: "zh-HANS".into(), foreign: "en".into() });
@@ -679,7 +683,11 @@ fn native_replacement_preview_and_direct_mode() {
             assert_eq!(editor.text(), SAMPLE);
             press("enter", cx);
             press("enter", cx);
-            wait_for(cx, "confirmed replacement", |cx| !model.read(cx).replacing() && cx.windows().is_empty()).await;
+            wait_for(cx, "confirmed replacement", |cx| {
+                let state = model.read(cx);
+                state.mode == Mode::Hidden && !state.replacing() && editor.focused()
+            })
+            .await;
             assert_eq!(editor.text(), SAMPLE.replacen("quick", corrected, 1));
             editor.undo();
             assert_eq!(editor.text(), SAMPLE);

@@ -330,6 +330,38 @@ fn build_note_fields(
     fields
 }
 
+fn validate_note_field_names(field_names: &[String]) -> Result<(), String> {
+    if field_names.len() < 3 {
+        return Ok(());
+    }
+
+    let has_front_slot = field_names.iter().enumerate().any(|(index, name)| {
+        let lower = name.to_ascii_lowercase();
+        is_front_field(&lower)
+            || (index == 0
+                && !is_meaning_field(&lower)
+                && !is_phonetic_field(&lower)
+                && !is_context_field(&lower))
+    });
+    if !has_front_slot {
+        return Err("Anki 卡片模板缺少安全的词头字段，无法保留原文。".into());
+    }
+
+    let has_meaning_slot = field_names.iter().enumerate().any(|(index, name)| {
+        let lower = name.to_ascii_lowercase();
+        is_meaning_field(&lower)
+            || is_context_field(&lower)
+            || (index > 0
+                && !is_front_field(&lower)
+                && !is_phonetic_field(&lower)
+                && !is_context_field(&lower))
+    });
+    if !has_meaning_slot {
+        return Err("Anki 卡片模板缺少安全的释义字段，无法保留译文。".into());
+    }
+    Ok(())
+}
+
 fn parse_tags(raw: &str) -> Vec<String> {
     let mut tags: Vec<String> = raw
         .split([',', ';', '，', '；', ' '])
@@ -367,6 +399,7 @@ async fn sync_selected(
     if field_names.is_empty() {
         return Err(format!("卡片模板「{model}」没有可用字段。"));
     }
+    validate_note_field_names(&field_names)?;
 
     let notes: Vec<Value> = selected
         .iter()
@@ -765,6 +798,63 @@ mod tests {
             actions,
             vec!["createDeck", "modelFieldNames", "canAddNotes", "addNotes"]
         );
+    }
+
+    #[tokio::test]
+    async fn sync_entries_rejects_templates_without_word_or_meaning_field() {
+        for field_names in [
+            ["Meaning", "IPA", "Example"],
+            ["IPA", "Context", "Meaning"],
+            ["Word", "IPA", "Pronunciation"],
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = requests.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let request = read_http_request(&mut stream).await;
+                    let result = match request["action"].as_str().unwrap() {
+                        "createDeck" => json!(1),
+                        "modelFieldNames" => json!(field_names),
+                        "canAddNotes" => json!([true]),
+                        "addNotes" => json!([999001]),
+                        action => panic!("unexpected action {action}"),
+                    };
+                    received.lock().unwrap().push(request);
+                    write_json_response(&mut stream, result).await;
+                }
+            });
+            let cfg = AnkiSettings {
+                enabled: true,
+                endpoint,
+                ..Default::default()
+            };
+            let entries = [HistoryEntry {
+                source: "alpha".into(),
+                translation: "甲".into(),
+                phonetic: "æl.fə".into(),
+                context_sentence: "Try it.".into(),
+                starred: true,
+                ..Default::default()
+            }];
+
+            let result = sync_entries(&cfg, &entries, true).await;
+            server.abort();
+
+            let requests = requests.lock().unwrap();
+            assert!(
+                result.is_err(),
+                "incompatible fields {field_names:?} accepted: {result:?}, requests: {requests:?}"
+            );
+            assert!(result.unwrap_err().contains("字段"));
+            let actions: Vec<_> = requests
+                .iter()
+                .map(|request| request["action"].as_str().unwrap())
+                .collect();
+            assert_eq!(actions, ["createDeck", "modelFieldNames"]);
+        }
     }
 
     #[tokio::test]
