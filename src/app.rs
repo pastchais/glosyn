@@ -53,14 +53,15 @@ pub struct WhatsNewState {
     pub show_dialog: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LastSnipRegion {
     pub monitor_x: i32,
     pub monitor_y: i32,
     pub monitor_w: u32,
     pub monitor_h: u32,
     pub crop: (u32, u32, u32, u32),
-    pub anchor_logical: Point<f32>,
+    pub monitor_scale: f32,
+    pub anchor_logical: (f32, f32),
     pub text_only: bool,
 }
 
@@ -682,6 +683,7 @@ pub struct GlosynApp {
     history_exit_ready: bool,
     history_exit_requested: bool,
     close_settings_after_save: bool,
+    pending_hotkeys: Option<Box<SettingsSave>>,
     update_history_flush: Option<std_mpsc::Receiver<Result<(), String>>>,
     pub mode: Mode,
     pub badge: BadgeState,
@@ -694,7 +696,7 @@ pub struct GlosynApp {
     pub notice: Option<Notice>,
     pub dark: bool,
     pub hotkey_errors: Vec<String>,
-    autostart_error: Option<String>,
+    pub(crate) autostart_error: Option<String>,
     pub runtime: Option<tokio::runtime::Runtime>,
     lazy_runtime: bool,
     pub wake: Wake,
@@ -952,13 +954,8 @@ impl GlosynApp {
         if ui_host.is_none() && tray.is_none() {
             hotkey_errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
         }
-        let autostart_error = ui_host
-            .is_none()
-            .then(|| {
-                platform::set_autostart(settings.open_at_login)
-                    .err()
-                    .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"))
-            })
+        let autostart_error = (ui_host.is_none() || start_settings)
+            .then(|| platform::check_autostart(settings.login_mode).err())
             .flatten();
 
         let initial_update_due = settings
@@ -977,6 +974,7 @@ impl GlosynApp {
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
+            pending_hotkeys: None,
             update_history_flush: None,
             mode: if hidden {
                 Mode::Hidden
@@ -1072,8 +1070,7 @@ impl GlosynApp {
             app.notify(warning.clone(), true);
         }
         if start_settings {
-            let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Hidden);
-            ui.error = app.autostart_error.clone();
+            let ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Hidden);
             let languages = ui.ocr_languages.clone();
             *app.ocr_languages_cache.borrow_mut() = Some(languages);
             app.settings_ui = Some(ui);
@@ -1169,8 +1166,14 @@ impl GlosynApp {
     }
 
     pub(crate) fn send_resident(&self, message: UiToResident) {
-        if let Some(connection) = &self.ui_host {
-            let _ = connection.send_ui(message);
+        if let Some(connection) = &self.ui_host
+            && let Err(error) = connection.send_ui(message)
+        {
+            diagnostics::warn(
+                diagnostics::Category::System,
+                "resident_send_failed",
+                serde_json::json!({ "reason": error }),
+            );
         }
     }
 
@@ -1185,41 +1188,14 @@ impl GlosynApp {
         self.send_resident(message);
     }
 
-    fn reload_settings_from_resident(&mut self) {
-        let old_cache_path = config::translation_cache_path();
-        match config::load() {
-            Ok(settings) => {
-                let directory_changed = old_cache_path != config::translation_cache_path();
-                let previous_credentials = self.credentials.clone();
-                let previous = std::mem::replace(&mut self.settings, settings);
-                self.credentials = Credentials::load(&self.settings.services);
-                let credentials_changed =
-                    credentials_changed(&previous_credentials, &self.credentials);
-                if let Some(ui) = &mut self.settings_ui {
-                    ui.draft.pin_follow_selection = self.settings.pin_follow_selection;
-                    ui.original_draft.pin_follow_selection = self.settings.pin_follow_selection;
-                }
-                self.dark = self
-                    .settings
-                    .dark_mode
-                    .unwrap_or_else(platform::is_dark_mode);
-                self.apply_instant_side_effects(&previous);
-                if directory_changed || credentials_changed {
-                    let mut extra_paths = Vec::new();
-                    if directory_changed {
-                        extra_paths.push(old_cache_path);
-                    }
-                    self.reset_translation_cache(&extra_paths);
-                }
-                self.wake.send();
-            }
-            Err(error) => self.notify(error, true),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn attach_test_resident(&mut self) -> PipeConnection {
-        let name = crate::ipc::pipe_name_for_current_user(std::process::id() + 1_000_000).unwrap();
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_TEST_ID: AtomicU32 = AtomicU32::new(1_000_000);
+        let name = crate::ipc::pipe_name_for_current_user(
+            std::process::id() + NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed),
+        )
+        .unwrap();
         let server = crate::ipc::PipeServer::new(&name).unwrap();
         self.ui_host = Some(Arc::new(crate::ipc::connect(&name).unwrap()));
         let resident = server.accept().unwrap();
@@ -1248,6 +1224,7 @@ impl GlosynApp {
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
+            pending_hotkeys: None,
             update_history_flush: None,
             mode: Mode::Bubble,
             badge: BadgeState::default(),
@@ -1398,7 +1375,7 @@ impl GlosynApp {
     fn toggle_pin_follow_selection(&mut self) {
         let was_enabled = self.settings.pin_follow_selection;
         self.apply_instant_setting(|settings| {
-            settings.pin_follow_selection = !settings.pin_follow_selection;
+            settings.pin_follow_selection = !was_enabled;
         });
         if self.settings.pin_follow_selection == was_enabled {
             return;
@@ -1427,41 +1404,28 @@ impl GlosynApp {
 
     pub fn apply_instant_setting(&mut self, change: impl Fn(&mut Settings)) {
         self.request_ui_refresh();
+        self.save_quick_setting(change);
+    }
+
+    pub fn repair_autostart(&mut self) {
         if self.instant_setting_blocked() {
             return;
         }
-        let mut next = self.settings.clone();
-        change(&mut next);
-        next.normalize();
-        if let Some(pair) = &next.language_pair
-            && let Err(error) = pair.validate()
-        {
-            if let Some(ui) = &mut self.settings_ui {
-                ui.error = Some(error);
+        let mode = self.settings.login_mode;
+        match platform::save_with_autostart(Some(mode), || {
+            config::save_login_change(&self.settings)
+        }) {
+            Ok(()) => {
+                self.autostart_error = None;
+                self.send_resident(UiToResident::ConfigChanged);
+                self.notify("登录启动项已修复。".into(), false);
             }
-            return;
-        }
-        if let Err((service, err)) = next.services.validate_models() {
-            if let Some(ui) = &mut self.settings_ui {
-                ui.error = Some(format!("{} · {err}", service.label(&next.services)));
+            Err(error) => {
+                self.autostart_error = Some(error.clone());
+                self.notify(error, true);
             }
-            return;
         }
-        if let Err(err) = config::save(&next) {
-            if let Some(ui) = &mut self.settings_ui {
-                ui.error = Some(err.clone());
-            }
-            self.notify(err, true);
-            return;
-        }
-        if let Some(ui) = &mut self.settings_ui {
-            change(&mut ui.draft);
-            change(&mut ui.original_draft);
-            ui.saved_at = Some(Instant::now());
-            ui.manual_save = false;
-        }
-        let previous = std::mem::replace(&mut self.settings, next);
-        self.apply_instant_side_effects(&previous);
+        self.request_ui_refresh();
     }
 
     fn apply_instant_side_effects(&mut self, previous: &Settings) {
@@ -2389,15 +2353,18 @@ impl GlosynApp {
         crop: (u32, u32, u32, u32),
         anchor_logical: Point<f32>,
     ) {
-        self.last_snip_region = Some(LastSnipRegion {
+        let region = LastSnipRegion {
             monitor_x: monitor.x,
             monitor_y: monitor.y,
             monitor_w: monitor.width,
             monitor_h: monitor.height,
+            monitor_scale: monitor.scale,
             crop,
-            anchor_logical,
+            anchor_logical: (anchor_logical.x, anchor_logical.y),
             text_only: self.snip.text_only,
-        });
+        };
+        self.send_resident(UiToResident::RememberSnip(region.clone()));
+        self.last_snip_region = Some(region);
     }
 
     pub fn repeat_last_snip(&mut self) {
@@ -2594,15 +2561,25 @@ impl GlosynApp {
         if same_version(&self.settings.update.last_seen_version, &current) {
             return;
         }
-        self.settings.update.last_seen_version = current.clone();
+        let mut next = self.settings.clone();
+        next.update.last_seen_version = current.clone();
+        if let Err(error) = config::save(&next) {
+            if notify_on_error {
+                self.notify(error, true);
+            } else {
+                diagnostics::warn(
+                    diagnostics::Category::System,
+                    "release_seen_save_failed",
+                    serde_json::json!({ "reason": error }),
+                );
+            }
+            return;
+        }
+        self.settings = next;
+        self.send_resident(UiToResident::ConfigChanged);
         if let Some(ui) = &mut self.settings_ui {
             ui.draft.update.last_seen_version.clone_from(&current);
             ui.original_draft.update.last_seen_version = current;
-        }
-        if let Err(err) = config::save(&self.settings)
-            && notify_on_error
-        {
-            self.notify(err, true);
         }
     }
 
@@ -2660,8 +2637,8 @@ impl GlosynApp {
         )?;
         Some(position_in_monitor(
             &monitor,
-            region.anchor_logical.x,
-            region.anchor_logical.y,
+            region.anchor_logical.0,
+            region.anchor_logical.1,
             width,
             height,
         ))
@@ -3639,20 +3616,38 @@ impl GlosynApp {
     }
 
     fn save_quick_setting(&mut self, change: impl Fn(&mut Settings)) -> bool {
-        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
-            self.notify("正在保存历史或安装更新，请稍候。".into(), true);
+        if self.instant_setting_blocked() {
             return false;
         }
         let mut next = self.settings.clone();
         change(&mut next);
         next.normalize();
-        if let Err(err) = config::save(&next) {
+        let login_changed = next.login_mode != self.settings.login_mode;
+        let saved = if login_changed {
+            platform::save_with_autostart(Some(next.login_mode), || {
+                config::save_login_change(&next)
+            })
+        } else {
+            config::save(&next)
+        };
+        if let Err(err) = saved {
+            if login_changed {
+                self.autostart_error = platform::check_autostart(self.settings.login_mode).err();
+            }
+            if let Some(ui) = &mut self.settings_ui {
+                ui.error = Some(err.clone());
+                ui.saved_at = None;
+            }
             self.notify(err, true);
             return false;
+        }
+        if login_changed {
+            self.autostart_error = None;
         }
         if let Some(ui) = &mut self.settings_ui {
             change(&mut ui.draft);
             change(&mut ui.original_draft);
+            ui.error = None;
             ui.saved_at = Some(Instant::now());
             ui.manual_save = false;
         }
@@ -5442,6 +5437,7 @@ impl GlosynApp {
                     self.handle_badge_selection(selection, true)
                 }
                 ResidentToUi::StartSnip => self.begin_snip(),
+                ResidentToUi::RestoreSnip(region) => self.last_snip_region = Some(region),
                 ResidentToUi::TranslateClipboard => self.translate_clipboard(),
                 ResidentToUi::ToggleMinimal => self.toggle_minimal(),
                 ResidentToUi::FollowSelection { text, source_hwnd } => {
@@ -5451,14 +5447,19 @@ impl GlosynApp {
                     self.capture_follow_selection_from(source_hwnd)
                 }
                 ResidentToUi::DismissBadge => self.request_hide(),
-                ResidentToUi::ReloadSettings => self.reload_settings_from_resident(),
-                ResidentToUi::AutostartError(error) => {
-                    self.autostart_error = Some(error.clone());
+                ResidentToUi::TogglePinFollow => self.toggle_pin_follow_selection(),
+                ResidentToUi::SettingsError(error) => {
                     if let Some(ui) = &mut self.settings_ui {
                         ui.error = Some(error.clone());
+                        ui.saved_at = None;
                     }
                     self.notify(error, true);
                 }
+                ResidentToUi::AutostartError(error) => {
+                    self.autostart_error = Some(error.clone());
+                    self.notify(error, true);
+                }
+                ResidentToUi::HotkeysPrepared(result) => self.finish_hotkey_change(result),
                 ResidentToUi::HotkeyErrors(errors) => {
                     if self.hotkey_errors != errors {
                         if let Some(warning) = errors.first() {
@@ -5595,6 +5596,7 @@ impl GlosynApp {
             self.hide_for_snip();
         }
         let seq = self.next_capture_seq();
+        self.snip.busy = true;
         self.snip.pending_capture = Some((seq, was_visible));
         self.wake.send();
     }
@@ -6126,6 +6128,7 @@ impl GlosynApp {
 
     pub fn open_settings(&mut self) {
         self.invalidate_capture();
+        self.autostart_error = platform::check_autostart(self.settings.login_mode).err();
         if self.mode == Mode::Settings && self.settings_ui.is_some() {
             self.set_mode(Mode::Settings);
             return;
@@ -6149,9 +6152,6 @@ impl GlosynApp {
         *self.ocr_languages_cache.borrow_mut() = Some(languages);
         ui.proxy_status = crate::ui::settings_proxy_status();
         ui.return_mode = return_mode;
-        if ui.error.is_none() {
-            ui.error = self.autostart_error.clone();
-        }
         self.dark = ui.draft.dark_mode.unwrap_or_else(platform::is_dark_mode);
         self.set_mode(Mode::Settings);
     }
@@ -6316,7 +6316,7 @@ impl GlosynApp {
             return Some("请先保存或放弃设置草稿。");
         }
         if !self.snip.pins.is_empty() {
-            return Some("请先关闭桌面贴图。");
+            return Some("请先右键关闭桌面贴图，再重试。");
         }
         if self.replacing() || self.selection_cancel.is_some() || self.clipboard_restoring {
             return Some("请先完成或取消选区操作。");
@@ -6341,6 +6341,9 @@ impl GlosynApp {
         {
             return Some("请等待翻译完成或取消翻译。");
         }
+        if self.pending_hotkeys.is_some() {
+            return Some("请等待快捷键保存完成。");
+        }
         if self.history_busy || self.anki_syncing {
             return Some("请等待历史记录和学习数据保存完成。");
         }
@@ -6351,8 +6354,7 @@ impl GlosynApp {
         if self.update_state.blocks_work() || self.history_exit_ready {
             return;
         }
-        if let Some(reason) = self.unfinished_work() {
-            self.notify(reason.into(), true);
+        if self.show_unfinished_work() {
             return;
         }
         if self.settings.update.auto_update
@@ -6364,6 +6366,28 @@ impl GlosynApp {
         }
     }
 
+    fn show_unfinished_work(&mut self) -> bool {
+        let Some(reason) = self.unfinished_work() else {
+            return false;
+        };
+        if let Some(ui) = &mut self.settings_ui
+            && ui.has_unsaved_changes()
+        {
+            ui.confirm_discard = true;
+            self.set_mode(Mode::Settings);
+        } else if matches!(self.mode, Mode::Hidden | Mode::Badge) {
+            self.restore_focus = false;
+            self.set_mode(if self.replacing() {
+                Mode::Minimal
+            } else {
+                Mode::Bubble
+            });
+        }
+        self.notify(reason.into(), true);
+        self.request_ui_refresh();
+        true
+    }
+
     pub fn apply_ready_update(&mut self, start_hidden: bool) {
         if self.history_exit_ready {
             return;
@@ -6373,8 +6397,7 @@ impl GlosynApp {
         else {
             return;
         };
-        if let Some(reason) = self.unfinished_work() {
-            self.notify(reason.into(), true);
+        if self.show_unfinished_work() {
             return;
         }
         if !self.abort_translations() {
@@ -6559,6 +6582,9 @@ impl GlosynApp {
     }
 
     pub fn save_settings(&mut self) {
+        if self.pending_hotkeys.is_some() {
+            return;
+        }
         if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
             self.notify("正在保存历史，请稍候。".into(), true);
             return;
@@ -6572,7 +6598,7 @@ impl GlosynApp {
             let save = Box::new(SettingsSave::new(ui));
             self.begin_history_task(move |_| Ok(HistoryTaskOutcome::Settings(save)));
         } else {
-            self.persist_settings();
+            self.persist_settings(false);
         }
     }
 
@@ -6585,7 +6611,11 @@ impl GlosynApp {
             self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
             return false;
         }
-        self.persist_settings();
+        self.persist_settings(false);
+        if self.pending_hotkeys.is_some() {
+            self.close_settings_after_save = close;
+            return false;
+        }
         close
             && self
                 .settings_ui
@@ -6593,7 +6623,44 @@ impl GlosynApp {
                 .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
     }
 
-    fn persist_settings(&mut self) {
+    fn finish_hotkey_change(&mut self, result: Result<(), String>) {
+        let Some(save) = self.pending_hotkeys.take() else {
+            return;
+        };
+        let close = std::mem::take(&mut self.close_settings_after_save);
+        if let Err(error) = result {
+            if let Some(ui) = &mut self.settings_ui
+                && save.is_current(ui)
+            {
+                ui.tab = SettingsTab::Hotkeys;
+                ui.error = Some(error.clone());
+                ui.saved_at = None;
+            }
+            self.notify(error, true);
+            return;
+        }
+        if self
+            .settings_ui
+            .as_ref()
+            .is_none_or(|ui| !save.is_current(ui))
+        {
+            self.send_resident(UiToResident::CancelHotkeys);
+            self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
+            return;
+        }
+        self.persist_settings(true);
+        if self
+            .settings_ui
+            .as_ref()
+            .is_none_or(|ui| ui.error.is_some())
+        {
+            self.send_resident(UiToResident::CancelHotkeys);
+        } else if close {
+            self.close_settings();
+        }
+    }
+
+    fn persist_settings(&mut self, prepared: bool) {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
@@ -6642,6 +6709,23 @@ impl GlosynApp {
         let global_keys_changed = GLOBAL_SHORTCUTS.iter().any(|(id, _, _)| {
             self.settings.hotkeys.active_combo(id) != draft.hotkeys.active_combo(id)
         });
+        if global_keys_changed
+            && !prepared
+            && let Some(host) = &self.ui_host
+        {
+            let combos = GLOBAL_SHORTCUTS
+                .iter()
+                .filter_map(|(id, _, _)| draft.hotkeys.active_combo(id).map(str::to_owned))
+                .collect();
+            ui.recording = None;
+            ui.hold_hotkeys = false;
+            ui.saved_at = None;
+            match host.send_ui(UiToResident::PrepareHotkeys(combos)) {
+                Ok(()) => self.pending_hotkeys = Some(Box::new(SettingsSave::new(ui))),
+                Err(error) => ui.error = Some(format!("无法确认快捷键：{error}")),
+            }
+            return;
+        }
         if global_keys_changed && self.ui_host.is_none() {
             if self.hotkeys.is_none() {
                 self.hotkeys = build_hotkeys(&self.settings);
@@ -6661,9 +6745,8 @@ impl GlosynApp {
                 return;
             }
         }
-        let autostart_change = (self.settings.open_at_login != draft.open_at_login
-            || self.autostart_error.is_some())
-        .then_some(draft.open_at_login);
+        let autostart_change =
+            (self.settings.login_mode != draft.login_mode).then_some(draft.login_mode);
         let persist = || -> Result<(), String> {
             if storage_changed {
                 migrated_history = config::save_migrated_settings(
@@ -6708,7 +6791,9 @@ impl GlosynApp {
         ui.draft = draft.clone();
         let was_auto_check = self.settings.update.auto_check;
         let was_auto_update = self.settings.update.auto_update;
-        self.autostart_error = None;
+        if autostart_change.is_some() {
+            self.autostart_error = None;
+        }
         self.settings = draft;
         self.refresh_active_run_settings();
         diagnostics::set_file_logging(self.settings.diagnostics_logging);
@@ -7419,20 +7504,36 @@ fn ocr_language_options() -> Vec<(String, String)> {
     out
 }
 
-fn recapture_snip_region(region: &LastSnipRegion) -> Result<screen::BgraImage, String> {
-    let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
-    let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
-    let monitor = screen::monitor_at_point(center_x, center_y)
-        .filter(|monitor| monitor.x == region.monitor_x && monitor.y == region.monitor_y)
-        .ok_or_else(|| "找不到上次截图所在的显示器".to_owned())?;
+fn validate_snip_region(
+    region: &LastSnipRegion,
+    monitor: &screen::MonitorInfo,
+) -> Result<(), String> {
+    if monitor.x != region.monitor_x
+        || monitor.y != region.monitor_y
+        || monitor.width != region.monitor_w
+        || monitor.height != region.monitor_h
+        || monitor.scale != region.monitor_scale
+    {
+        return Err("显示器位置、分辨率或缩放已改变，请重新框选。".into());
+    }
     let (x, y, width, height) = region.crop;
     if width == 0
         || height == 0
         || x.saturating_add(width) > monitor.width
         || y.saturating_add(height) > monitor.height
     {
-        return Err("上次选区已超出当前屏幕范围。".into());
+        return Err("上次选区已超出当前屏幕范围，请重新框选。".into());
     }
+    Ok(())
+}
+
+fn recapture_snip_region(region: &LastSnipRegion) -> Result<screen::BgraImage, String> {
+    let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
+    let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
+    let monitor = screen::monitor_at_point(center_x, center_y)
+        .ok_or_else(|| "找不到上次截图所在的显示器，请重新框选。".to_owned())?;
+    validate_snip_region(region, &monitor)?;
+    let (x, y, width, height) = region.crop;
     screen::capture_region(
         monitor.x.saturating_add(x as i32),
         monitor.y.saturating_add(y as i32),
@@ -7492,6 +7593,42 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&str, &str, HotkeyAction)] = &[
     (config::HK_MINIMAL, "切换极简模式", HotkeyAction::Minimal),
 ];
 impl Hotkeys {
+    pub(crate) fn prepare(&mut self, combos: &[String]) -> Result<(), String> {
+        self.resume();
+        self.cancel_prepared();
+        for combo in combos {
+            let key = parse_hotkey(combo)
+                .filter(|(modifiers, _)| !modifiers.is_empty())
+                .map(|(modifiers, code)| HotKey::new(Some(modifiers), code));
+            let Some(key) = key else {
+                self.cancel_prepared();
+                return Err(format!("快捷键 {combo} 格式无效。"));
+            };
+            if self.registered.contains(&key) {
+                continue;
+            }
+            if let Err(error) = self.manager.register(key) {
+                self.cancel_prepared();
+                return Err(format!("无法注册快捷键 {combo}，请更换或关闭：{error}"));
+            }
+            self.registered.push(key);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_prepared(&mut self) {
+        self.registered.retain(|key| {
+            if self.map.contains_key(&key.id()) {
+                return true;
+            }
+            if let Err(error) = self.manager.unregister(*key) {
+                self.errors.push(format!("无法释放待保存快捷键：{error}"));
+                return true;
+            }
+            false
+        });
+    }
+
     pub(crate) fn configure(&mut self, settings: &Settings, keep_previous_on_error: bool) {
         if self.suspended {
             self.resume();
@@ -8180,6 +8317,96 @@ mod tests {
     }
 
     #[test]
+    fn hosted_hotkeys_wait_for_the_resident_before_saving() {
+        let mut app = GlosynApp::for_test();
+        let resident = app.attach_test_resident();
+        config::save(&app.settings).unwrap();
+        let before = std::fs::read(config::settings_path()).unwrap();
+        app.open_settings();
+        let editor = app.settings_ui.as_mut().unwrap();
+        editor.draft.hotkeys.panel = "Alt+F7".into();
+        validate_hotkeys(&editor.draft).unwrap();
+        app.save_settings();
+        assert_eq!(app.settings_ui.as_ref().unwrap().error, None);
+        assert_eq!(app.settings.hotkeys.panel, "Ctrl+Alt+A");
+        assert!(app.settings_ui.as_ref().unwrap().has_unsaved_changes());
+        assert_eq!(std::fs::read(config::settings_path()).unwrap(), before);
+        assert!(matches!(
+            resident.receive().unwrap().1,
+            Some(UiToResident::PrepareHotkeys(combos)) if combos.contains(&"Alt+F7".to_owned())
+        ));
+        app.finish_hotkey_change(Err("occupied".into()));
+        assert_eq!(
+            app.settings_ui.as_ref().unwrap().error.as_deref(),
+            Some("occupied")
+        );
+        assert_eq!(std::fs::read(config::settings_path()).unwrap(), before);
+        app.save_settings();
+        app.settings_ui.as_mut().unwrap().draft.hotkeys.panel = "Alt+F6".into();
+        app.finish_hotkey_change(Ok(()));
+        assert_eq!(std::fs::read(config::settings_path()).unwrap(), before);
+        app.save_and_close_settings();
+        app.finish_hotkey_change(Ok(()));
+        assert!(app.settings_ui.is_none());
+        assert_eq!(config::load().unwrap().hotkeys.panel, "Alt+F6");
+    }
+
+    #[test]
+    fn snip_region_survives_host_recreation_without_reusing_pixels_or_text() {
+        let mut monitor = screen::MonitorInfo {
+            x: -1920,
+            y: -120,
+            width: 1920,
+            height: 1080,
+            work_x: -1920,
+            work_y: -120,
+            work_width: 1920,
+            work_height: 1040,
+            scale: 1.5,
+            is_primary: false,
+        };
+        for text_only in [false, true] {
+            let mut original = GlosynApp::for_test();
+            let resident = original.attach_test_resident();
+            original.bubble.source = "not part of the capture metadata".into();
+            original.snip.text_only = text_only;
+            original.remember_last_snip(
+                &monitor,
+                (150, 40, 460, 300),
+                gpui_kit::point(-921.5, 80.0),
+            );
+            let Some(UiToResident::RememberSnip(region)) = resident.receive().unwrap().1 else {
+                panic!("missing capture metadata");
+            };
+            let message = serde_json::to_string(&region).unwrap();
+            assert!(message.len() < 256 && !message.contains(&original.bubble.source));
+            drop(original);
+            drop(resident);
+            let mut next = GlosynApp::for_test();
+            next.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::RestoreSnip(
+                region.clone(),
+            )));
+            assert!(validate_snip_region(&region, &monitor).is_ok());
+            next.mode = Mode::Snip;
+            next.repeat_last_snip();
+            assert_eq!(next.snip.text_only, text_only);
+            assert_eq!(next.snip.pending_repeat.as_ref().unwrap().1, region);
+            next.cancel_snip();
+            assert!(next.snip.pending_repeat.is_none());
+            assert_eq!(next.last_snip_region.as_ref(), Some(&region));
+            let mut outside = region.clone();
+            outside.crop.0 = 1919;
+            assert!(validate_snip_region(&outside, &monitor).is_err());
+            monitor.scale = 1.25;
+            assert!(validate_snip_region(&region, &monitor).is_err());
+            monitor.scale = 1.5;
+            monitor.width = 2560;
+            assert!(validate_snip_region(&region, &monitor).is_err());
+            monitor.width = 1920;
+        }
+    }
+
+    #[test]
     fn saving_unrelated_settings_preserves_registered_hotkey() {
         let mut app = GlosynApp::for_test();
         app.settings = with_hotkeys("Ctrl+Alt+Shift+F11", "", "", "");
@@ -8191,6 +8418,15 @@ mod tests {
         let occupied = with_hotkeys("Ctrl+Alt+Shift+F10", "", "", "");
         let other = build_hotkeys(&occupied).unwrap();
         assert!(other.errors.is_empty());
+        let keys = app.hotkeys.as_mut().unwrap();
+        let original = keys.registered.clone();
+        let prepare = keys.prepare(&["Ctrl+Alt+Shift+F8".into(), occupied.hotkeys.panel.clone()]);
+        assert!(prepare.is_err());
+        assert_eq!(keys.registered, original);
+        keys.prepare(&["Ctrl+Alt+Shift+F8".into()]).unwrap();
+        assert_eq!(keys.registered.len(), original.len() + 1);
+        keys.cancel_prepared();
+        assert_eq!(keys.registered, original);
         app.settings = occupied;
         app.rebuild_hotkeys();
         assert!(!app.hotkey_errors.is_empty());

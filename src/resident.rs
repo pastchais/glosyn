@@ -218,9 +218,7 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
         wake: wake.clone(),
     };
     let mut hotkeys = app::build_hotkeys(&settings).ok_or("无法初始化全局快捷键。")?;
-    let mut autostart_error = platform::set_autostart(settings.open_at_login)
-        .err()
-        .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"));
+    let mut autostart_error = platform::check_autostart(settings.login_mode).err();
     let mut tray_dark = platform::system_dark_snapshot();
     let mut tray_icon = build_tray(&hotkeys.errors, tray_dark);
     let mut input = ResidentInput::default();
@@ -255,6 +253,7 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
 
     let mut settings = settings;
     let mut ui_host = None;
+    let mut last_snip: Option<app::LastSnipRegion> = None;
 
     if let Some(command) = initial_ui_command(hidden, open_settings) {
         start_ui_host(&mut ui_host, &job, &event_tx, command, false)?;
@@ -305,10 +304,16 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                         input.selection_paused = !input.selection_paused;
                         send_ui(&ui_host, ResidentToUi::SelectionPaused(input.selection_paused))?;
                     }
+                    TrayMenuAction::TogglePinFollow if ui_host.is_some() => {
+                        enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TogglePinFollow)?;
+                    }
                     TrayMenuAction::TogglePinFollow => {
-                        settings.pin_follow_selection = !settings.pin_follow_selection;
-                        config::save(&settings)?;
-                        send_ui(&ui_host, ResidentToUi::ReloadSettings)?;
+                        let mut next = settings.clone();
+                        next.pin_follow_selection = !next.pin_follow_selection;
+                        match config::save(&next) {
+                            Ok(()) => settings = next,
+                            Err(error) => platform::show_error(&error),
+                        }
                     }
                     TrayMenuAction::Quit => {
                         if ui_host.as_ref().is_some_and(|host| !host.expected_exit) {
@@ -366,6 +371,9 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                         if input.selection_paused {
                             host.pending.push_front(ResidentToUi::SelectionPaused(true));
                         }
+                        if let Some(region) = &last_snip {
+                            host.pending.push_front(ResidentToUi::RestoreSnip(region.clone()));
+                        }
                         if let Some(error) = autostart_error.take() {
                             host.pending.push_back(ResidentToUi::AutostartError(error));
                         }
@@ -378,6 +386,13 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                     }
                     UiToResident::QuitAll | UiToResident::RequestRestart { .. } => break,
                     UiToResident::HotkeySuspend(recording) => registration = input.record(recording),
+                    UiToResident::PrepareHotkeys(combos) => {
+                        input.record(false);
+                        let result = hotkeys.prepare(&combos);
+                        send_ui(&ui_host, ResidentToUi::HotkeysPrepared(result))?;
+                    }
+                    UiToResident::CancelHotkeys => hotkeys.cancel_prepared(),
+                    UiToResident::RememberSnip(region) => last_snip = Some(region),
                     UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
                     UiToResident::TraySync { pinned, pin_follow, minimal, update_label: label, dark, .. } => {
                         input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
@@ -390,13 +405,22 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                             if let (Some(icon), Some(image)) = (&tray_icon, load_tray_icon(dark)) { let _ = icon.set_icon(Some(image)); }
                         }
                     }
-                    UiToResident::ConfigChanged => {
-                        settings = config::load()?;
-                        reloaded = true;
-                        registration = input.reload();
-                    }
+                    UiToResident::ConfigChanged => match config::load() {
+                        Ok(next) => {
+                            if settings.hotkeys != next.hotkeys {
+                                registration = input.reload();
+                            }
+                            settings = next;
+                            reloaded = true;
+                        }
+                        Err(error) => {
+                            hotkeys.cancel_prepared();
+                            send_ui(&ui_host, ResidentToUi::SettingsError(error))?;
+                        }
+                    },
                 },
                 Ok(Event::Disconnected) => {
+                    hotkeys.cancel_prepared();
                     registration = input.host_hidden();
                     if let Some(mut host) = ui_host.take() {
                         if !host.expected_exit {

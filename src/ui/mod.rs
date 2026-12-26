@@ -1309,9 +1309,7 @@ impl Panel {
                 && m.snip.start.is_none()
             {
                 if m.last_snip_region.is_some() {
-                    let text_only = m.snip.text_only;
                     m.repeat_last_snip();
-                    m.snip.text_only = text_only;
                 } else {
                     return false;
                 }

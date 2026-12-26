@@ -2469,7 +2469,7 @@ impl Panel {
                             .on_click(action(&self.model, GlosynApp::open_settings_about)),
                     )
                     .child(
-                        command("install", "立即更新").on_click(action(&self.model, move |m| {
+                        command("install", "下载更新").on_click(action(&self.model, move |m| {
                             m.start_update_download(info.clone(), true)
                         })),
                     )

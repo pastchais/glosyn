@@ -59,7 +59,7 @@ impl BadgeSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ResidentToUi {
     OpenPanel,
     TogglePanel,
@@ -68,6 +68,7 @@ pub enum ResidentToUi {
     CaptureSelection(Option<BadgeSelection>),
     ReplaceSelection(BadgeSelection),
     StartSnip,
+    RestoreSnip(crate::app::LastSnipRegion),
     TranslateClipboard,
     ToggleMinimal,
     TranslateBadge(BadgeSelection),
@@ -75,8 +76,10 @@ pub enum ResidentToUi {
     FollowSelection { text: String, source_hwnd: isize },
     FollowCapture { source_hwnd: isize },
     DismissBadge,
-    ReloadSettings,
+    TogglePinFollow,
+    SettingsError(String),
     HotkeyErrors(Vec<String>),
+    HotkeysPrepared(Result<(), String>),
     AutostartError(String),
     SelectionPaused(bool),
     PrepareUpdateRestart,
@@ -95,13 +98,16 @@ impl ResidentToUi {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UiToResident {
     Ready,
     HideToResident,
     IdleExit,
     QuitAll,
     HotkeySuspend(bool),
+    PrepareHotkeys(Vec<String>),
+    CancelHotkeys,
+    RememberSnip(crate::app::LastSnipRegion),
     SelectionPaused(bool),
     TraySync {
         pin_follow: bool,

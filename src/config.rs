@@ -240,6 +240,30 @@ pub struct UpdateSettings {
     pub last_seen_version: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePolicy {
+    Manual,
+    Notify,
+    InstallOnExit,
+}
+
+impl UpdateSettings {
+    pub fn policy(&self) -> UpdatePolicy {
+        if !self.auto_check {
+            UpdatePolicy::Manual
+        } else if self.auto_update {
+            UpdatePolicy::InstallOnExit
+        } else {
+            UpdatePolicy::Notify
+        }
+    }
+
+    pub fn set_policy(&mut self, policy: UpdatePolicy) {
+        self.auto_check = policy != UpdatePolicy::Manual;
+        self.auto_update = policy == UpdatePolicy::InstallOnExit;
+    }
+}
+
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
@@ -352,6 +376,43 @@ pub enum BackdropStyle {
     Acrylic,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LoginFlags", into = "LoginFlags")]
+pub enum LoginMode {
+    #[default]
+    Off,
+    Tray,
+    Panel,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LoginFlags {
+    open_at_login: bool,
+    open_panel_at_login: bool,
+}
+
+impl From<LoginFlags> for LoginMode {
+    fn from(flags: LoginFlags) -> Self {
+        if !flags.open_at_login {
+            Self::Off
+        } else if flags.open_panel_at_login {
+            Self::Panel
+        } else {
+            Self::Tray
+        }
+    }
+}
+
+impl From<LoginMode> for LoginFlags {
+    fn from(mode: LoginMode) -> Self {
+        Self {
+            open_at_login: mode != LoginMode::Off,
+            open_panel_at_login: mode == LoginMode::Panel,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -373,7 +434,8 @@ pub struct Settings {
     pub snip_overlay_default: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark_mode: Option<bool>,
-    pub open_at_login: bool,
+    #[serde(flatten)]
+    pub login_mode: LoginMode,
     pub history_enabled: bool,
     /// Zero means manual submission only.
     pub auto_translate_ms: u64,
@@ -748,7 +810,7 @@ impl Default for Settings {
             ocr_minimal: None,
             snip_overlay_default: false,
             dark_mode: None,
-            open_at_login: false,
+            login_mode: LoginMode::Off,
             history_enabled: true,
             auto_translate_ms: 650,
             direct_replacement: false,
@@ -1132,6 +1194,18 @@ pub fn save(settings: &Settings) -> Result<(), String> {
     save_to(settings, &settings_path())
 }
 
+pub fn save_login_change(settings: &Settings) -> Result<(), String> {
+    let path = settings_path();
+    let mut changes = FileChanges::default();
+    changes.backup(&path)?;
+    save_to(settings, &path)?;
+    match read_optional_json::<Settings>(&path) {
+        Ok(Some(saved)) if saved.login_mode == settings.login_mode => Ok(()),
+        Ok(_) => Err(changes.rollback("登录启动偏好写入后校验失败。".into())),
+        Err(error) => Err(changes.rollback(error)),
+    }
+}
+
 pub fn save_to(settings: &Settings, path: &Path) -> Result<(), String> {
     if let Some(pair) = &settings.language_pair {
         pair.validate()?;
@@ -1171,7 +1245,7 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
-        self.update.auto_update &= self.update.auto_check;
+        self.update.set_policy(self.update.policy());
         if self.auto_translate_ms != 0 {
             self.auto_translate_ms = self.auto_translate_ms.clamp(100, 5_000);
         }
@@ -1512,11 +1586,7 @@ impl Settings {
             &after.snip_overlay_default,
         );
         revert(&mut self.dark_mode, &before.dark_mode, &after.dark_mode);
-        revert(
-            &mut self.open_at_login,
-            &before.open_at_login,
-            &after.open_at_login,
-        );
+        revert(&mut self.login_mode, &before.login_mode, &after.login_mode);
         revert(
             &mut self.history_enabled,
             &before.history_enabled,
@@ -1746,6 +1816,55 @@ mod tests {
         };
         assert!(save_to(&s, &file).is_err());
         assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn login_modes_keep_legacy_boolean_and_undo_restores_preference() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.login_mode, LoginMode::Off);
+        for (legacy, mode) in [(false, LoginMode::Off), (true, LoginMode::Tray)] {
+            let original: Settings = serde_json::from_value(serde_json::json!({
+                "openAtLogin": legacy,
+                "otherFuturePreference": true
+            }))
+            .unwrap();
+            assert_eq!(original.login_mode, mode);
+            let mut edited = original.clone();
+            edited.login_mode = LoginMode::Panel;
+            settings = edited.clone();
+            settings.glossary = "draft".into();
+            settings.restore_instant_delta(&original, &edited);
+            assert_eq!(settings.login_mode, mode);
+            assert_eq!(settings.glossary, "draft");
+        }
+        for mode in [LoginMode::Off, LoginMode::Tray, LoginMode::Panel] {
+            settings.login_mode = mode;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["openAtLogin"], mode != LoginMode::Off);
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.login_mode, mode);
+        }
+    }
+
+    #[test]
+    fn update_policy_round_trips_legacy_preferences() {
+        for (check, download, policy) in [
+            (false, false, UpdatePolicy::Manual),
+            (false, true, UpdatePolicy::Manual),
+            (true, false, UpdatePolicy::Notify),
+            (true, true, UpdatePolicy::InstallOnExit),
+        ] {
+            let mut settings: UpdateSettings = serde_json::from_value(serde_json::json!({
+                "autoCheck": check, "autoUpdate": download
+            }))
+            .unwrap();
+            assert_eq!(settings.policy(), policy);
+            settings.set_policy(policy);
+            assert_eq!(
+                (settings.auto_check, settings.auto_update),
+                (check, check && download)
+            );
+        }
     }
 
     #[test]

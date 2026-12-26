@@ -5,73 +5,106 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-/// Register or remove the current executable from the user's Run key.
-pub fn set_autostart(enabled: bool) -> io::Result<()> {
-    save_with_autostart(Some(enabled), || Ok(())).map_err(io::Error::other)
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn login_command(
+    mode: crate::config::LoginMode,
+    exe: &std::path::Path,
+) -> Result<Option<winreg::RegValue>, String> {
+    use crate::config::LoginMode;
+    use std::os::windows::ffi::OsStrExt;
+    use winreg::types::ToRegValue;
+    if mode == LoginMode::Off {
+        return Ok(None);
+    }
+    let mut command = std::ffi::OsString::from("\"");
+    command.push(exe);
+    command.push("\"");
+    if mode == LoginMode::Tray {
+        command.push(" --hidden");
+    }
+    if command.encode_wide().count() > 260 {
+        return Err("登录启动命令超过 260 个字符，请将 Glosyn 移至较短的路径。".into());
+    }
+    Ok(Some(command.to_reg_value()))
+}
+
+fn read_autostart() -> Result<Option<winreg::RegValue>, String> {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE},
+    };
+    match RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_QUERY_VALUE)
+        .and_then(|key| key.get_raw_value("glosyn"))
+    {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法读取登录启动项：{error}")),
+    }
+}
+
+fn desired_autostart(mode: crate::config::LoginMode) -> Result<Option<winreg::RegValue>, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法读取程序路径：{error}"))?;
+    login_command(mode, &exe)
+}
+
+fn verify_autostart(expected: &Option<winreg::RegValue>) -> Result<(), String> {
+    let actual = read_autostart()?;
+    if &actual == expected {
+        return Ok(());
+    }
+    match (actual, expected) {
+        (None, _) => Err("登录启动项尚未登记。".into()),
+        (_, None) => Err("仍有已登记的登录启动项。".into()),
+        _ => Err("登录启动路径或启动参数已变更。".into()),
+    }
+}
+
+pub fn check_autostart(mode: crate::config::LoginMode) -> Result<(), String> {
+    verify_autostart(&desired_autostart(mode)?)
 }
 
 fn commit_autostart<T>(
     previous: &T,
     desired: &T,
     mut write: impl FnMut(&T) -> Result<(), String>,
+    verify: impl Fn(&T) -> Result<(), String>,
     persist: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     write(desired)?;
-    if let Err(mut error) = persist() {
-        if let Err(rollback) = write(previous) {
-            error.push_str(&format!("；还原开机启动项失败：{rollback}"));
+    if let Err(mut error) = verify(desired).and_then(|()| persist()) {
+        if let Err(rollback) = write(previous).and_then(|()| verify(previous)) {
+            error.push_str(&format!("；还原登录启动项失败：{rollback}"));
         }
         return Err(error);
     }
     Ok(())
 }
 
-/// Change the Run value before publishing settings, restoring the exact old bytes
-/// if persistence fails (including an older executable path or registry value type).
 pub fn save_with_autostart(
-    enabled: Option<bool>,
+    mode: Option<crate::config::LoginMode>,
     persist: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     use winreg::{
-        RegKey, RegValue,
-        enums::{HKEY_CURRENT_USER, KEY_READ},
-        types::ToRegValue,
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
     };
-    let Some(enabled) = enabled else {
+    let Some(mode) = mode else {
         return persist();
     };
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if !enabled {
-        match hkcu
-            .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_READ)
-        {
-            Ok(key) => match key.get_raw_value("glosyn") {
-                Ok(_) => drop(key),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return persist(),
-                Err(error) => return Err(format!("无法读取开机启动项：{error}")),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return persist(),
-            Err(error) => return Err(format!("无法读取开机启动项：{error}")),
-        }
+    let desired = desired_autostart(mode)?;
+    let previous = read_autostart()?;
+    if previous == desired {
+        return persist();
     }
-    let (key, _) = hkcu
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
-        .map_err(|error| format!("无法打开开机启动项：{error}"))?;
-    let previous = match key.get_raw_value("glosyn") {
-        Ok(value) => Some(value),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("无法读取开机启动项：{error}")),
-    };
-    let desired = if enabled {
-        let exe = std::env::current_exe().map_err(|error| format!("无法读取程序路径：{error}"))?;
-        Some(format!("\"{}\" --hidden", exe.display()).to_reg_value())
-    } else {
-        None
-    };
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .map_err(|error| format!("无法打开登录启动项：{error}"))?;
     commit_autostart(
         &previous,
         &desired,
-        |value: &Option<RegValue>| {
+        |value| {
             let result = match value {
                 Some(value) => key.set_raw_value("glosyn", value),
                 None => match key.delete_value("glosyn") {
@@ -79,8 +112,9 @@ pub fn save_with_autostart(
                     result => result,
                 },
             };
-            result.map_err(|error| format!("无法更新开机启动项：{error}"))
+            result.map_err(|error| format!("无法更新登录启动项：{error}"))
         },
+        verify_autostart,
         persist,
     )
 }
@@ -2774,12 +2808,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn autostart_distinguishes_tray_panel_and_moved_executables() {
+        use crate::config::LoginMode;
+        use std::path::Path;
+        use winreg::types::FromRegValue;
+        let path = Path::new(r"C:\我的 工具\Glosyn.exe");
+        assert!(login_command(LoginMode::Off, path).unwrap().is_none());
+        for (mode, expected) in [
+            (LoginMode::Tray, r#""C:\我的 工具\Glosyn.exe" --hidden"#),
+            (LoginMode::Panel, r#""C:\我的 工具\Glosyn.exe""#),
+        ] {
+            let value = login_command(mode, path).unwrap().unwrap();
+            assert_eq!(String::from_reg_value(&value).unwrap(), expected);
+            assert_ne!(
+                Some(value),
+                login_command(mode, Path::new(r"D:\Glosyn.exe")).unwrap()
+            );
+        }
+        assert!(login_command(LoginMode::Tray, Path::new(&"a".repeat(259))).is_err());
+    }
+
+    #[test]
+    fn autostart_readback_failure_restores_path_before_publishing_preference() {
+        let value = std::cell::Cell::new("old");
+        let result = commit_autostart(
+            &"old",
+            &"new",
+            |path| {
+                value.set(*path);
+                Ok(())
+            },
+            |path| {
+                if *path == "new" {
+                    Err("readback".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || panic!("preference must not be published"),
+        );
+        assert_eq!(result.unwrap_err(), "readback");
+        assert_eq!(value.get(), "old");
+    }
+
     proptest::proptest! {
         #[test]
         fn autostart_failure_never_commits_settings_or_claims_success(previous in proptest::prelude::any::<bool>()) {
             let saved = std::cell::Cell::new(false);
             let result = commit_autostart(&previous, &!previous,
                 |_| Err("registry denied".into()),
+                |_| Ok(()),
                 || { saved.set(true); Ok(()) },
             );
             proptest::prop_assert!(result.is_err());
@@ -2801,7 +2880,7 @@ mod tests {
                 if rollback_fails && writes.get() == 2 { return Err("rollback denied".into()); }
                 *registry.borrow_mut() = value.clone();
                 Ok(())
-            }, || {
+            }, |_| Ok(()), || {
                 assert_eq!(*registry.borrow(), desired);
                 Err("settings write failed".into())
             });

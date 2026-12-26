@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     app::{ModelList, SettingsTab, SettingsUi, TestState},
-    config::{self, AppSceneRule, BackdropStyle, CustomLlmStyle, ReplacementPolicy, Settings},
+    config::{
+        self, AppSceneRule, BackdropStyle, CustomLlmStyle, LoginMode, ReplacementPolicy, Settings,
+        UpdatePolicy,
+    },
     languages, naming, platform,
     translate::{self, Service},
     updater::{self, UpdateState},
@@ -254,8 +257,14 @@ const SETTING_CATALOG: &[SettingEntry] = &[
     SettingEntry {
         id: "appearance.open_at_login",
         scenario: Scenario::Appearance,
-        label: "开机自动启动",
-        haystack: "开机自动启动 开机 启动 自启 autostart startup login",
+        label: "登录 Windows 后",
+        haystack: "登录 Windows 后 开机自动启动 开机 启动 自启 静默 驻留 托盘 打开面板 修复启动路径 autostart startup login",
+    },
+    SettingEntry {
+        id: "appearance.update_policy",
+        scenario: Scenario::Appearance,
+        label: "版本更新",
+        haystack: "版本更新 手动检查 检查更新 新版提醒 自动更新 后台下载 退出时安装 update",
     },
     // 划词与替换
     SettingEntry {
@@ -885,14 +894,6 @@ fn switch(
                 m.request_ui_refresh();
             })
         })
-}
-fn toggle(
-    model: &Entity<GlosynApp>,
-    label: &'static str,
-    on: bool,
-    set: impl Fn(&mut Settings, bool) + 'static,
-) -> Div {
-    setting(label, switch(model, label, label, on, set))
 }
 /// A switch saved and applied immediately, without going through the draft.
 fn instant_switch(
@@ -1804,6 +1805,115 @@ impl Panel {
                     )
                 }),
         );
+        let mut startup_rows = Vec::new();
+        if search_hit(query, "appearance.open_at_login") {
+            let control = segments(
+                "login-mode",
+                &[
+                    ("关闭", LoginMode::Off),
+                    ("静默驻留托盘", LoginMode::Tray),
+                    ("打开翻译面板", LoginMode::Panel),
+                ],
+                d.login_mode,
+                &m,
+                |settings, mode| settings.login_mode = mode,
+                cx,
+            );
+            let mut login = v_flex().child(setting("登录 Windows 后", control));
+            let issue = m.read(cx).autostart_error.clone();
+            if issue.is_some() || d.login_mode != LoginMode::Off {
+                let repair = if d.login_mode == LoginMode::Off {
+                    "移除启动项"
+                } else {
+                    "修复启动路径"
+                };
+                login = login.child(
+                    row()
+                        .pb_2()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(8.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(issue.clone().unwrap_or_else(|| {
+                                    "已登记。可到系统设置确认是否允许启动。".into()
+                                })),
+                        )
+                        .when(issue.is_some(), |row| {
+                            row.child(
+                                command("repair-login", repair)
+                                    .on_click(action(&m, GlosynApp::repair_autostart)),
+                            )
+                        })
+                        .child(
+                            command("windows-startup", "Windows 启动应用")
+                                .ghost()
+                                .on_click(|_, _, cx| cx.open_url("ms-settings:startupapps")),
+                        ),
+                );
+            }
+            startup_rows.push(login);
+        }
+        if search_hit(query, "appearance.update_policy") {
+            let policy = segments(
+                "update-policy",
+                &[
+                    ("手动检查", UpdatePolicy::Manual),
+                    ("有新版时提醒", UpdatePolicy::Notify),
+                    ("后台下载，退出时安装", UpdatePolicy::InstallOnExit),
+                ],
+                d.update.policy(),
+                &m,
+                |settings, policy| settings.update.set_policy(policy),
+                cx,
+            );
+            let state = &m.read(cx).update_state;
+            let status = match state {
+                UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
+                UpdateState::Checking => "正在检查…".into(),
+                UpdateState::UpToDate { .. } => "已是最新版本".into(),
+                UpdateState::Failed { .. } => "更新失败，查看详情并重试".into(),
+                UpdateState::Available(info) => format!("发现新版本 {}", info.tag),
+                UpdateState::Downloading { progress, .. } => {
+                    updater::format_download_status(progress, true)
+                }
+                UpdateState::ReadyToRestart { info, .. } => format!("{} 已就绪", info.tag),
+                _ => "正在安装更新…".into(),
+            };
+            startup_rows.push(
+                v_flex().child(setting("版本更新", policy)).child(
+                    row()
+                        .pb_2()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status),
+                        )
+                        .child(
+                            command("update-details", "详情与高级选项")
+                                .ghost()
+                                .on_click(action(&m, GlosynApp::open_settings_about)),
+                        )
+                        .when(state.can_auto_check(), |row| {
+                            row.child(
+                                command("check-from-startup", "检查更新")
+                                    .on_click(action(&m, |app| app.check_updates(true))),
+                            )
+                        }),
+                ),
+            );
+        }
+        if !startup_rows.is_empty() {
+            shown += startup_rows.len();
+            body = body.child(group("启动与更新", startup_rows, cx));
+        }
         let mut appearance_rows = Vec::new();
         if search_hit(query, "appearance.theme") {
             appearance_rows.push(setting("外观主题", theme));
@@ -1974,11 +2084,6 @@ impl Panel {
                 d.collapse_llm_thinking,
                 |s, v| s.collapse_llm_thinking = v,
             ));
-        }
-        if search_hit(query, "appearance.open_at_login") {
-            popup_rows.push(toggle(&m, "开机自动启动", d.open_at_login, |d, v| {
-                d.open_at_login = v
-            }));
         }
         if !popup_rows.is_empty() {
             shown += popup_rows.len();
@@ -4305,33 +4410,6 @@ impl Panel {
         let mut rows = vec![
             instant_toggle(
                 &m,
-                "启动及后台自动检测新版本",
-                u.auto_check,
-                |s, v| {
-                    s.update.auto_check = v;
-                    if !v {
-                        s.update.auto_update = false;
-                    }
-                },
-            ),
-            instant_toggle(
-                &m,
-                "发现新版本后自动后台下载并等待重启更新",
-                u.auto_update,
-                |s, v| {
-                    s.update.auto_update = v;
-                    if v {
-                        s.update.auto_check = true;
-                    }
-                },
-            ),
-            div()
-                .pb_2()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("自动检查仅探测版本；开启自动更新后会在后台下载并校验，窗口隐藏且无需管理员权限时自动重启生效，否则在此处等待手动重启。"),
-            instant_toggle(
-                &m,
                 "接收预览版更新 (Pre-release)",
                 u.include_prerelease,
                 |s, v| s.update.include_prerelease = v,
@@ -4364,7 +4442,7 @@ impl Panel {
         let mut actions = row()
             .child(
                 command("check", "检查更新")
-                    .disabled(state.is_busy())
+                    .disabled(!state.can_auto_check())
                     .on_click(action(&m, |m| m.check_updates(true))),
             )
             .child(
@@ -4390,7 +4468,7 @@ impl Panel {
                     )
                 } else if auto_update_enabled {
                     format!(
-                        "新版本 {} 已就绪（关闭窗口后自动重启生效，或立即点击「重启更新」）",
+                        "新版本 {} 已就绪（从托盘退出时安装，也可立即重启更新）",
                         info.tag
                     )
                 } else {

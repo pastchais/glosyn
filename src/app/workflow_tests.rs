@@ -1925,6 +1925,32 @@ fn update_does_not_install_on_hide_or_background_completion() {
 }
 
 #[test]
+fn hidden_exit_reopens_the_original_draft_without_installing() {
+    let mut app = GlosynApp::for_test();
+    app.open_settings();
+    let ui = app.settings_ui.as_mut().unwrap();
+    ui.draft.glossary = "work=工作".to_owned();
+    ui.tab = SettingsTab::Services;
+    app.settings
+        .update
+        .set_policy(config::UpdatePolicy::InstallOnExit);
+    app.update_state = ready_update_for_test();
+    app.request_hide();
+    app.request_exit();
+    assert!(!app.quitting);
+    assert_eq!(app.mode, Mode::Settings);
+    let ui = app.settings_ui.as_ref().unwrap();
+    assert_eq!(ui.tab, SettingsTab::Services);
+    assert_eq!(ui.draft.glossary, "work=工作");
+    assert!(ui.confirm_discard);
+    assert!(app.notice.as_ref().unwrap().text.contains("草稿"));
+    assert!(matches!(
+        app.update_state,
+        crate::updater::UpdateState::ReadyToRestart { .. }
+    ));
+}
+
+#[test]
 fn update_rejects_unsaved_edits_and_in_flight_operations() {
     use crate::updater::UpdateState;
     let mut app = GlosynApp::for_test();
