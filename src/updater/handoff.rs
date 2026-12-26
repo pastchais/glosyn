@@ -2,7 +2,7 @@
 //! The original process keeps the instance lock and launches the replacement at its own privilege level.
 
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
@@ -13,8 +13,8 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
-    PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess, OpenEventW,
+    OpenProcess, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{GUID, PCWSTR, PWSTR, w};
 
 use super::{
-    MAX_ZIP_BYTES, ReleaseInfo, SignedManifest, current_version, extract_executable_bytes,
-    find_sha256_for_name, find_zip_sha256, github_client, github_client_no_proxy, install_verified,
+    MAX_ZIP_BYTES, ReleaseInfo, SignedManifest, current_version, find_sha256_for_name,
+    find_zip_sha256, github_client, github_client_no_proxy, install_verified_reader,
     is_newer_version, parse_release_json, release_from_official_sums, release_hashes, signature,
     verified_hash,
 };
@@ -42,6 +42,96 @@ fn native(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle())
 }
 
+fn startup_name(id: uuid::Uuid) -> Vec<u16> {
+    wide(OsStr::new(&format!("Local\\GlosynUpdateReady-{id}")))
+}
+
+pub(crate) struct Startup {
+    restart: Option<(u32, OwnedHandle)>,
+}
+
+impl Startup {
+    pub(crate) fn from_args(arguments: &[OsString]) -> Result<Self, String> {
+        let Some(token) = arguments
+            .iter()
+            .find_map(|arg| arg.to_str()?.strip_prefix("--update-ready="))
+        else {
+            return Ok(Self { restart: None });
+        };
+        let (pid, id) = token.split_once(':').ok_or("更新交接参数无效。")?;
+        let pid = pid.parse::<u32>().map_err(|error| error.to_string())?;
+        let name = startup_name(uuid::Uuid::parse_str(id).map_err(|error| error.to_string())?);
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) }
+            .map_err(|error| format!("更新交接已取消：{error}"))?;
+        Ok(Self {
+            restart: Some((pid, unsafe { OwnedHandle::from_raw_handle(event.0) })),
+        })
+    }
+
+    pub(crate) fn is_restart(&self) -> bool {
+        self.restart.is_some()
+    }
+
+    pub(crate) fn ready(self) -> Result<(), String> {
+        let cleanup = || {
+            if let Err(error) = super::cleanup_after_startup() {
+                crate::diagnostics::warn(
+                    crate::diagnostics::Category::Updater,
+                    "backup_retained",
+                    serde_json::json!({ "error": error }),
+                );
+            }
+        };
+        if let Some((pid, event)) = self.restart {
+            unsafe { SetEvent(native(&event)) }.map_err(|error| error.to_string())?;
+            std::thread::spawn(move || {
+                if crate::platform::wait_for_process_exit(pid, 30_000).is_ok() {
+                    cleanup();
+                }
+            });
+        } else {
+            super::cleanup_stale_updates_in(&crate::config::data_dir().join("updates"));
+            cleanup();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn launch_and_confirm(
+    command: &mut std::process::Command,
+    timeout_ms: u32,
+) -> Result<(), String> {
+    let id = uuid::Uuid::new_v4();
+    let name = startup_name(id);
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+        .map_err(|error| format!("无法创建启动确认事件：{error}"))?;
+    let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+    let mut child = command
+        .arg(format!("--update-ready={}:{id}", std::process::id()))
+        .spawn()
+        .map_err(|error| format!("启动新版本失败：{error}"))?;
+    let wait = unsafe {
+        WaitForMultipleObjects(
+            &[HANDLE(child.as_raw_handle()), native(&event)],
+            false,
+            timeout_ms,
+        )
+    };
+    if wait.0 == WAIT_OBJECT_0.0 + 1 {
+        return Ok(());
+    }
+    if wait == WAIT_OBJECT_0 {
+        return Err("新版在确认启动前退出。".into());
+    }
+    child
+        .kill()
+        .map_err(|error| format!("无法停止未就绪的新版：{error}"))?;
+    child
+        .wait()
+        .map_err(|error| format!("等待新版退出失败：{error}"))?;
+    Err(format!("等待新版启动超时或失败：{wait:?}"))
+}
+
 struct Signals {
     ready: OwnedHandle,
     commit: OwnedHandle,
@@ -51,8 +141,8 @@ struct Signals {
 impl Signals {
     fn new() -> Result<Self, String> {
         let event = || {
-            let handle =
-                unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?;
+            let handle = unsafe { CreateEventW(None, true, false, None) }
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>(unsafe { OwnedHandle::from_raw_handle(handle.0) })
         };
         Ok(Self {
@@ -63,11 +153,10 @@ impl Signals {
     }
 
     fn handles(&self) -> [usize; 3] {
-        [&self.ready, &self.commit, &self.cancel].map(|h| h.as_raw_handle() as usize)
+        [&self.ready, &self.commit, &self.cancel].map(|handle| handle.as_raw_handle() as usize)
     }
 
     fn from_parent(pid: u32, handles: [usize; 3], executable: &Path) -> Result<Self, String> {
-        use std::os::windows::ffi::OsStringExt;
         let handle = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
@@ -184,7 +273,6 @@ fn duplicate_parent_mapping(
     raw: usize,
     executable: &Path,
 ) -> Result<OwnedHandle, String> {
-    use std::os::windows::ffi::OsStringExt;
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
@@ -532,27 +620,31 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
                 }
                 match github_client() {
                     Ok(client) => match verify_with(&client, tag, &payload).await {
-                        Ok(d) => Ok(d),
-                        Err(err) => {
+                        Ok(digest) => Ok(digest),
+                        Err(error) => {
                             if let Ok(direct) = github_client_no_proxy()
-                                && let Ok(d) = verify_with(&direct, tag, &payload).await
+                                && let Ok(digest) = verify_with(&direct, tag, &payload).await
                             {
-                                return Ok(d);
+                                return Ok(digest);
                             }
-                            Err(err)
+                            Err(error)
                         }
                     },
-                    Err(err) => Err(err),
+                    Err(error) => Err(error),
                 }
             })
         }
     };
     let Ok(digest) = digest else { return 3 };
-    let Ok(bytes) = extract_executable_bytes(&payload) else {
-        return 3;
-    };
-    super::cleanup_old_binary();
-    if install_verified(&current, &bytes, &digest, || signals.await_launch()).is_err() {
+    if install_verified_reader(
+        &current,
+        std::io::Cursor::new(&payload),
+        payload.starts_with(b"PK"),
+        &digest,
+        || signals.await_launch(),
+    )
+    .is_err()
+    {
         return 4;
     }
     0

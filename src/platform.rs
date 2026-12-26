@@ -530,7 +530,7 @@ static INSTANCE_MUTEX: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomi
 
 /// Keep a second process from adding a duplicate tray icon and hotkeys. The
 /// named mutex handle is intentionally kept alive until shutdown or self-update.
-pub fn ensure_single_instance() -> Result<bool, String> {
+pub fn ensure_single_instance(takeover: bool) -> Result<bool, String> {
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
@@ -542,7 +542,7 @@ pub fn ensure_single_instance() -> Result<bool, String> {
     unsafe {
         match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
             Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
+                if GetLastError() == ERROR_ALREADY_EXISTS && !(takeover && take_instance(handle)) {
                     let _ = CloseHandle(handle);
                     Ok(false)
                 } else {
@@ -553,6 +553,32 @@ pub fn ensure_single_instance() -> Result<bool, String> {
             Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(false),
             Err(err) => Err(format!("无法检查已运行的实例：{err}")),
         }
+    }
+}
+
+fn take_instance(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    matches!(
+        unsafe { WaitForSingleObject(handle, 0) },
+        WAIT_OBJECT_0 | WAIT_ABANDONED
+    )
+}
+
+pub(crate) fn handoff_instance(release: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::ReleaseMutex;
+    let raw = INSTANCE_MUTEX.load(std::sync::atomic::Ordering::SeqCst);
+    if raw == 0 {
+        return Ok(());
+    }
+    let handle = HANDLE(raw as *mut _);
+    if release {
+        unsafe { ReleaseMutex(handle) }.map_err(|error| format!("无法交接单实例锁：{error}"))
+    } else if take_instance(handle) {
+        Ok(())
+    } else {
+        Err("旧版未能重新取得单实例锁，请关闭其他 Glosyn 实例。".into())
     }
 }
 
@@ -1670,6 +1696,22 @@ pub fn resolve_badge_clipboard(
             Ok(BadgeClipboardResolution::KeptCurrent)
         }
         _ => Err("无法显示剪贴板恢复提示。".into()),
+    }
+}
+
+pub(crate) fn confirm_cancel_download() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    use windows::core::w;
+
+    unsafe {
+        MessageBoxW(
+            None,
+            w!("更新尚未下载完成。要取消下载并退出 Glosyn 吗？"),
+            w!("Glosyn · 正在下载更新"),
+            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
+        ) == IDYES
     }
 }
 

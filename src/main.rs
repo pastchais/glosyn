@@ -96,14 +96,27 @@ fn main() {
         platform::show_error(&err);
         return;
     }
+    let startup = match updater::Startup::from_args(&arguments) {
+        Ok(startup) => startup,
+        Err(error) => {
+            diagnostics::warn(
+                diagnostics::Category::Updater,
+                "invalid_handoff",
+                serde_json::json!({ "error": error }),
+            );
+            return;
+        }
+    };
+    let restarting = startup.is_restart();
     let handoff_deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_000);
     let is_update_restart = arguments.iter().any(|arg| arg == "--updated-from")
         || arguments
             .iter()
             .any(|arg| arg.to_string_lossy().starts_with("--updated-from="));
     loop {
-        match platform::ensure_single_instance() {
+        match platform::ensure_single_instance(restarting) {
             Ok(true) => break,
+            _ if restarting => return,
             Err(err) => {
                 platform::show_error(&err);
                 return;
@@ -132,6 +145,7 @@ fn main() {
     let (settings, settings_existed) = loop {
         match config::load_with_existed() {
             Ok(loaded) => break loaded,
+            Err(_) if restarting => return,
             Err(err) => {
                 use windows::Win32::UI::WindowsAndMessaging::{
                     IDRETRY, MB_ICONERROR, MB_RETRYCANCEL, MessageBoxW,
@@ -154,16 +168,19 @@ fn main() {
     };
     let single_process = arguments.iter().any(|arg| arg == "--single-process");
     if single_process {
-        desktop::run(settings, settings_existed);
+        desktop::run(settings, settings_existed, startup);
     } else {
         let hidden = arguments.iter().any(|arg| arg == "--hidden");
         let open_settings = arguments.iter().any(|arg| arg == "--settings");
-        if let Err(error) = resident::run(settings, open_settings, hidden) {
+        if let Err(error) = resident::run(settings, open_settings, hidden, startup) {
             diagnostics::warn(
                 diagnostics::Category::System,
                 "resident_fallback",
                 serde_json::json!({ "reason": error }),
             );
+            if restarting {
+                return;
+            }
             let restart = std::env::current_exe().and_then(|exe| {
                 std::process::Command::new(exe)
                     .args(fallback_arguments(&arguments))

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
+use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -141,13 +142,12 @@ fn apply_panel_frame(window: &Window, mode: Mode, dark: bool, backdrop: Backdrop
     platform::apply_dwm_panel_frame(platform::main_window(), mode != Mode::Snip, dark, backdrop);
 }
 
-pub fn run(settings: Settings, settings_existed: bool) {
+pub fn run(settings: Settings, settings_existed: bool, startup: crate::updater::Startup) {
     application().run(move |cx| {
         gpui_kit::init(cx);
         let (wake, rx) = Wake::channel();
         let model = cx.new(|_| GlosynApp::new(wake, settings, settings_existed));
-        crate::updater::cleanup_old_binary();
-        drive(model, rx, cx);
+        drive_with_ready(model, rx, cx, move || startup.ready());
     });
 }
 
@@ -170,14 +170,25 @@ pub fn run_ui_host(
                 prewarm,
             )
         });
-        let _ = connection.send_ui(crate::ipc::UiToResident::Ready);
-        crate::updater::cleanup_old_binary();
-        drive(model, rx, cx);
+        drive_with_ready(model, rx, cx, move || {
+            connection.send_ui(crate::ipc::UiToResident::Ready)
+        });
     });
     Ok(())
 }
 
+#[cfg(test)]
 fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
+    drive_with_ready(model, rx, cx, || Ok(()));
+}
+
+fn drive_with_ready(
+    model: Entity<GlosynApp>,
+    rx: async_channel::Receiver<()>,
+    cx: &App,
+    ready: impl FnOnce() -> Result<(), String> + 'static,
+) {
+    let mut ready = Some(ready);
     model.read(cx).install_badge_click_handler();
     let initial_hidden = {
         let app = model.read(cx);
@@ -193,7 +204,18 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
             let mut overlay_image: Option<Arc<RenderImage>> = None;
             let mut idle_exit = false;
             loop {
+                let panel_blocker = active.and_then(|(_, handle)| {
+                    handle.update(cx, |_, window, cx| {
+                        if window.has_active_dialog(cx) {
+                            return Some("请先完成或取消当前对话框。");
+                        }
+                        let root = window.root::<gpui_kit::base::Root>().flatten()?;
+                        let panel = root.read(cx).view().clone().downcast::<Panel>().ok()?;
+                        panel.read(cx).has_bilingual_work(cx).then_some("双语调整只保留在当前视图，请先复制需要的内容并关闭双语对照。")
+                    }).ok().flatten()
+                });
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
+                    m.panel_blocker = panel_blocker;
                     #[cfg(test)]
                     let dirty = m.drain_events_with_dirty();
                     #[cfg(not(test))]
@@ -225,7 +247,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     )
                 });
                 let (has_pins, pending, preview) = model.read_with(cx, |m, _| {
-                    (!m.snip.pins.is_empty(), m.unfinished_work().is_some() || m.update_state.is_busy(), m.snip_overlay_image().cloned())
+                    (!m.snip.pins.is_empty(), m.unfinished_work().is_some() || m.update_state.blocks_work(), m.snip_overlay_image().cloned())
                 });
                 if (preview != overlay_image || quit) && let Some(old) = overlay_image.take() {
                     cx.update(|cx| cx.drop_image(old, None));
@@ -394,6 +416,15 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     } else if revision != Some(serial) {
                         cx.update(|cx| place_window(&model, cx));
                     }
+                }
+                if let Some(ready) = ready.take() && let Err(error) = ready() {
+                    crate::diagnostics::warn(
+                        crate::diagnostics::Category::System,
+                        "startup_handshake_failed",
+                        serde_json::json!({ "reason": error }),
+                    );
+                    cx.update(|cx| cx.quit());
+                    break;
                 }
                 revision = Some(serial);
                 let warm_deadline = hidden_since.map(|since| since + warm_window_grace());

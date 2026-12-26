@@ -30,10 +30,18 @@ pub(super) struct BilingualView {
     jobs: RefCell<SegmentJobs>,
     errors: RefCell<HashMap<usize, String>>,
     editing: Cell<Option<(usize, bool)>>,
+    changed: Cell<bool>,
     page: Cell<usize>,
 }
 
 impl BilingualView {
+    fn unfinished(&self) -> bool {
+        self.open.get()
+            && (self.changed.get()
+                || self.editing.get().is_some()
+                || self.jobs.borrow().has_pending())
+    }
+
     fn is_active(&self, run_id: u64, service: Service) -> bool {
         self.open.get() && self.active.get() == Some((run_id, service))
     }
@@ -91,6 +99,7 @@ impl BilingualView {
         self.jobs.borrow_mut().clear();
         self.errors.borrow_mut().clear();
         self.editing.set(None);
+        self.changed.set(false);
         self.page.set(0);
         self.bump_stamp();
         true
@@ -2470,7 +2479,7 @@ impl Panel {
                     )
                     .child(
                         command("install", "下载更新").on_click(action(&self.model, move |m| {
-                            m.start_update_download(info.clone(), true)
+                            m.start_update_download(&info.tag)
                         })),
                     )
                     .child(
@@ -3463,7 +3472,9 @@ impl Panel {
         }
         match result {
             Ok(text) if !text.trim().is_empty() => {
-                doc.apply_result(request, text.trim());
+                if doc.apply_result(request, text.trim()) {
+                    self.bilingual.changed.set(true);
+                }
                 self.bilingual
                     .errors
                     .borrow_mut()
@@ -3512,10 +3523,23 @@ impl Panel {
         if current.source != source || current.translation != old_translation {
             return;
         }
-        doc.update_translation(segment_id, text);
+        if text != old_translation && doc.update_translation(segment_id, text) {
+            self.bilingual.changed.set(true);
+        }
         drop(doc_ref);
         self.bilingual.jobs.borrow_mut().cancel(segment_id);
         self.bilingual.errors.borrow_mut().remove(&segment_id);
+    }
+
+    pub(crate) fn has_bilingual_work(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        self.bilingual.unfinished()
+            && !model.bubble.dirty
+            && model
+                .bubble
+                .cards
+                .iter()
+                .any(|card| self.bilingual.is_active(card.run_id, card.service))
     }
 
     fn toggle_bilingual_input(
@@ -4452,6 +4476,20 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn bilingual_work_blocks_exit_only_until_the_view_is_closed() {
+        let mut view = BilingualView::default();
+        view.toggle(7, Service::Google);
+        assert!(!view.unfinished());
+        view.editing.set(Some((0, false)));
+        assert!(view.unfinished());
+        view.editing.set(None);
+        view.changed.set(true);
+        assert!(view.unfinished());
+        view.toggle(7, Service::Google);
+        assert!(!view.unfinished());
+    }
 
     #[test]
     fn bilingual_view_rejects_stale_click_stamps_and_exports_markdown_on_demand() {

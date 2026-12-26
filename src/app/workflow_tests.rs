@@ -825,7 +825,7 @@ fn busy_updater_parks_an_expired_timer() {
     let mut app = offline_app();
     app.mode = Mode::Hidden;
     app.settings.update.auto_check = true;
-    app.next_auto_update_check = Some(Instant::now() - Duration::from_secs(1));
+    app.updates.as_mut().unwrap().expire_for_test();
     app.update_state = crate::updater::UpdateState::Checking;
     app.drain_events();
     assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
@@ -838,10 +838,11 @@ fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved
     use crate::updater::UpdateState;
 
     let mut app = offline_app();
-    app.handle_app_event(AppEvent::UpdateChecked {
-        manual: false,
+    app.update_state = UpdateState::Checking;
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Checked {
+        seq: 0,
         result: Err("网络不可达".into()),
-    });
+    }));
     match &app.update_state {
         UpdateState::Failed { message, info, .. } => {
             assert_eq!(message, "网络不可达");
@@ -852,15 +853,16 @@ fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved
     assert!(app.notice.is_none());
 
     // Subsequent check result overwrites retained error
-    app.handle_app_event(AppEvent::UpdateChecked {
-        manual: false,
+    app.update_state = UpdateState::Checking;
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Checked {
+        seq: 0,
         result: Ok(None),
-    });
+    }));
     assert!(matches!(app.update_state, UpdateState::UpToDate { .. }));
 
     // ReadyToRestart must not be clobbered by a due automatic check timer
     app.settings.update.auto_check = true;
-    app.next_auto_update_check = Some(Instant::now() - Duration::from_secs(1));
+    app.updates.as_mut().unwrap().expire_for_test();
     app.update_state = ready_update_for_test();
     assert!(app.next_deadline().is_none_or(|due| due > Instant::now()));
     let UpdateState::ReadyToRestart { info, staged } = ready_update_for_test() else {
@@ -902,7 +904,6 @@ fn canceling_download_restores_available_and_ignores_stale_events() {
         inline_exe_sha256: None,
         signed_manifest: None,
     };
-    app.download_seq = 5;
     app.update_state = UpdateState::Downloading {
         info: info.clone(),
         progress: DownloadProgress::initial(info.asset_size),
@@ -911,9 +912,8 @@ fn canceling_download_restores_available_and_ignores_stale_events() {
     app.cancel_update_download();
     assert!(matches!(app.update_state, UpdateState::Available(ref i) if i.tag == "v99.0.0"));
 
-    // Late progress/staged events from canceled seq=5 must be ignored
-    app.handle_app_event(AppEvent::UpdateProgress {
-        seq: 5,
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Progress {
+        seq: 0,
         progress: DownloadProgress {
             phase: DownloadPhase::Downloading,
             downloaded: 1024,
@@ -923,13 +923,11 @@ fn canceling_download_restores_available_and_ignores_stale_events() {
             attempt: 1,
             total_sources: 2,
         },
-    });
-    app.handle_app_event(AppEvent::UpdateStaged {
-        seq: 5,
-        info: info.clone(),
-        manual: true,
+    }));
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Staged {
+        seq: 0,
         result: Ok(StagedUpdate::invalid_for_test()),
-    });
+    }));
     assert!(matches!(app.update_state, UpdateState::Available(ref i) if i.tag == "v99.0.0"));
 }
 
@@ -941,7 +939,6 @@ fn tray_download_progress_tracks_current_events_and_source_changes() {
     let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
         unreachable!()
     };
-    app.download_seq = 7;
     app.update_state = UpdateState::Downloading {
         info,
         progress: DownloadProgress::initial(Some(100)),
@@ -953,15 +950,15 @@ fn tray_download_progress_tracks_current_events_and_source_changes() {
     );
 
     for (seq, downloaded, total, label) in [
-        (7, 75, Some(100), "正在下载 v99.0.0（75%）…"),
+        (0, 75, Some(100), "正在下载 v99.0.0（75%）…"),
         (6, 90, Some(100), "正在下载 v99.0.0（75%）…"),
-        (7, 80, None, "正在下载 v99.0.0…"),
-        (7, 80, Some(0), "正在下载 v99.0.0…"),
-        (7, 150, Some(100), "正在下载 v99.0.0（100%）…"),
-        (7, 0, Some(200), "正在下载 v99.0.0（0%）…"),
-        (7, 1, Some(200), "正在下载 v99.0.0（0%）…"),
+        (0, 80, None, "正在下载 v99.0.0…"),
+        (0, 80, Some(0), "正在下载 v99.0.0…"),
+        (0, 150, Some(100), "正在下载 v99.0.0（100%）…"),
+        (0, 0, Some(200), "正在下载 v99.0.0（0%）…"),
+        (0, 1, Some(200), "正在下载 v99.0.0（0%）…"),
     ] {
-        app.handle_app_event(AppEvent::UpdateProgress {
+        app.handle_app_event(AppEvent::Update(UpdateEvent::Progress {
             seq,
             progress: DownloadProgress {
                 phase: DownloadPhase::Downloading,
@@ -972,7 +969,7 @@ fn tray_download_progress_tracks_current_events_and_source_changes() {
                 attempt: 1,
                 total_sources: 2,
             },
-        });
+        }));
         assert_eq!(
             app.tray_menu_state.lock().unwrap().update_label.as_deref(),
             Some(label),
@@ -1866,8 +1863,26 @@ fn failed_exit_save_reopens_a_visible_error_and_retries_without_losing_history()
     );
 }
 
+fn stage_update_for_test(app: &mut GlosynApp) {
+    let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
+        unreachable!()
+    };
+    app.update_state = UpdateState::Downloading {
+        info,
+        progress: crate::updater::DownloadProgress::initial(None),
+    };
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Staged {
+        seq: 0,
+        result: Ok(crate::updater::StagedUpdate::invalid_for_test()),
+    }));
+    assert!(matches!(
+        app.update_state,
+        UpdateState::ReadyToRestart { .. }
+    ));
+}
+
 fn ready_update_for_test() -> crate::updater::UpdateState {
-    use crate::updater::{ReleaseInfo, StagedUpdate, UpdateState};
+    use crate::updater::{ReleaseInfo, StagedInfo, UpdateState};
     UpdateState::ReadyToRestart {
         info: ReleaseInfo {
             tag: "v99.0.0".into(),
@@ -1884,7 +1899,9 @@ fn ready_update_for_test() -> crate::updater::UpdateState {
             inline_exe_sha256: None,
             signed_manifest: None,
         },
-        staged: StagedUpdate::invalid_for_test(),
+        staged: StagedInfo {
+            needs_elevation: false,
+        },
     }
 }
 
@@ -1901,19 +1918,17 @@ fn update_does_not_install_on_hide_or_background_completion() {
             app.request_hide();
         } else {
             app.mode = Mode::Hidden;
-            let UpdateState::ReadyToRestart { info, staged } = app.update_state.clone() else {
+            let UpdateState::ReadyToRestart { info, .. } = app.update_state.clone() else {
                 unreachable!()
             };
             app.update_state = UpdateState::Downloading {
                 progress: crate::updater::DownloadProgress::initial(None),
                 info: info.clone(),
             };
-            app.handle_app_event(AppEvent::UpdateStaged {
-                seq: app.download_seq,
-                info,
-                manual: false,
-                result: Ok(staged),
-            });
+            app.handle_app_event(AppEvent::Update(UpdateEvent::Staged {
+                seq: 0,
+                result: Ok(crate::updater::StagedUpdate::invalid_for_test()),
+            }));
         }
         assert_eq!(app.mode, Mode::Hidden);
         assert!(matches!(
@@ -1921,6 +1936,74 @@ fn update_does_not_install_on_hide_or_background_completion() {
             UpdateState::ReadyToRestart { .. }
         ));
         assert!(!app.quitting);
+    }
+}
+
+#[test]
+fn hosted_update_forwards_only_an_install_intent_and_preserves_dialog_edits() {
+    for (on_exit, intent) in [(true, InstallIntent::Exit), (false, InstallIntent::Restart)] {
+        let mut app = GlosynApp::for_test();
+        let resident = app.attach_test_resident();
+        app.settings
+            .update
+            .set_policy(config::UpdatePolicy::InstallOnExit);
+        app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::UpdateState {
+            state: Box::new(ready_update_for_test()),
+            manual: false,
+        }));
+        assert!(app.updates.is_none());
+        app.panel_blocker = Some("请先完成或取消当前对话框。");
+        app.request_exit();
+        assert!(!app.quitting);
+        assert!(app.notice.as_ref().unwrap().text.contains("对话框"));
+        assert!(matches!(
+            app.update_state,
+            UpdateState::ReadyToRestart { .. }
+        ));
+        app.panel_blocker = None;
+        if on_exit {
+            app.request_exit();
+        } else {
+            app.apply_ready_update(false);
+        }
+        assert!(matches!(app.update_state, UpdateState::Installing));
+        assert_eq!(
+            resident.receive().unwrap().1,
+            Some(UiToResident::Update(UpdateRequest::Install {
+                tag: "v99.0.0".into(),
+                intent,
+            }))
+        );
+    }
+}
+
+#[test]
+fn automatic_exit_never_elevates_or_installs_a_skipped_or_manual_release() {
+    for (policy, elevation, skip) in [
+        (config::UpdatePolicy::InstallOnExit, true, false),
+        (config::UpdatePolicy::InstallOnExit, false, true),
+        (config::UpdatePolicy::Notify, false, false),
+        (config::UpdatePolicy::Manual, false, false),
+    ] {
+        let mut app = GlosynApp::for_test();
+        app.settings.update.set_policy(policy);
+        app.update_state = ready_update_for_test();
+        if let UpdateState::ReadyToRestart {
+            ref mut staged,
+            ref info,
+        } = app.update_state
+        {
+            staged.needs_elevation = elevation;
+            if skip {
+                app.settings.update.skipped_version = info.tag.clone();
+            }
+        }
+        app.request_exit();
+        assert!(app.quitting);
+        assert!(matches!(
+            app.update_state,
+            UpdateState::ReadyToRestart { .. }
+        ));
     }
 }
 
@@ -2015,7 +2098,7 @@ proptest::proptest! {
         card.finished = true;
         app.bubble.cards.push(card);
         app.history_dirty = true;
-        app.update_state = ready_update_for_test();
+        stage_update_for_test(&mut app);
         app.apply_ready_update(false);
         let mut blocked_all = matches!(app.update_state, UpdateState::SavingHistory { .. });
         for action in actions {
@@ -2039,7 +2122,7 @@ proptest::proptest! {
         let installing = matches!(app.update_state, UpdateState::Installing);
         for _ in 0..3 { app.apply_ready_update(false); }
         let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let one_install = matches!(&event, AppEvent::UpdateInstalled { result: Err(_), .. });
+        let one_install = matches!(&event, AppEvent::Update(UpdateEvent::Installed { result: Err(_), .. }));
         app.handle_app_event(event);
         let no_duplicate = app.event_rx.try_recv().is_err();
         prop_assert!(blocked_all);
@@ -2088,7 +2171,7 @@ fn deferred_flashcard_reviews_during_update_are_saved_in_order() {
         })
         .unwrap();
     app.history_writer = Some(writer);
-    app.update_state = ready_update_for_test();
+    stage_update_for_test(&mut app);
     app.apply_ready_update(false);
     assert!(matches!(
         app.update_state,
@@ -2122,7 +2205,7 @@ fn deferred_flashcard_reviews_during_update_are_saved_in_order() {
     let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(matches!(
         &event,
-        AppEvent::UpdateInstalled { result: Err(_), .. }
+        AppEvent::Update(UpdateEvent::Installed { result: Err(_), .. })
     ));
     app.handle_app_event(event);
 }
@@ -2151,7 +2234,7 @@ fn update_waits_for_history_and_failed_save_is_retryable() {
         .unwrap();
     assert!(writer.flush(&mut app.history).is_err());
     app.history_writer = Some(writer);
-    app.update_state = ready_update_for_test();
+    stage_update_for_test(&mut app);
     app.apply_ready_update(false);
     let installed = matches!(app.update_state, UpdateState::Installing);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -3730,19 +3813,18 @@ fn monolingual_same_language_result_auto_reroutes_once_without_looping() {
 
 #[test]
 fn failed_update_install_retains_staged_artifact_for_retry() {
-    use crate::updater::{StagedUpdate, UpdateState};
+    use crate::updater::UpdateState;
 
     let mut app = offline_app();
     let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
         unreachable!()
     };
-    let staged = StagedUpdate::invalid_for_test();
+    stage_update_for_test(&mut app);
     app.update_state = UpdateState::Installing;
-    app.handle_app_event(AppEvent::UpdateInstalled {
+    app.handle_app_event(AppEvent::Update(UpdateEvent::Installed {
         info: info.clone(),
-        staged,
         result: Err("file locked by antivirus".into()),
-    });
+    }));
     match &app.update_state {
         UpdateState::Failed {
             message,

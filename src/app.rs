@@ -27,6 +27,10 @@ use crate::selection;
 use crate::translate::cache::{QueryKey, TranslationCache};
 use crate::translate::{self, Request, RunEvent, Service, TranslateError, providers};
 use crate::trigger::{self, TriggerConfig, TriggerEvent, TriggerHandle};
+use crate::updater::UpdateState;
+use crate::updater::session::{
+    self, Event as UpdateEvent, InstallIntent, Request as UpdateRequest,
+};
 
 mod replacement;
 mod snip;
@@ -578,25 +582,7 @@ pub enum AppEvent {
         card: Option<Service>,
         result: Result<Option<translate::DictionaryEntry>, String>,
     },
-    UpdateChecked {
-        manual: bool,
-        result: Result<Option<crate::updater::ReleaseInfo>, String>,
-    },
-    UpdateProgress {
-        seq: u64,
-        progress: crate::updater::DownloadProgress,
-    },
-    UpdateStaged {
-        seq: u64,
-        info: crate::updater::ReleaseInfo,
-        manual: bool,
-        result: Result<crate::updater::StagedUpdate, String>,
-    },
-    UpdateInstalled {
-        info: crate::updater::ReleaseInfo,
-        staged: crate::updater::StagedUpdate,
-        result: Result<(), String>,
-    },
+    Update(UpdateEvent),
     WindowProbeFinished(Result<String, String>),
     AnkiTested {
         endpoint: String,
@@ -734,10 +720,8 @@ pub struct GlosynApp {
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
-    download_seq: u64,
-    download_handle: Option<tokio::task::AbortHandle>,
-    next_auto_update_check: Option<Instant>,
-    auto_update_failures: u32,
+    updates: Option<session::Session>,
+    pub(crate) panel_blocker: Option<&'static str>,
     pub probe_running: bool,
     pub probe_status: Option<String>,
     pub anki_testing: bool,
@@ -765,9 +749,6 @@ impl Drop for GlosynApp {
         self.clear_replacement_back_translation();
         if let Some(cancel) = self.selection_cancel.take() {
             cancel.cancel();
-        }
-        if let Some(handle) = self.download_handle.take() {
-            handle.abort();
         }
         // The desktop exit gate completes persistence before the model is dropped.
         platform::destroy_window(self.tray_popup_hwnd);
@@ -860,8 +841,13 @@ impl GlosynApp {
         if ui_host.is_none() {
             let wake_tx = event_tx.clone();
             let wake_ctx = wake.clone();
-            platform::spawn_wakeup_listener(move |_restart, open_settings| {
-                let _ = wake_tx.send(AppEvent::Wakeup { open_settings });
+            platform::spawn_wakeup_listener(move |restart, open_settings| {
+                let event = if restart {
+                    AppEvent::ResidentCommand(ResidentToUi::Shutdown)
+                } else {
+                    AppEvent::Wakeup { open_settings }
+                };
+                let _ = wake_tx.send(event);
                 wake_ctx.send();
             });
         }
@@ -958,10 +944,14 @@ impl GlosynApp {
             .then(|| platform::check_autostart(settings.login_mode).err())
             .flatten();
 
-        let initial_update_due = settings
-            .update
-            .auto_check
-            .then(|| Instant::now() + Duration::from_secs(6));
+        let updates = ui_host.is_none().then(|| {
+            let sender = event_tx.clone();
+            let wake = wake.clone();
+            session::Session::new(&settings.update, move |event| {
+                let _ = sender.send(AppEvent::Update(event));
+                wake.send();
+            })
+        });
         let mut app = Self {
             settings,
             credentials,
@@ -1035,10 +1025,8 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
-            download_seq: 0,
-            download_handle: None,
-            next_auto_update_check: initial_update_due,
-            auto_update_failures: 0,
+            updates,
+            panel_blocker: None,
             probe_running: false,
             probe_status: None,
             anki_testing: false,
@@ -1178,9 +1166,7 @@ impl GlosynApp {
     }
 
     pub(crate) fn notify_ui_host_exit(&self, idle: bool) {
-        let message = if matches!(self.update_state, crate::updater::UpdateState::Restarting) {
-            UiToResident::RequestRestart { args: Vec::new() }
-        } else if idle {
+        let message = if idle {
             UiToResident::IdleExit
         } else {
             UiToResident::QuitAll
@@ -1198,6 +1184,7 @@ impl GlosynApp {
         .unwrap();
         let server = crate::ipc::PipeServer::new(&name).unwrap();
         self.ui_host = Some(Arc::new(crate::ipc::connect(&name).unwrap()));
+        self.updates = None;
         let resident = server.accept().unwrap();
         self.listen_to_resident();
         resident
@@ -1212,6 +1199,10 @@ impl GlosynApp {
         let (_tray_tx, tray_rx) = crossbeam_unbounded();
         let (_hotkey_tx, hotkey_rx) = crossbeam_unbounded();
         let (_trigger_tx, trigger_rx) = crossbeam_unbounded();
+        let sender = event_tx.clone();
+        let updates = Some(session::Session::new(&settings.update, move |event| {
+            let _ = sender.send(AppEvent::Update(event));
+        }));
         let mut app = Self {
             settings,
             credentials: Credentials::default(),
@@ -1279,10 +1270,8 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
-            download_seq: 0,
-            download_handle: None,
-            next_auto_update_check: None,
-            auto_update_failures: 0,
+            updates,
+            panel_blocker: None,
             probe_running: false,
             probe_status: None,
             anki_testing: false,
@@ -1459,18 +1448,7 @@ impl GlosynApp {
                 move || wake.send()
             });
         }
-        if self.settings.update.auto_check && !previous.update.auto_check {
-            self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(2));
-        }
-        if self.settings.update.auto_update && !previous.update.auto_update {
-            if let crate::updater::UpdateState::Available(info) = self.update_state.clone()
-                && info.asset_url.is_some()
-            {
-                self.start_update_download(info, false);
-            } else if !self.update_state.is_busy() {
-                self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(1));
-            }
-        }
+        self.reconfigure_updates();
         if self.bubble.source.trim().is_empty() && !self.bubble.target_lang_manual {
             self.bubble.target_lang = self.settings.reading_language().into();
         }
@@ -2655,6 +2633,10 @@ impl GlosynApp {
     }
 
     pub(crate) fn request_hide(&mut self) {
+        if let Some(reason) = self.panel_blocker {
+            self.notify(reason.into(), true);
+            return;
+        }
         self.invalidate_capture();
         if self.mode == Mode::Hidden {
             return;
@@ -4823,24 +4805,16 @@ impl GlosynApp {
                         && (result.is_err() || self.bubble.lexical.is_none())
                 }
             }
-            AppEvent::UpdateChecked { .. } => {
-                matches!(self.update_state, crate::updater::UpdateState::Checking)
-            }
-            AppEvent::UpdateProgress { seq, progress } => {
-                if *seq != self.download_seq {
-                    return false;
-                }
+            AppEvent::Update(UpdateEvent::Progress { progress, .. })
+            | AppEvent::ResidentCommand(ResidentToUi::UpdateProgress(progress)) => {
                 matches!(
                     &self.update_state,
-                    crate::updater::UpdateState::Downloading { progress: current, .. }
+                    UpdateState::Downloading { progress: current, .. }
                         if crate::updater::format_download_status(current, false)
                             != crate::updater::format_download_status(progress, false)
                 )
             }
-            AppEvent::UpdateStaged { seq, .. } => *seq == self.download_seq,
-            AppEvent::UpdateInstalled { .. } => {
-                matches!(self.update_state, crate::updater::UpdateState::Installing)
-            }
+            AppEvent::Update(_) => true,
             AppEvent::WindowProbeFinished(_) => self.probe_running,
             AppEvent::AnkiTested { .. } => self.anki_testing,
             AppEvent::AnkiSynced(_) => self.anki_syncing,
@@ -4874,6 +4848,15 @@ impl GlosynApp {
     }
 
     fn handle_app_event(&mut self, event: AppEvent) {
+        if self.update_state.blocks_work()
+            && (matches!(
+                &event,
+                AppEvent::Wakeup { .. } | AppEvent::BadgeClicked { .. }
+            ) || matches!(&event, AppEvent::ResidentCommand(command)
+                    if !matches!(command, ResidentToUi::UpdateState { .. } | ResidentToUi::SettingsError(_))))
+        {
+            return;
+        }
         match event {
             AppEvent::BackTranslation {
                 seq,
@@ -5078,157 +5061,16 @@ impl GlosynApp {
                 }
                 self.record_finished_history();
             }
-            AppEvent::UpdateChecked { manual, result } => match result {
-                Ok(Some(info)) => {
-                    self.auto_update_failures = 0;
-                    if !manual && self.settings.update.skipped_version == info.tag {
-                        self.update_state = crate::updater::UpdateState::UpToDate {
-                            checked_at: Instant::now(),
-                        };
-                        self.refresh_tray_state();
-                    } else {
-                        let effective_auto_update = self
-                            .visible_settings()
-                            .filter(|_| manual)
-                            .map(|u| u.draft.update.auto_update)
-                            .unwrap_or(self.settings.update.auto_update);
-                        let should_auto_dl = effective_auto_update && info.asset_url.is_some();
-                        if self.dismissed_update_tag.as_deref() != Some(info.tag.as_str()) {
-                            self.dismissed_update_tag = None;
-                        }
-                        self.update_state = crate::updater::UpdateState::Available(info.clone());
-                        self.refresh_tray_state();
-                        if manual {
-                            let msg = if should_auto_dl {
-                                format!("发现新版本 {}，正在自动下载并更新…", info.tag)
-                            } else if info.asset_url.is_some() {
-                                format!("发现新版本 {}，可直接一键更新。", info.tag)
-                            } else {
-                                format!("发现新版本 {}，可在关于页面查看更新日志。", info.tag)
-                            };
-                            self.notify(msg, false);
-                        }
-                        if should_auto_dl {
-                            self.start_update_download(info, false);
-                        }
-                    }
-                }
-                Ok(None) => {
-                    self.auto_update_failures = 0;
-                    self.update_state = crate::updater::UpdateState::UpToDate {
-                        checked_at: Instant::now(),
-                    };
-                    self.refresh_tray_state();
-                    if manual {
-                        self.notify(
-                            format!("当前已是最新版本（v{}）。", env!("CARGO_PKG_VERSION")),
-                            false,
-                        );
-                    }
-                }
-                Err(err) => {
-                    if !manual && self.settings.update.auto_check {
-                        self.auto_update_failures = self.auto_update_failures.saturating_add(1);
-                        let retry_secs = match self.auto_update_failures {
-                            1 => 120,
-                            2 => 600,
-                            _ => 12 * 3600,
-                        };
-                        self.next_auto_update_check =
-                            Some(Instant::now() + Duration::from_secs(retry_secs));
-                    }
-                    self.update_state = crate::updater::UpdateState::Failed {
-                        message: err,
-                        info: None,
-                        staged: None,
-                    };
-                    self.refresh_tray_state();
-                }
-            },
-            AppEvent::UpdateProgress { seq, progress } => {
-                if seq != self.download_seq {
-                    return;
-                }
-                if let crate::updater::UpdateState::Downloading { progress: cur, .. } =
-                    &mut self.update_state
-                {
-                    let percentage_changed = cur.percentage() != progress.percentage();
-                    *cur = progress;
-                    if percentage_changed {
-                        self.refresh_tray_state();
-                    }
-                }
-            }
-            AppEvent::UpdateStaged {
-                seq,
-                info,
-                manual,
-                result,
-            } => {
-                if seq != self.download_seq {
-                    return;
-                }
-                self.download_handle = None;
-                match result {
-                    Ok(staged) => {
-                        let needs_elevation = staged.needs_elevation;
-                        self.update_state = crate::updater::UpdateState::ReadyToRestart {
-                            info: info.clone(),
-                            staged,
-                        };
-                        self.refresh_tray_state();
-                        let action = if needs_elevation {
-                            "点击「重启更新」并确认管理员权限。"
-                        } else if self.settings.update.auto_update {
-                            "退出时安装，也可选择「重启更新」。"
+            AppEvent::Update(event) => {
+                if let Some(updates) = &mut self.updates {
+                    let manual = updates.manual();
+                    let progress = matches!(event, UpdateEvent::Progress { .. });
+                    if updates.accept(&mut self.update_state, event) {
+                        if progress {
+                            self.refresh_tray_state();
                         } else {
-                            "点击「重启更新」即可安装。"
-                        };
-                        self.notify(format!("{} 已下载并校验。{action}", info.tag), false);
-                    }
-                    Err(err) => {
-                        self.update_state = crate::updater::UpdateState::Failed {
-                            message: err.clone(),
-                            info: Some(info),
-                            staged: None,
-                        };
-                        self.refresh_tray_state();
-                        if manual {
-                            self.notify(err, true);
+                            self.update_changed(manual);
                         }
-                    }
-                }
-            }
-            AppEvent::UpdateInstalled {
-                info,
-                staged,
-                result,
-            } => {
-                if !matches!(self.update_state, crate::updater::UpdateState::Installing) {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        self.update_state = crate::updater::UpdateState::Restarting;
-                        self.quitting = true;
-                    }
-                    Err(err) => {
-                        diagnostics::error(
-                            diagnostics::Category::Updater,
-                            "install_failed",
-                            serde_json::json!({
-                                "tag": info.tag,
-                                "needs_elevation": staged.needs_elevation,
-                                "error": err,
-                            }),
-                        );
-                        self.update_state = crate::updater::UpdateState::Failed {
-                            message: err.clone(),
-                            info: Some(info),
-                            staged: Some(staged),
-                        };
-                        self.refresh_tray_state();
-                        self.notify(err, true);
                     }
                 }
             }
@@ -5480,7 +5322,20 @@ impl GlosynApp {
                     self.refresh_tray_state();
                     self.wake.send();
                 }
-                ResidentToUi::PrepareUpdateRestart => self.apply_ready_update(false),
+                ResidentToUi::UpdateState { state, manual } => {
+                    if !matches!(self.update_state, UpdateState::SavingHistory { .. }) {
+                        self.update_state = *state;
+                        self.update_changed(manual);
+                    }
+                }
+                ResidentToUi::UpdateProgress(progress) => {
+                    if let UpdateState::Downloading {
+                        progress: current, ..
+                    } = &mut self.update_state
+                    {
+                        *current = progress;
+                    }
+                }
                 ResidentToUi::Shutdown => self.request_exit(),
             },
             AppEvent::ModelsLoaded {
@@ -5579,6 +5434,9 @@ impl GlosynApp {
     }
 
     fn begin_snip_with_mode(&mut self, text_only: bool) {
+        if self.update_state.blocks_work() || self.history_exit_ready {
+            return;
+        }
         self.snip.text_only = text_only;
         self.suspend_settings();
         let was_visible = self.mode != Mode::Hidden;
@@ -6163,103 +6021,119 @@ impl GlosynApp {
         }
     }
 
-    pub fn check_updates(&mut self, manual: bool) {
-        if self.update_state.is_busy() {
-            return;
+    fn reconfigure_updates(&mut self) {
+        if let Some(updates) = &mut self.updates
+            && updates.reconfigure(&mut self.update_state, &self.settings.update)
+        {
+            self.refresh_tray_state();
         }
-        let Some(runtime) = self.ensure_runtime() else {
-            if manual {
-                self.update_state = crate::updater::UpdateState::Failed {
-                    message: "异步运行时未就绪，无法检查更新。".into(),
-                    info: None,
-                    staged: None,
-                };
-            }
-            return;
-        };
-        self.update_state = crate::updater::UpdateState::Checking;
-        self.next_auto_update_check = self
-            .settings
-            .update
-            .auto_check
-            .then(|| Instant::now() + Duration::from_secs(12 * 3600));
-        self.refresh_tray_state();
-
-        let include_pre = self
-            .visible_settings()
-            .filter(|_| manual)
-            .map(|u| u.draft.update.include_prerelease)
-            .unwrap_or(self.settings.update.include_prerelease);
-        let mirror = self
-            .visible_settings()
-            .filter(|_| manual)
-            .map(|u| u.draft.update.mirror.clone())
-            .unwrap_or_else(|| self.settings.update.mirror.clone());
-        let tx = self.event_tx.clone();
-        let wake_ctx = self.wake.clone();
-        runtime.spawn(async move {
-            let result = crate::updater::check_for_updates(include_pre, &mirror).await;
-            let _ = tx.send(AppEvent::UpdateChecked { manual, result });
-            wake_ctx.send();
-        });
     }
 
-    pub fn start_update_download(&mut self, info: crate::updater::ReleaseInfo, manual: bool) {
-        if self.update_state.is_busy() {
-            return;
+    fn suspend_for_install(&mut self, suspend: bool) {
+        if let Some(hotkeys) = &mut self.hotkeys {
+            if suspend {
+                hotkeys.suspend();
+            } else {
+                hotkeys.resume();
+                self.hotkey_errors = hotkeys.errors.clone();
+            }
         }
-        let Some(runtime) = self.ensure_runtime() else {
-            return;
-        };
-        if let Some(handle) = self.download_handle.take() {
-            handle.abort();
+        if let Some(trigger) = &self.trigger_handle {
+            trigger.set_suspended(suspend);
         }
-        self.download_seq = self.download_seq.wrapping_add(1);
-        let seq = self.download_seq;
-        self.update_state = crate::updater::UpdateState::Downloading {
-            progress: crate::updater::DownloadProgress::initial(info.asset_size),
-            info: info.clone(),
-        };
-        self.refresh_tray_state();
+    }
 
-        let mirror = self
-            .visible_settings()
-            .filter(|_| manual)
-            .map(|u| u.draft.update.mirror.clone())
-            .unwrap_or_else(|| self.settings.update.mirror.clone());
-        let tx = self.event_tx.clone();
-        let wake_ctx = self.wake.clone();
-        let handle = runtime.spawn(async move {
-            let prog_tx = tx.clone();
-            let prog_ctx = wake_ctx.clone();
-            let res = crate::updater::download_and_stage(&info, &mirror, move |progress| {
-                let _ = prog_tx.send(AppEvent::UpdateProgress { seq, progress });
-                prog_ctx.send();
+    fn request_update(&mut self, request: UpdateRequest) {
+        let installing = matches!(request, UpdateRequest::Install { .. });
+        if installing {
+            self.suspend_for_install(true);
+        }
+        let result = if let Some(host) = &self.ui_host {
+            host.send_ui(UiToResident::Update(request)).map(|()| {
+                if installing {
+                    self.update_state = UpdateState::Installing;
+                }
             })
-            .await;
-            let _ = tx.send(AppEvent::UpdateStaged {
-                seq,
-                info,
-                manual,
-                result: res,
-            });
-            wake_ctx.send();
-        });
-        self.download_handle = Some(handle.abort_handle());
+        } else if let Some(updates) = &mut self.updates {
+            updates.request(&mut self.update_state, request).map(|_| ())
+        } else {
+            Err("更新服务不可用。".into())
+        };
+        if let Err(error) = result {
+            if installing {
+                self.suspend_for_install(false);
+            }
+            self.show_update_error(error);
+        }
+        self.refresh_tray_state();
+        self.wake.send();
+    }
+
+    fn show_update_error(&mut self, message: String) {
+        if matches!(self.mode, Mode::Hidden | Mode::Badge) {
+            self.open_settings_about();
+        }
+        self.notify(message, true);
+    }
+
+    fn update_changed(&mut self, manual: bool) {
+        self.refresh_tray_state();
+        match &self.update_state {
+            UpdateState::Available(info) => {
+                if self.dismissed_update_tag.as_deref() != Some(&info.tag) {
+                    self.dismissed_update_tag = None;
+                }
+                if manual {
+                    self.notify(format!("发现新版本 {}。", info.tag), false);
+                }
+            }
+            UpdateState::UpToDate { .. } if manual => {
+                self.notify(
+                    format!("当前已是最新版本（v{}）。", env!("CARGO_PKG_VERSION")),
+                    false,
+                );
+            }
+            UpdateState::ReadyToRestart { info, staged } if manual => {
+                let action = if staged.needs_elevation {
+                    "点击「重启更新」并确认管理员权限。"
+                } else if self.settings.update.policy() == config::UpdatePolicy::InstallOnExit {
+                    "退出时安装，也可选择「重启更新」。"
+                } else {
+                    "点击「重启更新」即可安装。"
+                };
+                self.notify(format!("{} 已下载并校验。{action}", info.tag), false);
+            }
+            UpdateState::Restarting => self.quitting = true,
+            UpdateState::Failed {
+                message,
+                staged: Some(_),
+                ..
+            } if manual => {
+                let error = message.clone();
+                self.suspend_for_install(false);
+                self.show_update_error(error);
+            }
+            UpdateState::Failed { message, .. } if manual => self.notify(message.clone(), true),
+            _ => (),
+        }
+    }
+
+    pub fn check_updates(&mut self) {
+        if self.update_state.can_auto_check() {
+            self.request_update(UpdateRequest::Check);
+        }
+    }
+
+    pub fn start_update_download(&mut self, tag: &str) {
+        if !self.update_state.is_busy() {
+            self.request_update(UpdateRequest::Download(tag.to_owned()));
+        }
     }
 
     pub fn cancel_update_download(&mut self) {
-        let crate::updater::UpdateState::Downloading { info, .. } = self.update_state.clone()
-        else {
-            return;
-        };
-        if let Some(handle) = self.download_handle.take() {
-            handle.abort();
+        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            self.request_update(UpdateRequest::Cancel);
         }
-        self.download_seq = self.download_seq.wrapping_add(1);
-        self.update_state = crate::updater::UpdateState::Available(info);
-        self.refresh_tray_state();
-        self.notify("已取消下载更新。".into(), false);
     }
 
     pub fn retry_install_update(&mut self) {
@@ -6308,6 +6182,9 @@ impl GlosynApp {
     }
 
     pub(crate) fn unfinished_work(&self) -> Option<&'static str> {
+        if let Some(reason) = self.panel_blocker {
+            return Some(reason);
+        }
         if self
             .settings_ui
             .as_ref()
@@ -6320,6 +6197,9 @@ impl GlosynApp {
         }
         if self.replacing() || self.selection_cancel.is_some() || self.clipboard_restoring {
             return Some("请先完成或取消选区操作。");
+        }
+        if selection::has_backup() {
+            return Some("请先恢复剪贴板备份或选择保留当前内容。");
         }
         if self.mode == Mode::Snip
             || self.snip.busy
@@ -6341,7 +6221,7 @@ impl GlosynApp {
         {
             return Some("请等待翻译完成或取消翻译。");
         }
-        if self.pending_hotkeys.is_some() {
+        if self.pending_hotkeys.is_some() || self.hotkey_recording {
             return Some("请等待快捷键保存完成。");
         }
         if self.history_busy || self.anki_syncing {
@@ -6351,16 +6231,28 @@ impl GlosynApp {
     }
 
     fn request_exit(&mut self) {
-        if self.update_state.blocks_work() || self.history_exit_ready {
+        if self.update_state.blocks_work() {
+            let message = if matches!(self.update_state, UpdateState::SavingHistory { .. }) {
+                "正在保存更新前的历史。"
+            } else {
+                "正在安装或验证更新。"
+            };
+            self.show_update_error(message.into());
+            return;
+        }
+        if self.history_exit_ready {
             return;
         }
         if self.show_unfinished_work() {
             return;
         }
-        if self.settings.update.auto_update
-            && matches!(&self.update_state, crate::updater::UpdateState::ReadyToRestart { staged, .. } if !staged.needs_elevation)
-        {
+        if session::install_on_exit(&self.settings.update, &self.update_state).is_some() {
             self.apply_ready_update(true);
+        } else if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            if platform::confirm_cancel_download() {
+                self.cancel_update_download();
+                self.quitting = true;
+            }
         } else {
             self.quitting = true;
         }
@@ -6370,7 +6262,8 @@ impl GlosynApp {
         let Some(reason) = self.unfinished_work() else {
             return false;
         };
-        if let Some(ui) = &mut self.settings_ui
+        if self.panel_blocker.is_none()
+            && let Some(ui) = &mut self.settings_ui
             && ui.has_unsaved_changes()
         {
             ui.confirm_discard = true;
@@ -6388,8 +6281,11 @@ impl GlosynApp {
         true
     }
 
-    pub fn apply_ready_update(&mut self, start_hidden: bool) {
-        if self.history_exit_ready {
+    pub fn apply_ready_update(&mut self, on_exit: bool) {
+        if self.update_state.blocks_work()
+            || (on_exit
+                && session::install_on_exit(&self.settings.update, &self.update_state).is_none())
+        {
             return;
         }
         let crate::updater::UpdateState::ReadyToRestart { info, staged } =
@@ -6411,7 +6307,7 @@ impl GlosynApp {
         {
             Ok(barrier) => barrier,
             Err(error) => {
-                self.notify(format!("更新前保存历史失败：{error}"), true);
+                self.show_update_error(format!("更新前保存历史失败：{error}"));
                 return;
             }
         };
@@ -6419,7 +6315,7 @@ impl GlosynApp {
         self.update_state = crate::updater::UpdateState::SavingHistory {
             info,
             staged,
-            start_hidden,
+            on_exit,
         };
         self.refresh_tray_state();
         self.poll_update_history();
@@ -6444,15 +6340,15 @@ impl GlosynApp {
         let crate::updater::UpdateState::SavingHistory {
             info,
             staged,
-            start_hidden,
+            on_exit,
         } = self.update_state.clone()
         else {
             return;
         };
-        if let Some(writer) = &self.history_writer {
-            // The barrier supersedes earlier write errors, but retain its committed snapshot.
-            let _ = writer.poll(&mut self.history);
-        }
+        let result = match &self.history_writer {
+            Some(writer) => result.and(writer.poll(&mut self.history)),
+            None => result,
+        };
         let result = match (result, self.enqueue_deferred_flashcard_reviews()) {
             (Ok(()), Ok(true)) => self
                 .ensure_history_writer()
@@ -6473,44 +6369,25 @@ impl GlosynApp {
             Err(error) => {
                 self.update_state = crate::updater::UpdateState::ReadyToRestart { info, staged };
                 self.refresh_tray_state();
-                self.notify(
-                    format!("更新前保存历史失败，请解除文件占用后重试：{error}"),
-                    true,
-                );
+                self.show_update_error(format!(
+                    "更新前保存历史失败，请解除文件占用后重试：{error}"
+                ));
                 return;
             }
         }
-        self.update_state = crate::updater::UpdateState::Installing;
-        self.refresh_tray_state();
-        let writer = self.history_writer.take();
-        let tx = self.event_tx.clone();
-        let wake = self.wake.clone();
-        let start_settings = self.mode == Mode::Settings;
-        let pending_notes = crate::updater::PendingWhatsNew {
-            from_version: crate::updater::current_version().to_owned(),
-            to_tag: info.tag.clone(),
-            to_version: info.version.clone(),
-            notes: info.notes.clone(),
-            html_url: info.html_url.clone(),
-            open_in_settings: start_settings,
+        let tag = info.tag.clone();
+        self.update_state = UpdateState::ReadyToRestart { info, staged };
+        if self.show_unfinished_work() {
+            return;
+        }
+        let intent = if on_exit {
+            InstallIntent::Exit
+        } else if self.mode == Mode::Settings {
+            InstallIntent::Settings
+        } else {
+            InstallIntent::Restart
         };
-        std::thread::spawn(move || {
-            let _ = crate::updater::save_pending_whats_new(&pending_notes);
-            let result = writer.map(HistoryWriter::stop).transpose().and_then(|_| {
-                crate::updater::apply_staged_and_restart(
-                    &staged,
-                    &info.tag,
-                    start_hidden,
-                    pending_notes.open_in_settings,
-                )
-            });
-            let _ = tx.send(AppEvent::UpdateInstalled {
-                info,
-                staged,
-                result,
-            });
-            wake.send();
-        });
+        self.request_update(UpdateRequest::Install { tag, intent });
     }
 
     pub fn skip_update_version(&mut self, tag: &str) {
@@ -6520,10 +6397,7 @@ impl GlosynApp {
         if !self.save_quick_setting(|settings| settings.update.skipped_version = tag.to_owned()) {
             return;
         }
-        self.update_state = crate::updater::UpdateState::UpToDate {
-            checked_at: Instant::now(),
-        };
-        self.refresh_tray_state();
+        self.request_update(UpdateRequest::Skip(tag.to_owned()));
     }
 
     pub fn open_settings_for_service(&mut self, service: Service) {
@@ -6789,8 +6663,6 @@ impl GlosynApp {
         ui.original_storage = next_storage.clone();
         ui.storage_draft = next_storage;
         ui.draft = draft.clone();
-        let was_auto_check = self.settings.update.auto_check;
-        let was_auto_update = self.settings.update.auto_update;
         if autostart_change.is_some() {
             self.autostart_error = None;
         }
@@ -6819,18 +6691,7 @@ impl GlosynApp {
             self.bubble.active_scene = None;
         }
 
-        if self.settings.update.auto_check && !was_auto_check {
-            self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(2));
-        }
-        if self.settings.update.auto_update && !was_auto_update {
-            if let crate::updater::UpdateState::Available(info) = self.update_state.clone()
-                && info.asset_url.is_some()
-            {
-                self.start_update_download(info, false);
-            } else if !self.update_state.is_busy() {
-                self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(1));
-            }
-        }
+        self.reconfigure_updates();
 
         if storage_changed {
             if let Some(history) = migrated_history {
@@ -7068,13 +6929,13 @@ impl GlosynApp {
                 info: Some(info), ..
             } if info.asset_url.is_some() => {
                 self.open_settings_about();
-                self.start_update_download(info, true);
+                self.start_update_download(&info.tag);
             }
             crate::updater::UpdateState::Idle
             | crate::updater::UpdateState::UpToDate { .. }
             | crate::updater::UpdateState::Failed { .. } => {
                 self.open_settings_about();
-                self.check_updates(true);
+                self.check_updates();
             }
             _ => {
                 self.open_settings_about();
@@ -7085,6 +6946,9 @@ impl GlosynApp {
     fn poll_tray(&mut self) -> bool {
         let mut handled = false;
         while let Ok(event) = self.tray_rx.try_recv() {
+            if self.update_state.blocks_work() {
+                continue;
+            }
             handled = true;
             let action = match event {
                 TrayEvent::TogglePanel => {
@@ -7211,7 +7075,7 @@ impl GlosynApp {
         }
 
         while let Ok(trig_ev) = self.trigger_rx.try_recv() {
-            if recording {
+            if recording || self.update_state.blocks_work() {
                 continue;
             }
             match trig_ev {
@@ -7268,6 +7132,7 @@ impl GlosynApp {
         while let Ok(event) = self.hotkey_rx.try_recv() {
             if event.state == HotKeyState::Pressed
                 && !recording
+                && !self.update_state.blocks_work()
                 && let Some(action) = self.hotkeys.as_ref().and_then(|h| h.action(event.id))
             {
                 ui_dirty = true;
@@ -7291,19 +7156,11 @@ impl GlosynApp {
         self.poll_replacement();
         self.poll_snip_overlay();
 
-        if self.settings.update.auto_check && (self.runtime.is_some() || self.lazy_runtime) {
-            match self.next_auto_update_check {
-                Some(due) if Instant::now() >= due && self.update_state.can_auto_check() => {
-                    ui_dirty = true;
-                    self.check_updates(false);
-                }
-                None => {
-                    self.next_auto_update_check = Some(Instant::now() + Duration::from_secs(6));
-                }
-                _ => {}
-            }
-        } else {
-            self.next_auto_update_check = None;
+        if let Some(updates) = &mut self.updates
+            && updates.tick(&mut self.update_state)
+        {
+            self.refresh_tray_state();
+            ui_dirty = true;
         }
 
         if let Some((due, intent)) = self.pending_translation()
@@ -7346,12 +7203,10 @@ impl GlosynApp {
             || previous_theme.1 != self.active_ui_scale()
             || previous_theme.2 != self.settings.backdrop_style;
         if let Some(connection) = &self.ui_host {
-            let update_label = tray_update_label(&self.update_state);
             let state = UiToResident::TraySync {
                 pin_follow: self.settings.pin_follow_selection,
                 minimal: self.settings.minimal_translation,
                 pinned: self.pinned_for_follow(),
-                update_label,
                 dark: self.dark,
             };
             if self.last_tray_sync.as_ref() != Some(&state)
@@ -7418,8 +7273,10 @@ impl GlosynApp {
         let debounce = self.pending_translation().map(|(due, _)| due);
         let badge = (self.mode == Mode::Badge).then(|| Instant::now() + Duration::from_millis(90));
         [
-            self.next_auto_update_check
-                .filter(|_| self.update_state.can_auto_check()),
+            self.updates
+                .as_ref()
+                .and_then(|updates| updates.delay(&self.update_state))
+                .map(|delay| Instant::now() + delay),
             debounce,
             badge,
             self.notice.as_ref().map(|n| n.expires),
@@ -7872,7 +7729,7 @@ pub(crate) fn build_trigger_config(settings: &Settings) -> TriggerConfig {
     }
 }
 
-fn tray_update_label(update_state: &crate::updater::UpdateState) -> Option<String> {
+pub(crate) fn tray_update_label(update_state: &crate::updater::UpdateState) -> Option<String> {
     match update_state {
         crate::updater::UpdateState::ReadyToRestart { info, .. } => {
             Some(format!("新版本 {} 已就绪（点击重启）", info.tag))

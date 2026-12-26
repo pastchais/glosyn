@@ -15,6 +15,7 @@ use crate::{config, diagnostics, platform};
 
 mod archive;
 mod handoff;
+pub(crate) mod session;
 pub(crate) mod signature;
 
 pub use signature::SignedManifest;
@@ -116,7 +117,7 @@ impl StagedUpdate {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseInfo {
     pub tag: String,
     pub version: String,
@@ -130,10 +131,11 @@ pub struct ReleaseInfo {
     pub sums_name: Option<String>,
     pub inline_asset_sha256: Option<String>,
     pub inline_exe_sha256: Option<String>,
+    #[serde(skip)]
     pub signed_manifest: Option<SignedManifest>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DownloadPhase {
     FetchingChecksums,
     Connecting,
@@ -141,7 +143,7 @@ pub enum DownloadPhase {
     Verifying,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DownloadProgress {
     pub phase: DownloadPhase,
     pub downloaded: u64,
@@ -256,13 +258,18 @@ pub fn format_download_status(progress: &DownloadProgress, compact: bool) -> Str
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StagedInfo {
+    pub needs_elevation: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UpdateState {
     #[default]
     Idle,
     Checking,
     UpToDate {
-        checked_at: Instant,
+        checked_at: std::time::SystemTime,
     },
     Available(ReleaseInfo),
     Downloading {
@@ -271,19 +278,19 @@ pub enum UpdateState {
     },
     ReadyToRestart {
         info: ReleaseInfo,
-        staged: StagedUpdate,
+        staged: StagedInfo,
     },
     SavingHistory {
         info: ReleaseInfo,
-        staged: StagedUpdate,
-        start_hidden: bool,
+        staged: StagedInfo,
+        on_exit: bool,
     },
     Installing,
     Restarting,
     Failed {
         message: String,
         info: Option<ReleaseInfo>,
-        staged: Option<StagedUpdate>,
+        staged: Option<StagedInfo>,
     },
 }
 
@@ -2282,6 +2289,7 @@ async fn release_hashes(
     Ok((asset, exe))
 }
 
+#[cfg(test)]
 pub(crate) fn extract_executable_bytes(
     payload: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>, String> {
@@ -2307,32 +2315,39 @@ fn verified_hash(
     )
 }
 
-pub fn apply_staged_and_restart(
+fn apply_staged(
     staged: &StagedUpdate,
-    tag: &str,
-    start_hidden: bool,
-    start_settings: bool,
+    info: &ReleaseInfo,
+    intent: session::InstallIntent,
 ) -> Result<(), String> {
-    let cur_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+    let current =
+        std::env::current_exe().map_err(|error| format!("无法获取当前程序路径：{error}"))?;
     let launch = || {
-        let mut cmd = std::process::Command::new(&cur_exe);
-        cmd.arg("--wait-pid")
-            .arg(std::process::id().to_string())
-            .arg("--updated-from")
-            .arg(current_version());
-        if start_hidden {
-            cmd.arg("--hidden");
-        } else if start_settings {
-            cmd.arg("--settings");
+        save_pending_whats_new(&PendingWhatsNew {
+            from_version: current_version().to_owned(),
+            to_tag: info.tag.clone(),
+            to_version: info.version.clone(),
+            notes: info.notes.clone(),
+            html_url: info.html_url.clone(),
+            open_in_settings: intent == session::InstallIntent::Settings,
+        })?;
+        if intent == session::InstallIntent::Exit {
+            return Ok(());
         }
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("启动新版本失败：{e}"))
+        let mut command = std::process::Command::new(&current);
+        command.arg("--updated-from").arg(current_version());
+        if intent == session::InstallIntent::Settings {
+            command.arg("--settings");
+        }
+        if std::env::args_os().any(|arg| arg == "--single-process") {
+            command.arg("--single-process");
+        }
+        handoff::launch_and_confirm(&mut command, 30_000)
     };
     if staged.needs_elevation {
         return handoff::install_elevated(
-            &cur_exe,
-            tag,
+            &current,
+            &info.tag,
             &staged.archive,
             staged.signed_manifest.as_ref(),
             launch,
@@ -2340,9 +2355,10 @@ pub fn apply_staged_and_restart(
     }
     let file =
         fs::File::open(&*staged.archive).map_err(|error| format!("读取暂存更新包失败：{error}"))?;
-    install_verified_reader(&cur_exe, file, staged.is_zip, &staged.exe_hash, launch)
+    install_verified_reader(&current, file, staged.is_zip, &staged.exe_hash, launch)
 }
 
+#[cfg(test)]
 fn install_verified(
     current: &Path,
     bytes: &[u8],
@@ -2365,17 +2381,8 @@ fn install_verified_reader(
     expected: &str,
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-    let _install_lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-        .open(current.with_extension("exe.update.lock"))
-        .map_err(|e| format!("无法锁定安装目录：{e}"))?;
+    let _install_lock = lock_installation(current)?;
+    cleanup_old_binary_at(current)?;
     let mut candidate = tempfile::NamedTempFile::new_in(current.parent().ok_or("缺少安装目录")?)
         .map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
@@ -2397,38 +2404,54 @@ fn install_verified_reader(
         .and_then(|()| candidate.rewind())
         .and_then(|()| std::io::copy(&mut candidate, &mut digest))
         .map_err(|e| format!("暂存新版程序失败：{e}"))?;
-    if !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected) {
+    let exe_hash = hex::encode(digest.finalize());
+    if !exe_hash.eq_ignore_ascii_case(expected) {
         return Err("安装目录中的程序与发布校验值不符。".into());
     }
+    let record = BackupRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        original: current_file_sha256(current)?,
+        installed: exe_hash,
+    };
+    let backup = record.path(current)?;
+    let manifest = backup_manifest_path(current);
+    crate::atomic_file::write_bytes(
+        &manifest,
+        &serde_json::to_vec(&record).map_err(|error| error.to_string())?,
+        "update-backup",
+        "更新恢复记录",
+    )?;
     let candidate = candidate.into_temp_path();
-    let mut backup_name = current.as_os_str().to_os_string();
-    backup_name.push(format!(".glosyn-update-{}.old", uuid::Uuid::new_v4()));
-    let backup = std::path::PathBuf::from(backup_name);
-    replace_executable_with_retries(current, &candidate, &backup)?;
-    if let Err(error) = launch() {
-        let mut restore_error = None;
-        for delay_ms in [0u64, 75, 200, 400] {
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            match fs::rename(&backup, current) {
-                Ok(()) => {
-                    restore_error = None;
-                    break;
-                }
-                Err(err) => restore_error = Some(err),
-            }
-        }
-        if let Some(restore_error) = restore_error {
-            return Err(format!(
-                "{error}；回滚失败：{restore_error}，旧版保留在 {}",
-                backup.display()
-            ));
+    if let Err(error) = replace_executable_with_retries(current, &candidate, &backup) {
+        if !backup.exists() && current_file_sha256(current).as_ref() == Ok(&record.original) {
+            remove_recovery_record(&manifest)?;
         }
         return Err(error);
     }
-    // The replacement removes the backup only after its own initialization succeeds.
+    if let Err(error) = launch() {
+        if let Err(restore) = record.restore(current, &backup) {
+            return Err(format!(
+                "{error}；回滚失败：{restore}，请检查旧版副本 {}",
+                backup.display()
+            ));
+        }
+        remove_recovery_record(&manifest)?;
+        return Err(error);
+    }
     Ok(())
+}
+
+fn lock_installation(current: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(current.with_extension("exe.update.lock"))
+        .map_err(|error| format!("无法锁定安装目录：{error}"))
 }
 
 fn replace_executable_with_retries(
@@ -2520,48 +2543,122 @@ fn replace_executable_with_retries(
     ))
 }
 
+pub(crate) use handoff::Startup;
 pub use handoff::run_install_helper;
 
-/// Only remove files in the updater's reserved namespace after successful startup.
-pub fn cleanup_old_binary() {
-    if let Ok(cur) = std::env::current_exe() {
-        cleanup_update_backups(&cur);
-    }
-    cleanup_stale_updates_in(&config::data_dir().join("updates"));
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BackupRecord {
+    id: String,
+    original: String,
+    installed: String,
 }
 
-fn cleanup_update_backups(current: &Path) {
-    let (Some(dir), Some(name)) = (
-        current.parent(),
-        current.file_name().and_then(|s| s.to_str()),
-    ) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let prefix = format!("{name}.glosyn-update-");
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        if let Some(id) = file_name
-            .to_str()
-            .and_then(|s| s.strip_prefix(&prefix))
-            .and_then(|s| s.strip_suffix(".old"))
-            && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
-            && entry.file_type().is_ok_and(|ty| ty.is_file())
+impl BackupRecord {
+    fn path(&self, current: &Path) -> Result<std::path::PathBuf, String> {
+        if !uuid::Uuid::parse_str(&self.id).is_ok_and(|uuid| uuid.to_string() == self.id) {
+            return Err("更新恢复编号无效，保留旧版副本。".into());
+        }
+        let mut path = current.as_os_str().to_os_string();
+        path.push(format!(".glosyn-update-{}.old", self.id));
+        Ok(path.into())
+    }
+
+    fn verify_pair(&self, current: &Path, backup: &Path) -> Result<(), String> {
+        if !fs::symlink_metadata(backup).is_ok_and(|metadata| metadata.is_file())
+            || current_file_sha256(current)? != self.installed
+            || current_file_sha256(backup)? != self.original
         {
-            for delay_ms in [0u64, 60, 180] {
-                if delay_ms > 0 {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                }
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(_) => {}
-                }
+            return Err("更新程序或旧版副本已变化，不覆盖或清理。".into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self, current: &Path, backup: &Path) -> Result<(), String> {
+        self.verify_pair(current, backup)?;
+        restore_update_backup(current, backup)
+    }
+}
+
+fn remove_recovery_record(path: &Path) -> Result<(), String> {
+    fs::remove_file(path).map_err(|error| format!("无法清理恢复记录 {}：{error}", path.display()))
+}
+
+fn cleanup_old_binary_at(current: &Path) -> Result<(), String> {
+    let manifest = backup_manifest_path(current);
+    let bytes = match fs::read(&manifest) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("读取更新恢复记录失败：{error}")),
+    };
+    let record: BackupRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("更新恢复记录无效，保留旧版副本：{error}"))?;
+    let backup = record.path(current)?;
+    if !backup.try_exists().map_err(|error| error.to_string())? {
+        let digest = current_file_sha256(current)?;
+        if digest != record.original && digest != record.installed {
+            return Err("当前程序与恢复记录不符，已保留恢复记录。".into());
+        }
+    } else {
+        record.verify_pair(current, &backup)?;
+        fs::remove_file(&backup)
+            .map_err(|error| format!("无法清理旧版副本 {}：{error}", backup.display()))?;
+    }
+    remove_recovery_record(&manifest)
+}
+
+fn cleanup_after_startup() -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    if backup_manifest_path(&current).is_file() {
+        let _lock = lock_installation(&current)?;
+        cleanup_old_binary_at(&current)?;
+    }
+    Ok(())
+}
+
+fn restore_update_backup(current: &Path, backup: &Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    use windows::core::HSTRING;
+
+    let mut last_error = String::new();
+    for (attempt, delay_ms) in [0u64, 75, 200, 400].into_iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match unsafe {
+            ReplaceFileW(
+                &HSTRING::from(current.as_os_str()),
+                &HSTRING::from(backup.as_os_str()),
+                None,
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = error.to_string();
+                diagnostics::warn(
+                    diagnostics::Category::Updater,
+                    "restore_file_retry",
+                    serde_json::json!({ "attempt": attempt + 1, "error": last_error }),
+                );
             }
         }
     }
+    Err(last_error)
+}
+
+fn backup_manifest_path(current: &Path) -> std::path::PathBuf {
+    let mut name = current.as_os_str().to_os_string();
+    name.push(".glosyn-update.json");
+    Path::new(&name).to_owned()
+}
+
+fn current_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| format!("读取当前程序失败：{error}"))?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).map_err(|error| format!("读取当前程序失败：{error}"))?;
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn cleanup_stale_updates_in(dir: &Path) {
@@ -3039,6 +3136,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "launch failed");
         assert_eq!(fs::read(&current).unwrap(), b"old");
+        assert!(!backup_manifest_path(&current).exists());
         let manual = current.with_extension("exe.manual.old");
         let legacy = current.with_extension("exe.old");
         fs::write(&manual, b"manual").unwrap();
@@ -3056,10 +3154,52 @@ mod tests {
             .unwrap()
             .path();
         assert_eq!(fs::read(&backup).unwrap(), b"old");
-        cleanup_update_backups(&current);
+        assert!(backup_manifest_path(&current).is_file());
+        cleanup_old_binary_at(&current).unwrap();
         assert!(!backup.exists());
         assert_eq!(fs::read(manual).unwrap(), b"manual");
         assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn post_install_cleanup_preserves_changed_or_unverified_backup() {
+        for changed in ["backup", "current", "record"] {
+            let dir = tempfile::tempdir().unwrap();
+            let current = dir.path().join("glosyn.exe");
+            fs::write(&current, b"old").unwrap();
+            install_verified(&current, b"new", &sha256_hex(b"new"), || Ok(())).unwrap();
+            let manifest = backup_manifest_path(&current);
+            let mut record: BackupRecord =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            let backup = record.path(&current).unwrap();
+            match changed {
+                "backup" => fs::write(&backup, b"modified").unwrap(),
+                "current" => fs::write(&current, b"modified").unwrap(),
+                _ => {
+                    record.id = "../foreign".into();
+                    fs::write(&manifest, serde_json::to_vec(&record).unwrap()).unwrap();
+                }
+            }
+            assert!(cleanup_old_binary_at(&current).is_err());
+            assert!(backup.exists() && manifest.exists());
+        }
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_previous_binary_and_recovery_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("glosyn.exe");
+        fs::write(&current, b"old").unwrap();
+        let error = install_verified(&current, b"new", &sha256_hex(b"new"), || {
+            fs::write(&current, b"changed").unwrap();
+            Err("startup rejected".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("回滚失败"));
+        let record: BackupRecord =
+            serde_json::from_slice(&fs::read(backup_manifest_path(&current)).unwrap()).unwrap();
+        assert_eq!(fs::read(record.path(&current).unwrap()).unwrap(), b"old");
+        assert_eq!(fs::read(&current).unwrap(), b"changed");
     }
 
     #[test]

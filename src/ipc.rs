@@ -73,8 +73,13 @@ pub enum ResidentToUi {
     ToggleMinimal,
     TranslateBadge(BadgeSelection),
     ReplaceBadge(BadgeSelection),
-    FollowSelection { text: String, source_hwnd: isize },
-    FollowCapture { source_hwnd: isize },
+    FollowSelection {
+        text: String,
+        source_hwnd: isize,
+    },
+    FollowCapture {
+        source_hwnd: isize,
+    },
     DismissBadge,
     TogglePinFollow,
     SettingsError(String),
@@ -82,7 +87,11 @@ pub enum ResidentToUi {
     HotkeysPrepared(Result<(), String>),
     AutostartError(String),
     SelectionPaused(bool),
-    PrepareUpdateRestart,
+    UpdateState {
+        state: Box<crate::updater::UpdateState>,
+        manual: bool,
+    },
+    UpdateProgress(crate::updater::DownloadProgress),
     Shutdown,
 }
 
@@ -113,13 +122,10 @@ pub enum UiToResident {
         pin_follow: bool,
         minimal: bool,
         pinned: bool,
-        update_label: Option<String>,
         dark: bool,
     },
     ConfigChanged,
-    RequestRestart {
-        args: Vec<String>,
-    },
+    Update(crate::updater::session::Request),
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

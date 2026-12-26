@@ -1904,7 +1904,7 @@ impl Panel {
                         .when(state.can_auto_check(), |row| {
                             row.child(
                                 command("check-from-startup", "检查更新")
-                                    .on_click(action(&m, |app| app.check_updates(true))),
+                                    .on_click(action(&m, GlosynApp::check_updates)),
                             )
                         }),
                 ),
@@ -4443,7 +4443,7 @@ impl Panel {
             .child(
                 command("check", "检查更新")
                     .disabled(!state.can_auto_check())
-                    .on_click(action(&m, |m| m.check_updates(true))),
+                    .on_click(action(&m, GlosynApp::check_updates)),
             )
             .child(
                 tool("releases", "external-link", "发布记录")
@@ -4454,7 +4454,7 @@ impl Panel {
             UpdateState::Checking => "正在检查…".into(),
             UpdateState::UpToDate { checked_at } => format!(
                 "已是最新版本（{} 分钟前检查）",
-                checked_at.elapsed().as_secs() / 60
+                checked_at.elapsed().unwrap_or_default().as_secs() / 60
             ),
             UpdateState::Available(info) => format!("发现新版本 {}", info.tag),
             UpdateState::Downloading { progress, .. } => {
@@ -4642,10 +4642,10 @@ impl Panel {
                 } else {
                     "下载更新"
                 };
-                actions =
-                    actions.child(command("download", label).on_click(action(&m, move |m| {
-                        m.start_update_download(info.clone(), true)
-                    })));
+                actions = actions.child(
+                    command("download", label)
+                        .on_click(action(&m, move |m| m.start_update_download(&info.tag))),
+                );
             }
             if matches!(state, UpdateState::Downloading { .. }) {
                 actions = actions.child(

@@ -959,6 +959,11 @@ impl Panel {
     }
 
     fn key_down(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).update_state.blocks_work() {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let key = &event.keystroke;
         if self.model.read(cx).snip_overlay_image().is_some() && !window.has_active_dialog(cx) {
             if key.key == "escape" || (key.modifiers.alt && key.key.eq_ignore_ascii_case("o")) {
@@ -1932,6 +1937,22 @@ fn choice(
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = &self.model.read(cx).update_state;
+        if state.blocks_work() {
+            let status = match state {
+                crate::updater::UpdateState::SavingHistory { .. } => "更新前正在保存历史…",
+                crate::updater::UpdateState::Restarting => "已完成安装。",
+                _ => "正在安装并验证新版本…",
+            };
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(cx.theme().background)
+                .text_color(cx.theme().foreground)
+                .track_focus(&self.focus)
+                .child(status);
+        }
         let mode = self.mode;
         let scale = self.model.read(cx).active_ui_scale();
         if mode == Mode::Bubble {

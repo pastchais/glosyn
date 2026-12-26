@@ -81,6 +81,10 @@ impl SegmentJobs {
         self.pending.contains_key(&segment_id)
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.pending.clear();
     }

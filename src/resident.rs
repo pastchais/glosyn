@@ -17,6 +17,7 @@ use crate::config::{self, Settings};
 use crate::ipc::{self, BadgeSelection, PipeConnection, ResidentToUi, UiToResident};
 use crate::platform::{self, BadgeAction, TrayMenuAction, TrayMenuState, WakeupAction};
 use crate::trigger::{self, TriggerEvent, TriggerHandle};
+use crate::updater::{UpdateState, session};
 use crate::{audio, desktop::Wake, screen, selection, translate::dictionary};
 
 const MAX_PENDING_COMMANDS: usize = 128;
@@ -25,6 +26,7 @@ const BADGE_LIFETIME: Duration = Duration::from_millis(3600);
 const BADGE_CHECK_INTERVAL: Duration = Duration::from_millis(90);
 
 enum Event {
+    Update(Box<session::Event>),
     Wakeup(WakeupAction),
     Tray(TrayAction),
     Connected(PipeConnection),
@@ -208,7 +210,13 @@ struct UiHost {
     pending: VecDeque<ResidentToUi>,
 }
 
-pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), String> {
+pub fn run(
+    settings: Settings,
+    open_settings: bool,
+    hidden: bool,
+    startup: crate::updater::Startup,
+) -> Result<(), String> {
+    crate::diagnostics::set_file_logging(settings.diagnostics_logging);
     let job = Job::new()?;
     let wakeups = platform::WakeupEvents::new()?;
     let wake = platform::ResidentWake::new()?;
@@ -222,7 +230,11 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
     let mut tray_dark = platform::system_dark_snapshot();
     let mut tray_icon = build_tray(&hotkeys.errors, tray_dark);
     let mut input = ResidentInput::default();
-    let mut update_label = None;
+    let update_tx = event_tx.clone();
+    let mut updates = session::Session::new(&settings.update, move |event| {
+        update_tx.send(Event::Update(Box::new(event)));
+    });
+    let mut update_state = UpdateState::Idle;
     let tray_state = Arc::new(Mutex::new(build_tray_state(
         &settings, &hotkeys, None, input,
     )));
@@ -255,8 +267,11 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
     let mut ui_host = None;
     let mut last_snip: Option<app::LastSnipRegion> = None;
 
+    let mut startup = Some(startup);
     if let Some(command) = initial_ui_command(hidden, open_settings) {
         start_ui_host(&mut ui_host, &job, &event_tx, command, false)?;
+    } else if let Some(startup) = startup.take() {
+        startup.ready()?;
     }
 
     loop {
@@ -283,9 +298,36 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
         let mut registration = None;
         let mut reloaded = false;
         let mut tray_sync = false;
+        let mut update_request = None;
+        let mut changed = false;
+        let mut progress_only = false;
+        let mut manual = false;
         crossbeam_channel::select_biased! {
             recv(event_rx) -> event => match event {
-                Ok(Event::Wakeup(WakeupAction::Restart)) => break,
+                Ok(Event::Update(event)) => {
+                    let event = *event;
+                    let installing = matches!(event, session::Event::Installed { .. });
+                    manual = updates.manual();
+                    progress_only = matches!(event, session::Event::Progress { .. });
+                    changed |= updates.accept(&mut update_state, event);
+                    if matches!(update_state, UpdateState::Restarting) {
+                        break;
+                    }
+                    if installing {
+                        hotkeys.resume();
+                        trigger_handle.set_suspended(input.recording);
+                        if let UpdateState::Failed { message, .. } = &update_state
+                            && !ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit)
+                        {
+                            platform::show_error(message);
+                        }
+                    }
+                }
+                Ok(Event::Wakeup(_) | Event::Tray(_) | Event::BadgeClick { .. } | Event::BadgeHover | Event::UiMessage(_))
+                    if update_state.blocks_work() => continue,
+                Ok(Event::Wakeup(WakeupAction::Restart)) => {
+                    event_tx.send(Event::Tray(TrayAction::Command(TrayMenuAction::Quit)));
+                }
                 Ok(Event::Wakeup(WakeupAction::Settings)) => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
                 Ok(Event::Wakeup(WakeupAction::Bubble)) => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenPanel)?,
                 Ok(Event::Tray(TrayAction::TogglePanel)) => {
@@ -316,9 +358,17 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                         }
                     }
                     TrayMenuAction::Quit => {
+                        if selection::has_backup() && let Err(error) =
+                            platform::resolve_badge_clipboard(tray_popup, "退出前请处理剪贴板备份。")
+                        {
+                            platform::show_error(&error);
+                            continue;
+                        }
                         if ui_host.as_ref().is_some_and(|host| !host.expected_exit) {
                             enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::Shutdown)?;
-                        } else {
+                        } else if let Some(request) = session::install_on_exit(&settings.update, &update_state) {
+                            update_request = Some(request);
+                        } else if !matches!(update_state, UpdateState::Downloading { .. }) || platform::confirm_cancel_download() {
                             break;
                         }
                     }
@@ -374,17 +424,24 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                         if let Some(region) = &last_snip {
                             host.pending.push_front(ResidentToUi::RestoreSnip(region.clone()));
                         }
+                        host.pending.push_front(ResidentToUi::UpdateState {
+                            state: Box::new(update_state.clone()), manual: false,
+                        });
                         if let Some(error) = autostart_error.take() {
                             host.pending.push_back(ResidentToUi::AutostartError(error));
                         }
                         flush_pending(host)?;
+                        if let Some(startup) = startup.take() {
+                            startup.ready()?;
+                        }
                     },
                     UiToResident::HideToResident => registration = input.host_hidden(),
                     UiToResident::IdleExit => {
                         if let Some(host) = &mut ui_host { host.expected_exit = true; }
                         registration = input.host_hidden();
                     }
-                    UiToResident::QuitAll | UiToResident::RequestRestart { .. } => break,
+                    UiToResident::QuitAll => break,
+                    UiToResident::Update(request) => update_request = Some(request),
                     UiToResident::HotkeySuspend(recording) => registration = input.record(recording),
                     UiToResident::PrepareHotkeys(combos) => {
                         input.record(false);
@@ -394,11 +451,10 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                     UiToResident::CancelHotkeys => hotkeys.cancel_prepared(),
                     UiToResident::RememberSnip(region) => last_snip = Some(region),
                     UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
-                    UiToResident::TraySync { pinned, pin_follow, minimal, update_label: label, dark, .. } => {
+                    UiToResident::TraySync { pinned, pin_follow, minimal, dark } => {
                         input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
                         settings.pin_follow_selection = pin_follow;
                         settings.minimal_translation = minimal;
-                        update_label = label;
                         tray_sync = true;
                         if tray_dark != dark {
                             tray_dark = dark;
@@ -410,6 +466,8 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                             if settings.hotkeys != next.hotkeys {
                                 registration = input.reload();
                             }
+                            changed |= updates.reconfigure(&mut update_state, &next.update);
+                            crate::diagnostics::set_file_logging(next.diagnostics_logging);
                             settings = next;
                             reloaded = true;
                         }
@@ -441,11 +499,11 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
             },
             recv(trigger_rx) -> event => {
                 let event = event.map_err(|_| "触发器事件通道已关闭。")?;
-                if input.accepts(&event, &settings) && !platform::badge_menu_active() {
+                if !update_state.blocks_work() && input.accepts(&event, &settings) && !platform::badge_menu_active() {
                     handle_trigger(event, &mut ui_host, &job, &event_tx, &trigger_handle, &mut badge)?;
                 }
             },
-            recv(hotkey_rx) -> event => if let Ok(event) = event && !input.recording && event.state == HotKeyState::Pressed && let Some(action) = hotkeys.action(event.id) {
+            recv(hotkey_rx) -> event => if let Ok(event) = event && !update_state.blocks_work() && !input.recording && event.state == HotKeyState::Pressed && let Some(action) = hotkeys.action(event.id) {
                 if action != HotkeyAction::Ocr && settings.fullscreen_dnd && platform::fullscreen_reason().is_busy() {
                     continue;
                 }
@@ -457,11 +515,58 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                     .map(|host| host.started_at + HANDSHAKE_TIMEOUT);
                 let expires = badge.as_ref().filter(|_| !platform::badge_menu_active())
                     .map(|active| active.expires);
-                let timeout = wait_timeout(Instant::now(), handshake, expires)?;
+                let timeout = wait_timeout(Instant::now(), handshake, expires)?
+                    .into_iter().chain(updates.delay(&update_state)).min();
                 if let Some(action) = wakeups.wait_for_input(&wake, timeout)? {
                     event_tx.send(Event::Wakeup(action));
                 }
             },
+        }
+        if let Some(request) = update_request {
+            let installing = matches!(request, session::Request::Install { .. });
+            if installing {
+                dismiss_badge(&mut badge, &trigger_handle);
+                hotkeys.suspend();
+                trigger_handle.set_suspended(true);
+            }
+            match updates.request(&mut update_state, request) {
+                Ok(updated) => changed |= updated,
+                Err(error) => {
+                    if installing {
+                        hotkeys.resume();
+                        trigger_handle.set_suspended(input.recording);
+                    }
+                    changed = true;
+                    platform::show_error(&error);
+                }
+            }
+        }
+        if !changed {
+            changed = updates.tick(&mut update_state);
+        }
+        if changed {
+            tray_sync = true;
+            if ui_host
+                .as_ref()
+                .is_some_and(|host| host.ready && !host.expected_exit)
+            {
+                let message = match &update_state {
+                    UpdateState::Downloading { progress, .. } if progress_only => {
+                        ResidentToUi::UpdateProgress(progress.clone())
+                    }
+                    _ => ResidentToUi::UpdateState {
+                        state: Box::new(update_state.clone()),
+                        manual,
+                    },
+                };
+                if let Err(error) = send_ui(&ui_host, message) {
+                    crate::diagnostics::warn(
+                        crate::diagnostics::Category::Updater,
+                        "update_status_send_failed",
+                        serde_json::json!({"error":error}),
+                    );
+                }
+            }
         }
         if let Some(change) = registration {
             match change {
@@ -484,7 +589,12 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
             tray_sync = true;
         }
         if tray_sync && let Ok(mut shared) = tray_state.lock() {
-            *shared = build_tray_state(&settings, &hotkeys, update_label.clone(), input);
+            *shared = build_tray_state(
+                &settings,
+                &hotkeys,
+                app::tray_update_label(&update_state),
+                input,
+            );
         }
         if let Some(host) = &mut ui_host
             && host.ready
