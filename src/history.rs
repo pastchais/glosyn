@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak, mpsc};
@@ -158,13 +159,27 @@ impl Default for HistoryEntry {
     }
 }
 
-#[derive(Debug, Default)]
+/// Append-only JSONL record for `<history>.wal`. Each record carries the final
+/// entry snapshot so replay is deterministic (including timestamps and FSRS state).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WalRecord {
+    Put { entry: HistoryEntry },
+    Review { entry: HistoryEntry },
+}
+
+struct RecordedLookup {
+    entry: HistoryEntry,
+    evicted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 struct TargetIndex {
     exact: HashMap<String, usize>,
     folded: HashMap<String, usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct HistoryIndex {
     len: usize,
     targets: HashMap<String, TargetIndex>,
@@ -188,6 +203,44 @@ impl HistoryIndex {
             }
         }
         index
+    }
+
+    /// Update cached lookup positions in place after removing `removed_positions`
+    /// and inserting `entry` at the front of the entries vector.
+    fn apply_record(&mut self, removed_positions: &[usize], entry: &HistoryEntry, new_len: usize) {
+        let remap = |position: usize| -> Option<usize> {
+            if removed_positions.contains(&position) {
+                return None;
+            }
+            let removed_before = removed_positions
+                .iter()
+                .filter(|&&removed| removed < position)
+                .count();
+            Some(position + 1 - removed_before)
+        };
+        for target in self.targets.values_mut() {
+            target.exact.retain(|_, position| {
+                let Some(next) = remap(*position) else {
+                    return false;
+                };
+                *position = next;
+                true
+            });
+            target.folded.retain(|_, position| {
+                let Some(next) = remap(*position) else {
+                    return false;
+                };
+                *position = next;
+                true
+            });
+        }
+        let target = self.targets.entry(entry.target_lang.clone()).or_default();
+        let source = entry.source.trim();
+        target.exact.insert(source.to_owned(), 0);
+        if is_plain_lookup_word(source) {
+            target.folded.insert(source.to_ascii_lowercase(), 0);
+        }
+        self.len = new_len;
     }
 
     fn find(&self, source: &str, target_lang: &str) -> Option<usize> {
@@ -216,10 +269,17 @@ pub struct HistoryStore {
 
 impl Clone for HistoryStore {
     fn clone(&self) -> Self {
+        let cached = self
+            .index
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|index| index.len == self.entries.len())
+            .cloned();
         Self {
             entries: self.entries.clone(),
             load_error: self.load_error.clone(),
-            index: RwLock::new(None),
+            index: RwLock::new(cached),
         }
     }
 }
@@ -419,6 +479,20 @@ fn notify(wake: &Wake) {
 
 type HistoryBarrier = (mpsc::Sender<Result<(), String>>, bool);
 
+const WAL_MAX_LINES: usize = 64;
+const WAL_MAX_BYTES: u64 = 32 * 1024;
+
+#[derive(Default)]
+struct WalState {
+    initialized: bool,
+    lines: usize,
+    bytes: u64,
+    ends_with_newline: bool,
+    // Kept open across appends to avoid per-record CreateFile overhead; always
+    // closed before compaction removes the WAL.
+    file: Option<fs::File>,
+}
+
 struct WorkerShared {
     path: PathBuf,
     committed: Mutex<Arc<HistoryStore>>,
@@ -428,6 +502,7 @@ struct WorkerShared {
     wake: Wake,
     failed: Arc<AtomicBool>,
     state: Weak<Mutex<WriterState>>,
+    wal: Mutex<WalState>,
     timings: Timings,
 }
 
@@ -541,13 +616,24 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                 };
                 let base = shared.committed.lock().expect("committed history").clone();
                 let result = base.snapshot(&shared.path).and_then(|mut next| {
+                    let mut records = Vec::new();
+                    let mut incremental = true;
                     for (entry, lookup_increment) in &batch {
-                        next.record_with_lookup_increment(entry.clone(), *lookup_increment);
+                        if let Some(recorded) =
+                            next.record_with_lookup_increment(entry.clone(), *lookup_increment)
+                        {
+                            incremental &= !recorded.evicted;
+                            records.push(WalRecord::Put {
+                                entry: recorded.entry,
+                            });
+                        }
                     }
                     for (source, target, grade) in reviews {
-                        next.record_review_grade(&source, &target, grade);
+                        if let Some(entry) = next.record_review_tracked(&source, &target, grade) {
+                            records.push(WalRecord::Review { entry });
+                        }
                     }
-                    next.save_to(&shared.path)?;
+                    commit_snapshot(&next, &shared.path, &records, incremental, &shared.wal)?;
                     Ok(Arc::new(next))
                 });
                 match result {
@@ -669,6 +755,7 @@ impl HistoryWriter {
             wake: Arc::new(Mutex::new(wake)),
             failed,
             state: Arc::downgrade(&state),
+            wal: Mutex::new(WalState::default()),
             timings,
         });
         let (requests, worker) = spawn_worker(shared.clone())?;
@@ -829,6 +916,168 @@ pub fn history_path() -> PathBuf {
     config::data_dir().join("history.json")
 }
 
+/// Incremental append-only log path paired with `path` (`history.json` -> `history.json.wal`).
+pub fn wal_path_for(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".wal");
+    PathBuf::from(name)
+}
+
+fn remove_wal_file(wal: &Path) -> Result<(), String> {
+    match fs::remove_file(wal) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理历史增量日志失败: {e}")),
+    }
+}
+
+fn reset_wal_state(wal_state: &Mutex<WalState>) {
+    *wal_state.lock().unwrap_or_else(|error| error.into_inner()) = WalState {
+        initialized: true,
+        lines: 0,
+        bytes: 0,
+        ends_with_newline: true,
+        file: None,
+    };
+}
+
+fn read_wal_state(wal: &Path) -> Result<WalState, String> {
+    match fs::read(wal) {
+        Ok(bytes) => Ok(WalState {
+            initialized: true,
+            lines: bytes
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            bytes: bytes.len() as u64,
+            ends_with_newline: bytes.is_empty() || bytes.last() == Some(&b'\n'),
+            file: None,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WalState {
+            initialized: true,
+            lines: 0,
+            bytes: 0,
+            ends_with_newline: true,
+            file: None,
+        }),
+        Err(e) => Err(format!("读取历史增量日志失败: {e}")),
+    }
+}
+
+fn sync_wal_state(state: &mut WalState, wal: &Path) -> Result<(), String> {
+    match fs::metadata(wal) {
+        Ok(metadata) => {
+            if !state.initialized || metadata.len() != state.bytes {
+                *state = read_wal_state(wal)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *state = WalState {
+                initialized: true,
+                lines: 0,
+                bytes: 0,
+                ends_with_newline: true,
+                file: None,
+            };
+            Ok(())
+        }
+        Err(e) => Err(format!("读取历史增量日志失败: {e}")),
+    }
+}
+
+fn encode_wal_records(
+    records: &[WalRecord],
+    prefix_newline: bool,
+) -> Result<(Vec<u8>, usize), String> {
+    let mut buffer = Vec::with_capacity(records.len() * 256 + 1);
+    if prefix_newline {
+        buffer.push(b'\n');
+    }
+    for record in records {
+        serde_json::to_writer(&mut buffer, record)
+            .map_err(|e| format!("序列化历史增量失败: {e}"))?;
+        buffer.push(b'\n');
+    }
+    Ok((buffer, records.len()))
+}
+
+/// Append records to `<path>.wal` when incremental persistence is eligible.
+/// Returns `Ok(false)` when the caller must compact to the base file instead.
+fn try_append_wal(
+    path: &Path,
+    records: &[WalRecord],
+    wal_state: &Mutex<WalState>,
+) -> Result<bool, String> {
+    // Preserve the existing failure contract when `history.json` is locked or read-only:
+    // WAL appends only proceed while the base file exists and is writable.
+    let _base = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    let wal = wal_path_for(path);
+    let mut state = wal_state.lock().unwrap_or_else(|error| error.into_inner());
+    sync_wal_state(&mut state, &wal)?;
+    let (buffer, new_lines) =
+        encode_wal_records(records, state.bytes > 0 && !state.ends_with_newline)?;
+    let next_bytes = state.bytes + buffer.len() as u64;
+    let next_lines = state.lines + new_lines;
+    if next_lines >= WAL_MAX_LINES || next_bytes >= WAL_MAX_BYTES {
+        return Ok(false);
+    }
+    if state.file.is_none() {
+        state.file = Some(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&wal)
+                .map_err(|e| format!("打开历史增量日志失败: {e}"))?,
+        );
+    }
+    let file = state.file.as_mut().expect("wal file opened above");
+    file.write_all(&buffer)
+        .map_err(|e| format!("写入历史增量日志失败: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("刷新历史增量日志失败: {e}"))?;
+    state.lines = next_lines;
+    state.bytes = next_bytes;
+    state.ends_with_newline = true;
+    Ok(true)
+}
+
+fn close_wal_file(wal_state: &Mutex<WalState>) {
+    wal_state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .file = None;
+}
+
+fn commit_snapshot(
+    next: &HistoryStore,
+    path: &Path,
+    records: &[WalRecord],
+    allow_incremental: bool,
+    wal_state: &Mutex<WalState>,
+) -> Result<(), String> {
+    if records.is_empty() {
+        if !path.exists() {
+            close_wal_file(wal_state);
+            next.compact_to(path)?;
+            reset_wal_state(wal_state);
+        }
+        return Ok(());
+    }
+    if allow_incremental && try_append_wal(path, records, wal_state)? {
+        return Ok(());
+    }
+    // Windows cannot delete a file while another handle is open, so release
+    // the cached append handle before removing the WAL on compaction.
+    close_wal_file(wal_state);
+    next.compact_to(path)?;
+    reset_wal_state(wal_state);
+    Ok(())
+}
+
 pub fn vocabulary_export_path() -> PathBuf {
     config::data_dir().join("vocabulary.md")
 }
@@ -906,12 +1155,13 @@ impl HistoryStore {
     }
 
     pub fn try_load_from(path: &Path) -> Result<Self, String> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+        let mut store = match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("解析历史记录失败: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(format!("读取历史记录失败: {e}")),
         };
-        serde_json::from_str(&raw).map_err(|e| format!("解析历史记录失败: {e}"))
+        store.replay_wal(&wal_path_for(path))?;
+        Ok(store)
     }
 
     pub fn edit<T>(
@@ -926,9 +1176,91 @@ impl HistoryStore {
         Ok(result)
     }
 
+    /// Atomically rewrite the full base snapshot and remove any incremental WAL.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        self.compact_to(path)
+    }
+
+    /// Force full compaction: atomically write `path` and safely delete `<path>.wal`.
+    pub fn compact_to(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        crate::atomic_file::write_text(path, &json, "history", "历史记录")
+        crate::atomic_file::write_text(path, &json, "history", "历史记录")?;
+        remove_wal_file(&wal_path_for(path))
+    }
+
+    fn replay_wal(&mut self, wal: &Path) -> Result<(), String> {
+        let bytes = match fs::read(wal) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("读取历史增量日志失败: {e}")),
+        };
+        for line in bytes.split(|&byte| byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            // Power loss can truncate the final line; skip unreadable lines while
+            // keeping every complete record written before them.
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<WalRecord>(text) else {
+                continue;
+            };
+            match record {
+                WalRecord::Put { entry } => self.apply_wal_put(entry),
+                WalRecord::Review { entry } => self.apply_wal_review(entry),
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_wal_put(&mut self, mut entry: HistoryEntry) {
+        entry.source = entry.source.trim().to_owned();
+        entry.translation = entry.translation.trim().to_owned();
+        if entry.source.is_empty() || entry.translation.is_empty() {
+            return;
+        }
+        let old_len = self.entries.len();
+        let mut removed_positions = Vec::new();
+        for (position, existing) in self.entries.iter().enumerate() {
+            if same_lookup_key(
+                &existing.source,
+                &existing.target_lang,
+                &entry.source,
+                &entry.target_lang,
+            ) {
+                removed_positions.push(position);
+            }
+        }
+        if !removed_positions.is_empty() {
+            self.entries.retain(|existing| {
+                !same_lookup_key(
+                    &existing.source,
+                    &existing.target_lang,
+                    &entry.source,
+                    &entry.target_lang,
+                )
+            });
+        }
+        self.entries.insert(0, entry);
+        if self.trim_unstarred() {
+            self.invalidate_index();
+        } else {
+            self.update_index_after_record(old_len, &removed_positions);
+        }
+    }
+
+    fn apply_wal_review(&mut self, entry: HistoryEntry) {
+        if let Some(existing) = self.entries.iter_mut().find(|existing| {
+            same_lookup_key(
+                &existing.source,
+                &existing.target_lang,
+                &entry.source,
+                &entry.target_lang,
+            )
+        }) {
+            *existing = entry;
+        }
     }
 
     fn invalidate_index(&mut self) {
@@ -936,6 +1268,32 @@ impl HistoryStore {
             .index
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    fn update_index_after_record(&self, old_len: usize, removed_positions: &[usize]) {
+        let mut guard = self
+            .index
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(current) = guard.as_ref() else {
+            return;
+        };
+        if current.len != old_len {
+            *guard = None;
+            return;
+        }
+        if Arc::strong_count(current) > 1 {
+            // Another store (for example an older committed snapshot) still
+            // shares this index, so update a private copy instead of clearing
+            // it and paying a full rebuild on the next lookup.
+            let mut copy = current.as_ref().clone();
+            copy.apply_record(removed_positions, &self.entries[0], self.entries.len());
+            *guard = Some(Arc::new(copy));
+            return;
+        }
+        if let Some(index) = guard.as_mut().and_then(Arc::get_mut) {
+            index.apply_record(removed_positions, &self.entries[0], self.entries.len());
+        }
     }
 
     fn cached_index(&self) -> Arc<HistoryIndex> {
@@ -1015,14 +1373,20 @@ impl HistoryStore {
         self.record_with_lookup_increment(incoming, 1);
     }
 
-    fn record_with_lookup_increment(&mut self, mut incoming: HistoryEntry, lookup_increment: u32) {
+    fn record_with_lookup_increment(
+        &mut self,
+        mut incoming: HistoryEntry,
+        lookup_increment: u32,
+    ) -> Option<RecordedLookup> {
         incoming.source = incoming.source.trim().to_string();
         incoming.translation = incoming.translation.trim().to_string();
         if incoming.source.is_empty() || incoming.translation.is_empty() {
-            return;
+            return None;
         }
         incoming.timestamp = now_secs();
 
+        let old_len = self.entries.len();
+        let mut removed_positions = Vec::new();
         let mut was_starred = incoming.starred;
         let mut lookup_count = incoming.lookup_count.max(1);
         let mut source_app = String::new();
@@ -1034,7 +1398,7 @@ impl HistoryStore {
         let mut stability = incoming.stability;
         let mut difficulty = incoming.difficulty;
         let mut next_review_at = incoming.next_review_at;
-        self.entries.retain(|existing| {
+        for (position, existing) in self.entries.iter().enumerate() {
             let same = same_lookup_key(
                 &existing.source,
                 &existing.target_lang,
@@ -1042,6 +1406,7 @@ impl HistoryStore {
                 &incoming.target_lang,
             );
             if same {
+                removed_positions.push(position);
                 was_starred |= existing.starred;
                 lookup_count =
                     lookup_count.max(existing.lookup_count.saturating_add(lookup_increment));
@@ -1065,8 +1430,17 @@ impl HistoryStore {
                     prev_context.clone_from(&existing.context_sentence);
                 }
             }
-            !same
-        });
+        }
+        if !removed_positions.is_empty() {
+            self.entries.retain(|existing| {
+                !same_lookup_key(
+                    &existing.source,
+                    &existing.target_lang,
+                    &incoming.source,
+                    &incoming.target_lang,
+                )
+            });
+        }
         incoming.starred = was_starred;
         incoming.lookup_count = lookup_count;
         incoming.review_count = review_count;
@@ -1085,7 +1459,16 @@ impl HistoryStore {
             incoming.context_sentence = prev_context;
         }
         self.entries.insert(0, incoming);
-        self.enforce_capacity();
+        let evicted = self.trim_unstarred();
+        if evicted {
+            self.invalidate_index();
+        } else {
+            self.update_index_after_record(old_len, &removed_positions);
+        }
+        Some(RecordedLookup {
+            entry: self.entries[0].clone(),
+            evicted,
+        })
     }
 
     #[cfg(test)]
@@ -1093,22 +1476,31 @@ impl HistoryStore {
         self.record_review_grade(source, target_lang, ReviewGrade::from_bool(known))
     }
 
+    // Kept as public API for callers/tests; the background writer uses
+    // `record_review_tracked` so it can persist the resulting entry snapshot.
+    #[allow(dead_code)]
     pub fn record_review_grade(
         &mut self,
         source: &str,
         target_lang: &str,
         grade: ReviewGrade,
     ) -> bool {
+        self.record_review_tracked(source, target_lang, grade)
+            .is_some()
+    }
+
+    fn record_review_tracked(
+        &mut self,
+        source: &str,
+        target_lang: &str,
+        grade: ReviewGrade,
+    ) -> Option<HistoryEntry> {
         let source = source.trim();
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| same_lookup_key(&entry.source, &entry.target_lang, source, target_lang))
-        else {
-            return false;
-        };
+        let entry = self.entries.iter_mut().find(|entry| {
+            same_lookup_key(&entry.source, &entry.target_lang, source, target_lang)
+        })?;
         apply_fsrs_review(entry, grade, now_secs());
-        true
+        Some(entry.clone())
     }
 
     pub fn flashcard_deck(&self, limit: usize) -> Vec<HistoryEntry> {
@@ -1318,7 +1710,8 @@ impl HistoryStore {
         Ok((out_path, count))
     }
 
-    fn enforce_capacity(&mut self) {
+    fn trim_unstarred(&mut self) -> bool {
+        let before = self.entries.len();
         let mut unstarred_seen = 0usize;
         self.entries.retain(|entry| {
             if entry.starred {
@@ -1328,6 +1721,11 @@ impl HistoryStore {
                 unstarred_seen <= MAX_UNSTARRED
             }
         });
+        self.entries.len() != before
+    }
+
+    fn enforce_capacity(&mut self) {
+        let _ = self.trim_unstarred();
         self.invalidate_index();
     }
 }
@@ -3037,5 +3435,524 @@ mod tests {
         assert!(with_ctx.contains("Fame is ephemeral."));
         assert!(!without_ctx.contains("Fame is ephemeral."));
         assert!(without_ctx.contains("ephemeral"));
+    }
+
+    fn wal_test_timings() -> Timings {
+        Timings {
+            debounce: Duration::from_secs(30),
+            retry: Duration::from_millis(50),
+            idle_exit: Duration::from_secs(60),
+        }
+    }
+
+    fn entries_json(store: &HistoryStore) -> serde_json::Value {
+        serde_json::to_value(&store.entries).unwrap()
+    }
+
+    fn seeded_store() -> HistoryStore {
+        let mut store = HistoryStore::default();
+        store.record(HistoryEntry {
+            source: "seed".into(),
+            translation: "种子".into(),
+            starred: true,
+            ..Default::default()
+        });
+        store
+    }
+
+    #[test]
+    fn writer_appends_wal_incrementally_and_replays_full_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut initial = seeded_store();
+        initial.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            starred: true,
+            source_app: "editor.exe".into(),
+            ..Default::default()
+        });
+        initial.save_to(&path).unwrap();
+        let base_before = fs::read(&path).unwrap();
+
+        let mut live = Arc::new(initial);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "hello".into(),
+                translation: "您好".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "bonjour".into(),
+                translation: "你好".into(),
+                target_lang: "fr".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "walrus".into(),
+                translation: "海象".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer
+            .save_review_grade("hello", "zh-HANS", ReviewGrade::Good)
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            base_before,
+            "incremental writes must not rewrite the base snapshot"
+        );
+        let wal = wal_path_for(&path);
+        let wal_bytes = fs::read(&wal).unwrap();
+        let lines: Vec<&[u8]> = wal_bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 4, "three lookups plus one review");
+        for line in &lines {
+            serde_json::from_slice::<WalRecord>(line).unwrap();
+        }
+
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(entries_json(&live), entries_json(&reloaded));
+        let hello = reloaded.lookup("hello", "zh-HANS").unwrap();
+        assert_eq!(hello.lookup_count, 2);
+        assert_eq!(hello.source_app, "editor.exe");
+        assert_eq!(hello.review_count, 1);
+        assert!(hello.last_reviewed_at > 0);
+        assert_eq!(reloaded.lookup("bonjour", "fr").unwrap().lookup_count, 1);
+        assert_eq!(
+            reloaded.lookup("walrus", "zh-HANS").unwrap().translation,
+            "海象"
+        );
+    }
+
+    #[test]
+    fn truncated_wal_tail_is_ignored_and_later_appends_still_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let initial = seeded_store();
+        initial.save_to(&path).unwrap();
+
+        let mut live = Arc::new(initial);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "first".into(),
+                translation: "第一".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "second".into(),
+                translation: "第二".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        let wal = wal_path_for(&path);
+        let bytes = fs::read(&wal).unwrap();
+        let end = bytes
+            .iter()
+            .rposition(|&byte| byte != b'\n')
+            .map(|index| index + 1)
+            .unwrap();
+        let start = bytes[..end]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |index| index + 1);
+        assert!(end - start > 8);
+        fs::write(&wal, &bytes[..start + (end - start) / 2]).unwrap();
+
+        let recovered = HistoryStore::try_load_from(&path).unwrap();
+        assert!(recovered.lookup("seed", "zh-HANS").is_some());
+        assert!(recovered.lookup("first", "zh-HANS").is_some());
+        assert!(recovered.lookup("second", "zh-HANS").is_none());
+
+        let mut live = Arc::new(recovered);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "third".into(),
+                translation: "第三".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert!(reloaded.lookup("seed", "zh-HANS").is_some());
+        assert!(reloaded.lookup("first", "zh-HANS").is_some());
+        assert!(reloaded.lookup("second", "zh-HANS").is_none());
+        assert!(reloaded.lookup("third", "zh-HANS").is_some());
+        assert_eq!(entries_json(&reloaded), entries_json(&live));
+    }
+
+    #[test]
+    fn wal_compacts_after_line_threshold_and_removes_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let initial = seeded_store();
+        initial.save_to(&path).unwrap();
+        let base_before = fs::read(&path).unwrap();
+
+        let mut live = Arc::new(initial);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        for index in 0..60 {
+            writer
+                .record(HistoryEntry {
+                    source: format!("term{index}"),
+                    translation: format!("词条{index}"),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        writer.flush(&mut live).unwrap();
+        let wal = wal_path_for(&path);
+        assert_eq!(fs::read(&path).unwrap(), base_before);
+        let wal_bytes = fs::read(&wal).unwrap();
+        assert!(wal_bytes.len() < WAL_MAX_BYTES as usize);
+        assert_eq!(
+            wal_bytes
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            60
+        );
+
+        for index in 0..4 {
+            writer
+                .record(HistoryEntry {
+                    source: format!("extra{index}"),
+                    translation: format!("附加{index}"),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        assert!(
+            !wal.exists(),
+            "crossing 64 lines must compact and remove the WAL"
+        );
+        let base_after = fs::read(&path).unwrap();
+        assert_ne!(base_after, base_before);
+        assert_eq!(
+            String::from_utf8(base_after)
+                .unwrap()
+                .trim_end()
+                .lines()
+                .count(),
+            1
+        );
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(reloaded.entries.len(), 65);
+        assert_eq!(entries_json(&reloaded), entries_json(&live));
+        for index in 0..60 {
+            assert!(
+                reloaded
+                    .lookup(&format!("term{index}"), "zh-HANS")
+                    .is_some()
+            );
+        }
+        for index in 0..4 {
+            assert!(
+                reloaded
+                    .lookup(&format!("extra{index}"), "zh-HANS")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn wal_compacts_when_a_single_record_exceeds_byte_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let initial = seeded_store();
+        initial.save_to(&path).unwrap();
+        let base_before = fs::read(&path).unwrap();
+
+        let mut live = Arc::new(initial);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        let large = "海".repeat(14_000);
+        writer
+            .record(HistoryEntry {
+                source: "large".into(),
+                translation: large.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        let wal = wal_path_for(&path);
+        assert!(!wal.exists());
+        assert_ne!(fs::read(&path).unwrap(), base_before);
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(
+            reloaded.lookup("large", "zh-HANS").unwrap().translation,
+            large
+        );
+        assert_eq!(entries_json(&reloaded), entries_json(&live));
+    }
+
+    #[test]
+    fn legacy_history_json_loads_and_compact_removes_stale_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        fs::write(
+            &path,
+            "{\n  \"entries\": [\n    { \"source\": \"legacy\", \"translation\": \"旧版\" }\n  ]\n}\n",
+        )
+        .unwrap();
+        let legacy = HistoryStore::load_from(&path);
+        assert!(legacy.load_error().is_none());
+        assert_eq!(legacy.entries.len(), 1);
+        assert_eq!(
+            legacy.lookup("legacy", "zh-HANS").unwrap().translation,
+            "旧版"
+        );
+
+        let mut stale = HistoryStore::default();
+        stale.record(HistoryEntry {
+            source: "stale".into(),
+            translation: "陈旧".into(),
+            ..Default::default()
+        });
+        let records = vec![WalRecord::Put {
+            entry: stale.entries[0].clone(),
+        }];
+        let (buffer, _) = encode_wal_records(&records, false).unwrap();
+        let wal = wal_path_for(&path);
+        fs::write(&wal, &buffer).unwrap();
+
+        let with_wal = HistoryStore::try_load_from(&path).unwrap();
+        assert!(with_wal.lookup("legacy", "zh-HANS").is_some());
+        assert!(with_wal.lookup("stale", "zh-HANS").is_some());
+
+        with_wal.save_to(&path).unwrap();
+        assert!(!wal.exists());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.trim_end().lines().count(), 1);
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(entries_json(&reloaded), entries_json(&with_wal));
+
+        let mut store = reloaded;
+        store.record(HistoryEntry {
+            source: "direct".into(),
+            translation: "直接".into(),
+            ..Default::default()
+        });
+        let records = vec![WalRecord::Put {
+            entry: store.entries[0].clone(),
+        }];
+        let (buffer, _) = encode_wal_records(&records, false).unwrap();
+        fs::write(&wal, &buffer).unwrap();
+        store.compact_to(&path).unwrap();
+        assert!(!wal.exists());
+        let after = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(entries_json(&after), entries_json(&store));
+    }
+
+    #[test]
+    fn clone_reuses_cached_index_and_records_keep_it_warm() {
+        let mut store = HistoryStore::default();
+        for entry in [
+            HistoryEntry {
+                source: "alpha".into(),
+                translation: "甲".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                source: "beta".into(),
+                translation: "乙".into(),
+                ..Default::default()
+            },
+            HistoryEntry {
+                source: "alpha".into(),
+                translation: "甲二".into(),
+                ..Default::default()
+            },
+        ] {
+            store.record(entry);
+        }
+        let base_index = store.cached_index();
+        let cloned = store.clone();
+        assert!(Arc::ptr_eq(&base_index, &cloned.cached_index()));
+        assert_eq!(cloned.lookup("alpha", "zh-HANS").unwrap().lookup_count, 2);
+
+        store.record(HistoryEntry {
+            source: "gamma".into(),
+            translation: "丙".into(),
+            ..Default::default()
+        });
+        let updated_index = store.cached_index();
+        assert!(!Arc::ptr_eq(&updated_index, &base_index));
+        assert!(Arc::ptr_eq(&base_index, &cloned.cached_index()));
+        assert_eq!(store.lookup("gamma", "zh-HANS").unwrap().translation, "丙");
+        assert_eq!(store.lookup("beta", "zh-HANS").unwrap().translation, "乙");
+        assert!(cloned.lookup("gamma", "zh-HANS").is_none());
+        assert_eq!(cloned.lookup("alpha", "zh-HANS").unwrap().lookup_count, 2);
+        drop(cloned);
+        drop(base_index);
+        drop(updated_index);
+
+        let before = Arc::as_ptr(&store.cached_index()) as usize;
+        store.record(HistoryEntry {
+            source: "beta".into(),
+            translation: "乙新".into(),
+            ..Default::default()
+        });
+        store.record(HistoryEntry {
+            source: "delta".into(),
+            translation: "丁".into(),
+            ..Default::default()
+        });
+        let after = Arc::as_ptr(&store.cached_index()) as usize;
+        assert_eq!(before, after, "unique index should update in place");
+        for (term, expected) in [
+            ("delta", "丁"),
+            ("beta", "乙新"),
+            ("gamma", "丙"),
+            ("alpha", "甲二"),
+        ] {
+            assert_eq!(store.lookup(term, "zh-HANS").unwrap().translation, expected);
+        }
+        assert_eq!(store.search_indices("delta", false), vec![0]);
+    }
+
+    #[test]
+    fn concurrent_history_writer_records_flush_without_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let initial = seeded_store();
+        initial.save_to(&path).unwrap();
+        let base_before = fs::read(&path).unwrap();
+        let mut live = Arc::new(initial);
+        let writer = Arc::new(
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap(),
+        );
+
+        for round in 0..2 {
+            let mut handles = Vec::new();
+            for thread_index in 0..4 {
+                let writer = writer.clone();
+                handles.push(thread::spawn(move || {
+                    for item in 0..10 {
+                        writer
+                            .record(HistoryEntry {
+                                source: format!("concurrent-{round}-{thread_index}-{item}"),
+                                translation: format!("并发-{round}-{thread_index}-{item}"),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            writer.flush(&mut live).unwrap();
+            if round == 0 {
+                assert_eq!(fs::read(&path).unwrap(), base_before);
+                let wal = wal_path_for(&path);
+                let count = fs::read(&wal)
+                    .unwrap()
+                    .split(|&byte| byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .count();
+                assert_eq!(count, 40);
+                assert_eq!(
+                    HistoryStore::try_load_from(&path).unwrap().entries.len(),
+                    41
+                );
+            }
+        }
+        let Ok(writer) = Arc::try_unwrap(writer) else {
+            panic!("writer still shared after joining record threads");
+        };
+        writer.stop().unwrap();
+
+        assert!(!wal_path_for(&path).exists());
+        assert_ne!(fs::read(&path).unwrap(), base_before);
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(reloaded.entries.len(), 81);
+        assert_eq!(entries_json(&reloaded), entries_json(&live));
+        for round in 0..2 {
+            for thread_index in 0..4 {
+                for item in 0..10 {
+                    let term = format!("concurrent-{round}-{thread_index}-{item}");
+                    assert!(reloaded.lookup(&term, "zh-HANS").is_some());
+                }
+            }
+        }
+    }
+    #[test]
+    fn writer_reopens_wal_after_external_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let initial = seeded_store();
+        initial.save_to(&path).unwrap();
+        let mut live = Arc::new(initial);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "before".into(),
+                translation: "之前".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        let wal = wal_path_for(&path);
+        assert!(wal.exists());
+        // `flush` polls the latest snapshot into `live`; compact externally
+        // while the writer still holds its cached WAL handle.
+        live.compact_to(&path).unwrap();
+        assert!(!wal.exists());
+
+        writer
+            .record(HistoryEntry {
+                source: "after".into(),
+                translation: "之后".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        assert!(wal.exists());
+        let reloaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(entries_json(&reloaded), entries_json(&live));
+        for term in ["seed", "before", "after"] {
+            assert!(reloaded.lookup(term, "zh-HANS").is_some(), "{term}");
+        }
     }
 }

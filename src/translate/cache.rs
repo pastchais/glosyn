@@ -1,12 +1,159 @@
-use super::{ProviderResult, Request, Service};
+use super::{DictionaryEntry, PosItem, ProviderResult, Request, SenseItem, Service};
 use crate::config::Settings;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRIES: usize = 300;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
+// Optional persistence API consumed by the settings/UI integration track.
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_PERSIST_ENTRY_BYTES: usize = 64 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_PERSIST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
+const PERSIST_HEADER_PREFIX: &str = "GLOSYN_TRANSLATE_CACHE_V1 ";
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedCache {
+    #[serde(default)]
+    entries: Vec<PersistedEntry>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedEntry {
+    key: String,
+    expires_at: u64,
+    result: PersistedResult,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedResult {
+    text: String,
+    detected_lang: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dictionary: Option<PersistedDictionary>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedDictionary {
+    headword: String,
+    base_lemma: Option<String>,
+    meanings: String,
+    pos_items: Vec<PersistedPosItem>,
+    phonetic: String,
+    uk_phonetic: String,
+    us_phonetic: String,
+    word_forms: Vec<(String, String)>,
+    derivatives: Vec<(String, String)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedPosItem {
+    pos: String,
+    meaning: String,
+    senses: Vec<PersistedSense>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedSense {
+    meaning: String,
+    detail_pos: String,
+    example_en: String,
+    example_zh: String,
+}
+
+impl From<&DictionaryEntry> for PersistedDictionary {
+    fn from(entry: &DictionaryEntry) -> Self {
+        Self {
+            headword: entry.headword.clone(),
+            base_lemma: entry.base_lemma.clone(),
+            meanings: entry.meanings.clone(),
+            pos_items: entry
+                .pos_items
+                .iter()
+                .map(|item| PersistedPosItem {
+                    pos: item.pos.clone(),
+                    meaning: item.meaning.clone(),
+                    senses: item
+                        .senses
+                        .iter()
+                        .map(|sense| PersistedSense {
+                            meaning: sense.meaning.clone(),
+                            detail_pos: sense.detail_pos.clone(),
+                            example_en: sense.example_en.clone(),
+                            example_zh: sense.example_zh.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            phonetic: entry.phonetic.clone(),
+            uk_phonetic: entry.uk_phonetic.clone(),
+            us_phonetic: entry.us_phonetic.clone(),
+            word_forms: entry.word_forms.clone(),
+            derivatives: entry.derivatives.clone(),
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PersistedDictionary {
+    fn into_dictionary(self) -> DictionaryEntry {
+        DictionaryEntry {
+            headword: self.headword,
+            base_lemma: self.base_lemma,
+            meanings: self.meanings,
+            pos_items: self
+                .pos_items
+                .into_iter()
+                .map(|item| PosItem {
+                    pos: item.pos,
+                    meaning: item.meaning,
+                    senses: item
+                        .senses
+                        .into_iter()
+                        .map(|sense| SenseItem {
+                            meaning: sense.meaning,
+                            detail_pos: sense.detail_pos,
+                            example_en: sense.example_en,
+                            example_zh: sense.example_zh,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            phonetic: self.phonetic,
+            uk_phonetic: self.uk_phonetic,
+            us_phonetic: self.us_phonetic,
+            word_forms: self.word_forms,
+            derivatives: self.derivatives,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PersistedResult {
+    fn into_provider_result(self) -> ProviderResult {
+        ProviderResult {
+            text: self.text,
+            detected_lang: self.detected_lang,
+            dictionary: self.dictionary.map(PersistedDictionary::into_dictionary),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryKey([u8; 32]);
@@ -80,6 +227,21 @@ pub struct TranslationCache {
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
+    dirty: bool,
+}
+
+fn entry_bytes(result: &ProviderResult) -> usize {
+    result.text.len()
+        + result.detected_lang.len()
+        + result.dictionary.as_ref().map_or(0, |d| d.storage_bytes())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 impl TranslationCache {
@@ -92,6 +254,7 @@ impl TranslationCache {
     }
 
     fn purge_expired(&mut self) {
+        let mut removed = false;
         while let Some(index) = self.head {
             let expired = self.entries[index]
                 .as_ref()
@@ -100,6 +263,10 @@ impl TranslationCache {
                 break;
             }
             self.detach(index);
+            removed = true;
+        }
+        if removed {
+            self.dirty = true;
         }
     }
 
@@ -109,9 +276,9 @@ impl TranslationCache {
         }
     }
 
-    fn detach(&mut self, index: usize) {
+    fn detach(&mut self, index: usize) -> bool {
         let Some(entry) = self.entries[index].take() else {
-            return;
+            return false;
         };
         match entry.prev {
             Some(prev) => {
@@ -132,25 +299,30 @@ impl TranslationCache {
         self.index.remove(&entry.key);
         self.bytes = self.bytes.saturating_sub(entry.bytes);
         self.free.push(index);
+        true
+    }
+
+    fn remove_internal(&mut self, key: QueryKey) -> bool {
+        match self.index.get(&key).copied() {
+            Some(index) => self.detach(index),
+            None => false,
+        }
     }
 
     pub fn remove(&mut self, key: QueryKey) {
-        if let Some(index) = self.index.get(&key).copied() {
-            self.detach(index);
+        if self.remove_internal(key) {
+            self.dirty = true;
         }
     }
 
-    pub fn insert(&mut self, key: QueryKey, result: &ProviderResult) {
-        if result.text.trim().is_empty() {
-            return;
-        }
-        let bytes = result.text.len()
-            + result.detected_lang.len()
-            + result.dictionary.as_ref().map_or(0, |d| d.storage_bytes());
-        if bytes > MAX_BYTES {
-            return;
-        }
-        self.remove(key);
+    fn insert_validated(
+        &mut self,
+        key: QueryKey,
+        result: ProviderResult,
+        inserted: Instant,
+        bytes: usize,
+    ) {
+        self.remove_internal(key);
         while self.index.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
             self.evict_oldest();
         }
@@ -164,8 +336,8 @@ impl TranslationCache {
         let prev = self.tail;
         self.entries[index] = Some(Entry {
             key,
-            result: result.clone(),
-            inserted: Instant::now(),
+            result,
+            inserted,
             bytes,
             prev,
             next: None,
@@ -181,6 +353,142 @@ impl TranslationCache {
         self.tail = Some(index);
         self.index.insert(key, index);
         self.bytes += bytes;
+    }
+
+    pub fn insert(&mut self, key: QueryKey, result: &ProviderResult) {
+        if result.text.trim().is_empty() {
+            return;
+        }
+        let bytes = entry_bytes(result);
+        if bytes > MAX_BYTES {
+            return;
+        }
+        self.insert_validated(key, result.clone(), Instant::now(), bytes);
+        self.dirty = true;
+    }
+
+    /// Load a persisted cache. Missing, corrupted, tampered, or version-mismatched
+    /// files silently fall back to an empty cache by design.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(metadata) = fs::metadata(path) else {
+            return Self::default();
+        };
+        if metadata.len() > MAX_PERSIST_FILE_BYTES {
+            return Self::default();
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        let Some(header_end) = bytes.iter().position(|&byte| byte == b'\n') else {
+            return Self::default();
+        };
+        let Ok(header) = std::str::from_utf8(&bytes[..header_end]) else {
+            return Self::default();
+        };
+        let Some(expected_digest) = header.strip_prefix(PERSIST_HEADER_PREFIX) else {
+            return Self::default();
+        };
+        let payload = &bytes[header_end + 1..];
+        if hex::encode(Sha256::digest(payload)) != expected_digest {
+            return Self::default();
+        }
+        let Ok(persisted) = serde_json::from_slice::<PersistedCache>(payload) else {
+            return Self::default();
+        };
+        let now_unix = unix_now();
+        let now = Instant::now();
+        let mut cache = Self::default();
+        for item in persisted.entries {
+            let Ok(key_bytes) = hex::decode(&item.key) else {
+                return Self::default();
+            };
+            let Ok(key_array) = <[u8; 32]>::try_from(key_bytes.as_slice()) else {
+                return Self::default();
+            };
+            if item.expires_at <= now_unix {
+                continue;
+            }
+            let remaining_secs = (item.expires_at - now_unix).min(LIFETIME.as_secs());
+            let remaining = Duration::from_secs(remaining_secs);
+            let inserted = now.checked_sub(LIFETIME - remaining).unwrap_or(now);
+            let result = item.result.into_provider_result();
+            if result.text.trim().is_empty() {
+                continue;
+            }
+            let bytes = entry_bytes(&result);
+            if bytes > MAX_BYTES {
+                continue;
+            }
+            cache.insert_validated(QueryKey(key_array), result, inserted, bytes);
+        }
+        cache
+    }
+
+    /// Atomically persist non-expired, non-empty entries up to 64 KiB each.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let now_unix = unix_now();
+        let mut entries = Vec::new();
+        let mut cursor = self.head;
+        while let Some(index) = cursor {
+            let Some(entry) = self.entries[index].as_ref() else {
+                break;
+            };
+            cursor = entry.next;
+            if entry.bytes > MAX_PERSIST_ENTRY_BYTES || entry.result.text.trim().is_empty() {
+                continue;
+            }
+            let elapsed = entry.inserted.elapsed();
+            if elapsed >= LIFETIME {
+                continue;
+            }
+            let remaining = LIFETIME - elapsed;
+            let expires_at = now_unix
+                .saturating_add(remaining.as_secs())
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+            entries.push(PersistedEntry {
+                key: hex::encode(entry.key.0),
+                expires_at,
+                result: PersistedResult {
+                    text: entry.result.text.clone(),
+                    detected_lang: entry.result.detected_lang.clone(),
+                    dictionary: entry
+                        .result
+                        .dictionary
+                        .as_ref()
+                        .map(PersistedDictionary::from),
+                },
+            });
+        }
+        let payload = serde_json::to_vec(&PersistedCache { entries })
+            .map_err(|error| format!("序列化翻译缓存失败: {error}"))?;
+        let digest = hex::encode(Sha256::digest(&payload));
+        let mut bytes = Vec::with_capacity(PERSIST_HEADER_PREFIX.len() + 65 + payload.len());
+        bytes.extend_from_slice(PERSIST_HEADER_PREFIX.as_bytes());
+        bytes.extend_from_slice(digest.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&payload);
+        crate::atomic_file::write_bytes(path, &bytes, "translate-cache", "翻译缓存")
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clear_disk(path: &Path) -> Result<(), String> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("删除翻译缓存失败: {error}")),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn mark_clean(&mut self) {
+        self.dirty = false;
     }
 }
 
@@ -339,5 +647,328 @@ mod tests {
             QueryKey::new(&req, Service::IndexTranslate, &fast_cfg),
             QueryKey::new(&req, Service::IndexTranslate, &large_cfg)
         );
+    }
+
+    fn sample_result(text: &str) -> ProviderResult {
+        ProviderResult {
+            text: text.into(),
+            detected_lang: "en".into(),
+            dictionary: Some(DictionaryEntry {
+                headword: "hello".into(),
+                base_lemma: Some("hell".into()),
+                meanings: "interj. 你好".into(),
+                pos_items: vec![PosItem {
+                    pos: "interj.".into(),
+                    meaning: "你好".into(),
+                    senses: vec![SenseItem {
+                        meaning: "用于问候".into(),
+                        detail_pos: "".into(),
+                        example_en: "Hello!".into(),
+                        example_zh: "你好！".into(),
+                    }],
+                }],
+                phonetic: "həˈləʊ".into(),
+                uk_phonetic: "həˈləʊ".into(),
+                us_phonetic: "həˈloʊ".into(),
+                word_forms: vec![("复数".into(), "hellos".into())],
+                derivatives: vec![("派生".into(), "hello".into())],
+            }),
+        }
+    }
+
+    fn write_persisted(path: &Path, entries: Vec<PersistedEntry>) {
+        let payload = serde_json::to_vec(&PersistedCache { entries }).unwrap();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let mut bytes = format!("{PERSIST_HEADER_PREFIX}{digest}\n").into_bytes();
+        bytes.extend_from_slice(&payload);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn persisted_cache_round_trips_entries_dictionary_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/translate-cache.bin");
+        let mut cache = TranslationCache::default();
+        let first = QueryKey([1; 32]);
+        let second = QueryKey([2; 32]);
+        let third = QueryKey([3; 32]);
+        let first_result = sample_result("你好");
+        let second_result = ProviderResult {
+            text: "plain translation".into(),
+            detected_lang: "fr".into(),
+            dictionary: None,
+        };
+        let third_result = sample_result("您好");
+        cache.insert(first, &first_result);
+        cache.insert(second, &second_result);
+        cache.insert(third, &third_result);
+        assert!(cache.is_dirty());
+
+        cache.save_to(&path).unwrap();
+        let raw = fs::read(&path).unwrap();
+        let header_end = raw.iter().position(|&byte| byte == b'\n').unwrap();
+        assert!(
+            std::str::from_utf8(&raw[..header_end])
+                .unwrap()
+                .starts_with("GLOSYN_TRANSLATE_CACHE_V1 ")
+        );
+
+        let mut loaded = TranslationCache::load_from(&path);
+        assert!(!loaded.is_dirty());
+        assert_eq!(loaded.bytes, cache.bytes);
+        assert_eq!(loaded.index.len(), 3);
+        assert_eq!(loaded.head, loaded.index.get(&first).copied());
+        assert_eq!(loaded.tail, loaded.index.get(&third).copied());
+        let restored_first = loaded.get(first).unwrap();
+        assert_eq!(restored_first.text, "你好");
+        assert_eq!(restored_first.detected_lang, "en");
+        assert_eq!(restored_first.dictionary, first_result.dictionary);
+        let restored_second = loaded.get(second).unwrap();
+        assert_eq!(restored_second.text, "plain translation");
+        assert!(restored_second.dictionary.is_none());
+        assert_eq!(
+            loaded.get(third).unwrap().dictionary,
+            third_result.dictionary
+        );
+    }
+
+    #[test]
+    fn persisted_cache_filters_expired_entries_across_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("translate-cache.bin");
+        let mut cache = TranslationCache::default();
+        let expired = QueryKey([10; 32]);
+        let fresh = QueryKey([11; 32]);
+        cache.insert(expired, &sample_result("过期"));
+        cache.insert(fresh, &sample_result("新鲜"));
+        for entry in cache.entries.iter_mut().flatten() {
+            if entry.key == expired {
+                entry.inserted -= LIFETIME;
+            }
+        }
+        cache.save_to(&path).unwrap();
+        let mut loaded = TranslationCache::load_from(&path);
+        assert!(loaded.get(expired).is_none());
+        assert_eq!(loaded.get(fresh).unwrap().text, "新鲜");
+        assert_eq!(loaded.index.len(), 1);
+        assert_eq!(loaded.bytes, entry_bytes(&sample_result("新鲜")));
+
+        // Also filter an expiration timestamp that elapses on disk.
+        let now_unix = unix_now();
+        let entries = vec![
+            PersistedEntry {
+                key: hex::encode([10u8; 32]),
+                expires_at: now_unix.saturating_sub(1),
+                result: PersistedResult {
+                    text: "已过期".into(),
+                    detected_lang: "en".into(),
+                    dictionary: None,
+                },
+            },
+            PersistedEntry {
+                key: hex::encode([11u8; 32]),
+                expires_at: now_unix.saturating_add(60),
+                result: PersistedResult {
+                    text: "新鲜".into(),
+                    detected_lang: "en".into(),
+                    dictionary: None,
+                },
+            },
+            PersistedEntry {
+                key: hex::encode([12u8; 32]),
+                // Far-future timestamps are clamped to the 15 minute lifetime.
+                expires_at: now_unix.saturating_add(100_000),
+                result: PersistedResult {
+                    text: "未来".into(),
+                    detected_lang: "en".into(),
+                    dictionary: None,
+                },
+            },
+        ];
+        write_persisted(&path, entries);
+        let mut loaded = TranslationCache::load_from(&path);
+        assert!(loaded.get(QueryKey([10; 32])).is_none());
+        assert_eq!(loaded.get(fresh).unwrap().text, "新鲜");
+        assert_eq!(loaded.get(QueryKey([12; 32])).unwrap().text, "未来");
+        let future = loaded
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.key == QueryKey([12; 32]))
+            .unwrap();
+        assert!(future.inserted.elapsed() < LIFETIME);
+        let plain = |text: &str| ProviderResult {
+            text: text.into(),
+            detected_lang: "en".into(),
+            dictionary: None,
+        };
+        assert_eq!(
+            loaded.bytes,
+            entry_bytes(&plain("新鲜")) + entry_bytes(&plain("未来"))
+        );
+    }
+
+    #[test]
+    fn corrupted_tampered_or_version_mismatched_cache_files_fall_back_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("translate-cache.bin");
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+
+        let mut cache = TranslationCache::default();
+        cache.insert(QueryKey([7; 32]), &sample_result("你好"));
+        cache.save_to(&path).unwrap();
+        let valid = fs::read(&path).unwrap();
+
+        fs::write(&path, &valid[..valid.len() / 2]).unwrap();
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+
+        let mut tampered = valid.clone();
+        let payload_start = tampered.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let target = payload_start + 2;
+        tampered[target] = if tampered[target] == b'x' { b'y' } else { b'x' };
+        fs::write(&path, &tampered).unwrap();
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+
+        let version_mismatch = String::from_utf8_lossy(&valid).replacen(
+            "GLOSYN_TRANSLATE_CACHE_V1 ",
+            "GLOSYN_TRANSLATE_CACHE_V2 ",
+            1,
+        );
+        fs::write(&path, version_mismatch.as_bytes()).unwrap();
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+
+        fs::write(&path, b"not a cache file").unwrap();
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+
+        let mut appended = valid.clone();
+        appended.extend_from_slice(b"garbage");
+        fs::write(&path, appended).unwrap();
+        assert!(TranslationCache::load_from(&path).index.is_empty());
+    }
+
+    #[test]
+    fn persisted_cache_skips_oversized_entries_and_enforces_capacity_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("translate-cache.bin");
+
+        let mut cache = TranslationCache::default();
+        let oversized = QueryKey([20; 32]);
+        let exact = QueryKey([21; 32]);
+        let small = QueryKey([22; 32]);
+        cache.insert(
+            oversized,
+            &ProviderResult {
+                text: "x".repeat(MAX_PERSIST_ENTRY_BYTES + 1),
+                ..Default::default()
+            },
+        );
+        cache.insert(
+            exact,
+            &ProviderResult {
+                text: "y".repeat(MAX_PERSIST_ENTRY_BYTES),
+                ..Default::default()
+            },
+        );
+        cache.insert(small, &sample_result("小"));
+        cache.save_to(&path).unwrap();
+        let mut loaded = TranslationCache::load_from(&path);
+        assert!(loaded.get(oversized).is_none());
+        assert_eq!(
+            loaded.get(exact).unwrap().text.len(),
+            MAX_PERSIST_ENTRY_BYTES
+        );
+        assert_eq!(loaded.get(small).unwrap().text, "小");
+
+        let now_unix = unix_now();
+        let key_for = |index: u16| {
+            let mut bytes = [0u8; 32];
+            bytes[..2].copy_from_slice(&index.to_le_bytes());
+            bytes
+        };
+        let too_many: Vec<PersistedEntry> = (0..(MAX_ENTRIES as u16) + 10)
+            .map(|index| PersistedEntry {
+                key: hex::encode(key_for(index)),
+                expires_at: now_unix + 600,
+                result: PersistedResult {
+                    text: format!("entry{index}"),
+                    detected_lang: "en".into(),
+                    dictionary: None,
+                },
+            })
+            .collect();
+        write_persisted(&path, too_many);
+        let loaded = TranslationCache::load_from(&path);
+        assert_eq!(loaded.index.len(), MAX_ENTRIES);
+        assert!(loaded.bytes <= MAX_BYTES);
+        assert_eq!(
+            loaded.head,
+            loaded.index.get(&QueryKey(key_for(10))).copied()
+        );
+        assert_eq!(
+            loaded.tail,
+            loaded
+                .index
+                .get(&QueryKey(key_for((MAX_ENTRIES as u16) + 9)))
+                .copied()
+        );
+
+        let oversized_list: Vec<PersistedEntry> = (0..70u16)
+            .map(|index| PersistedEntry {
+                key: hex::encode(key_for(index)),
+                expires_at: now_unix + 600,
+                result: PersistedResult {
+                    text: "z".repeat(MAX_PERSIST_ENTRY_BYTES),
+                    detected_lang: String::new(),
+                    dictionary: None,
+                },
+            })
+            .collect();
+        write_persisted(&path, oversized_list);
+        let loaded = TranslationCache::load_from(&path);
+        assert_eq!(loaded.index.len(), MAX_BYTES / MAX_PERSIST_ENTRY_BYTES);
+        assert!(loaded.bytes <= MAX_BYTES);
+        assert_eq!(
+            loaded.head,
+            loaded.index.get(&QueryKey(key_for(6))).copied()
+        );
+        assert_eq!(
+            loaded.tail,
+            loaded.index.get(&QueryKey(key_for(69))).copied()
+        );
+    }
+
+    #[test]
+    fn dirty_tracking_and_clear_disk_follow_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("translate-cache.bin");
+        let mut cache = TranslationCache::default();
+        assert!(!cache.is_dirty());
+        let key = QueryKey([30; 32]);
+        cache.remove(key);
+        assert!(!cache.is_dirty());
+        cache.insert(key, &sample_result("你好"));
+        assert!(cache.is_dirty());
+        cache.mark_clean();
+        assert!(!cache.is_dirty());
+        cache.remove(QueryKey([31; 32]));
+        assert!(!cache.is_dirty());
+        cache.remove(key);
+        assert!(cache.is_dirty());
+        cache.mark_clean();
+
+        cache.insert(QueryKey([32; 32]), &sample_result("过期"));
+        cache.mark_clean();
+        for entry in cache.entries.iter_mut().flatten() {
+            entry.inserted -= LIFETIME;
+        }
+        assert!(cache.get(QueryKey([32; 32])).is_none());
+        assert!(cache.is_dirty());
+
+        TranslationCache::clear_disk(&path).unwrap();
+        cache.save_to(&path).unwrap();
+        assert!(path.exists());
+        TranslationCache::clear_disk(&path).unwrap();
+        assert!(!path.exists());
+        TranslationCache::clear_disk(&path).unwrap();
     }
 }

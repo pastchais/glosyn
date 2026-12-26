@@ -2473,7 +2473,6 @@ dependencies = [
  "md-5",
  "proptest",
  "raw-window-handle",
- "regex",
  "reqwest",
  "ring",
  "serde",
