@@ -145,8 +145,8 @@ impl ResultText {
         }
     }
 
-    /// Materialize the unified Markdown document once streaming completes,
-    /// reusing pre-prepared blocks when available.
+    /// Materialize the unified Markdown document once streaming completes.
+    /// Streaming updates stay block-incremental, with one full pass at the end.
     fn finalize_if_needed(&mut self, text: &str) {
         if self.raw.as_ref() != text {
             if !self.blocks.is_empty() && text.starts_with(self.raw.as_ref()) {
@@ -156,28 +156,22 @@ impl ResultText {
                 return;
             }
         }
+        let has_streaming_state =
+            !self.blocks.is_empty() || self.tail.is_some() || self.stable_raw_len != 0;
+        if self.rendered.is_some() || !has_streaming_state {
+            return;
+        }
+        let final_has_markdown = looks_like_markdown(text);
+        if self.has_markdown != final_has_markdown {
+            *self = Self::new(text);
+            return;
+        }
         if self.has_markdown && self.rendered.is_none() {
-            let unified = if self.blocks.is_empty() {
-                self.tail
-                    .clone()
-                    .unwrap_or_else(|| prepare_for_render(self.raw.as_ref()).into())
-            } else {
-                let mut joined = String::with_capacity(self.raw.len() + 16);
-                for (index, block) in self.blocks.iter().enumerate() {
-                    if index > 0 {
-                        joined.push_str("\n\n");
-                    }
-                    joined.push_str(block.as_ref());
-                }
-                if let Some(tail) = &self.tail {
-                    if !joined.is_empty() {
-                        joined.push_str("\n\n");
-                    }
-                    joined.push_str(tail.as_ref());
-                }
-                joined.into()
-            };
-            self.rendered = Some(unified);
+            self.rendered = Some(prepare_for_render(text).into());
+        } else {
+            self.blocks = Arc::from([]);
+            self.tail = None;
+            self.stable_raw_len = 0;
         }
     }
 
@@ -1206,6 +1200,35 @@ mod tests {
             Some(prepare_for_render(doc).as_str())
         );
         assert_eq!(final_entry.plain().as_ref(), plain_text(doc));
+    }
+
+    #[test]
+    fn streaming_lists_across_blank_lines_match_full_render_on_completion() {
+        for doc in [
+            "- 第一项\n\n- 第二项\n\n- 第三项",
+            "- 第一项\n\n\n- 第二项",
+            "- 第一项\n  续行\n\n- 第二项",
+            "前言\n\n- 第一项\n\n- 第二项\n\n结尾",
+            "1. 第一项\n\n2. 第二项\n\n3. 第三项",
+        ] {
+            let mut cache = ResultTextCache::default();
+            for (i, ch) in doc.char_indices() {
+                let end = i + ch.len_utf8();
+                cache.sync_with_streaming([(Service::IndexTranslate, &doc[..end], true)]);
+            }
+            cache.sync_with_streaming([(Service::IndexTranslate, doc, false)]);
+            let entry = cache.get(Service::IndexTranslate).unwrap();
+            assert!(
+                entry.is_markdown(),
+                "streaming Markdown was not detected for {doc:?}"
+            );
+            assert_eq!(
+                entry.rendered.as_deref(),
+                Some(prepare_for_render(doc).as_str()),
+                "streaming render diverged for {doc:?}"
+            );
+            assert_eq!(entry.plain().as_ref(), plain_text(doc));
+        }
     }
 
     #[test]

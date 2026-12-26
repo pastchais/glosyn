@@ -5107,11 +5107,6 @@ impl GlosynApp {
             return;
         };
         ui.storage_draft.data_dir.clear();
-        ui.draft = ui.original_draft.clone();
-        self.dark = self
-            .settings
-            .dark_mode
-            .unwrap_or_else(platform::is_dark_mode);
     }
 
     pub fn open_settings(&mut self) {
@@ -7324,6 +7319,31 @@ mod tests {
         assert_eq!(ui.draft.glossary, "draft = 草稿");
         assert!(ui.has_unsaved_changes());
         assert!(ui.saved_at.is_some());
+    }
+
+    #[test]
+    fn resetting_storage_dir_preserves_other_settings_drafts() {
+        let mut app = GlosynApp::for_test();
+        let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+        ui.storage_draft.data_dir = "D:\\GlosynDraftData".into();
+        ui.storage_draft.dictionary_dir = "D:\\GlosynDraftDict".into();
+        ui.draft.glossary = "draft = 草稿".into();
+        ui.draft.hotkeys.panel = "Alt+F13".into();
+        ui.draft.dark_mode = Some(false);
+        app.settings.dark_mode = Some(true);
+        app.dark = false;
+        app.settings_ui = Some(ui);
+
+        app.reset_storage_dir_to_default();
+
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert!(ui.storage_draft.data_dir.is_empty());
+        assert_eq!(ui.storage_draft.dictionary_dir, "D:\\GlosynDraftDict");
+        assert_eq!(ui.draft.glossary, "draft = 草稿");
+        assert_eq!(ui.draft.hotkeys.panel, "Alt+F13");
+        assert_eq!(ui.draft.dark_mode, Some(false));
+        assert!(!app.dark);
+        assert!(ui.has_unsaved_changes());
     }
 
     #[test]
