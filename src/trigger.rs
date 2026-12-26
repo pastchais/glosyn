@@ -33,10 +33,11 @@ const MAX_DOUBLE_GAP: Duration = Duration::from_millis(340);
 
 // A final HWND equality check alone misses switches away and back while translating.
 static FOREGROUND_EPOCH: AtomicU64 = AtomicU64::new(0);
+static FOREGROUND_WATCHES: AtomicU32 = AtomicU32::new(0);
 
 pub fn foreground_epoch() -> Option<u64> {
-    let epoch = FOREGROUND_EPOCH.load(Ordering::Acquire);
-    (epoch != 0).then_some(epoch)
+    (FOREGROUND_WATCHES.load(Ordering::Acquire) != 0)
+        .then(|| FOREGROUND_EPOCH.load(Ordering::Acquire))
 }
 
 unsafe extern "system" fn foreground_changed(
@@ -59,7 +60,7 @@ impl Drop for ForegroundWatch {
             unsafe {
                 let _ = UnhookWinEvent(self.0);
             }
-            FOREGROUND_EPOCH.store(0, Ordering::Release);
+            FOREGROUND_WATCHES.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -79,6 +80,7 @@ pub(crate) fn watch_foreground() -> ForegroundWatch {
     };
     if !hook.is_invalid() {
         FOREGROUND_EPOCH.fetch_add(1, Ordering::Release);
+        FOREGROUND_WATCHES.fetch_add(1, Ordering::AcqRel);
     }
     ForegroundWatch(hook)
 }
@@ -951,6 +953,20 @@ impl TriggerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_one_foreground_watch_keeps_other_selections_guarded() {
+        let first = watch_foreground();
+        let second = watch_foreground();
+        assert!(!first.0.is_invalid() && !second.0.is_invalid());
+        let epoch = foreground_epoch().unwrap();
+        drop(first);
+        assert!(foreground_epoch().is_some());
+        drop(second);
+        let next = watch_foreground();
+        assert!(!next.0.is_invalid());
+        assert_ne!(foreground_epoch(), Some(epoch));
+    }
 
     #[test]
     fn delayed_selection_stops_on_unpin_or_hotkey_recording() {

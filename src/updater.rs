@@ -2462,6 +2462,12 @@ fn replace_executable_with_retries(
     use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
     use windows::core::HSTRING;
 
+    let require_unused_backup = || match fs::symlink_metadata(backup) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法检查更新备份：{error}")),
+        Ok(_) => Err(format!("已有恢复副本，未覆盖：{}", backup.display())),
+    };
+
     // Newly written executables are briefly locked by Windows Defender / AV scanners.
     // Retry ReplaceFileW first, then fall back to two-step rename (which works even on
     // running executables across exFAT / synced folders where ReplaceFileW ACL copy fails).
@@ -2470,6 +2476,7 @@ fn replace_executable_with_retries(
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
+        require_unused_backup()?;
         let replacement = unsafe {
             ReplaceFileW(
                 &HSTRING::from(current.as_os_str()),
@@ -2500,9 +2507,7 @@ fn replace_executable_with_retries(
 
     for (attempt, delay_ms) in [200u64, 450, 800].into_iter().enumerate() {
         std::thread::sleep(Duration::from_millis(delay_ms));
-        if backup.is_file() {
-            let _ = fs::remove_file(backup);
-        }
+        require_unused_backup()?;
         if let Err(err) = fs::rename(current, backup) {
             last_err = format!("重命名旧版失败：{err}");
             diagnostics::warn(
@@ -2574,8 +2579,25 @@ impl BackupRecord {
     }
 
     fn restore(&self, current: &Path, backup: &Path) -> Result<(), String> {
-        self.verify_pair(current, backup)?;
-        restore_update_backup(current, backup)
+        let mut last_error = String::new();
+        for (attempt, delay_ms) in [0u64, 75, 200, 400].into_iter().enumerate() {
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            self.verify_pair(current, backup)?;
+            match fs::rename(backup, current) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = error.to_string();
+                    diagnostics::warn(
+                        diagnostics::Category::Updater,
+                        "restore_file_retry",
+                        serde_json::json!({ "attempt": attempt + 1, "error": last_error }),
+                    );
+                }
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -2613,39 +2635,6 @@ fn cleanup_after_startup() -> Result<(), String> {
         cleanup_old_binary_at(&current)?;
     }
     Ok(())
-}
-
-fn restore_update_backup(current: &Path, backup: &Path) -> Result<(), String> {
-    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
-    use windows::core::HSTRING;
-
-    let mut last_error = String::new();
-    for (attempt, delay_ms) in [0u64, 75, 200, 400].into_iter().enumerate() {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        match unsafe {
-            ReplaceFileW(
-                &HSTRING::from(current.as_os_str()),
-                &HSTRING::from(backup.as_os_str()),
-                None,
-                REPLACE_FILE_FLAGS(0),
-                None,
-                None,
-            )
-        } {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                last_error = error.to_string();
-                diagnostics::warn(
-                    diagnostics::Category::Updater,
-                    "restore_file_retry",
-                    serde_json::json!({ "attempt": attempt + 1, "error": last_error }),
-                );
-            }
-        }
-    }
-    Err(last_error)
 }
 
 fn backup_manifest_path(current: &Path) -> std::path::PathBuf {
@@ -3186,6 +3175,20 @@ mod tests {
     }
 
     #[test]
+    fn installation_never_overwrites_an_existing_recovery_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("glosyn.exe");
+        let candidate = dir.path().join("candidate.exe");
+        let backup = dir.path().join("previous.old");
+        fs::write(&current, b"running").unwrap();
+        fs::write(&candidate, b"new").unwrap();
+        fs::write(&backup, b"previous").unwrap();
+        assert!(replace_executable_with_retries(&current, &candidate, &backup).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+        assert_eq!(fs::read(&current).unwrap(), b"running");
+    }
+
+    #[test]
     fn failed_rollback_keeps_the_previous_binary_and_recovery_record() {
         let dir = tempfile::tempdir().unwrap();
         let current = dir.path().join("glosyn.exe");
@@ -3228,6 +3231,16 @@ mod tests {
             .spawn()
             .unwrap();
         let new = fs::read(&test_binary).unwrap();
+        let failed = b"MZ-rejected-replacement";
+        let error = install_verified(&current, failed, &sha256_hex(failed), || {
+            assert!(previous.try_wait().unwrap().is_none());
+            assert_eq!(fs::read(&current).unwrap(), failed);
+            Err("not ready".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "not ready");
+        assert_eq!(current_file_sha256(&current).unwrap(), sha256_hex(&new));
+        assert!(!backup_manifest_path(&current).exists());
         let result = install_verified(&current, &new, &sha256_hex(&new), || {
             assert!(previous.try_wait().unwrap().is_none());
             let status = Command::new(&current)
