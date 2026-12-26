@@ -1444,7 +1444,7 @@ async fn probe_candidate(
     expected_size: Option<u64>,
     policy: DownloadPolicy,
 ) -> Result<OpenedStream, String> {
-    let (used_client, mut resp) = match client.get(&candidate.url).send().await {
+    let (used_client, resp) = match client.get(&candidate.url).send().await {
         Ok(resp) => (client, resp),
         Err(first_err) => {
             if let Some(fb) = fallback_client
@@ -1461,6 +1461,27 @@ async fn probe_candidate(
             }
         }
     };
+    validate_stream(
+        used_client,
+        candidate,
+        attempt,
+        resp,
+        &asset_name,
+        expected_size,
+        policy,
+    )
+    .await
+}
+
+async fn validate_stream(
+    used_client: reqwest::Client,
+    candidate: DownloadCandidate,
+    attempt: usize,
+    mut resp: reqwest::Response,
+    asset_name: &str,
+    expected_size: Option<u64>,
+    policy: DownloadPolicy,
+) -> Result<OpenedStream, String> {
     if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -1507,7 +1528,7 @@ async fn probe_candidate(
     if initial.len() < 2 {
         return Err("下载文件不完整".into());
     }
-    if !expected_payload_magic_ok(&asset_name, &initial) {
+    if !expected_payload_magic_ok(asset_name, &initial) {
         return Err("镜像返回了非二进制响应（可能被拦截或限流）".into());
     }
     Ok(OpenedStream {
@@ -1521,20 +1542,27 @@ async fn probe_candidate(
     })
 }
 
+enum RangeReply {
+    Append(reqwest::Response, u64),
+    Full(reqwest::Response),
+}
+
 async fn resume_stream(
     client: &reqwest::Client,
     url: &str,
     offset: u64,
     expected_total: Option<u64>,
     etag: Option<&str>,
-) -> Result<(reqwest::Response, Option<u64>), String> {
-    let mut req = client
+) -> Result<RangeReply, String> {
+    let etag = etag.ok_or("缺少强 ETag，需完整重下")?;
+    let req = client
         .get(url)
-        .header(reqwest::header::RANGE, format!("bytes={offset}-"));
-    if let Some(etag) = etag {
-        req = req.header(reqwest::header::IF_RANGE, etag);
-    }
+        .header(reqwest::header::RANGE, format!("bytes={offset}-"))
+        .header(reqwest::header::IF_RANGE, etag);
     let resp = req.send().await.map_err(|e| format!("续传连接失败：{e}"))?;
+    if resp.status() == reqwest::StatusCode::OK {
+        return Ok(RangeReply::Full(resp));
+    }
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(format!("镜像不支持断点续传（HTTP {}）", resp.status()));
     }
@@ -1554,9 +1582,10 @@ async fn resume_stream(
     {
         return Err("断点续传偏移或总长不匹配".into());
     }
-    if let Some(expected) = etag
-        && let Some(actual) = resp.headers().get(reqwest::header::ETAG)
-        && actual != expected
+    if resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .is_some_and(|actual| actual != etag)
     {
         return Err("续传文件的 ETag 已变化".into());
     }
@@ -1565,7 +1594,7 @@ async fn resume_stream(
     {
         return Err("续传文件大小发生变化".into());
     }
-    Ok((resp, Some(range_total)))
+    Ok(RangeReply::Append(resp, range_total))
 }
 
 struct StreamedPayload {
@@ -1632,7 +1661,11 @@ async fn stream_opened_to_file(
         let drop_err: String =
             match tokio::time::timeout(step_timeout, opened.response.chunk()).await {
                 Ok(Ok(Some(bytes))) => {
-                    if downloaded.saturating_add(bytes.len() as u64) as usize > MAX_ZIP_BYTES {
+                    if downloaded.saturating_add(bytes.len() as u64)
+                        > total
+                            .unwrap_or(MAX_ZIP_BYTES as u64)
+                            .min(MAX_ZIP_BYTES as u64)
+                    {
                         return Err("更新文件超过安全大小限制".into());
                     }
                     file.write_all(&bytes)
@@ -1721,7 +1754,7 @@ async fn stream_opened_to_file(
 
         if downloaded >= policy.min_resume_offset && resume_retries < policy.max_resume_retries {
             resume_retries += 1;
-            match resume_stream(
+            let restart = match resume_stream(
                 &opened.client,
                 &opened.candidate.url,
                 downloaded,
@@ -1730,21 +1763,56 @@ async fn stream_opened_to_file(
             )
             .await
             {
-                Ok((resumed_resp, resumed_total)) => {
+                Ok(RangeReply::Append(resumed_resp, resumed_total)) => {
                     opened.response = resumed_resp;
-                    if total.is_none() {
-                        total = resumed_total;
-                    }
-                    window_start = Instant::now();
-                    window_bytes = 0;
-                    slow_windows = 0;
-                    rate_start = Instant::now();
-                    rate_bytes = 0;
-                    emit(DownloadPhase::Downloading, downloaded, total, smoothed_bps);
-                    continue;
+                    total = Some(resumed_total);
+                    None
                 }
-                Err(_) => return Err(drop_err),
+                Ok(RangeReply::Full(resp)) => Some(resp),
+                Err(error) => Some(
+                    opened
+                        .client
+                        .get(&opened.candidate.url)
+                        .send()
+                        .await
+                        .map_err(|retry| format!("{drop_err}；{error}；完整重下失败：{retry}"))?,
+                ),
+            };
+            if let Some(response) = restart {
+                let fresh = validate_stream(
+                    opened.client.clone(),
+                    opened.candidate.clone(),
+                    opened.attempt,
+                    response,
+                    if is_zip { "glosyn.zip" } else { "glosyn.exe" },
+                    total,
+                    policy,
+                )
+                .await
+                .map_err(|error| format!("{drop_err}；重新下载失败：{error}"))?;
+                if fresh.initial.starts_with(b"PK") != is_zip {
+                    return Err("更新文件格式发生变化".into());
+                }
+                file.as_file_mut()
+                    .set_len(0)
+                    .and_then(|()| file.rewind())
+                    .and_then(|()| file.write_all(&fresh.initial))
+                    .map_err(|error| format!("重置暂存文件失败：{error}"))?;
+                hasher = Sha256::new();
+                hasher.update(&fresh.initial);
+                downloaded = fresh.initial.len() as u64;
+                total = fresh.total;
+                opened.response = fresh.response;
+                opened.etag = fresh.etag;
+                smoothed_bps = None;
             }
+            window_start = Instant::now();
+            window_bytes = 0;
+            slow_windows = 0;
+            rate_start = Instant::now();
+            rate_bytes = 0;
+            emit(DownloadPhase::Downloading, downloaded, total, smoothed_bps);
+            continue;
         }
         return Err(drop_err);
     }
@@ -3526,6 +3594,78 @@ mod tests {
             let response = resume_stream(&client, &url, 3, Some(6), Some("\"v1\"")).await;
             server.await.unwrap();
             assert!(response.is_err(), "{etag} {range}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_resume_discards_the_old_prefix_before_retrying() {
+        use tokio::io::AsyncWriteExt;
+
+        for status in [200, 416, 206] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/update", listener.local_addr().unwrap());
+            let bytes = mock_pe_payload(4096);
+            let expected = sha256_hex(&bytes);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await;
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nETag: \"old\"\r\nConnection: close\r\n\r\n").await.unwrap();
+                let mut stale = bytes[..1024].to_vec();
+                stale[23] ^= 1;
+                socket.write_all(&stale).await.unwrap();
+                drop(socket);
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let range = read_http_request(&mut socket).await.to_lowercase();
+                assert!(range.contains("range: bytes=1024-"));
+                assert!(range.contains("if-range: \"old\""));
+                if status != 200 {
+                    let invalid = if status == 416 {
+                        "416 Range Not Satisfiable\r\nContent-Range: bytes */4096"
+                    } else {
+                        "206 Partial Content\r\nContent-Range: bytes 1024-4095/4096\r\nETag: \"new\""
+                    };
+                    socket
+                        .write_all(
+                            format!("HTTP/1.1 {invalid}\r\nConnection: close\r\n\r\n").as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    drop(socket);
+                    (socket, _) = listener.accept().await.unwrap();
+                    assert!(
+                        !read_http_request(&mut socket)
+                            .await
+                            .to_lowercase()
+                            .contains("range:")
+                    );
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nETag: \"new\"\r\nConnection: close\r\n\r\n").await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+            });
+            let policy = fast_test_policy(512);
+            let client = build_download_client(policy, false).unwrap();
+            let opened = probe_candidate(
+                client,
+                None,
+                DownloadCandidate {
+                    key: "test".into(),
+                    label: "test".into(),
+                    url,
+                },
+                1,
+                "glosyn.exe".into(),
+                Some(4096),
+                policy,
+            )
+            .await
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let result = stream_opened_to_file(opened, dir.path(), 1, policy, &|_| {})
+                .await
+                .unwrap_or_else(|error| panic!("HTTP {status}: {error}"));
+            server.await.unwrap();
+            assert_eq!(result.asset_sha256, expected);
+            assert_eq!(result.file.as_file().metadata().unwrap().len(), 4096);
         }
     }
 

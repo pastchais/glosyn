@@ -506,6 +506,7 @@ struct WorkerShared {
     failed: Arc<AtomicBool>,
     state: Weak<Mutex<WriterState>>,
     wal: Mutex<WalState>,
+    cleanup_pending: AtomicBool,
     timings: Timings,
 }
 
@@ -598,7 +599,16 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
         let due = reply.is_some() || (has_pending && deadline.is_some_and(|at| now >= at));
         if due {
             let mut status = Ok(());
-            if has_pending {
+            if shared.cleanup_pending.load(Ordering::Relaxed) {
+                status = remove_wal_file(&wal_path_for(&shared.path));
+                if status.is_ok() {
+                    shared.cleanup_pending.store(false, Ordering::Relaxed);
+                    shared.saved.lock().expect("history updates").error = None;
+                } else if has_pending {
+                    deadline = Some(Instant::now() + timings.retry);
+                }
+            }
+            if has_pending && status.is_ok() {
                 let (version, batch, reviews) = {
                     let pending = shared.pending.lock().expect("pending history");
                     (
@@ -660,6 +670,7 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                         saved.snapshot = Some(next);
                         saved.error.clone_from(&cleanup_error);
                         if let Some(error) = cleanup_error {
+                            shared.cleanup_pending.store(true, Ordering::Relaxed);
                             status = Err(error);
                         }
                         drop(saved);
@@ -771,6 +782,7 @@ impl HistoryWriter {
             failed,
             state: Arc::downgrade(&state),
             wal: Mutex::new(WalState::default()),
+            cleanup_pending: AtomicBool::new(false),
             timings,
         });
         let (requests, worker) = spawn_worker(shared.clone())?;
@@ -892,8 +904,7 @@ impl HistoryWriter {
             .request_flush(false)?
             .recv()
             .map_err(|_| "历史写入线程异常退出。".to_owned())?;
-        let _ = self.poll(current);
-        result
+        result.and(self.poll(current))
     }
 
     pub fn stop(self) -> Result<(), String> {
@@ -1048,7 +1059,7 @@ fn try_append_wal(
     let file = state.file.as_mut().expect("wal file opened above");
     file.write_all(&buffer)
         .map_err(|e| format!("写入历史增量日志失败: {e}"))?;
-    file.flush()
+    file.sync_data()
         .map_err(|e| format!("刷新历史增量日志失败: {e}"))?;
     state.lines = next_lines;
     state.bytes = next_bytes;
@@ -3698,12 +3709,15 @@ mod tests {
         };
         writer.record(entry.clone()).unwrap();
         assert!(writer.flush(&mut live).unwrap_err().contains("已保存"));
+        assert!(writer.flush(&mut live).unwrap_err().contains("已保存"));
         assert_eq!(live.lookup("large", "zh-HANS").unwrap().lookup_count, 1);
         assert_eq!(
             entries_json(&live),
             entries_json(&HistoryStore::try_load_from(&path).unwrap())
         );
         drop(lock);
+        writer.flush(&mut live).unwrap();
+        assert!(!wal.exists());
         writer.record(entry).unwrap();
         writer.flush(&mut live).unwrap();
         writer.stop().unwrap();
