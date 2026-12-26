@@ -25,6 +25,7 @@ const CANDIDATE_BUCKET_COUNT: usize = 34;
 const PAYLOAD_BLOCK_SIZE: usize = 128;
 const PAYLOAD_CACHE_CAPACITY: usize = 24;
 const REVERSE_CACHE_CAPACITY: usize = 12;
+const BASE_FILES: [&str; 2] = ["ecdict.csv.gz", "ecdict.csv"];
 const OVERLAY_FILES: [(&str, u8); 3] = [
     ("dictionary.csv", b','),
     ("custom_dict.csv", b','),
@@ -705,12 +706,41 @@ impl WordSource for Dictionary {
 #[derive(Default)]
 struct DictionaryCache {
     current: RwLock<Option<Arc<Dictionary>>>,
+    cache_id: Mutex<Option<uuid::Uuid>>,
     loading: Mutex<()>,
     warning: Mutex<Option<String>>,
     reload_requested: AtomicU64,
 }
 
 impl DictionaryCache {
+    fn cache_id(&self) -> uuid::Uuid {
+        let mut id = self.cache_id.lock().expect("dictionary cache id");
+        *id.get_or_insert_with(|| {
+            let dir = crate::config::dictionary_dir();
+            let has_files = BASE_FILES
+                .into_iter()
+                .chain(OVERLAY_FILES.map(|(name, _)| name))
+                .any(|name| !matches!(dir.join(name).try_exists(), Ok(false)));
+            if has_files {
+                uuid::Uuid::new_v4()
+            } else {
+                uuid::Uuid::nil()
+            }
+        })
+    }
+
+    fn publish(&self, dictionary: Dictionary, reload: bool) -> Arc<Dictionary> {
+        let mut id = self.cache_id.lock().expect("dictionary cache id");
+        if matches!(dictionary.base, BaseDictionary::Embedded(_)) && dictionary.overlay.is_empty() {
+            *id = Some(uuid::Uuid::nil());
+        } else if reload || id.is_none_or(|current| current.is_nil()) {
+            *id = Some(uuid::Uuid::new_v4());
+        }
+        let current = Arc::new(dictionary);
+        *self.current.write().expect("dictionary snapshot") = Some(current.clone());
+        current
+    }
+
     fn load(&self, dir: &Path) -> Result<Arc<Dictionary>, String> {
         if let Some(current) = &*self.current.read().expect("dictionary snapshot") {
             return Ok(current.clone());
@@ -727,9 +757,7 @@ impl DictionaryCache {
                 Dictionary::embedded_default()?
             }
         };
-        let current = Arc::new(dictionary);
-        *self.current.write().expect("dictionary snapshot") = Some(current.clone());
-        Ok(current)
+        Ok(self.publish(dictionary, false))
     }
 
     fn reload(&self, dir: &Path, request: u64) -> Result<(), String> {
@@ -750,7 +778,7 @@ impl DictionaryCache {
                 return Err(error);
             }
         };
-        *self.current.write().expect("dictionary snapshot") = Some(Arc::new(dictionary));
+        self.publish(dictionary, true);
         *self.warning.lock().expect("dictionary warning") = None;
         Ok(())
     }
@@ -763,6 +791,10 @@ impl DictionaryCache {
 fn slot() -> &'static DictionaryCache {
     static ENTRIES: OnceLock<DictionaryCache> = OnceLock::new();
     ENTRIES.get_or_init(Default::default)
+}
+
+pub(super) fn cache_id() -> uuid::Uuid {
+    slot().cache_id()
 }
 
 fn valid_ascii_word(word: &str, min: usize, max: usize) -> bool {
@@ -1300,7 +1332,7 @@ fn load_dictionary_file(
 fn build_dictionary_from_dir(dir: &Path) -> Result<Dictionary, String> {
     let mut external = DictMap::new();
     let mut external_base = false;
-    for name in ["ecdict.csv.gz", "ecdict.csv"] {
+    for name in BASE_FILES {
         if load_dictionary_file(&dir.join(name), b',', false, &mut external)? {
             external_base = true;
             if external.is_empty() {
@@ -2305,6 +2337,64 @@ mod tests {
                 format!("n. {}", meanings[0])
             );
         }
+    }
+
+    #[test]
+    fn dictionary_query_key_tracks_the_last_successful_reload() {
+        const CHILD: &str = "GLOSYN_TEST_ISOLATED_DICTIONARY_KEY";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated dictionary test failed: {status}"
+            );
+            return;
+        }
+        crate::config::isolate_data_dir();
+        let dir = crate::config::dictionary_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom_dict.csv");
+        let request = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        };
+        let settings = crate::config::Settings::default();
+        let key = || {
+            crate::translate::cache::QueryKey::new(
+                &request,
+                crate::translate::Service::Dictionary,
+                &settings,
+            )
+        };
+        let embedded = key();
+        let cache = slot();
+        cache.load(&dir).unwrap();
+        assert_eq!(key(), embedded);
+        std::fs::write(&path, "hello,alpha\n").unwrap();
+        cache.reload(&dir, cache.request_reload()).unwrap();
+        let first = key();
+        assert_ne!(first, embedded);
+        std::fs::write(&path, "hello,bravo\n").unwrap();
+        cache.reload(&dir, cache.request_reload()).unwrap();
+        let second = key();
+        assert_ne!(first, second);
+        std::fs::write(&path, "broken\n").unwrap();
+        assert!(cache.reload(&dir, cache.request_reload()).is_err());
+        assert_eq!(key(), second);
+        std::fs::remove_file(path).unwrap();
+        cache.reload(&dir, cache.request_reload()).unwrap();
+        assert_eq!(key(), embedded);
     }
 
     #[test]

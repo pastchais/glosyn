@@ -392,6 +392,11 @@ impl GlosynApp {
         let card = self.primary_card()?;
         if card.service.supports_polish()
             && self
+                .settings
+                .services
+                .active()
+                .any(|active| active == card.service)
+            && self
                 .credentials
                 .require(card.service.required_keys())
                 .is_ok()
@@ -488,7 +493,13 @@ impl GlosynApp {
         settings.llm_profile = self.active_llm_profile().to_owned();
         let credentials = self.credentials.clone();
         let source_lang = self.replacement_source_lang();
-        let request_source = source_text.clone();
+        let request_source = match self.refinement_source() {
+            Ok(source) => source,
+            Err(error) => {
+                self.notify(error.user_message(), true);
+                return None;
+            }
+        };
         let request_base = base_text.clone();
         let request_target = target_lang.clone();
         let instruction = tone.instruction().to_owned();
@@ -684,7 +695,11 @@ impl GlosynApp {
                         && self.credentials.require(service.required_keys()).is_ok()
                 })
             }
-            service => Some(service),
+            service => self
+                .settings
+                .services
+                .active()
+                .find(|active| *active == service),
         };
         let Some(service) = service else {
             self.notify("请先启用可用的翻译服务。".into(), true);
@@ -1212,6 +1227,10 @@ mod tests {
     }
 
     fn preview_for(text: &str, target: Option<Target>) -> GlosynApp {
+        preview_with_history(text, target, false)
+    }
+
+    fn preview_with_history(text: &str, target: Option<Target>, history: bool) -> GlosynApp {
         let mut app = GlosynApp::for_test();
         // The runtime is never polled. Drive provider completions deterministically.
         app.runtime = Some(
@@ -1219,7 +1238,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        app.settings.history_enabled = false;
+        app.settings.history_enabled = history;
         app.settings.services.enabled = vec![Service::Google.name(), Service::YoudaoWeb.name()];
         app.preview_replacement(Captured {
             text: text.into(),
@@ -1379,6 +1398,55 @@ mod tests {
     }
 
     #[test]
+    fn replacement_tone_respects_prepared_source_and_disabled_service() {
+        use tokio::net::TcpListener;
+
+        let mut app = GlosynApp::for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        app.settings.history_enabled = false;
+        app.settings.identifier.strip_markdown = true;
+        app.settings.services.enabled.clear();
+        let service = app.settings.services.add_custom_preset(
+            "local",
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            "test-model",
+        );
+        app.runtime = Some(runtime);
+        app.preview_replacement(Captured {
+            text: "[See you soon](https://private.invalid/token)".into(),
+            target: Some(Target::browser_for_test()),
+            warning: None,
+        });
+        app.translation_handles.remove(&service).unwrap().abort();
+        complete(&mut app, service, "回头见");
+        assert_eq!(
+            app.active_run.as_ref().unwrap().request.text,
+            "See you soon"
+        );
+        let (_, _result) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        app.runtime.as_ref().unwrap().block_on(async {
+            let (_, _, body) = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::app::workflow_tests::receive_request(&listener),
+            )
+            .await
+            .unwrap();
+            let messages = body["messages"].to_string();
+            assert!(messages.contains("See you soon"));
+            assert!(!messages.contains("private.invalid"), "{messages}");
+        });
+        app.toggle_replacement_tone("friendly-chat");
+        app.settings.services.enabled.clear();
+        assert!(!app.can_tone_replacement());
+        app.request_replacement_back_translation();
+        assert!(app.back_translation_handle.is_none());
+    }
+
+    #[test]
     fn back_translation_is_cancelled_on_edit_switch_retry_and_close() {
         let mut app = preview();
         app.bubble.detected = "en".into();
@@ -1476,8 +1544,8 @@ mod tests {
 
     #[test]
     fn mixed_replacement_never_offers_an_echo_as_the_translation() {
-        let mut app = preview_for("i need 爱你", None);
-        app.settings.history_enabled = true;
+        config::isolate_data_dir();
+        let mut app = preview_with_history("i need 爱你", None, true);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
         app.history_writer =

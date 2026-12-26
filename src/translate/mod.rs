@@ -1236,7 +1236,12 @@ pub const MINIMAL_HEDGE_DELAY: Duration = Duration::from_millis(900);
 /// explicitly expands minimal mode and the backup is started as a normal task.
 #[derive(Default)]
 pub struct HedgeControl {
-    backup_cancelled: std::sync::atomic::AtomicBool,
+    backup: std::sync::OnceLock<BackupDecision>,
+}
+
+enum BackupDecision {
+    Start,
+    Cancel,
 }
 
 impl HedgeControl {
@@ -1244,14 +1249,16 @@ impl HedgeControl {
         std::sync::Arc::new(Self::default())
     }
 
-    pub fn cancel_backup(&self) {
-        self.backup_cancelled
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn try_start_backup(&self) -> bool {
+        self.backup.set(BackupDecision::Start).is_ok()
+    }
+
+    pub fn cancel_backup(&self) -> bool {
+        self.backup.set(BackupDecision::Cancel).is_ok()
     }
 
     fn backup_cancelled(&self) -> bool {
-        self.backup_cancelled
-            .load(std::sync::atomic::Ordering::SeqCst)
+        matches!(self.backup.get(), Some(BackupDecision::Cancel))
     }
 }
 
@@ -1280,13 +1287,6 @@ impl HedgeRace {
                 *winner = Some(service);
                 true
             }
-        }
-    }
-
-    fn withdraw(&self, service: Service) {
-        let mut winner = self.winner.lock().expect("hedge winner mutex poisoned");
-        if *winner == Some(service) {
-            *winner = None;
         }
     }
 }
@@ -1664,26 +1664,21 @@ async fn hedge_minimal_stream(plan: HedgePlan, delay: Duration) {
     )));
     let mut backup_fut: Option<HedgeFuture> = None;
     let mut backup_pending = Some(backup_job);
-    let mut backup_started = false;
     let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = Some(Box::pin(tokio::time::sleep(delay)));
     let mut primary_done: Option<HedgeCandidateOutput> = None;
     let mut backup_done: Option<HedgeCandidateOutput> = None;
 
-    let start_backup = |backup_started: &mut bool,
-                        backup_fut: &mut Option<HedgeFuture>,
+    let start_backup = |backup_fut: &mut Option<HedgeFuture>,
                         backup_pending: &mut Option<HedgeBackupJob>| {
-        if control.backup_cancelled() {
+        if !control.try_start_backup() {
             return;
         }
-        if !*backup_started {
-            *backup_started = true;
+        if let Some((service, req, settings, creds, chunks, sink)) = backup_pending.take() {
             let _ = tx.send(RunEvent::Started {
                 run_id,
                 service: backup,
             });
             wake();
-        }
-        if let Some((service, req, settings, creds, chunks, sink)) = backup_pending.take() {
             *backup_fut = Some(Box::pin(run_hedge_candidate(
                 service, req, settings, creds, chunks, sink,
             )));
@@ -1694,10 +1689,7 @@ async fn hedge_minimal_stream(plan: HedgePlan, delay: Duration) {
         loop {
             if control.backup_cancelled() {
                 timer = None;
-                backup_fut = None;
                 backup_pending = None;
-                backup_done = None;
-                race.withdraw(backup);
                 if let Some(output) = primary_done.take() {
                     emit_hedge_winner_terminal(&tx, wake.as_ref(), run_id, primary, output);
                     return Poll::Ready(());
@@ -1761,7 +1753,7 @@ async fn hedge_minimal_stream(plan: HedgePlan, delay: Duration) {
                             && backup_fut.is_none()
                             && backup_done.is_none()
                         {
-                            start_backup(&mut backup_started, &mut backup_fut, &mut backup_pending);
+                            start_backup(&mut backup_fut, &mut backup_pending);
                             timer = None;
                         }
                         primary_done = Some(output);
@@ -1802,7 +1794,7 @@ async fn hedge_minimal_stream(plan: HedgePlan, delay: Duration) {
                     && backup_fut.is_none()
                     && backup_done.is_none()
                 {
-                    start_backup(&mut backup_started, &mut backup_fut, &mut backup_pending);
+                    start_backup(&mut backup_fut, &mut backup_pending);
                     continue;
                 }
             }

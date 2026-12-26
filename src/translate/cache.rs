@@ -179,6 +179,10 @@ impl QueryKey {
             _ => {}
         }
         hash.update([req.translation_only as u8, req.polish as u8]);
+        if service == Service::Dictionary {
+            hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+            hash.update(super::dictionary::cache_id().as_bytes());
+        }
         Self(hash.finalize().into())
     }
 }

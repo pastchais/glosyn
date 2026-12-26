@@ -440,19 +440,14 @@ pub fn preview_field_mapping(
         .collect()
 }
 
-fn anki_plain_text(value: &str) -> String {
-    let first = value.split("<br>").next().unwrap_or(value);
-    let mut out = String::new();
-    let mut in_tag = false;
-    for ch in first.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    preview_plain(&out).trim().to_owned()
+fn front_matches_source(value: &str, source: &str) -> bool {
+    let value = value.trim();
+    let front = value
+        .strip_suffix("/</small>")
+        .and_then(|html| html.rsplit_once("<br><small>/"))
+        .filter(|(_, phonetic)| !phonetic.is_empty() && !phonetic.contains(['<', '>']))
+        .map_or(value, |(word, _)| word);
+    front.eq_ignore_ascii_case(&escape_html(source.trim()))
 }
 
 fn front_field_name(field_names: &[String]) -> Option<String> {
@@ -839,7 +834,7 @@ async fn update_entry_at(
     let existing_front = note["fields"][&front_name]["value"]
         .as_str()
         .ok_or_else(|| "所选 Anki 卡片缺少词头字段。".to_owned())?;
-    if !anki_plain_text(existing_front).eq_ignore_ascii_case(source) {
+    if !front_matches_source(existing_front, source) {
         return Err("所选 Anki 卡片的词头与当前词条不一致，已取消更新。".into());
     }
     let planned = updated_fields(&existing_fields, entry, include_context)?;
@@ -946,6 +941,22 @@ mod tests {
         assert!(validate_endpoint("http://[::1]:8765").is_ok());
         assert!(validate_endpoint("http://example.com:8765").is_err());
         assert!(validate_endpoint("not a url").is_err());
+    }
+
+    #[test]
+    fn verifies_entire_escaped_anki_front_and_only_ignores_the_phonetic_suffix() {
+        let source = "Alpha & Beta\n<gamma>";
+        let escaped = "Alpha &amp; Beta<br>&lt;gamma&gt;";
+        assert!(front_matches_source(escaped, source));
+        assert!(front_matches_source(
+            &format!("{escaped}<br><small>/æl.fə/</small>"),
+            source
+        ));
+        assert!(!front_matches_source(escaped, "Alpha & Beta"));
+        assert!(!front_matches_source(
+            "alpha<br><small>/one<br>two/</small>",
+            "alpha"
+        ));
     }
 
     #[test]
@@ -1292,6 +1303,18 @@ mod tests {
             ),
             (
                 base_note("Basic", "beta"),
+                Value::Null,
+                "词头",
+                vec!["notesInfo"],
+            ),
+            (
+                base_note("Basic", "alpha<br>beta"),
+                Value::Null,
+                "词头",
+                vec!["notesInfo"],
+            ),
+            (
+                base_note("Basic", "alpha<br><small>/a/</small><br>beta"),
                 Value::Null,
                 "词头",
                 vec!["notesInfo"],

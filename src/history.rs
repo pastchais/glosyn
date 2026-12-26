@@ -133,6 +133,8 @@ pub struct HistoryEntry {
     pub target_lang: String,
     pub service: String,
     pub starred: bool,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub star_changed_at: u64,
 }
 
 impl Default for HistoryEntry {
@@ -155,6 +157,27 @@ impl Default for HistoryEntry {
             target_lang: "zh-HANS".into(),
             service: String::new(),
             starred: false,
+            star_changed_at: 0,
+        }
+    }
+}
+
+impl HistoryEntry {
+    fn set_star(&mut self, starred: bool) {
+        self.starred = starred;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.star_changed_at = now.max(self.star_changed_at.saturating_add(1));
+    }
+
+    fn merge_star(&mut self, other: &Self) {
+        if other.star_changed_at > self.star_changed_at {
+            self.starred = other.starred;
+            self.star_changed_at = other.star_changed_at;
+        } else if other.star_changed_at == self.star_changed_at {
+            self.starred |= other.starred;
         }
     }
 }
@@ -355,7 +378,7 @@ impl PendingHistory {
         });
         let old_bytes = if let Some(index) = existing {
             let old = &self.entries[index].entry;
-            entry.starred |= old.starred;
+            entry.merge_star(old);
             entry.lookup_count = old.lookup_count.saturating_add(1);
             entry.review_count = entry.review_count.max(old.review_count);
             entry.mastery = entry.mastery.max(old.mastery);
@@ -644,11 +667,12 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                     if !records.is_empty() {
                         next.wal_revision = next_wal_revision(base_revision)?;
                     }
-                    commit_snapshot(&next, &shared.path, &records, &shared.wal)?;
-                    Ok(Arc::new(next))
+                    let cleanup_error =
+                        commit_snapshot(&next, &shared.path, &records, &shared.wal)?;
+                    Ok((Arc::new(next), cleanup_error))
                 });
                 match result {
-                    Ok(next) => {
+                    Ok((next, cleanup_error)) => {
                         *shared.committed.lock().expect("committed history") = next.clone();
                         let remaining = {
                             let mut pending = shared.pending.lock().expect("pending history");
@@ -657,7 +681,10 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                         };
                         let mut saved = shared.saved.lock().expect("history updates");
                         saved.snapshot = Some(next);
-                        saved.error = None;
+                        saved.error.clone_from(&cleanup_error);
+                        if let Some(error) = cleanup_error {
+                            status = Err(error);
+                        }
                         drop(saved);
                         deadline = remaining.then(|| Instant::now() + timings.debounce);
                     }
@@ -938,7 +965,7 @@ fn remove_wal_file(wal: &Path) -> Result<(), String> {
     match fs::remove_file(wal) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("清理历史增量日志失败: {e}")),
+        Err(e) => Err(format!("历史快照已保存，但清理历史增量日志失败: {e}")),
     }
 }
 
@@ -1064,24 +1091,19 @@ fn commit_snapshot(
     path: &Path,
     records: &[WalRecord],
     wal_state: &Mutex<WalState>,
-) -> Result<(), String> {
-    if records.is_empty() {
-        if !path.exists() {
-            close_wal_file(wal_state);
-            next.compact_to(path)?;
-            reset_wal_state(wal_state);
-        }
-        return Ok(());
+) -> Result<Option<String>, String> {
+    if records.is_empty() && path.exists() {
+        return Ok(None);
     }
-    if try_append_wal(path, records, wal_state)? {
-        return Ok(());
+    if !records.is_empty() && try_append_wal(path, records, wal_state)? {
+        return Ok(None);
     }
     // Windows cannot delete a file while another handle is open, so release
     // the cached append handle before removing the WAL on compaction.
     close_wal_file(wal_state);
-    next.compact_to(path)?;
+    next.write_snapshot(path)?;
     reset_wal_state(wal_state);
-    Ok(())
+    Ok(remove_wal_file(&wal_path_for(path)).err())
 }
 
 pub fn vocabulary_export_path() -> PathBuf {
@@ -1176,8 +1198,9 @@ impl HistoryStore {
     ) -> Result<T, String> {
         let mut next = self.snapshot(path)?;
         let result = change(&mut next);
-        next.save_to(path)?;
+        next.write_snapshot(path)?;
         *self = next;
+        remove_wal_file(&wal_path_for(path))?;
         Ok(result)
     }
 
@@ -1188,9 +1211,13 @@ impl HistoryStore {
 
     /// Force full compaction: atomically write `path` and safely delete `<path>.wal`.
     pub fn compact_to(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        crate::atomic_file::write_text(path, &json, "history", "历史记录")?;
+        self.write_snapshot(path)?;
         remove_wal_file(&wal_path_for(path))
+    }
+
+    fn write_snapshot(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        crate::atomic_file::write_text(path, &json, "history", "历史记录")
     }
 
     fn replay_wal(&mut self, wal: &Path) -> Result<(), String> {
@@ -1351,7 +1378,18 @@ impl HistoryStore {
                 same_lookup_key(&e.source, &e.target_lang, &item.source, &item.target_lang)
             }) {
                 let existing = Arc::make_mut(existing);
-                existing.starred |= item.starred;
+                let newer_translation = (item.timestamp, item.lookup_count)
+                    > (existing.timestamp, existing.lookup_count)
+                    || (item.timestamp == existing.timestamp
+                        && item.starred
+                        && item.star_changed_at > existing.star_changed_at);
+                if newer_translation && !item.translation.is_empty() {
+                    existing.timestamp = item.timestamp;
+                    existing.translation.clone_from(&item.translation);
+                    existing.service.clone_from(&item.service);
+                    existing.source_lang.clone_from(&item.source_lang);
+                }
+                existing.merge_star(item);
                 existing.lookup_count = existing.lookup_count.max(item.lookup_count);
                 if item.last_reviewed_at > existing.last_reviewed_at {
                     existing.review_count = item.review_count;
@@ -1398,7 +1436,6 @@ impl HistoryStore {
         incoming.timestamp = now_secs();
 
         let mut removed_positions = Vec::new();
-        let mut was_starred = incoming.starred;
         let mut lookup_count = incoming.lookup_count.max(1);
         let mut source_app = String::new();
         let mut prev_phonetic = String::new();
@@ -1418,7 +1455,7 @@ impl HistoryStore {
             );
             if same {
                 removed_positions.push(position);
-                was_starred |= existing.starred;
+                incoming.merge_star(existing);
                 lookup_count =
                     lookup_count.max(existing.lookup_count.saturating_add(lookup_increment));
                 review_count = review_count.max(existing.review_count);
@@ -1442,7 +1479,6 @@ impl HistoryStore {
                 }
             }
         }
-        incoming.starred = was_starred;
         incoming.lookup_count = lookup_count;
         incoming.review_count = review_count;
         incoming.mastery = mastery;
@@ -1570,7 +1606,7 @@ impl HistoryStore {
             .find(|e| same_lookup_key(&e.source, &e.target_lang, s, target_lang))
         {
             let entry = Arc::make_mut(entry);
-            entry.starred = !entry.starred;
+            entry.set_star(!entry.starred);
             if entry.starred
                 && let Some(current) = fallback
             {
@@ -1587,7 +1623,7 @@ impl HistoryStore {
         }
         if let Some(mut entry) = fallback {
             entry.source = s.to_string();
-            entry.starred = true;
+            entry.set_star(true);
             entry.timestamp = now_secs();
             self.entries.insert(0, Arc::new(entry));
             self.enforce_capacity();
@@ -2087,6 +2123,44 @@ mod tests {
             ),
             (4, 1, 200, 6.5, 7.0, 2_000)
         );
+    }
+
+    #[test]
+    fn repeated_migration_preserves_new_lookup_and_explicit_unstar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut original = HistoryStore::default();
+        original.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "旧译文".into(),
+            service: "dictionary".into(),
+            starred: true,
+            ..Default::default()
+        });
+        let mut current = original.clone();
+        assert!(!current.toggle_star("hello", "zh-HANS", None));
+        current.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "新译文".into(),
+            service: "google".into(),
+            ..Default::default()
+        });
+        current.save_to(&path).unwrap();
+        let current = HistoryStore::try_load_from(&path).unwrap();
+        for (mut destination, incoming) in
+            [(original.clone(), &current), (current.clone(), &original)]
+        {
+            destination.merge_missing_from(incoming);
+            let entry = destination.lookup("hello", "zh-HANS").unwrap();
+            assert!(!entry.starred);
+            assert_eq!(entry.translation, "新译文");
+            assert_eq!(entry.service, "google");
+            assert_eq!(entry.lookup_count, 2);
+            assert!(destination.toggle_star("hello", "zh-HANS", None));
+            let mut restored = current.clone();
+            restored.merge_missing_from(&destination);
+            assert!(restored.is_starred("hello", "zh-HANS"));
+        }
     }
 
     #[test]
@@ -3537,6 +3611,83 @@ mod tests {
         assert_eq!(entries_json(&reopened), entries_json(&edited));
         assert_eq!(reopened.entries.len(), 1);
         assert!(reopened.is_starred("seed", "zh-HANS"));
+    }
+
+    #[test]
+    fn locked_wal_keeps_history_edits_consistent_with_disk() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        seeded_store().save_to(&path).unwrap();
+        let pending = WalRecord {
+            base_revision: 0,
+            op: WalOperation::Put,
+            entry: HistoryEntry {
+                source: "temporary".into(),
+                translation: "临时内容".into(),
+                ..Default::default()
+            },
+        };
+        fs::write(&wal, encode_wal_records(&[pending]).unwrap()).unwrap();
+        let mut store = HistoryStore::try_load_from(&path).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&wal)
+            .unwrap();
+        let result = store.edit(&path, HistoryStore::clear_unstarred);
+        assert!(result.is_err());
+        assert_eq!(
+            entries_json(&store),
+            entries_json(&HistoryStore::try_load_from(&path).unwrap())
+        );
+        drop(lock);
+        store.edit(&path, HistoryStore::clear_unstarred).unwrap();
+        assert!(!wal.exists());
+        assert!(
+            HistoryStore::try_load_from(&path)
+                .unwrap()
+                .lookup("temporary", "zh-HANS")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn locked_wal_after_compaction_acknowledges_committed_batch_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        let mut live = Arc::new(seeded_store());
+        live.save_to(&path).unwrap();
+        fs::write(&wal, []).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&wal)
+            .unwrap();
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        let entry = HistoryEntry {
+            source: "large".into(),
+            translation: "海".repeat(14_000),
+            ..Default::default()
+        };
+        writer.record(entry.clone()).unwrap();
+        assert!(writer.flush(&mut live).unwrap_err().contains("已保存"));
+        assert_eq!(live.lookup("large", "zh-HANS").unwrap().lookup_count, 1);
+        assert_eq!(
+            entries_json(&live),
+            entries_json(&HistoryStore::try_load_from(&path).unwrap())
+        );
+        drop(lock);
+        writer.record(entry).unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+        assert_eq!(live.lookup("large", "zh-HANS").unwrap().lookup_count, 2);
+        assert!(!wal.exists());
     }
 
     #[test]

@@ -626,8 +626,25 @@ struct TranslationRun {
     deferred_services: Vec<Service>,
     request: Request,
     settings: Settings,
-    hedge_backup: Option<Service>,
-    hedge_control: Option<Arc<translate::HedgeControl>>,
+    hedge: Option<ActiveHedge>,
+}
+
+struct ActiveHedge {
+    primary: Service,
+    backup: Service,
+    control: Arc<translate::HedgeControl>,
+}
+
+impl ActiveHedge {
+    fn other(&self, service: Service) -> Option<Service> {
+        if service == self.primary {
+            Some(self.backup)
+        } else if service == self.backup {
+            Some(self.primary)
+        } else {
+            None
+        }
+    }
 }
 
 impl TranslationRun {
@@ -648,8 +665,7 @@ impl TranslationRun {
                 polish: false,
             },
             settings: Settings::default(),
-            hedge_backup: None,
-            hedge_control: None,
+            hedge: None,
         }
     }
 }
@@ -1510,7 +1526,25 @@ impl GlosynApp {
         if let Some(run) = &mut self.active_run {
             run.deferred_services
                 .retain(|service| settings.service_enabled(&service.name()));
+            if let Some(hedge) = &run.hedge
+                && (!settings.hedged_minimal_enabled
+                    || !settings.service_enabled(&hedge.backup.name()))
+                && !self
+                    .bubble
+                    .cards
+                    .iter()
+                    .any(|card| card.service == hedge.backup && card.run_id == run.id)
+                && hedge.control.cancel_backup()
+            {
+                if settings.service_enabled(&hedge.backup.name()) {
+                    run.deferred_services.insert(0, hedge.backup);
+                }
+                run.hedge = None;
+            }
+            let history_enabled = run.settings.history_enabled && settings.history_enabled;
+            self.history_dirty &= history_enabled;
             run.settings = settings.clone();
+            run.settings.history_enabled = history_enabled;
             run.settings.llm_profile = active_profile;
         }
     }
@@ -2896,24 +2930,37 @@ impl GlosynApp {
         true
     }
 
-    fn prepare_source_with_scene(
-        &self,
-        raw_text: &str,
-        polish: bool,
-    ) -> Result<String, TranslateError> {
-        let mut settings = self.settings.clone();
+    fn source_settings(&self, polish: bool) -> std::borrow::Cow<'_, Settings> {
+        let mut settings = std::borrow::Cow::Borrowed(&self.settings);
         if !polish
             && self.settings.app_scene_presets
             && let Some(scene) = &self.bubble.active_scene
         {
             if let Some(strip_code_comments) = scene.strip_code_comments {
-                settings.identifier.strip_code_comments = strip_code_comments;
+                settings.to_mut().identifier.strip_code_comments = strip_code_comments;
             }
             if let Some(flatten_newlines) = scene.flatten_newlines {
-                settings.identifier.flatten_newlines = flatten_newlines;
+                settings.to_mut().identifier.flatten_newlines = flatten_newlines;
             }
         }
-        translate::prepare_source(raw_text, &settings)
+        settings
+    }
+
+    fn prepare_source_with_scene(
+        &self,
+        raw_text: &str,
+        polish: bool,
+    ) -> Result<String, TranslateError> {
+        translate::prepare_source(raw_text, &self.source_settings(polish))
+    }
+
+    fn refinement_source(&self) -> Result<String, TranslateError> {
+        if let Some(run) = &self.active_run
+            && run.source == self.bubble.source
+        {
+            return Ok(run.request.text.clone());
+        }
+        self.prepare_source_with_scene(&self.bubble.source, self.replacement_polishing())
     }
 
     pub fn translate_in_place(&mut self, text: String) {
@@ -3074,8 +3121,8 @@ impl GlosynApp {
         let mut online_cache_hit = false;
         let mut dispatched_online = 0usize;
         let mut online_misses = Vec::new();
-        let mut hedge_backup = None;
-        let mut hedge_control = None;
+        let mut hedge = None;
+        let previous_hedge = self.active_run.as_ref().and_then(|run| run.hedge.as_ref());
         let mut previous = std::mem::take(&mut self.translation_handles);
         if let Some(handle) = self.lexical_handle.take() {
             handle.abort();
@@ -3086,6 +3133,7 @@ impl GlosynApp {
             let key = QueryKey::new(&req, service, &run_settings);
             // Keep the event id of matching work, including a completed offline preview.
             if !force
+                && previous_hedge.is_none_or(|pair| pair.other(service).is_none())
                 && let Some(old) = self
                     .bubble
                     .cards
@@ -3178,17 +3226,29 @@ impl GlosynApp {
                     && !self.replacing()
                     && self.settings.hedged_minimal_enabled
                 {
-                    hedge_backup = rest.iter().copied().find(|service| {
-                        providers::hedge_backup_ready(*service, &self.settings, &self.credentials)
-                    });
-                    hedge_control = hedge_backup.map(|_| translate::HedgeControl::new());
+                    hedge = rest
+                        .iter()
+                        .copied()
+                        .find(|service| {
+                            providers::hedge_backup_ready(
+                                *service,
+                                &self.settings,
+                                &self.credentials,
+                            )
+                        })
+                        .map(|backup| ActiveHedge {
+                            primary: first,
+                            backup,
+                            control: translate::HedgeControl::new(),
+                        });
                 }
                 // The hedge backup is driven by the primary's supervisor on demand;
                 // never leave it in the normal failure cascade or it would be started
                 // a second time after the primary already won.
                 deferred_services.extend(
-                    rest.into_iter()
-                        .filter(|service| Some(*service) != hedge_backup),
+                    rest.into_iter().filter(|service| {
+                        hedge.as_ref().is_none_or(|pair| *service != pair.backup)
+                    }),
                 );
             } else {
                 deferred_services.extend(online_misses);
@@ -3219,6 +3279,9 @@ impl GlosynApp {
                     && run.source_lang == req.source_lang
                     && run.target_lang == resolved_target
             });
+        let dispatch_hedge = hedge
+            .as_ref()
+            .map(|pair| (pair.backup, pair.control.clone()));
         self.active_run = Some(TranslationRun {
             id: run_id,
             history_removed,
@@ -3228,8 +3291,7 @@ impl GlosynApp {
             deferred_services,
             request: req.clone(),
             settings: snapshot_settings,
-            hedge_backup,
-            hedge_control: hedge_control.clone(),
+            hedge,
         });
         if !run_settings.services.enabled.is_empty() {
             let _guard = runtime.enter();
@@ -3240,7 +3302,7 @@ impl GlosynApp {
                 self.credentials.clone(),
                 self.run_tx.clone(),
                 self.wake_callback(),
-                hedge_backup.zip(hedge_control),
+                dispatch_hedge,
             );
             self.translation_handles.extend(handles);
         }
@@ -3311,7 +3373,7 @@ impl GlosynApp {
                 return None;
             }
         };
-        let mut settings = self.settings.clone();
+        let mut settings = self.source_settings(false).into_owned();
         settings.llm_profile = self.active_llm_profile().to_owned();
         let credentials = self.credentials.clone();
         let key = key.clone();
@@ -3348,17 +3410,20 @@ impl GlosynApp {
         else {
             return;
         };
-        let source = self
-            .active_run
-            .as_ref()
-            .map_or(&self.bubble.source, |run| &run.request.text);
+        let source = match self.refinement_source() {
+            Ok(source) => source,
+            Err(error) => {
+                self.notify(error.user_message(), true);
+                return;
+            }
+        };
         let source_lang = if self.bubble.source_lang == "auto" && !self.bubble.detected.is_empty() {
             &self.bubble.detected
         } else {
             &self.bubble.source_lang
         };
         let request = translate::RefineRequest {
-            source: source.clone(),
+            source,
             current_translation: card.text.clone(),
             source_lang: source_lang.clone(),
             target_lang: self.bubble.target_lang.clone(),
@@ -3371,8 +3436,13 @@ impl GlosynApp {
         if !self.translation_change_allowed() {
             return;
         }
-        if self.settings.services.resolve(&service.name()).is_none() {
-            self.notify("原翻译服务已移除，请重新翻译。".into(), true);
+        if !self
+            .settings
+            .services
+            .active()
+            .any(|active| active == service)
+        {
+            self.notify("原翻译服务已停用或移除，请重新选择服务。".into(), true);
             return;
         }
         let Some(runtime) = self
@@ -3435,8 +3505,13 @@ impl GlosynApp {
         if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
             return;
         }
-        if self.settings.services.resolve(&service.name()).is_none() {
-            self.notify("原翻译服务已移除，请重新翻译。".into(), true);
+        if !self
+            .settings
+            .services
+            .active()
+            .any(|active| active == service)
+        {
+            self.notify("原翻译服务已停用或移除，请重新选择服务。".into(), true);
             return;
         }
         let Some(runtime) = self
@@ -3504,15 +3579,12 @@ impl GlosynApp {
                 deferred_services: Vec::new(),
                 request: req.clone(),
                 settings: snapshot.clone(),
-                hedge_backup: None,
-                hedge_control: None,
+                hedge: None,
             });
         } else if let Some(run) = &mut self.active_run {
             run.history_removed = false;
             run.request = req.clone();
             run.settings.llm_profile.clone_from(&snapshot.llm_profile);
-            run.hedge_backup = None;
-            run.hedge_control = None;
         }
 
         let mut settings = snapshot;
@@ -3543,26 +3615,14 @@ impl GlosynApp {
     /// Minimal hedge candidates share one supervisor task stored under the
     /// primary service; resolve a backup card's stop/retry to that handle.
     fn take_translation_handle(&mut self, service: Service) -> Option<tokio::task::JoinHandle<()>> {
-        if let Some(handle) = self.translation_handles.remove(&service) {
-            return Some(handle);
+        if let Some(run) = &mut self.active_run
+            && let Some(pair) = run.hedge.take_if(|pair| pair.other(service).is_some())
+        {
+            let run_id = run.id;
+            Self::terminalize_hedge_other(&mut self.bubble.cards, &pair, run_id, service);
+            return self.translation_handles.remove(&pair.primary);
         }
-        let run_id = self
-            .bubble
-            .cards
-            .iter()
-            .find(|card| card.service == service)?
-            .run_id;
-        let primary = self
-            .bubble
-            .cards
-            .iter()
-            .find(|card| {
-                card.run_id == run_id
-                    && card.service != Service::Dictionary
-                    && card.service != service
-            })?
-            .service;
-        self.translation_handles.remove(&primary)
+        self.translation_handles.remove(&service)
     }
 
     pub fn stop_card(&mut self, service: Service) {
@@ -3717,7 +3777,7 @@ impl GlosynApp {
     }
 
     fn hedge_candidate_card(&self, run_id: u64, service: Service) -> bool {
-        if self.mode != Mode::Minimal || self.replacing() {
+        if self.replacing() {
             return false;
         }
         if matches!(service, Service::Dictionary | Service::SavedResult) {
@@ -3727,7 +3787,10 @@ impl GlosynApp {
             return false;
         };
         run.id == run_id
-            && run.hedge_backup == Some(service)
+            && run
+                .hedge
+                .as_ref()
+                .is_some_and(|pair| pair.backup == service)
             && !run.request.polish
             && !run.request.translation_only
             && !self
@@ -3766,54 +3829,27 @@ impl GlosynApp {
         }
     }
 
-    fn terminalize_hedge_others(&mut self, run_id: u64, winner: Service) {
-        for card in &mut self.bubble.cards {
-            if card.run_id == run_id
-                && card.service != winner
-                && card.service != Service::Dictionary
-                && !card.is_terminal()
-            {
-                card.streaming = false;
-                card.finished = true;
-                card.text.clear();
-                card.thinking = None;
-                card.thinking_expanded = None;
-                card.error = None;
-                card.reverse_lookup_pending = false;
-            }
-        }
-    }
-
-    /// A Streaming event only proves a hedge winner when it carries visible
-    /// content; whitespace-only text must not hide the other candidate.
-    fn suppress_hedge_losers(&mut self, run_id: u64, winner: Service) {
-        if self.mode != Mode::Minimal || self.replacing() {
+    fn terminalize_hedge_other(
+        cards: &mut [CardState],
+        pair: &ActiveHedge,
+        run_id: u64,
+        winner: Service,
+    ) {
+        let Some(other) = pair.other(winner) else {
             return;
+        };
+        if let Some(card) = cards
+            .iter_mut()
+            .find(|card| card.run_id == run_id && card.service == other && !card.is_terminal())
+        {
+            card.streaming = false;
+            card.finished = true;
+            card.text.clear();
+            card.thinking = None;
+            card.thinking_expanded = None;
+            card.error = None;
+            card.reverse_lookup_pending = false;
         }
-        let is_hedge_run = self
-            .active_run
-            .as_ref()
-            .is_some_and(|run| run.id == run_id && run.hedge_backup.is_some());
-        if !is_hedge_run {
-            return;
-        }
-        self.terminalize_hedge_others(run_id, winner);
-    }
-
-    /// Hedge exhaustion emits one Failed event for the whole race. Terminalize
-    /// any other candidate card that was Started so it cannot stay streaming.
-    fn finish_hedge_failure(&mut self, run_id: u64, failed: Service) {
-        if self.mode != Mode::Minimal || self.replacing() {
-            return;
-        }
-        let is_hedge_run = self
-            .active_run
-            .as_ref()
-            .is_some_and(|run| run.id == run_id && run.hedge_backup.is_some());
-        if !is_hedge_run {
-            return;
-        }
-        self.terminalize_hedge_others(run_id, failed);
     }
 
     fn apply_run_event(&mut self, event: RunEvent) {
@@ -3849,15 +3885,23 @@ impl GlosynApp {
         if !active || self.bubble.cards[card_index].is_terminal() {
             return;
         }
-        let winner_signal = match &event {
+        let decided = match &event {
             RunEvent::Streaming { text, .. } => !text.trim().is_empty(),
-            RunEvent::Done { .. } => true,
-            RunEvent::Started { .. } | RunEvent::Failed { .. } => false,
+            RunEvent::Done { .. } | RunEvent::Failed { .. } => true,
+            RunEvent::Started { .. } => false,
         };
-        if winner_signal && self.active_run.as_ref().is_some_and(|run| run.id == run_id) {
-            self.suppress_hedge_losers(run_id, service);
+        if decided
+            && let Some(run) = &self.active_run
+            && run.id == run_id
+            && let Some(pair) = &run.hedge
+        {
+            Self::terminalize_hedge_other(&mut self.bubble.cards, pair, run_id, service);
         }
-        let hedge_failed = matches!(&event, RunEvent::Failed { .. });
+        let history_enabled = self.settings.history_enabled
+            && self
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.settings.history_enabled);
         let card = &mut self.bubble.cards[card_index];
 
         match event {
@@ -3896,9 +3940,7 @@ impl GlosynApp {
                     card.thinking_expanded = None;
                     return;
                 }
-                if self.settings.history_enabled
-                    && let Some(key) = card.query
-                {
+                if history_enabled && let Some(key) = card.query {
                     self.translation_cache.insert(key, &result);
                 }
                 let translate::ProviderResult {
@@ -3934,7 +3976,7 @@ impl GlosynApp {
                     card.reverse_lookup_pending = true;
                     self.start_lexical_lookup(run_id, Some(service), word);
                 }
-                self.history_dirty |= !self.bubble.dirty && self.settings.history_enabled;
+                self.history_dirty |= !self.bubble.dirty && history_enabled;
             }
             RunEvent::Failed {
                 message, partial, ..
@@ -3953,9 +3995,6 @@ impl GlosynApp {
                     (!message.is_empty()).then_some(message)
                 };
             }
-        }
-        if hedge_failed {
-            self.finish_hedge_failure(run_id, service);
         }
     }
 
@@ -3990,18 +4029,21 @@ impl GlosynApp {
             .into_iter()
             .filter(|service| !polish || service.supports_polish())
             .collect();
-        if let Some(backup) = run.hedge_backup {
+        if let Some(pair) = &run.hedge {
+            let backup = pair.backup;
             let backup_started = self
                 .bubble
                 .cards
                 .iter()
                 .any(|card| card.service == backup && card.run_id == run_id);
-            if !backup_started && (!polish || backup.supports_polish()) {
-                if let Some(control) = run.hedge_control.take() {
-                    control.cancel_backup();
+            if !backup_started
+                && (!polish || backup.supports_polish())
+                && pair.control.cancel_backup()
+            {
+                run.hedge = None;
+                if self.settings.service_enabled(&backup.name()) {
+                    pending.insert(0, backup);
                 }
-                run.hedge_backup = None;
-                pending.insert(0, backup);
             }
         }
         self.spawn_run_services(pending);
@@ -4267,7 +4309,7 @@ impl GlosynApp {
             self.history_dirty = false;
             return Ok(());
         };
-        if run.history_removed {
+        if run.history_removed || !run.settings.history_enabled {
             self.history_dirty = false;
             return Ok(());
         }
@@ -4343,8 +4385,7 @@ impl GlosynApp {
                     .is_some_and(|(_, source, target)| history.lookup(source, target).is_some());
                 let result = status.and_then(|_| operation(&mut history));
                 let removed_run = tracked.and_then(|(id, source, target)| {
-                    (result.is_ok() && existed && history.lookup(&source, &target).is_none())
-                        .then_some(id)
+                    (existed && history.lookup(&source, &target).is_none()).then_some(id)
                 });
                 let _ = tx.send(AppEvent::HistoryFinished {
                     history,
@@ -4461,8 +4502,19 @@ impl GlosynApp {
         });
     }
 
-    pub fn sync_vocabulary_anki(&mut self) {
+    fn can_sync_anki(&mut self) -> bool {
         if self.anki_syncing || !self.settings.anki.enabled {
+            return false;
+        }
+        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
+            self.notify("正在保存历史或安装更新，请稍后再同步。".into(), true);
+            return false;
+        }
+        true
+    }
+
+    pub fn sync_vocabulary_anki(&mut self) {
+        if !self.can_sync_anki() {
             return;
         }
         self.ensure_history_loaded();
@@ -4485,7 +4537,7 @@ impl GlosynApp {
     }
 
     pub fn send_entry_to_anki(&mut self, entry: crate::history::HistoryEntry) {
-        if self.anki_syncing || !self.settings.anki.enabled {
+        if !self.can_sync_anki() {
             return;
         }
         let Some(runtime) = self.ensure_runtime() else {
@@ -4505,7 +4557,7 @@ impl GlosynApp {
     }
 
     pub fn update_entry_in_anki(&mut self, entry: crate::history::HistoryEntry) {
-        if self.anki_syncing || !self.settings.anki.enabled {
+        if !self.can_sync_anki() {
             return;
         }
         let Some(runtime) = self.ensure_runtime() else {
@@ -4620,14 +4672,14 @@ impl GlosynApp {
             .active_run
             .as_mut()
             .filter(|run| self.history.lookup(&run.source, &run.target_lang).is_some());
-        let result = Arc::make_mut(&mut self.history).edit(path, change)?;
+        let result = Arc::make_mut(&mut self.history).edit(path, change);
         if let Some(run) = tracked
             && self.history.lookup(&run.source, &run.target_lang).is_none()
         {
             // A slower provider must not recreate an entry the user just deleted.
             run.history_removed = true;
         }
-        Ok(result)
+        result
     }
 
     fn app_event_changes_ui(&self, event: &AppEvent) -> bool {
@@ -7813,6 +7865,19 @@ mod tests {
             card.text = "また会いましょう。".into();
         }
         app
+    }
+
+    #[test]
+    fn disabled_service_cannot_receive_a_retry_or_refinement() {
+        let mut app = refine_fixture();
+        let service = Service::IndexTranslate;
+        let next = app.next_run_id;
+        app.settings.services.enabled.clear();
+        app.refine_card(service, "更简洁".into());
+        assert_eq!(app.next_run_id, next);
+        app.retry_card(service);
+        assert_eq!(app.next_run_id, next);
+        assert!(app.notice.as_ref().unwrap().text.contains("已停用"));
     }
 
     #[test]

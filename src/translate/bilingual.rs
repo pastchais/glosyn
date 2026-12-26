@@ -233,31 +233,20 @@ fn align_lists(source: &[String], translation: &[String]) -> Vec<BilingualSegmen
             })
             .collect();
     }
-    if source.len() == translation.len() {
-        return source
-            .iter()
-            .zip(translation)
-            .enumerate()
-            .map(|(id, (source, translation))| BilingualSegment {
-                id,
-                source: source.clone(),
-                translation: translation.clone(),
-            })
-            .collect();
-    }
-    let source_count = source.len();
-    let translation_count = translation.len();
-    source
-        .iter()
-        .enumerate()
-        .map(|(index, source)| {
-            let start = index * translation_count / source_count;
-            let end = (index + 1) * translation_count / source_count;
-            BilingualSegment {
-                id: index,
-                source: source.clone(),
-                translation: translation[start..end].join("\n\n"),
-            }
+    let count = source.len().min(translation.len());
+    let group = |parts: &[String], index: usize| {
+        if parts.len() == count {
+            return parts[index].clone();
+        }
+        let start = index * parts.len() / count;
+        let end = (index + 1) * parts.len() / count;
+        parts[start..end].join("\n\n")
+    };
+    (0..count)
+        .map(|id| BilingualSegment {
+            id,
+            source: group(source, id),
+            translation: group(translation, id),
         })
         .collect()
 }
@@ -312,10 +301,7 @@ pub fn has_multiple_segments(source: &str, translation: &str) -> bool {
     if !source_multi && !translation_multi {
         return false;
     }
-    if source_multi {
-        return true;
-    }
-    if source.is_empty() {
+    if (source_multi && translation_multi) || source.is_empty() || translation.is_empty() {
         return true;
     }
     let source_sentences = count_sentences(source);
@@ -375,14 +361,18 @@ pub async fn run_segment_operation(
     if matches!(service, Service::Dictionary | Service::SavedResult) {
         return Err("当前离线词条服务不支持单段生成，请切换翻译服务。".into());
     }
+    if !settings.services.active().any(|active| active == service) {
+        return Err("原翻译服务已停用或移除，请重新选择服务。".into());
+    }
+    if segment.source.trim().is_empty() {
+        return Err("该段没有原文，无法处理。".into());
+    }
+    let source =
+        super::prepare_source(&segment.source, settings).map_err(|error| error.user_message())?;
     let result = match operation {
         SegmentOperation::Retranslate => {
-            let source = segment.source.trim();
-            if source.is_empty() {
-                return Err("该段没有原文，无法重译。".into());
-            }
             let request = Request {
-                text: source.to_owned(),
+                text: source,
                 source_lang: key.source_lang.clone(),
                 target_lang: key.target_lang.clone(),
                 translation_only: true,
@@ -400,16 +390,12 @@ pub async fn run_segment_operation(
             if !service.supports_polish() {
                 return Err("当前翻译服务不支持微调，请切换支持微调的服务。".into());
             }
-            let source = segment.source.trim();
             let current = segment.translation.trim();
-            if source.is_empty() {
-                return Err("该段没有原文，无法微调。".into());
-            }
             if current.is_empty() {
                 return Err("该段还没有译文，无法微调。".into());
             }
             let request = RefineRequest {
-                source: source.to_owned(),
+                source,
                 current_translation: current.to_owned(),
                 source_lang: key.source_lang.clone(),
                 target_lang: key.target_lang.clone(),
@@ -472,6 +458,11 @@ mod tests {
         ] {
             let segments = align_segments(source, translation);
             assert!(!segments.is_empty());
+            assert!(
+                segments.iter().all(|segment| {
+                    !segment.source.is_empty() && !segment.translation.is_empty()
+                })
+            );
             let ids: Vec<usize> = segments.iter().map(|segment| segment.id).collect();
             assert_eq!(ids, (0..segments.len()).collect::<Vec<_>>());
             let joined_source = segments
@@ -492,6 +483,21 @@ mod tests {
     }
 
     #[test]
+    fn merged_translation_cannot_be_overwritten_by_one_unrelated_paragraph() {
+        let source = "One.\n\nTwo.";
+        let translation = "合并后的译文。";
+        assert!(!has_multiple_segments(source, translation));
+        assert_eq!(
+            align_segments(source, translation),
+            [BilingualSegment {
+                id: 0,
+                source: source.into(),
+                translation: translation.into(),
+            }]
+        );
+    }
+
+    #[test]
     fn cheap_multi_segment_check_matches_alignment() {
         for (source, translation) in [
             ("Single line.", "单行。"),
@@ -501,6 +507,9 @@ mod tests {
             ("One.\n\nTwo.", "只有一段。"),
             ("a\nb", "甲乙"),
             ("a", "甲\r\n乙"),
+            ("One.\nTwo.", "甲。乙。"),
+            ("", "甲\n乙"),
+            ("a\nb", ""),
             ("", ""),
         ] {
             assert_eq!(

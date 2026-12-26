@@ -172,8 +172,14 @@ fn minimal_cache_hit_defers_uncached_services_until_the_panel_expands() {
 }
 
 fn minimal_hedge_app(services: &[Service], history: bool) -> GlosynApp {
-    let mut app = offline_app();
+    let mut app = GlosynApp::for_test();
+    app.runtime = Some(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
     app.settings.history_enabled = history;
+    app.settings.hedged_minimal_enabled = true;
     app.settings.services.enabled = services.iter().map(|service| service.name()).collect();
     app.settings.services.order = std::iter::once(Service::Dictionary)
         .chain(services.iter().copied())
@@ -208,6 +214,214 @@ fn hedge_card(app: &GlosynApp, service: Service) -> &CardState {
 }
 
 #[test]
+fn minimal_hedge_dictionary_events_cannot_finish_the_online_race() {
+    for success in [false, true] {
+        let mut app = minimal_hedge_app(
+            &[Service::Dictionary, Service::Google, Service::DeepL],
+            false,
+        );
+        app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+        let run_id = minimal_hedge_run_id(&app, Service::Google);
+        assert_eq!(
+            app.active_run
+                .as_ref()
+                .unwrap()
+                .hedge
+                .as_ref()
+                .unwrap()
+                .backup,
+            Service::DeepL
+        );
+        let event = if success {
+            RunEvent::Done {
+                run_id,
+                service: Service::Dictionary,
+                result: Box::new(translate::ProviderResult {
+                    text: "问候".into(),
+                    ..Default::default()
+                }),
+            }
+        } else {
+            RunEvent::Failed {
+                run_id,
+                service: Service::Dictionary,
+                message: String::new(),
+                partial: String::new(),
+            }
+        };
+        app.handle_run_event(event);
+        assert!(!hedge_card(&app, Service::Google).is_terminal());
+        app.handle_run_event(RunEvent::Done {
+            run_id,
+            service: Service::Google,
+            result: Box::new(translate::ProviderResult {
+                text: "你好".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(hedge_card(&app, Service::Google).text, "你好");
+    }
+}
+
+#[test]
+fn minimal_hedge_repeated_query_retains_a_routable_backup() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    for _ in 0..2 {
+        app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    }
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+    assert_eq!(app.active_run.as_ref().unwrap().id, run_id);
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::DeepL,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(app.primary_text(), Some("你好"));
+    assert!(hedge_card(&app, Service::Google).is_terminal());
+    assert!(!app.minimal.loading);
+}
+
+#[test]
+fn minimal_hedge_expand_before_started_event_cannot_dispatch_backup_twice() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    let run = app.active_run.as_ref().unwrap();
+    let run_id = run.id;
+    let control = run.hedge.as_ref().unwrap().control.clone();
+    assert!(control.try_start_backup());
+    app.expand_minimal_to_bubble();
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    assert!(!control.cancel_backup());
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::DeepL,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            ..Default::default()
+        }),
+    });
+    assert!(hedge_card(&app, Service::Google).is_terminal());
+    assert_eq!(app.primary_text(), Some("你好"));
+}
+
+#[test]
+fn minimal_hedge_turning_off_during_delay_keeps_a_sequential_fallback() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    let run = app.active_run.as_ref().unwrap();
+    let control = run.hedge.as_ref().unwrap().control.clone();
+    let run_id = run.id;
+    app.settings.hedged_minimal_enabled = false;
+    app.refresh_active_run_settings();
+    assert!(!control.try_start_backup());
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    app.handle_run_event(RunEvent::Failed {
+        run_id,
+        service: Service::Google,
+        message: "offline".into(),
+        partial: String::new(),
+    });
+    assert!(app.translation_handles.contains_key(&Service::DeepL));
+}
+
+#[test]
+fn minimal_hedge_disabled_backup_is_not_dispatched_on_expand() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            ..Default::default()
+        }),
+    });
+    app.settings.services.enabled = vec![Service::Google.name()];
+    app.refresh_active_run_settings();
+    app.expand_minimal_to_bubble();
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    assert!(
+        !app.bubble
+            .cards
+            .iter()
+            .any(|card| card.service == Service::DeepL)
+    );
+}
+
+#[test]
+fn minimal_hedge_expanded_in_flight_only_retires_the_other_candidate() {
+    let mut app = minimal_hedge_app(
+        &[Service::Google, Service::DeepL, Service::IndexTranslate],
+        false,
+    );
+    app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.expand_minimal_to_bubble();
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::DeepL,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            ..Default::default()
+        }),
+    });
+    assert!(hedge_card(&app, Service::Google).is_terminal());
+    assert!(!hedge_card(&app, Service::IndexTranslate).is_terminal());
+    assert!(hedge_card(&app, Service::DeepL).complete());
+}
+
+#[test]
+fn enabling_history_during_a_query_does_not_persist_earlier_input() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    app.start_translation("hello".into(), "en".into(), "zh-HANS".into());
+    let run_id = minimal_hedge_run_id(&app, Service::Dictionary);
+    app.settings.history_enabled = true;
+    app.refresh_active_run_settings();
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Dictionary,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            ..Default::default()
+        }),
+    });
+    app.flush_history().unwrap();
+    assert!(app.history.entries.is_empty());
+    assert!(app.translation_cache.is_empty());
+}
+
+#[test]
+fn vocabulary_sync_during_a_history_edit_cannot_use_the_previous_snapshot() {
+    let mut app = offline_app();
+    app.settings.anki.enabled = true;
+    app.history_busy = true;
+    app.sync_vocabulary_anki();
+    assert!(!app.anki_syncing);
+    assert!(
+        app.notice
+            .as_ref()
+            .is_some_and(|notice| notice.text.contains("历史"))
+    );
+}
+
+#[test]
 fn minimal_hedge_primary_fast_win_never_retries_backup_from_deferred() {
     let mut app = minimal_hedge_app(
         &[Service::Google, Service::DeepL, Service::IndexTranslate],
@@ -216,8 +430,14 @@ fn minimal_hedge_primary_fast_win_never_retries_backup_from_deferred() {
     app.start_translation("hello".into(), "auto".into(), String::new());
     let run_id = minimal_hedge_run_id(&app, Service::Google);
     assert_eq!(
-        app.active_run.as_ref().unwrap().hedge_backup,
-        Some(Service::DeepL)
+        app.active_run
+            .as_ref()
+            .unwrap()
+            .hedge
+            .as_ref()
+            .unwrap()
+            .backup,
+        Service::DeepL
     );
     assert_eq!(
         app.active_run.as_ref().unwrap().deferred_services,
@@ -4155,8 +4375,7 @@ fn disabling_minimal_hedge_keeps_normal_fallback_and_minimal_transitions() {
     app.start_translation("hello".into(), "auto".into(), String::new());
 
     let run = app.active_run.as_ref().unwrap();
-    assert_eq!(run.hedge_backup, None);
-    assert!(run.hedge_control.is_none());
+    assert!(run.hedge.is_none());
     assert_eq!(
         run.deferred_services,
         vec![Service::DeepL, Service::IndexTranslate]
@@ -4419,6 +4638,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let mut settings = Settings::default();
+    settings.identifier.strip_markdown = true;
     settings.services.enabled.clear();
     settings.services.add_custom();
     let custom = settings.services.custom.last_mut().unwrap();
@@ -4431,6 +4651,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
         let messages = body["messages"].to_string();
         assert!(messages.contains("First paragraph."), "{messages}");
         assert!(!messages.contains("Second paragraph."), "{messages}");
+        assert!(!messages.contains("private.invalid"), "{messages}");
         let content = serde_json::json!({"choices":[{"delta":{"content":"重译后的第一段。"}}]});
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {content}\n\ndata: [DONE]\n\n"
@@ -4444,6 +4665,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
         assert!(messages.contains("第二段。"), "{messages}");
         assert!(messages.contains("更简洁"), "{messages}");
         assert!(!messages.contains("First paragraph."), "{messages}");
+        assert!(!messages.contains("private.invalid"), "{messages}");
         let content = serde_json::json!({"choices":[{"delta":{"content":"更简洁的第二段。"}}]});
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {content}\n\ndata: [DONE]\n\n"
@@ -4457,7 +4679,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
             service,
             source_lang: "en".into(),
             target_lang: "zh-Hans".into(),
-            source: "First paragraph.\n\nSecond paragraph.".into(),
+            source: "[First paragraph.](https://private.invalid/one)\n\n[Second paragraph.](https://private.invalid/two)".into(),
             base_translation: "第一段。\n\n第二段。".into(),
         };
         let retranslated = translate::bilingual::run_segment_operation(
@@ -4466,7 +4688,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
             &key,
             &translate::bilingual::BilingualSegment {
                 id: 0,
-                source: "First paragraph.".into(),
+                source: "[First paragraph.](https://private.invalid/one)".into(),
                 translation: "第一段。".into(),
             },
             translate::bilingual::SegmentOperation::Retranslate,
@@ -4480,7 +4702,7 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
             &key,
             &translate::bilingual::BilingualSegment {
                 id: 1,
-                source: "Second paragraph.".into(),
+                source: "[Second paragraph.](https://private.invalid/two)".into(),
                 translation: "第二段。".into(),
             },
             translate::bilingual::SegmentOperation::Refine {
@@ -4494,6 +4716,18 @@ fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_pro
             .await
             .unwrap()
             .unwrap();
+        settings.services.enabled.clear();
+        let segment = translate::bilingual::align_segments(&key.source, &key.base_translation);
+        let error = translate::bilingual::run_segment_operation(
+            &settings,
+            &credentials,
+            &key,
+            &segment[0],
+            translate::bilingual::SegmentOperation::Retranslate,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("已停用"), "{error}");
     });
 }
 
