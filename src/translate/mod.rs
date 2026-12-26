@@ -7,6 +7,9 @@ pub mod source;
 use std::{
     borrow::Cow,
     fmt,
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -20,6 +23,208 @@ use crate::languages;
 pub const MAX_INPUT_RUNES: usize = 18_000;
 pub const MAX_CHUNK_RUNES: usize = 1_800;
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+/// Upper bound on retained reasoning text so an unclosed or runaway
+/// `<think>` block cannot grow memory without limit.
+pub const MAX_THINKING_BYTES: usize = 64 * 1024;
+
+const THINK_TAGS: [(&[u8], bool); 4] = [
+    (b"<think>", false),
+    (b"</think>", true),
+    (b"<thought>", false),
+    (b"</thought>", true),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkMode {
+    Outside,
+    Inside { depth: u32 },
+}
+
+enum TagMatch {
+    Tag { close: bool, len: usize },
+    Partial,
+    Mismatch,
+}
+
+/// Compare the start of `bytes` against the supported ASCII tags.
+/// A `Partial` match only ever covers the longest tag (10 bytes), so the
+/// streaming filter never retains more than a bounded tag prefix.
+fn match_think_tag(bytes: &[u8]) -> TagMatch {
+    let mut partial = false;
+    for &(tag, close) in &THINK_TAGS {
+        if bytes.len() >= tag.len() {
+            if bytes[..tag.len()].eq_ignore_ascii_case(tag) {
+                return TagMatch::Tag {
+                    close,
+                    len: tag.len(),
+                };
+            }
+        } else if tag[..bytes.len()].eq_ignore_ascii_case(bytes) {
+            partial = true;
+        }
+    }
+    if partial {
+        TagMatch::Partial
+    } else {
+        TagMatch::Mismatch
+    }
+}
+
+/// Forward-only streaming state machine that strips reasoning blocks
+/// (`<think>...</think>` / `<thought>...</thought>`, ASCII case-insensitive)
+/// from model output with zero backtracking.
+///
+/// Tag prefixes may be split across arbitrary chunk boundaries. A trailing
+/// isolated `<` is held only until it can be classified and is flushed as
+/// literal text by [`ThinkFilter::finish`] (or as soon as the next character
+/// proves it cannot start a tag). Leading whitespace before the first visible
+/// body character is dropped, and an unclosed reasoning block never leaks into
+/// the body output — its text is only exposed through [`ThinkFilter::thinking`].
+pub struct ThinkFilter {
+    mode: ThinkMode,
+    pending: String,
+    thinking: String,
+    saw_thinking: bool,
+    started_body: bool,
+}
+
+impl Default for ThinkFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThinkFilter {
+    pub fn new() -> Self {
+        Self {
+            mode: ThinkMode::Outside,
+            pending: String::new(),
+            thinking: String::new(),
+            saw_thinking: false,
+            started_body: false,
+        }
+    }
+
+    /// Feed the next streamed chunk and return only clean body text.
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut combined = std::mem::take(&mut self.pending);
+        combined.push_str(chunk);
+        let mut out = String::new();
+        let mut pos = 0usize;
+        while pos < combined.len() {
+            let rest = &combined[pos..];
+            let Some(lt) = rest.find('<') else {
+                self.route_text(rest, &mut out);
+                break;
+            };
+            if lt > 0 {
+                self.route_text(&rest[..lt], &mut out);
+                pos += lt;
+            }
+            match match_think_tag(&combined.as_bytes()[pos..]) {
+                TagMatch::Tag { close, len } => {
+                    if close {
+                        if let ThinkMode::Inside { depth } = self.mode {
+                            if depth > 1 {
+                                self.mode = ThinkMode::Inside { depth: depth - 1 };
+                                self.push_thinking(&combined[pos..pos + len]);
+                            } else {
+                                self.mode = ThinkMode::Outside;
+                            }
+                        }
+                        // Stray closing tags outside a reasoning block are dropped.
+                    } else {
+                        self.saw_thinking = true;
+                        match self.mode {
+                            ThinkMode::Outside => self.mode = ThinkMode::Inside { depth: 1 },
+                            ThinkMode::Inside { depth } => {
+                                self.mode = ThinkMode::Inside {
+                                    depth: depth.saturating_add(1),
+                                };
+                                self.push_thinking(&combined[pos..pos + len]);
+                            }
+                        }
+                    }
+                    pos += len;
+                }
+                TagMatch::Partial => {
+                    self.pending.push_str(&combined[pos..]);
+                    return out;
+                }
+                TagMatch::Mismatch => {
+                    self.route_text("<", &mut out);
+                    pos += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any held tag prefix at end of stream and return the remaining body text.
+    pub fn finish(&mut self) -> String {
+        let mut out = String::new();
+        let pending = std::mem::take(&mut self.pending);
+        if !pending.is_empty() {
+            self.route_text(&pending, &mut out);
+        }
+        out
+    }
+
+    /// Accumulated reasoning text, if any reasoning block was opened.
+    pub fn thinking(&self) -> Option<&str> {
+        self.saw_thinking.then_some(self.thinking.as_str())
+    }
+
+    fn route_text(&mut self, text: &str, out: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        match self.mode {
+            ThinkMode::Outside => self.push_body(text, out),
+            ThinkMode::Inside { .. } => self.push_thinking(text),
+        }
+    }
+
+    fn push_body(&mut self, text: &str, out: &mut String) {
+        if self.started_body {
+            out.push_str(text);
+            return;
+        }
+        let trimmed = text.trim_start();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.started_body = true;
+        out.push_str(trimmed);
+    }
+
+    fn push_thinking(&mut self, text: &str) {
+        let remaining = MAX_THINKING_BYTES.saturating_sub(self.thinking.len());
+        if remaining == 0 || text.is_empty() {
+            return;
+        }
+        if text.len() <= remaining {
+            self.thinking.push_str(text);
+        } else {
+            let end = truncate_utf8(text, remaining).len();
+            self.thinking.push_str(&text[..end]);
+        }
+    }
+}
+
+/// Split reasoning blocks from a complete model response.
+/// The body is identical to feeding `raw` through [`ThinkFilter`] and calling
+/// [`ThinkFilter::finish`], which keeps streaming and one-shot cleanup in lockstep.
+pub fn split_thinking_blocks(raw: &str) -> (String, Option<String>) {
+    let mut filter = ThinkFilter::new();
+    let mut body = filter.push(raw);
+    body.push_str(&filter.finish());
+    (body, filter.thinking().map(str::to_owned))
+}
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -837,6 +1042,142 @@ pub fn split_text(text: &str) -> Vec<String> {
         start = end;
     }
     chunks
+}
+
+/// Delay before minimal mode starts a backup engine while the primary is still pending.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MINIMAL_HEDGE_DELAY: Duration = Duration::from_millis(900);
+
+/// Winner (or failure summary) of a hedged minimal-mode request.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HedgeOutcome<T> {
+    Primary(T),
+    Backup(T),
+    Failed(Vec<String>),
+}
+
+/// Race a primary minimal-mode request against a backup and return the first
+/// valid result. See [`run_hedged_minimal_outcome`] for the full semantics.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn run_hedged_minimal<T, F1, F2, Fut1, Fut2>(
+    delay: Duration,
+    primary: F1,
+    backup: F2,
+    is_valid: impl Fn(&T) -> bool,
+) -> Option<T>
+where
+    F1: FnOnce() -> Fut1,
+    Fut1: Future<Output = Result<T, String>>,
+    F2: FnOnce() -> Fut2,
+    Fut2: Future<Output = Result<T, String>>,
+{
+    match run_hedged_minimal_outcome(delay, primary, backup, is_valid).await {
+        HedgeOutcome::Primary(value) | HedgeOutcome::Backup(value) => Some(value),
+        HedgeOutcome::Failed(_) => None,
+    }
+}
+
+/// Hedge a primary request with a backup engine:
+///
+/// - A valid primary result within `delay` wins and the backup is never started.
+/// - A primary error or invalid result starts the backup immediately.
+/// - A primary still pending after `delay` starts the backup while the primary keeps running.
+/// - The first valid result wins and the slower future is dropped (cancelled) immediately.
+/// - If both candidates fail or return invalid results, every failure is collected in
+///   [`HedgeOutcome::Failed`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn run_hedged_minimal_outcome<T, F1, F2, Fut1, Fut2>(
+    delay: Duration,
+    primary: F1,
+    backup: F2,
+    is_valid: impl Fn(&T) -> bool,
+) -> HedgeOutcome<T>
+where
+    F1: FnOnce() -> Fut1,
+    Fut1: Future<Output = Result<T, String>>,
+    F2: FnOnce() -> Fut2,
+    Fut2: Future<Output = Result<T, String>>,
+{
+    let mut primary = Some(Box::pin(primary()));
+    let mut backup_factory = Some(backup);
+    let mut backup_fut: Option<Pin<Box<Fut2>>> = None;
+    let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = Some(Box::pin(tokio::time::sleep(delay)));
+    let mut errors: Vec<String> = Vec::new();
+
+    poll_fn(|cx| {
+        loop {
+            let primary_polled = primary.as_mut().map(|future| future.as_mut().poll(cx));
+            match primary_polled {
+                Some(Poll::Ready(Ok(value))) if is_valid(&value) => {
+                    primary = None;
+                    backup_fut = None;
+                    return Poll::Ready(HedgeOutcome::Primary(value));
+                }
+                Some(Poll::Ready(Ok(_))) => {
+                    primary = None;
+                    errors.push("首选引擎返回了无效结果。".into());
+                    start_backup(&mut backup_factory, &mut backup_fut);
+                    timer = None;
+                    continue;
+                }
+                Some(Poll::Ready(Err(message))) => {
+                    primary = None;
+                    errors.push(message);
+                    start_backup(&mut backup_factory, &mut backup_fut);
+                    timer = None;
+                    continue;
+                }
+                Some(Poll::Pending) | None => {}
+            }
+
+            let backup_polled = backup_fut.as_mut().map(|future| future.as_mut().poll(cx));
+            match backup_polled {
+                Some(Poll::Ready(Ok(value))) if is_valid(&value) => {
+                    primary = None;
+                    backup_fut = None;
+                    return Poll::Ready(HedgeOutcome::Backup(value));
+                }
+                Some(Poll::Ready(Ok(_))) => {
+                    backup_fut = None;
+                    errors.push("备选引擎返回了无效结果。".into());
+                }
+                Some(Poll::Ready(Err(message))) => {
+                    backup_fut = None;
+                    errors.push(message);
+                }
+                Some(Poll::Pending) | None => {}
+            }
+
+            if let Some(sleep) = timer.as_mut() {
+                let fired = sleep.as_mut().poll(cx).is_ready();
+                if fired {
+                    timer = None;
+                    start_backup(&mut backup_factory, &mut backup_fut);
+                    continue;
+                }
+            }
+
+            if primary.is_none() && backup_fut.is_none() && backup_factory.is_none() {
+                return Poll::Ready(HedgeOutcome::Failed(std::mem::take(&mut errors)));
+            }
+            return Poll::Pending;
+        }
+    })
+    .await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn start_backup<F, Fut>(factory: &mut Option<F>, slot: &mut Option<Pin<Box<Fut>>>)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
+    if slot.is_none()
+        && let Some(make) = factory.take()
+    {
+        *slot = Some(Box::pin(make()));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1738,6 +2079,14 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 mod tests {
     use super::*;
 
+    struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn refine_request(instruction: &str) -> RefineRequest {
         RefineRequest {
             source: "Call the API.\nKeep \"Glosyn\".".into(),
@@ -2292,5 +2641,253 @@ mod tests {
         );
         assert!(index_translate_prompt(&polish, &cfg).contains("Use precise legal terminology."));
         assert!(hunyuan_prompt(&polish, &cfg).contains("Use precise legal terminology."));
+    }
+
+    #[test]
+    fn think_filter_strips_blocks_and_keeps_plain_comparisons() {
+        assert_eq!(
+            split_thinking_blocks("<think>draft</think>\n\n你好 < 世界"),
+            ("你好 < 世界".into(), Some("draft".into()))
+        );
+        assert_eq!(
+            split_thinking_blocks("  a < b, <notatag> <think"),
+            ("a < b, <notatag> <think".into(), None)
+        );
+        assert_eq!(
+            split_thinking_blocks("<THOUGHT>x</Thought>正文"),
+            ("正文".into(), Some("x".into()))
+        );
+        // Unclosed reasoning stays isolated from the body.
+        let (body, thinking) = split_thinking_blocks("译文<think>secret draft 😀");
+        assert_eq!(body, "译文");
+        assert_eq!(thinking.as_deref(), Some("secret draft 😀"));
+        // Stray closing tags never leak into the body.
+        assert_eq!(split_thinking_blocks("</think>ok").0, "ok");
+    }
+
+    #[test]
+    fn think_filter_handles_nesting_and_bounds_thinking() {
+        let (body, thinking) = split_thinking_blocks("<think>a<think>b</think>c</think>\n  done");
+        assert_eq!(body, "done");
+        assert_eq!(thinking.as_deref(), Some("a<think>b</think>c"));
+
+        let huge = format!("<think>{}</think>ok", "思".repeat(MAX_THINKING_BYTES));
+        let (body, thinking) = split_thinking_blocks(&huge);
+        assert_eq!(body, "ok");
+        let thinking = thinking.unwrap();
+        assert!(thinking.len() <= MAX_THINKING_BYTES);
+        assert!(thinking.len() >= MAX_THINKING_BYTES - 3);
+        assert!(thinking.chars().all(|ch| ch == '思'));
+    }
+
+    #[test]
+    fn think_filter_stream_matches_one_shot_across_char_boundaries() {
+        let raw = "<ThInK>草稿</think>\n\n第一段 😀 < 2 && x</not>；<thought>nested</THOUGHT>尾";
+        let expected = split_thinking_blocks(raw);
+        for split in raw.char_indices().map(|(i, _)| i).chain([0, raw.len()]) {
+            let mut filter = ThinkFilter::new();
+            let mut body = filter.push(&raw[..split]);
+            body.push_str(&filter.push(&raw[split..]));
+            body.push_str(&filter.finish());
+            assert_eq!(
+                (body, filter.thinking().map(str::to_owned)),
+                expected,
+                "split at {split}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+
+        #[test]
+        fn think_filter_streaming_matches_one_shot_for_arbitrary_chunks(
+            parts in proptest::collection::vec(
+                proptest::prelude::prop_oneof![
+                    proptest::prelude::Just("<think>".to_owned()),
+                    proptest::prelude::Just("</think>".to_owned()),
+                    proptest::prelude::Just("<THOUGHT>".to_owned()),
+                    proptest::prelude::Just("</Thought>".to_owned()),
+                    proptest::prelude::Just("<".to_owned()),
+                    proptest::prelude::Just(" < ".to_owned()),
+                    proptest::prelude::Just("</not>".to_owned()),
+                    "[a-zA-Z0-9 <>/_']{1,12}",
+                    "[\\p{Han}，。；：！？]{1,8}",
+                    "(😀|🚀|🧪|👍🏽){1,4}",
+                ],
+                0..40,
+            ),
+            raw_cuts in proptest::collection::vec(0usize..64, 0..12),
+        ) {
+            let raw: String = parts.concat();
+            let boundaries: Vec<usize> = raw
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([raw.len()])
+                .collect();
+            let mut cuts: Vec<usize> = raw_cuts
+                .into_iter()
+                .map(|cut| boundaries[cut % boundaries.len()])
+                .collect();
+            cuts.sort_unstable();
+            let mut filter = ThinkFilter::new();
+            let mut streamed = String::new();
+            let mut start = 0usize;
+            for cut in cuts.into_iter().chain([raw.len()]) {
+                if cut < start || cut > raw.len() {
+                    continue;
+                }
+                streamed.push_str(&filter.push(&raw[start..cut]));
+                start = cut;
+            }
+            streamed.push_str(&filter.finish());
+            let (body, thinking) = split_thinking_blocks(&raw);
+            proptest::prop_assert_eq!(&streamed, &body);
+            proptest::prop_assert_eq!(filter.thinking().map(str::to_owned), thinking);
+            let lower = body.to_ascii_lowercase();
+            for tag in ["<think>", "</think>", "<thought>", "</thought>"] {
+                proptest::prop_assert!(!lower.contains(tag));
+            }
+            proptest::prop_assert!(body.len() <= raw.len());
+        }
+    }
+
+    #[test]
+    fn minimal_hedge_delay_is_900ms() {
+        assert_eq!(MINIMAL_HEDGE_DELAY, Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn hedged_primary_fast_valid_skips_backup_entirely() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let backup_started = Arc::new(AtomicBool::new(false));
+        let flag = backup_started.clone();
+        let outcome = run_hedged_minimal_outcome(
+            Duration::from_millis(200),
+            || async { Ok::<_, String>("快速首选".to_owned()) },
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                async { Ok::<_, String>("备选".to_owned()) }
+            },
+            |value: &String| !value.is_empty(),
+        )
+        .await;
+        assert_eq!(outcome, HedgeOutcome::Primary("快速首选".to_owned()));
+        assert!(!backup_started.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn hedged_slow_primary_triggers_backup_and_cancels_primary() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let primary_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = primary_dropped.clone();
+        let started = Instant::now();
+        let outcome = run_hedged_minimal_outcome(
+            Duration::from_millis(40),
+            move || async move {
+                let _guard = DropFlag(dropped);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok::<_, String>("慢首选".to_owned())
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, String>("快备选".to_owned())
+            },
+            |value: &String| !value.is_empty(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, HedgeOutcome::Backup("快备选".to_owned()));
+        assert!(elapsed >= Duration::from_millis(35), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "elapsed {elapsed:?}");
+        assert!(
+            primary_dropped.load(Ordering::SeqCst),
+            "slow primary must be cancelled as soon as the backup wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn hedged_fast_primary_failure_starts_backup_immediately() {
+        let started = Instant::now();
+        let result = run_hedged_minimal(
+            Duration::from_millis(500),
+            || async { Err::<String, String>("首选失败".to_owned()) },
+            || async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, String>("备选译文".to_owned())
+            },
+            |value: &String| !value.is_empty(),
+        )
+        .await;
+        assert_eq!(result.as_deref(), Some("备选译文"));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "elapsed {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn hedged_invalid_echo_starts_backup_immediately() {
+        let started = Instant::now();
+        let outcome = run_hedged_minimal_outcome(
+            Duration::from_millis(500),
+            || async { Ok::<_, String>("原样回显".to_owned()) },
+            || async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, String>("干净译文".to_owned())
+            },
+            |value: &String| value != "原样回显" && !value.is_empty(),
+        )
+        .await;
+        assert_eq!(outcome, HedgeOutcome::Backup("干净译文".to_owned()));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "elapsed {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn hedged_backup_failure_keeps_waiting_for_primary() {
+        let outcome = run_hedged_minimal_outcome(
+            Duration::from_millis(10),
+            || async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<_, String>("慢但有效".to_owned())
+            },
+            || async { Err::<String, String>("备选失败".to_owned()) },
+            |value: &String| !value.is_empty(),
+        )
+        .await;
+        assert_eq!(outcome, HedgeOutcome::Primary("慢但有效".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn hedged_both_failures_are_collected() {
+        let outcome = run_hedged_minimal_outcome(
+            Duration::from_millis(500),
+            || async { Err::<String, String>("primary down".to_owned()) },
+            || async { Err::<String, String>("backup down".to_owned()) },
+            |value: &String| !value.is_empty(),
+        )
+        .await;
+        match outcome {
+            HedgeOutcome::Failed(errors) => assert_eq!(
+                errors,
+                vec!["primary down".to_owned(), "backup down".to_owned()]
+            ),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            run_hedged_minimal(
+                Duration::from_millis(500),
+                || async { Err::<String, String>("x".to_owned()) },
+                || async { Ok::<String, String>(String::new()) },
+                |value: &String| !value.is_empty(),
+            )
+            .await
+            .is_none()
+        );
     }
 }

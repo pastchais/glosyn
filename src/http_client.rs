@@ -20,6 +20,21 @@ pub(crate) fn build(
     builder.build()
 }
 
+/// Best-effort, credential-free `HEAD` probe used to keep a pooled TCP/TLS
+/// connection warm. It carries no request body, user text, or headers beyond
+/// the client default, and respects whatever proxy policy built `client`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn head_probe(
+    client: &reqwest::Client,
+    origin: reqwest::Url,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, client.head(origin).send()).await,
+        Ok(Ok(_))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +129,58 @@ mod tests {
         assert!(client.get(url).send().await.unwrap_err().is_timeout());
         release.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_proxy_head_probe_never_falls_back_to_direct_connection() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_url = format!("http://{target_addr}/");
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), proxy.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = read_headers(&mut stream).await;
+            // Hold the socket without answering so the probe must time out via the proxy.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            request
+        });
+        let client = build(
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(300))
+                .timeout(Duration::from_millis(120)),
+            Some(&proxy_url),
+        )
+        .unwrap();
+        assert!(
+            !head_probe(
+                &client,
+                reqwest::Url::parse(&target_url).unwrap(),
+                Duration::from_secs(2),
+            )
+            .await
+        );
+        let request = proxy_server.await.unwrap();
+        assert!(request.starts_with(&format!("HEAD http://{target_addr}/ HTTP/1.1\r\n")));
+        let lower = request.to_ascii_lowercase();
+        assert!(!lower.contains("authorization"));
+        assert!(!lower.contains("content-length:") || lower.contains("content-length: 0"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), target.accept())
+                .await
+                .is_err(),
+            "explicit proxy must never fall back to a direct connection"
+        );
+        assert!(
+            build(
+                reqwest::Client::builder().no_proxy(),
+                Some("http://[invalid")
+            )
+            .is_err()
+        );
     }
 }
