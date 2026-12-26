@@ -872,7 +872,6 @@ fn native_snip_pin_and_overlay() {
         let model = cx.new(|_| app);
         drive(model.clone(), receiver, cx);
         cx.spawn(async move |cx| {
-            let _resident = resident;
             wait_for(cx, "snip fixture", |_| {
                 platform::window_rect(platform::main_window()).is_some_and(
                     |(left, top, right, bottom)| {
@@ -976,6 +975,27 @@ fn native_snip_pin_and_overlay() {
             let copy = crate::selection::read_clipboard_image().unwrap().unwrap();
             assert_eq!(copy.dimensions(), pinned.dimensions());
             assert_eq!(copy.get_pixel(12, 12).0, [240, 239, 236, 255]);
+            resident
+                .send_resident(crate::ipc::ResidentToUi::Shutdown)
+                .unwrap();
+            wait_for(cx, "hidden exit explains the pinned image", |cx| {
+                let app = model.read(cx);
+                app.mode == Mode::Bubble
+                    && !app.quitting
+                    && app.snip.pins.len() == 1
+                    && app
+                        .notice
+                        .as_ref()
+                        .is_some_and(|note| note.text.contains("贴图"))
+                    && cx.windows().len() == 2
+            })
+            .await;
+            model.update(cx, |app, _| app.close_panel());
+            wait_for(cx, "original pin remains usable", |cx| {
+                let app = model.read(cx);
+                app.mode == Mode::Hidden && app.snip.pins.len() == 1
+            })
+            .await;
             pin_key("t", cx);
             wait_for(cx, "pin OCR completed", |cx| {
                 let app = model.read(cx);

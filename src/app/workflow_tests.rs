@@ -1906,6 +1906,23 @@ fn ready_update_for_test() -> crate::updater::UpdateState {
 }
 
 #[test]
+fn tray_download_failure_identifies_the_retry_instead_of_offering_a_new_check() {
+    let UpdateState::ReadyToRestart { mut info, .. } = ready_update_for_test() else {
+        unreachable!()
+    };
+    info.asset_url = Some("https://example.invalid/glosyn.exe".into());
+    let failure = UpdateState::Failed {
+        message: "下载超时".into(),
+        info: Some(info),
+        staged: None,
+    };
+    assert_eq!(
+        tray_update_label(&failure).as_deref(),
+        Some("新版本 v99.0.0 下载失败（点击重试）")
+    );
+}
+
+#[test]
 fn update_does_not_install_on_hide_or_background_completion() {
     use crate::updater::UpdateState;
     for already_staged in [true, false] {

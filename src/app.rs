@@ -7739,6 +7739,11 @@ pub(crate) fn tray_update_label(update_state: &crate::updater::UpdateState) -> O
             staged: Some(_),
             ..
         } => Some(format!("新版本 {} 安装失败（点击重试）", info.tag)),
+        crate::updater::UpdateState::Failed {
+            info: Some(info),
+            staged: None,
+            ..
+        } if info.asset_url.is_some() => Some(format!("新版本 {} 下载失败（点击重试）", info.tag)),
         crate::updater::UpdateState::Available(info) => {
             Some(format!("发现新版本 {}（点击更新）", info.tag))
         }

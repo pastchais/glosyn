@@ -156,53 +156,11 @@ impl Signals {
         [&self.ready, &self.commit, &self.cancel].map(|handle| handle.as_raw_handle() as usize)
     }
 
-    fn from_parent(pid: u32, handles: [usize; 3], executable: &Path) -> Result<Self, String> {
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
-                false,
-                pid,
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        let parent = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        let mut path = vec![0u16; 32768];
-        let mut len = path.len() as u32;
-        unsafe {
-            QueryFullProcessImageNameW(
-                native(&parent),
-                PROCESS_NAME_WIN32,
-                PWSTR(path.as_mut_ptr()),
-                &mut len,
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        let image = OsString::from_wide(&path[..len as usize]);
-        if std::fs::canonicalize(image).map_err(|e| e.to_string())?
-            != executable.canonicalize().map_err(|e| e.to_string())?
-        {
-            return Err("更新发起进程不匹配。".into());
-        }
-        let duplicate = |raw: usize, access| {
-            let mut copy = HANDLE::default();
-            unsafe {
-                DuplicateHandle(
-                    native(&parent),
-                    HANDLE(raw as *mut _),
-                    GetCurrentProcess(),
-                    &mut copy,
-                    access,
-                    false,
-                    DUPLICATE_HANDLE_OPTIONS(0),
-                )
-            }
-            .map_err(|e| e.to_string())?;
-            Ok::<_, String>(unsafe { OwnedHandle::from_raw_handle(copy.0) })
-        };
+    fn from_parent(parent: &OwnedHandle, handles: [usize; 3]) -> Result<Self, String> {
         Ok(Self {
-            ready: duplicate(handles[0], EVENT_MODIFY_STATE.0)?,
-            commit: duplicate(handles[1], SYNCHRONIZATION_SYNCHRONIZE.0)?,
-            cancel: duplicate(handles[2], SYNCHRONIZATION_SYNCHRONIZE.0)?,
+            ready: duplicate_from_parent(parent, handles[0], EVENT_MODIFY_STATE.0)?,
+            commit: duplicate_from_parent(parent, handles[1], SYNCHRONIZATION_SYNCHRONIZE.0)?,
+            cancel: duplicate_from_parent(parent, handles[2], SYNCHRONIZATION_SYNCHRONIZE.0)?,
         })
     }
 
@@ -268,11 +226,7 @@ fn read_mapped_handle(
     Ok(bytes)
 }
 
-fn duplicate_parent_mapping(
-    pid: u32,
-    raw: usize,
-    executable: &Path,
-) -> Result<OwnedHandle, String> {
+fn verified_parent(pid: u32, executable: &Path) -> Result<OwnedHandle, String> {
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
@@ -301,14 +255,22 @@ fn duplicate_parent_mapping(
     {
         return Err("更新发起进程不匹配。".into());
     }
+    Ok(parent)
+}
+
+fn duplicate_from_parent(
+    parent: &OwnedHandle,
+    raw: usize,
+    access: u32,
+) -> Result<OwnedHandle, String> {
     let mut duplicate = HANDLE::default();
     unsafe {
         DuplicateHandle(
-            native(&parent),
+            native(parent),
             HANDLE(raw as *mut _),
             GetCurrentProcess(),
             &mut duplicate,
-            FILE_MAP_READ.0,
+            access,
             false,
             DUPLICATE_HANDLE_OPTIONS(0),
         )
@@ -563,10 +525,14 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
     let Ok(current) = std::env::current_exe() else {
         return 2;
     };
-    let Ok(signals) = Signals::from_parent(pid, [ready, commit, cancel], &current) else {
+    let Ok(parent) = verified_parent(pid, &current) else {
         return 2;
     };
-    let Ok(archive_mapping) = duplicate_parent_mapping(pid, archive_handle, &current) else {
+    let Ok(signals) = Signals::from_parent(&parent, [ready, commit, cancel]) else {
+        return 2;
+    };
+    let Ok(archive_mapping) = duplicate_from_parent(&parent, archive_handle, FILE_MAP_READ.0)
+    else {
         return 2;
     };
     let Some(len) = len.to_str().and_then(|s| s.parse().ok()) else {
@@ -580,7 +546,7 @@ pub fn run_install_helper(args: impl Iterator<Item = OsString>) -> i32 {
         if manifest_handle == 0 {
             return 2;
         }
-        let Ok(mapping) = duplicate_parent_mapping(pid, manifest_handle, &current) else {
+        let Ok(mapping) = duplicate_from_parent(&parent, manifest_handle, FILE_MAP_READ.0) else {
             return 2;
         };
         Some(mapping)
@@ -655,6 +621,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_requires_explicit_readiness_before_commit() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const MODE: &str = "GLOSYN_TEST_REPLACEMENT_START";
+        if let Ok(mode) = std::env::var(MODE) {
+            let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+            let startup = Startup::from_args(&arguments).unwrap();
+            assert!(startup.is_restart());
+            match mode.as_str() {
+                "ready" => {
+                    startup.ready().unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                "exit" => (),
+                "stuck" => std::thread::sleep(std::time::Duration::from_secs(10)),
+                _ => unreachable!(),
+            }
+            return;
+        }
+        for mode in ["exit", "stuck", "ready"] {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "updater::handoff::tests::replacement_requires_explicit_readiness_before_commit",
+                    "--",
+                ])
+                .env(MODE, mode)
+                .creation_flags(0x08000000)
+                .stdout(Stdio::null());
+            let result = launch_and_confirm(&mut child, if mode == "stuck" { 500 } else { 5000 });
+            match mode {
+                "exit" => assert!(result.unwrap_err().contains("退出")),
+                "stuck" => assert!(result.unwrap_err().contains("超时")),
+                "ready" => result.unwrap(),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn windows_handoff_shares_read_only_bytes_and_requires_launch_confirmation() {
         use std::io::Write;
         for commit in [false, true] {
@@ -666,19 +674,16 @@ mod tests {
             let raw_mapping = native(&mapping).0 as usize;
             let executable = std::env::current_exe().unwrap();
             let helper = std::thread::spawn(move || {
-                let mapping =
-                    duplicate_parent_mapping(std::process::id(), raw_mapping, &executable).unwrap();
+                let parent = verified_parent(std::process::id(), &executable).unwrap();
+                assert!(verified_parent(std::process::id(), executable.parent().unwrap()).is_err());
+                let mapping = duplicate_from_parent(&parent, raw_mapping, FILE_MAP_READ.0).unwrap();
                 assert_eq!(
                     read_mapped_handle(&mapping, size, MAX_ZIP_BYTES).unwrap(),
                     b"portable archive"
                 );
-                Signals::from_parent(
-                    std::process::id(),
-                    handles,
-                    &std::env::current_exe().unwrap(),
-                )
-                .unwrap()
-                .await_launch()
+                Signals::from_parent(&parent, handles)
+                    .unwrap()
+                    .await_launch()
             });
             assert_eq!(
                 unsafe { WaitForSingleObject(native(&signals.ready), 5000) },
