@@ -599,6 +599,8 @@ struct TranslationRun {
     deferred_services: Vec<Service>,
     request: Request,
     settings: Settings,
+    hedge_backup: Option<Service>,
+    hedge_control: Option<Arc<translate::HedgeControl>>,
 }
 
 impl TranslationRun {
@@ -619,6 +621,8 @@ impl TranslationRun {
                 polish: false,
             },
             settings: Settings::default(),
+            hedge_backup: None,
+            hedge_control: None,
         }
     }
 }
@@ -790,8 +794,9 @@ impl GlosynApp {
             }),
         );
         let credentials = Credentials::load(&settings.services);
-        let hidden = std::env::args().any(|arg| arg == "--hidden" || arg == "--hidden-prewarm")
-            || ui_host.as_ref().is_some_and(|(_, prewarm)| *prewarm);
+        let prewarm = ui_host.as_ref().is_some_and(|(_, prewarm)| *prewarm);
+        let hidden =
+            std::env::args().any(|arg| arg == "--hidden" || arg == "--hidden-prewarm") || prewarm;
         let (history, history_loaded) = initial_history(hidden);
         let start_settings = std::env::args().any(|arg| arg == "--settings");
         // Defer spawning Tokio worker threads when starting hidden in the tray
@@ -1025,6 +1030,9 @@ impl GlosynApp {
             app.settings_ui = Some(ui);
         }
         app.install_badge_click_handler();
+        if prewarm {
+            app.prewarm_engines();
+        }
         if let Some(connection) = app.ui_host.clone() {
             let event_tx = app.event_tx.clone();
             std::thread::spawn(move || {
@@ -1063,6 +1071,23 @@ impl GlosynApp {
         platform::set_badge_click_handler(move || {
             let _ = badge_tx.send(AppEvent::BadgeClicked);
             badge_wake.send();
+        });
+    }
+
+    fn prewarm_engines(&mut self) {
+        let Some(service) = providers::prewarm_target(&self.settings, &self.credentials) else {
+            return;
+        };
+        let Some(runtime) = self.ensure_runtime() else {
+            return;
+        };
+        if !providers::should_prewarm_now(service, providers::PREWARM_COOLDOWN) {
+            return;
+        }
+        let settings = self.settings.clone();
+        let creds = self.credentials.clone();
+        runtime.spawn(async move {
+            providers::prewarm_engine(service, &settings, &creds).await;
         });
     }
 
@@ -2917,6 +2942,8 @@ impl GlosynApp {
         let mut online_cache_hit = false;
         let mut dispatched_online = 0usize;
         let mut online_misses = Vec::new();
+        let mut hedge_backup = None;
+        let mut hedge_control = None;
         let mut previous = std::mem::take(&mut self.translation_handles);
         if let Some(handle) = self.lexical_handle.take() {
             handle.abort();
@@ -3012,7 +3039,20 @@ impl GlosynApp {
                     .unwrap_or(cards.len());
                 cards.insert(insert_at, card);
                 run_settings.services.enabled.push(first.name());
-                deferred_services.extend(rest);
+                if minimal && !preview && !req.translation_only && !req.polish && !self.replacing()
+                {
+                    hedge_backup = rest.iter().copied().find(|service| {
+                        providers::hedge_backup_ready(*service, &self.settings, &self.credentials)
+                    });
+                    hedge_control = hedge_backup.map(|_| translate::HedgeControl::new());
+                }
+                // The hedge backup is driven by the primary's supervisor on demand;
+                // never leave it in the normal failure cascade or it would be started
+                // a second time after the primary already won.
+                deferred_services.extend(
+                    rest.into_iter()
+                        .filter(|service| Some(*service) != hedge_backup),
+                );
             } else {
                 deferred_services.extend(online_misses);
             }
@@ -3051,6 +3091,8 @@ impl GlosynApp {
             deferred_services,
             request: req.clone(),
             settings: snapshot_settings,
+            hedge_backup,
+            hedge_control: hedge_control.clone(),
         });
         if !run_settings.services.enabled.is_empty() {
             let _guard = runtime.enter();
@@ -3061,6 +3103,7 @@ impl GlosynApp {
                 self.credentials.clone(),
                 self.run_tx.clone(),
                 self.wake_callback(),
+                hedge_backup.zip(hedge_control),
             );
             self.translation_handles.extend(handles);
         }
@@ -3263,6 +3306,7 @@ impl GlosynApp {
         if was_primary {
             self.clear_replacement_back_translation();
         }
+        let previous_handle = self.take_translation_handle(service);
         let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) else {
             return;
         };
@@ -3272,7 +3316,7 @@ impl GlosynApp {
         card.run_id = run_id;
         card.streaming = true;
         card.started_at = Some(Instant::now());
-        if let Some(handle) = self.translation_handles.remove(&service) {
+        if let Some(handle) = previous_handle {
             handle.abort();
         }
         self.minimal.select_result(&self.bubble.cards);
@@ -3290,11 +3334,15 @@ impl GlosynApp {
                 deferred_services: Vec::new(),
                 request: req.clone(),
                 settings: snapshot.clone(),
+                hedge_backup: None,
+                hedge_control: None,
             });
         } else if let Some(run) = &mut self.active_run {
             run.history_removed = false;
             run.request = req.clone();
             run.settings.llm_profile.clone_from(&snapshot.llm_profile);
+            run.hedge_backup = None;
+            run.hedge_control = None;
         }
 
         let mut settings = snapshot;
@@ -3314,12 +3362,38 @@ impl GlosynApp {
             self.credentials.clone(),
             self.run_tx.clone(),
             wake,
+            None,
         );
         self.translation_handles.extend(handles);
     }
 
-    pub fn stop_card(&mut self, service: Service) {
+    /// Minimal hedge candidates share one supervisor task stored under the
+    /// primary service; resolve a backup card's stop/retry to that handle.
+    fn take_translation_handle(&mut self, service: Service) -> Option<tokio::task::JoinHandle<()>> {
         if let Some(handle) = self.translation_handles.remove(&service) {
+            return Some(handle);
+        }
+        let run_id = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)?
+            .run_id;
+        let primary = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| {
+                card.run_id == run_id
+                    && card.service != Service::Dictionary
+                    && card.service != service
+            })?
+            .service;
+        self.translation_handles.remove(&primary)
+    }
+
+    pub fn stop_card(&mut self, service: Service) {
+        if let Some(handle) = self.take_translation_handle(service) {
             handle.abort();
         }
         if let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) {
@@ -3449,7 +3523,8 @@ impl GlosynApp {
             .iter()
             .find(|card| card.service == service && card.run_id == run_id)
         else {
-            return false;
+            return matches!(event, RunEvent::Started { .. })
+                && self.hedge_candidate_card(run_id, service);
         };
         let active = if card.has_refinement() {
             self.translation_handles.contains_key(&service)
@@ -3468,6 +3543,104 @@ impl GlosynApp {
         }
     }
 
+    fn hedge_candidate_card(&self, run_id: u64, service: Service) -> bool {
+        if self.mode != Mode::Minimal || self.replacing() {
+            return false;
+        }
+        if matches!(service, Service::Dictionary | Service::SavedResult) {
+            return false;
+        }
+        let Some(run) = &self.active_run else {
+            return false;
+        };
+        run.id == run_id
+            && run.hedge_backup == Some(service)
+            && !run.request.polish
+            && !run.request.translation_only
+            && !self
+                .bubble
+                .cards
+                .iter()
+                .any(|card| card.service == service && card.run_id == run_id)
+    }
+
+    fn create_hedge_card(&mut self, run_id: u64, service: Service) {
+        if !self.hedge_candidate_card(run_id, service) {
+            return;
+        }
+        let Some(run) = self.active_run.as_ref() else {
+            return;
+        };
+        let query = QueryKey::new(&run.request, service, &run.settings);
+        let mut card = CardState::new(service);
+        card.run_id = run_id;
+        card.streaming = true;
+        card.started_at = Some(Instant::now());
+        card.query = Some(query);
+        let insert_at = self
+            .bubble
+            .cards
+            .iter()
+            .position(|existing| {
+                service_rank(&self.settings, existing.service)
+                    > service_rank(&self.settings, service)
+            })
+            .unwrap_or(self.bubble.cards.len());
+        self.bubble.cards.insert(insert_at, card);
+        if let Some(run) = &mut self.active_run {
+            run.deferred_services
+                .retain(|deferred| *deferred != service);
+        }
+    }
+
+    fn terminalize_hedge_others(&mut self, run_id: u64, winner: Service) {
+        for card in &mut self.bubble.cards {
+            if card.run_id == run_id
+                && card.service != winner
+                && card.service != Service::Dictionary
+                && !card.is_terminal()
+            {
+                card.streaming = false;
+                card.finished = true;
+                card.text.clear();
+                card.error = None;
+                card.reverse_lookup_pending = false;
+            }
+        }
+    }
+
+    /// A Streaming event only proves a hedge winner when it carries visible
+    /// content; whitespace-only text must not hide the other candidate.
+    fn suppress_hedge_losers(&mut self, run_id: u64, winner: Service) {
+        if self.mode != Mode::Minimal || self.replacing() {
+            return;
+        }
+        let is_hedge_run = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.id == run_id && run.hedge_backup.is_some());
+        if !is_hedge_run {
+            return;
+        }
+        self.terminalize_hedge_others(run_id, winner);
+    }
+
+    /// Hedge exhaustion emits one Failed event for the whole race. Terminalize
+    /// any other candidate card that was Started so it cannot stay streaming.
+    fn finish_hedge_failure(&mut self, run_id: u64, failed: Service) {
+        if self.mode != Mode::Minimal || self.replacing() {
+            return;
+        }
+        let is_hedge_run = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.id == run_id && run.hedge_backup.is_some());
+        if !is_hedge_run {
+            return;
+        }
+        self.terminalize_hedge_others(run_id, failed);
+    }
+
     fn apply_run_event(&mut self, event: RunEvent) {
         let (run_id, service) = match &event {
             RunEvent::Started { run_id, service } => (*run_id, *service),
@@ -3481,23 +3654,36 @@ impl GlosynApp {
                 run_id, service, ..
             } => (*run_id, *service),
         };
+        if matches!(event, RunEvent::Started { .. }) {
+            self.create_hedge_card(run_id, service);
+        }
         let replacement_polishing = self.replacement_polishing();
-        let Some(card) = self
+        let Some(card_index) = self
             .bubble
             .cards
-            .iter_mut()
-            .find(|card| card.service == service && card.run_id == run_id)
+            .iter()
+            .position(|card| card.service == service && card.run_id == run_id)
         else {
             return;
         };
-        let active = if card.has_refinement() {
+        let active = if self.bubble.cards[card_index].has_refinement() {
             self.translation_handles.contains_key(&service)
         } else {
             self.active_run.is_some()
         };
-        if !active || card.is_terminal() {
+        if !active || self.bubble.cards[card_index].is_terminal() {
             return;
         }
+        let winner_signal = match &event {
+            RunEvent::Streaming { text, .. } => !text.trim().is_empty(),
+            RunEvent::Done { .. } => true,
+            RunEvent::Started { .. } | RunEvent::Failed { .. } => false,
+        };
+        if winner_signal && self.active_run.as_ref().is_some_and(|run| run.id == run_id) {
+            self.suppress_hedge_losers(run_id, service);
+        }
+        let hedge_failed = matches!(&event, RunEvent::Failed { .. });
+        let card = &mut self.bubble.cards[card_index];
 
         match event {
             RunEvent::Started { .. } => {
@@ -3580,6 +3766,9 @@ impl GlosynApp {
                 };
             }
         }
+        if hedge_failed {
+            self.finish_hedge_failure(run_id, service);
+        }
     }
 
     fn finish_run_events(&mut self) {
@@ -3608,10 +3797,25 @@ impl GlosynApp {
             return;
         };
         let polish = run.request.polish;
-        let pending: Vec<_> = std::mem::take(&mut run.deferred_services)
+        let run_id = run.id;
+        let mut pending: Vec<_> = std::mem::take(&mut run.deferred_services)
             .into_iter()
             .filter(|service| !polish || service.supports_polish())
             .collect();
+        if let Some(backup) = run.hedge_backup {
+            let backup_started = self
+                .bubble
+                .cards
+                .iter()
+                .any(|card| card.service == backup && card.run_id == run_id);
+            if !backup_started && (!polish || backup.supports_polish()) {
+                if let Some(control) = run.hedge_control.take() {
+                    control.cancel_backup();
+                }
+                run.hedge_backup = None;
+                pending.insert(0, backup);
+            }
+        }
         self.spawn_run_services(pending);
     }
 
@@ -3754,6 +3958,7 @@ impl GlosynApp {
             self.credentials.clone(),
             self.run_tx.clone(),
             wake,
+            None,
         );
         self.translation_handles.extend(handles);
         for event in cached {

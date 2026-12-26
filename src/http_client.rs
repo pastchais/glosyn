@@ -23,7 +23,6 @@ pub(crate) fn build(
 /// Best-effort, credential-free `HEAD` probe used to keep a pooled TCP/TLS
 /// connection warm. It carries no request body, user text, or headers beyond
 /// the client default, and respects whatever proxy policy built `client`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn head_probe(
     client: &reqwest::Client,
     origin: reqwest::Url,

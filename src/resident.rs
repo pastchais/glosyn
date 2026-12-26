@@ -204,7 +204,8 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                 }
                 Ok(Event::BadgeHover) => {
                     if ui_host.is_none() {
-                        start_ui_host(&mut ui_host, &job, &event_tx, ResidentToUi::DismissBadge, true)?;
+                        let (command, prewarm) = badge_hover_start();
+                        start_ui_host(&mut ui_host, &job, &event_tx, command, prewarm)?;
                     }
                 }
                 Ok(Event::Connected(connection)) => {
@@ -457,6 +458,12 @@ fn resident_trigger_config(settings: &Settings, paused: bool) -> trigger::Trigge
     config
 }
 
+/// A badge hover starts the hidden UI host only to prewarm the preferred
+/// engine; it must dismiss the badge without opening any window.
+fn badge_hover_start() -> (ResidentToUi, bool) {
+    (ResidentToUi::DismissBadge, true)
+}
+
 fn initial_ui_command(hidden: bool, open_settings: bool) -> Option<ResidentToUi> {
     if hidden {
         None
@@ -660,6 +667,15 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_hover_starts_hidden_prewarm_host_with_dismiss_badge() {
+        assert_eq!(
+            badge_hover_start(),
+            (ResidentToUi::DismissBadge, true),
+            "hover must dismiss the badge and run the hidden prewarm host"
+        );
+    }
 
     #[test]
     fn hidden_resident_startup_does_not_request_a_ui_child() {
