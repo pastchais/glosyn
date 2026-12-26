@@ -14,20 +14,16 @@ pub(super) fn display_image(image: &image::RgbaImage) -> Arc<RenderImage> {
 /// Move a full-screen screenshot directly into a BGRA `RenderImage` without
 /// cloning the pixel buffer, halving peak 4K snip memory.
 pub(super) fn take_display_image(image: &mut image::RgbaImage) -> Arc<RenderImage> {
-    let mut bgra = std::mem::take(image);
-    for pixel in bgra.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Arc::new(RenderImage::new([image::Frame::new(bgra)]))
+    Arc::new(RenderImage::new([image::Frame::new(std::mem::take(image))]))
 }
 
-fn crop_bgra_to_rgba(
+fn bgra_image(
     photo: &RenderImage,
     left: u32,
     top: u32,
     width: u32,
     height: u32,
-) -> Option<image::RgbaImage> {
+) -> Option<Vec<u8>> {
     let size = photo.size(0);
     let image_width = size.width.0.max(0) as u32;
     let image_height = size.height.0.max(0) as u32;
@@ -36,15 +32,13 @@ fn crop_bgra_to_rgba(
     }
     let source = photo.as_bytes(0)?;
     let row_bytes = width as usize * 4;
-    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    let mut bgra = Vec::with_capacity(row_bytes.checked_mul(height as usize)?);
     for row in top..top + height {
         let start = (row as usize * image_width as usize + left as usize) * 4;
         let slice = source.get(start..start + row_bytes)?;
-        for px in slice.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
+        bgra.extend_from_slice(slice);
     }
-    image::RgbaImage::from_raw(width, height, rgba)
+    Some(bgra)
 }
 
 /// Convert both corners independently so reversed drags and fractional DPI cover the same pixels.
@@ -234,19 +228,25 @@ impl Panel {
                 return;
             };
             let (left, top, width, height) = region;
-            let Some(crop) = photo
+            let bgra_crop = photo
                 .as_deref()
-                .and_then(|img| crop_bgra_to_rgba(img, left, top, width, height))
-                .or_else(|| {
+                .and_then(|img| bgra_image(img, left, top, width, height))
+                .map(|pixels| (width, height, pixels));
+            let crop = if bgra_crop.is_none() {
+                Some(
                     (shot.image.width() >= left + width && shot.image.height() >= top + height)
                         .then(|| {
                             image::imageops::crop_imm(&shot.image, left, top, width, height)
                                 .to_image()
-                        })
-                })
-            else {
-                return;
+                        }),
+                )
+                .flatten()
+            } else {
+                None
             };
+            if bgra_crop.is_none() && crop.is_none() {
+                return;
+            }
             let monitor = shot.monitor.clone();
             let anchor = point(
                 monitor.logical_x() + start.x.min(end.x) + 8.,
@@ -254,7 +254,11 @@ impl Panel {
             );
             model.snip.text_only |= control;
             model.remember_last_snip(&monitor, region, anchor);
-            model.start_ocr_from_snip(crop, anchor, &monitor);
+            if let Some((width, height, pixels)) = bgra_crop {
+                model.start_ocr_bgra_from_snip(width, height, pixels, anchor, &monitor);
+            } else if let Some(crop) = crop {
+                model.start_ocr_from_snip(crop, anchor, &monitor);
+            }
             model.wake.send();
         });
         cx.notify();
