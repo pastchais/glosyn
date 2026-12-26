@@ -16,6 +16,7 @@ use crate::audio;
 use crate::config::{self, Settings};
 use crate::diagnostics;
 use crate::history::{HistoryEntry, HistoryStore, HistoryWriter, ReviewGrade};
+use crate::ipc::{PipeConnection, ResidentToUi, UiToResident};
 use crate::keys::Credentials;
 use crate::langdetect;
 use crate::languages;
@@ -580,6 +581,7 @@ pub enum AppEvent {
         open_settings: bool,
     },
     BadgeClicked,
+    ResidentCommand(ResidentToUi),
 }
 
 enum TrayEvent {
@@ -649,6 +651,7 @@ pub struct GlosynApp {
     pub runtime: Option<tokio::runtime::Runtime>,
     lazy_runtime: bool,
     pub wake: Wake,
+    ui_host: Option<Arc<PipeConnection>>,
     pub window_revision: u64,
     pub window_position: Option<(i32, i32)>,
     pub restore_focus: bool,
@@ -716,8 +719,10 @@ impl Drop for GlosynApp {
         }
         // The desktop exit gate completes persistence before the model is dropped.
         platform::destroy_window(self.tray_popup_hwnd);
-        platform::hide_native_badge();
-        platform::clear_badge_click_handler();
+        if self.ui_host.is_none() {
+            platform::hide_native_badge();
+            platform::clear_badge_click_handler();
+        }
     }
 }
 
@@ -750,6 +755,30 @@ impl GlosynApp {
     }
 
     pub fn new(wake: Wake, settings: Settings, settings_existed: bool) -> Self {
+        Self::new_inner(wake, settings, settings_existed, None)
+    }
+
+    pub(crate) fn new_ui_host(
+        wake: Wake,
+        settings: Settings,
+        settings_existed: bool,
+        connection: Arc<PipeConnection>,
+        prewarm: bool,
+    ) -> Self {
+        Self::new_inner(
+            wake,
+            settings,
+            settings_existed,
+            Some((connection, prewarm)),
+        )
+    }
+
+    fn new_inner(
+        wake: Wake,
+        settings: Settings,
+        settings_existed: bool,
+        ui_host: Option<(Arc<PipeConnection>, bool)>,
+    ) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
         diagnostics::set_file_logging(settings.diagnostics_logging);
         diagnostics::info(
@@ -761,7 +790,8 @@ impl GlosynApp {
             }),
         );
         let credentials = Credentials::load(&settings.services);
-        let hidden = std::env::args().any(|arg| arg == "--hidden");
+        let hidden = std::env::args().any(|arg| arg == "--hidden" || arg == "--hidden-prewarm")
+            || ui_host.as_ref().is_some_and(|(_, prewarm)| *prewarm);
         let (history, history_loaded) = initial_history(hidden);
         let start_settings = std::env::args().any(|arg| arg == "--settings");
         // Defer spawning Tokio worker threads when starting hidden in the tray
@@ -774,15 +804,15 @@ impl GlosynApp {
         let (event_tx, event_rx) = std_mpsc::channel();
         let (tray_tx, tray_rx) = crossbeam_unbounded();
         let (hotkey_tx, hotkey_rx) = crossbeam_unbounded();
-        {
+        if ui_host.is_none() {
             let wake_tx = event_tx.clone();
             let wake_ctx = wake.clone();
-            platform::spawn_wakeup_listener(move |open_settings| {
+            platform::spawn_wakeup_listener(move |_restart, open_settings| {
                 let _ = wake_tx.send(AppEvent::Wakeup { open_settings });
                 wake_ctx.send();
             });
         }
-        {
+        if ui_host.is_none() {
             let hotkey_ctx = wake.clone();
             std::thread::spawn(move || {
                 let receiver = GlobalHotKeyEvent::receiver();
@@ -792,14 +822,21 @@ impl GlosynApp {
                 }
             });
         }
-        let (trigger_handle, trigger_rx) = {
+        let (trigger_handle, trigger_rx) = if ui_host.is_none() {
             let trig_ctx = wake.clone();
-            trigger::spawn(
+            let (handle, receiver) = trigger::spawn(
                 build_trigger_config(&settings),
                 Arc::new(move || trig_ctx.send()),
-            )
+            );
+            (Some(handle), receiver)
+        } else {
+            let (_trigger_tx, trigger_rx) = crossbeam_unbounded();
+            (None, trigger_rx)
         };
-        let hotkeys = build_hotkeys(&settings);
+        let hotkeys = ui_host
+            .is_none()
+            .then(|| build_hotkeys(&settings))
+            .flatten();
         let mut hotkey_errors = hotkeys
             .as_ref()
             .map(|h| h.errors.clone())
@@ -812,8 +849,12 @@ impl GlosynApp {
             false,
             settings.pin_follow_selection,
         )));
-        let tray_popup_hwnd = platform::create_tray_popup_host();
-        {
+        let tray_popup_hwnd = if ui_host.is_none() {
+            platform::create_tray_popup_host()
+        } else {
+            0
+        };
+        if ui_host.is_none() {
             use std::sync::atomic::{AtomicBool, Ordering};
             let icon_ctx = wake.clone();
             let menu_state_ref = tray_menu_state.clone();
@@ -853,13 +894,21 @@ impl GlosynApp {
             ));
         }
         let tray_dark = platform::is_system_dark_mode();
-        let tray = build_tray(&hotkey_errors, tray_dark);
+        let tray = ui_host
+            .is_none()
+            .then(|| build_tray(&hotkey_errors, tray_dark))
+            .flatten();
         if tray.is_none() {
             hotkey_errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
         }
-        let autostart_error = platform::set_autostart(settings.open_at_login)
-            .err()
-            .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"));
+        let autostart_error = ui_host
+            .is_none()
+            .then(|| {
+                platform::set_autostart(settings.open_at_login)
+                    .err()
+                    .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"))
+            })
+            .flatten();
 
         let initial_update_due = settings
             .update
@@ -903,6 +952,7 @@ impl GlosynApp {
             runtime,
             lazy_runtime: true,
             wake,
+            ui_host: ui_host.map(|(connection, _)| connection),
             window_revision: 0,
             window_position: None,
             restore_focus: false,
@@ -913,7 +963,7 @@ impl GlosynApp {
             event_rx,
             hotkeys,
             hotkey_recording: false,
-            trigger_handle: Some(trigger_handle),
+            trigger_handle,
             trigger_rx,
             _tray: tray,
             tray_dark,
@@ -975,6 +1025,16 @@ impl GlosynApp {
             app.settings_ui = Some(ui);
         }
         app.install_badge_click_handler();
+        if let Some(connection) = app.ui_host.clone() {
+            let event_tx = app.event_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok((Some(command), _)) = connection.receive() {
+                    if event_tx.send(AppEvent::ResidentCommand(command)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         app
     }
 
@@ -995,12 +1055,56 @@ impl GlosynApp {
     }
 
     pub(crate) fn install_badge_click_handler(&self) {
+        if self.ui_host.is_some() {
+            return;
+        }
         let badge_tx = self.event_tx.clone();
         let badge_wake = self.wake.clone();
         platform::set_badge_click_handler(move || {
             let _ = badge_tx.send(AppEvent::BadgeClicked);
             badge_wake.send();
         });
+    }
+
+    pub(crate) fn is_ui_host(&self) -> bool {
+        self.ui_host.is_some()
+    }
+
+    pub(crate) fn send_resident(&self, message: UiToResident) {
+        if let Some(connection) = &self.ui_host {
+            let _ = connection.send_ui(message);
+        }
+    }
+
+    pub(crate) fn notify_ui_host_exit(&self, idle: bool) {
+        let message = if matches!(self.update_state, crate::updater::UpdateState::Restarting) {
+            UiToResident::RequestRestart { args: Vec::new() }
+        } else if idle {
+            UiToResident::IdleExit
+        } else {
+            UiToResident::QuitAll
+        };
+        self.send_resident(message);
+    }
+
+    fn reload_settings_from_resident(&mut self) {
+        match config::load() {
+            Ok(settings) => {
+                let previous = std::mem::replace(&mut self.settings, settings);
+                self.credentials = Credentials::load(&self.settings.services);
+                if let Some(ui) = &mut self.settings_ui {
+                    ui.draft.pin_follow_selection = self.settings.pin_follow_selection;
+                    ui.original_draft.pin_follow_selection = self.settings.pin_follow_selection;
+                }
+                self.dark = self
+                    .settings
+                    .dark_mode
+                    .unwrap_or_else(platform::is_dark_mode);
+                self.apply_instant_side_effects(&previous);
+                self.wake.send();
+            }
+            Err(error) => self.notify(error, true),
+        }
     }
 
     #[cfg(test)]
@@ -1044,6 +1148,7 @@ impl GlosynApp {
             runtime: None,
             lazy_runtime: false,
             wake: Wake::channel().0,
+            ui_host: None,
             window_revision: 0,
             window_position: None,
             restore_focus: false,
@@ -1237,6 +1342,7 @@ impl GlosynApp {
 
     fn apply_instant_side_effects(&mut self, previous: &Settings) {
         diagnostics::set_file_logging(self.settings.diagnostics_logging);
+        self.send_resident(UiToResident::ConfigChanged);
         if self.bubble.active_scene.is_none()
             && self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile)
         {
@@ -2344,6 +2450,9 @@ impl GlosynApp {
             self.last_focused = false;
         }
         self.mode = mode;
+        if mode == Mode::Hidden {
+            self.send_resident(UiToResident::HideToResident);
+        }
         self.bubble_resizing = false;
         self.window_revision = self.window_revision.wrapping_add(1);
         if let Some(trigger) = &self.trigger_handle {
@@ -4130,6 +4239,7 @@ impl GlosynApp {
             AppEvent::AnkiSynced(_) => self.anki_syncing,
             AppEvent::Wakeup { .. } => true,
             AppEvent::BadgeClicked => self.mode == Mode::Badge,
+            AppEvent::ResidentCommand(_) => true,
         }
     }
 
@@ -4700,6 +4810,41 @@ impl GlosynApp {
                     self.activate_selection_badge();
                 }
             }
+            AppEvent::ResidentCommand(command) => match command {
+                ResidentToUi::OpenPanel => self.show_bubble(None),
+                ResidentToUi::OpenSettings => self.open_settings(),
+                ResidentToUi::OpenSettingsAbout => {
+                    self.open_settings_about();
+                    self.check_updates(true);
+                }
+                ResidentToUi::CaptureSelection | ResidentToUi::BadgeClicked => {
+                    self.capture_selection()
+                }
+                ResidentToUi::ReplaceSelection => self.capture_replacement(),
+                ResidentToUi::StartSnip => self.begin_snip(),
+                ResidentToUi::TranslateClipboard => self.translate_clipboard(),
+                ResidentToUi::ToggleMinimal => self.toggle_minimal(),
+                ResidentToUi::FollowSelection { text, source_hwnd } => {
+                    self.follow_selected_text(text, source_hwnd)
+                }
+                ResidentToUi::FollowCapture { source_hwnd } => {
+                    self.capture_follow_selection_from(source_hwnd)
+                }
+                ResidentToUi::DismissBadge => self.request_hide(),
+                ResidentToUi::ReloadSettings => self.reload_settings_from_resident(),
+                ResidentToUi::SelectionPaused(paused) => {
+                    self.selection_paused = paused;
+                    if let Some(trigger) = &self.trigger_handle {
+                        trigger.update_config(self.trigger_config());
+                    }
+                    self.refresh_tray_state();
+                    self.wake.send();
+                }
+                ResidentToUi::PrepareUpdateRestart => {
+                    self.send_resident(UiToResident::RequestRestart { args: Vec::new() })
+                }
+                ResidentToUi::Shutdown => self.quitting = true,
+            },
             AppEvent::ModelsLoaded {
                 service,
                 request_id,
@@ -5785,7 +5930,7 @@ impl GlosynApp {
         let global_keys_changed = GLOBAL_SHORTCUTS.iter().any(|(id, _, _)| {
             self.settings.hotkeys.active_combo(id) != draft.hotkeys.active_combo(id)
         });
-        if global_keys_changed {
+        if global_keys_changed && self.ui_host.is_none() {
             if self.hotkeys.is_none() {
                 self.hotkeys = build_hotkeys(&self.settings);
             }
@@ -5908,10 +6053,14 @@ impl GlosynApp {
         if let Some(warning) = self.hotkey_errors.first() {
             self.notify(warning.clone(), true);
         }
+        self.send_resident(UiToResident::ConfigChanged);
         self.wake.send();
     }
 
     fn rebuild_hotkeys(&mut self) {
+        if self.ui_host.is_some() {
+            return;
+        }
         if let Some(hotkeys) = &mut self.hotkeys {
             hotkeys.configure(&self.settings, true);
         } else {
@@ -6380,6 +6529,24 @@ impl GlosynApp {
         let theme = previous_theme.0 != self.dark
             || previous_theme.1 != self.active_ui_scale()
             || previous_theme.2 != self.settings.backdrop_style;
+        if previous_selection_paused != self.selection_paused {
+            self.send_resident(UiToResident::SelectionPaused(self.selection_paused));
+        }
+        if let Some(connection) = &self.ui_host {
+            let update_label = self
+                .update_state
+                .available_info()
+                .map(|info| format!("新版本 {}（点击更新）", info.tag));
+            let _ = connection.send_ui(UiToResident::TraySync {
+                paused: self.selection_paused,
+                pin_follow: self.settings.pin_follow_selection,
+                minimal: self.settings.minimal_translation,
+                pinned: self.bubble.pinned || self.minimal.pinned,
+                hotkey_errors: self.hotkey_errors.clone(),
+                update_label,
+                dark: self.dark,
+            });
+        }
         DrainDirty {
             ui: ui_dirty
                 || previous_mode != self.mode
@@ -6723,7 +6890,7 @@ pub(crate) fn same_shortcut(left: &str, right: &str) -> bool {
     parse_hotkey(left).is_some_and(|l| Some(l) == parse_hotkey(right))
 }
 
-fn parse_hotkey(text: &str) -> Option<(Modifiers, Code)> {
+pub(crate) fn parse_hotkey(text: &str) -> Option<(Modifiers, Code)> {
     let mut modifiers = Modifiers::empty();
     let mut code = None;
     for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
@@ -6825,7 +6992,7 @@ fn translation_settings_changed(previous: &Settings, next: &Settings) -> bool {
         || previous.app_scene_rules != next.app_scene_rules
 }
 
-fn build_trigger_config(settings: &Settings) -> TriggerConfig {
+pub(crate) fn build_trigger_config(settings: &Settings) -> TriggerConfig {
     TriggerConfig {
         double_ctrl: settings.hotkeys.double_ctrl,
         selection_badge: settings.hotkeys.selection_badge,

@@ -326,6 +326,7 @@ fn parse_windows_proxy(raw: &str) -> Option<String> {
 
 const WAKEUP_BUBBLE_EVENT: &str = "Local\\GlosynWakeupBubble\0";
 const WAKEUP_SETTINGS_EVENT: &str = "Local\\GlosynWakeupSettings\0";
+const WAKEUP_RESTART_EVENT: &str = "Local\\GlosynWakeupRestart\0";
 
 /// Signal an already-running Glosyn instance to show its window.
 pub fn signal_existing_instance(open_settings: bool) {
@@ -347,9 +348,23 @@ pub fn signal_existing_instance(open_settings: bool) {
     }
 }
 
+pub fn signal_existing_restart_instance() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = WAKEUP_RESTART_EVENT.encode_utf16().collect();
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 /// Spawn a background listener that wakes the app whenever a second instance
 /// is launched. Calls `on_wake(open_settings)` on each signal.
-pub fn spawn_wakeup_listener(on_wake: impl Fn(bool) + Send + 'static) {
+pub fn spawn_wakeup_listener(on_wake: impl Fn(bool, bool) + Send + 'static) {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
     use windows::core::PCWSTR;
@@ -357,6 +372,7 @@ pub fn spawn_wakeup_listener(on_wake: impl Fn(bool) + Send + 'static) {
     std::thread::spawn(move || {
         let bubble_name: Vec<u16> = WAKEUP_BUBBLE_EVENT.encode_utf16().collect();
         let settings_name: Vec<u16> = WAKEUP_SETTINGS_EVENT.encode_utf16().collect();
+        let restart_name: Vec<u16> = WAKEUP_RESTART_EVENT.encode_utf16().collect();
         unsafe {
             let Ok(bubble_ev) = CreateEventW(None, false, false, PCWSTR(bubble_name.as_ptr()))
             else {
@@ -367,19 +383,28 @@ pub fn spawn_wakeup_listener(on_wake: impl Fn(bool) + Send + 'static) {
                 let _ = CloseHandle(bubble_ev);
                 return;
             };
-            let handles = [bubble_ev, settings_ev];
+            let Ok(restart_ev) = CreateEventW(None, false, false, PCWSTR(restart_name.as_ptr()))
+            else {
+                let _ = CloseHandle(bubble_ev);
+                let _ = CloseHandle(settings_ev);
+                return;
+            };
+            let handles = [bubble_ev, settings_ev, restart_ev];
             loop {
                 let wait = WaitForMultipleObjects(&handles, false, INFINITE);
                 if wait == WAIT_OBJECT_0 {
-                    on_wake(false);
+                    on_wake(false, false);
                 } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
-                    on_wake(true);
+                    on_wake(false, true);
+                } else if wait.0 == WAIT_OBJECT_0.0 + 2 {
+                    on_wake(true, false);
                 } else {
                     break;
                 }
             }
             let _ = CloseHandle(bubble_ev);
             let _ = CloseHandle(settings_ev);
+            let _ = CloseHandle(restart_ev);
         }
     });
 }
@@ -509,6 +534,8 @@ type BadgeClickHandler = Arc<dyn Fn() + Send + Sync>;
 type BadgeFrameCache = std::collections::HashMap<(bool, u32), Vec<u8>>;
 type NativeBadgeFrame = (i32, i32, u32, bool);
 static BADGE_CLICK_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
+static BADGE_HOVER_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
+static BADGE_HOVER_TRACKING: AtomicBool = AtomicBool::new(false);
 static BADGE_FRAMES: OnceLock<Mutex<BadgeFrameCache>> = OnceLock::new();
 static BADGE_CLASS: OnceLock<bool> = OnceLock::new();
 static NATIVE_BADGE_FRAME: OnceLock<Mutex<Option<NativeBadgeFrame>>> = OnceLock::new();
@@ -533,6 +560,35 @@ pub fn clear_badge_click_handler() {
         && let Ok(mut handler) = handlers.lock()
     {
         *handler = None;
+    }
+}
+
+pub fn set_badge_hover_handler(handler: impl Fn() + Send + Sync + 'static) {
+    let handlers = BADGE_HOVER_HANDLER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut current) = handlers.lock() {
+        *current = Some(Arc::new(handler));
+    }
+}
+
+pub fn clear_badge_hover_handler() {
+    if let Some(handlers) = BADGE_HOVER_HANDLER.get()
+        && let Ok(mut handler) = handlers.lock()
+    {
+        *handler = None;
+    }
+}
+
+pub fn pump_thread_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+
+    let mut message = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
 }
 
@@ -796,8 +852,49 @@ unsafe extern "system" fn native_badge_window_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, MA_NOACTIVATE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+        DefWindowProcW, KillTimer, MA_NOACTIVATE, SetTimer, WM_DESTROY, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
     };
+
+    const HOVER_TIMER_ID: usize = 1;
+    const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
+
+    if message == WM_MOUSEMOVE && !BADGE_HOVER_TRACKING.swap(true, Ordering::AcqRel) {
+        let mut tracking = NativeTrackMouseEvent {
+            size: std::mem::size_of::<NativeTrackMouseEvent>() as u32,
+            flags: 0x0000_0002,
+            hwnd_track: hwnd,
+            hover_time: 0,
+        };
+        if unsafe { TrackMouseEvent(&mut tracking) } == 0
+            || unsafe { SetTimer(Some(hwnd), HOVER_TIMER_ID, 120, None) } == 0
+        {
+            BADGE_HOVER_TRACKING.store(false, Ordering::Release);
+        }
+        return LRESULT(0);
+    }
+    if message == WM_TIMER && wparam.0 == HOVER_TIMER_ID {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_TIMER_ID);
+        }
+        if let Some(handler) = BADGE_HOVER_HANDLER
+            .get()
+            .and_then(|handlers| handlers.lock().ok())
+            .and_then(|handler| handler.clone())
+        {
+            handler();
+        }
+        return LRESULT(0);
+    }
+    if message == WM_MOUSELEAVE_MESSAGE || message == WM_DESTROY {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOVER_TIMER_ID);
+        }
+        BADGE_HOVER_TRACKING.store(false, Ordering::Release);
+        if message == WM_MOUSELEAVE_MESSAGE {
+            return LRESULT(0);
+        }
+    }
 
     if message == WM_LBUTTONUP {
         if let Some(handler) = BADGE_CLICK_HANDLER
@@ -813,6 +910,19 @@ unsafe extern "system" fn native_badge_window_proc(
         return LRESULT(MA_NOACTIVATE as isize);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[repr(C)]
+struct NativeTrackMouseEvent {
+    size: u32,
+    flags: u32,
+    hwnd_track: windows::Win32::Foundation::HWND,
+    hover_time: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn TrackMouseEvent(event: *mut NativeTrackMouseEvent) -> i32;
 }
 
 pub fn hide_native_badge() {

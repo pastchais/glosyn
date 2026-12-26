@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
@@ -105,13 +105,45 @@ pub fn run(settings: Settings, settings_existed: bool) {
     });
 }
 
+pub fn run_ui_host(
+    settings: Settings,
+    settings_existed: bool,
+    pipe_name: &str,
+    prewarm: bool,
+) -> Result<(), String> {
+    let connection = Arc::new(crate::ipc::connect(pipe_name)?);
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, rx) = Wake::channel();
+        let model = cx.new(|_| {
+            GlosynApp::new_ui_host(
+                wake,
+                settings,
+                settings_existed,
+                connection.clone(),
+                prewarm,
+            )
+        });
+        let _ = connection.send_ui(crate::ipc::UiToResident::Ready);
+        crate::updater::cleanup_old_binary();
+        drive(model, rx, cx);
+    });
+    Ok(())
+}
+
 fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
     model.read(cx).install_badge_click_handler();
+    let initial_hidden = {
+        let app = model.read(cx);
+        app.is_ui_host() && app.mode == Mode::Hidden
+    };
+    let is_ui_host = model.read(cx).is_ui_host();
     cx.spawn(async move |cx| {
             let mut active: Option<(Mode, AnyWindowHandle)> = None;
             let mut revision = None;
             let mut theme = None;
-            let mut hidden_since = None;
+            let mut hidden_since = initial_hidden.then(Instant::now);
+            let mut idle_exit = false;
             loop {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
                     #[cfg(test)]
@@ -142,8 +174,20 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         appearance,
                     )
                 });
+                if !quit
+                    && is_ui_host
+                    && mode == Mode::Hidden
+                    && hidden_since.is_some_and(|since| {
+                        warm_window_expired(since, Instant::now(), warm_window_grace())
+                    })
+                {
+                    idle_exit = true;
+                    model.update(cx, |m, _| m.quitting = true);
+                    continue;
+                }
                 if quit {
                     if !model.update(cx, |m, _| m.finish_history_on_exit()) { continue; }
+                    model.update(cx, |m, _| m.notify_ui_host_exit(idle_exit));
                     cx.update(|cx| cx.quit());
                     break;
                 }
