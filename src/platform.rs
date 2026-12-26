@@ -1,6 +1,7 @@
 //! Windows-specific helpers shared by the application shell.
 
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -92,6 +93,10 @@ pub fn is_dark_mode() -> bool {
 /// Whether the Windows shell / taskbar uses dark appearance (independent of app theme).
 pub fn is_system_dark_mode() -> bool {
     system_state().system_dark.load(Ordering::Relaxed)
+}
+
+pub(crate) fn system_dark_snapshot() -> bool {
+    read_theme_state().1
 }
 
 /// Whether Windows "Transparency effects" (`EnableTransparency`) is enabled.
@@ -362,49 +367,127 @@ pub fn signal_existing_restart_instance() {
     }
 }
 
-/// Spawn a background listener that wakes the app whenever a second instance
-/// is launched. Calls `on_wake(open_settings)` on each signal.
-pub fn spawn_wakeup_listener(on_wake: impl Fn(bool, bool) + Send + 'static) {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeupAction {
+    Bubble,
+    Settings,
+    Restart,
+}
+
+fn auto_reset_event(name: Option<&str>) -> Result<OwnedHandle, String> {
+    use windows::Win32::System::Threading::CreateEventW;
     use windows::core::PCWSTR;
 
+    let wide = name.map(|name| name.encode_utf16().chain([0]).collect::<Vec<_>>());
+    let name = wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |wide| PCWSTR(wide.as_ptr()));
+    let event = unsafe { CreateEventW(None, false, false, name) }
+        .map_err(|error| format!("创建唤醒事件失败：{error}"))?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+pub(crate) struct ResidentWake(OwnedHandle);
+
+impl ResidentWake {
+    pub(crate) fn new() -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self(auto_reset_event(None)?)))
+    }
+
+    pub(crate) fn notify(&self) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::SetEvent;
+
+        unsafe { SetEvent(HANDLE(self.0.as_raw_handle())) }.expect("resident wake event");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_notification(&self) -> bool {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl std::task::Wake for ResidentWake {
+    fn wake(self: Arc<Self>) {
+        self.notify();
+    }
+}
+
+pub(crate) struct WakeupEvents([OwnedHandle; 3]);
+
+impl WakeupEvents {
+    pub(crate) fn new() -> Result<Self, String> {
+        Ok(Self([
+            auto_reset_event(Some(WAKEUP_BUBBLE_EVENT))?,
+            auto_reset_event(Some(WAKEUP_SETTINGS_EVENT))?,
+            auto_reset_event(Some(WAKEUP_RESTART_EVENT))?,
+        ]))
+    }
+
+    fn handles(&self) -> [windows::Win32::Foundation::HANDLE; 3] {
+        self.0
+            .each_ref()
+            .map(|event| windows::Win32::Foundation::HANDLE(event.as_raw_handle()))
+    }
+
+    fn action(index: u32) -> Option<WakeupAction> {
+        match index {
+            0 => Some(WakeupAction::Bubble),
+            1 => Some(WakeupAction::Settings),
+            2 => Some(WakeupAction::Restart),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn wait_for_input(
+        &self,
+        wake: &ResidentWake,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<WakeupAction>, String> {
+        use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::INFINITE;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
+        };
+
+        let [bubble, settings, restart] = self.handles();
+        let handles = [bubble, settings, restart, HANDLE(wake.0.as_raw_handle())];
+        let millis = timeout.map_or(INFINITE, |duration| {
+            duration
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(INFINITE - 1)) as u32
+        });
+        let result = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if result == WAIT_FAILED {
+            return Err(format!("常驻消息等待失败：{}", io::Error::last_os_error()));
+        }
+        Ok(Self::action(result.0 - WAIT_OBJECT_0.0))
+    }
+}
+
+pub fn spawn_wakeup_listener(on_wake: impl Fn(bool, bool) + Send + 'static) {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+
     std::thread::spawn(move || {
-        let bubble_name: Vec<u16> = WAKEUP_BUBBLE_EVENT.encode_utf16().collect();
-        let settings_name: Vec<u16> = WAKEUP_SETTINGS_EVENT.encode_utf16().collect();
-        let restart_name: Vec<u16> = WAKEUP_RESTART_EVENT.encode_utf16().collect();
-        unsafe {
-            let Ok(bubble_ev) = CreateEventW(None, false, false, PCWSTR(bubble_name.as_ptr()))
-            else {
-                return;
-            };
-            let Ok(settings_ev) = CreateEventW(None, false, false, PCWSTR(settings_name.as_ptr()))
-            else {
-                let _ = CloseHandle(bubble_ev);
-                return;
-            };
-            let Ok(restart_ev) = CreateEventW(None, false, false, PCWSTR(restart_name.as_ptr()))
-            else {
-                let _ = CloseHandle(bubble_ev);
-                let _ = CloseHandle(settings_ev);
-                return;
-            };
-            let handles = [bubble_ev, settings_ev, restart_ev];
-            loop {
-                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-                if wait == WAIT_OBJECT_0 {
-                    on_wake(false, false);
-                } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
-                    on_wake(false, true);
-                } else if wait.0 == WAIT_OBJECT_0.0 + 2 {
-                    on_wake(true, false);
-                } else {
-                    break;
-                }
+        let Ok(events) = WakeupEvents::new() else {
+            return;
+        };
+        let handles = events.handles();
+        loop {
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            match WakeupEvents::action(wait.0 - WAIT_OBJECT_0.0) {
+                Some(WakeupAction::Bubble) => on_wake(false, false),
+                Some(WakeupAction::Settings) => on_wake(false, true),
+                Some(WakeupAction::Restart) => on_wake(true, false),
+                None => break,
             }
-            let _ = CloseHandle(bubble_ev);
-            let _ = CloseHandle(settings_ev);
-            let _ = CloseHandle(restart_ev);
         }
     });
 }
@@ -534,8 +617,10 @@ type BadgeClickHandler = Arc<dyn Fn() + Send + Sync>;
 type BadgeFrameCache = std::collections::HashMap<(bool, u32), Vec<u8>>;
 type NativeBadgeFrame = (i32, i32, u32, bool);
 static BADGE_CLICK_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
+static BADGE_MENU_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
 static BADGE_HOVER_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
 static BADGE_HOVER_TRACKING: AtomicBool = AtomicBool::new(false);
+static BADGE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BADGE_FRAMES: OnceLock<Mutex<BadgeFrameCache>> = OnceLock::new();
 static BADGE_CLASS: OnceLock<bool> = OnceLock::new();
 static NATIVE_BADGE_FRAME: OnceLock<Mutex<Option<NativeBadgeFrame>>> = OnceLock::new();
@@ -555,11 +640,19 @@ pub fn set_badge_click_handler(handler: impl Fn() + Send + Sync + 'static) {
     }
 }
 
+pub fn set_badge_menu_handler(handler: impl Fn() + Send + Sync + 'static) {
+    if let Ok(mut current) = BADGE_MENU_HANDLER.get_or_init(|| Mutex::new(None)).lock() {
+        *current = Some(Arc::new(handler));
+    }
+}
+
 pub fn clear_badge_click_handler() {
-    if let Some(handlers) = BADGE_CLICK_HANDLER.get()
-        && let Ok(mut handler) = handlers.lock()
-    {
-        *handler = None;
+    for slot in [&BADGE_CLICK_HANDLER, &BADGE_MENU_HANDLER] {
+        if let Some(handlers) = slot.get()
+            && let Ok(mut handler) = handlers.lock()
+        {
+            *handler = None;
+        }
     }
 }
 
@@ -578,18 +671,25 @@ pub fn clear_badge_hover_handler() {
     }
 }
 
-pub fn pump_thread_messages() {
+pub fn pump_thread_messages() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
     };
 
     let mut message = MSG::default();
     unsafe {
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+        for _ in 0..64 {
+            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            if message.message == WM_QUIT {
+                return false;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
+    true
 }
 
 pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), String> {
@@ -844,6 +944,84 @@ fn register_badge_class() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeAction {
+    Translate,
+    Replace,
+    Speak,
+    Lookup,
+    Copy,
+}
+
+const BADGE_MENU: [(BadgeAction, &str); 5] = [
+    (BadgeAction::Translate, "翻译"),
+    (BadgeAction::Replace, "原地替换"),
+    (BadgeAction::Speak, "朗读"),
+    (BadgeAction::Lookup, "仅查词"),
+    (BadgeAction::Copy, "复制纯文本"),
+];
+
+fn badge_menu_action(command: i32) -> Option<BadgeAction> {
+    let index = usize::try_from(command).ok()?.checked_sub(1)?;
+    BADGE_MENU.get(index).map(|(action, _)| *action)
+}
+
+pub fn show_badge_menu() -> Result<Option<BadgeAction>, String> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    };
+    use windows::core::HSTRING;
+
+    let raw = NATIVE_BADGE.load(Ordering::Acquire);
+    if raw == 0 || !BADGE_MENU_ACTIVE.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let owner = HWND(raw as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).map_err(|error| error.to_string())?;
+        let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
+        let populated = BADGE_MENU
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, (_, label))| {
+                AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(*label))
+            });
+        let selected = populated.map(|()| {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                None,
+                owner,
+                None,
+            )
+        });
+        DestroyMenu(menu).map_err(|error| error.to_string())?;
+        selected
+            .map(|command| badge_menu_action(command.0))
+            .map_err(|error| format!("无法创建划词菜单：{error}"))
+    }
+}
+
+pub(crate) fn badge_menu_active() -> bool {
+    BADGE_MENU_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn badge_hover_active() -> bool {
+    badge_can_prewarm(
+        BADGE_HOVER_TRACKING.load(Ordering::Acquire),
+        badge_menu_active(),
+    )
+}
+
+fn badge_can_prewarm(tracking: bool, menu_active: bool) -> bool {
+    tracking && !menu_active
+}
+
 unsafe extern "system" fn native_badge_window_proc(
     hwnd: windows::Win32::Foundation::HWND,
     message: u32,
@@ -853,13 +1031,17 @@ unsafe extern "system" fn native_badge_window_proc(
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, KillTimer, MA_NOACTIVATE, SetTimer, WM_DESTROY, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     };
 
     const HOVER_TIMER_ID: usize = 1;
     const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
-    if message == WM_MOUSEMOVE && !BADGE_HOVER_TRACKING.swap(true, Ordering::AcqRel) {
+    if message == WM_MOUSEMOVE
+        && !BADGE_MENU_ACTIVE.load(Ordering::Acquire)
+        && wparam.0 & 0x0002 == 0
+        && !BADGE_HOVER_TRACKING.swap(true, Ordering::AcqRel)
+    {
         let mut tracking = NativeTrackMouseEvent {
             size: std::mem::size_of::<NativeTrackMouseEvent>() as u32,
             flags: 0x0000_0002,
@@ -877,31 +1059,42 @@ unsafe extern "system" fn native_badge_window_proc(
         unsafe {
             let _ = KillTimer(Some(hwnd), HOVER_TIMER_ID);
         }
-        if let Some(handler) = BADGE_HOVER_HANDLER
-            .get()
-            .and_then(|handlers| handlers.lock().ok())
-            .and_then(|handler| handler.clone())
+        if badge_hover_active()
+            && let Some(handler) = BADGE_HOVER_HANDLER
+                .get()
+                .and_then(|handlers| handlers.lock().ok())
+                .and_then(|handler| handler.clone())
         {
             handler();
         }
         return LRESULT(0);
     }
-    if message == WM_MOUSELEAVE_MESSAGE || message == WM_DESTROY {
+    if matches!(
+        message,
+        WM_MOUSELEAVE_MESSAGE | WM_DESTROY | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_LBUTTONUP
+    ) {
         unsafe {
             let _ = KillTimer(Some(hwnd), HOVER_TIMER_ID);
         }
         BADGE_HOVER_TRACKING.store(false, Ordering::Release);
-        if message == WM_MOUSELEAVE_MESSAGE {
+        if matches!(message, WM_MOUSELEAVE_MESSAGE | WM_RBUTTONDOWN) {
             return LRESULT(0);
         }
     }
 
-    if message == WM_LBUTTONUP {
-        if let Some(handler) = BADGE_CLICK_HANDLER
+    if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP) {
+        let slot = if message == WM_RBUTTONUP {
+            &BADGE_MENU_HANDLER
+        } else {
+            &BADGE_CLICK_HANDLER
+        };
+        if let Some(handler) = slot
             .get()
             .and_then(|handlers| handlers.lock().ok())
             .and_then(|handler| handler.clone())
+            && !BADGE_MENU_ACTIVE.load(Ordering::Acquire)
         {
+            BADGE_MENU_ACTIVE.store(message == WM_RBUTTONUP, Ordering::Release);
             handler();
         }
         return LRESULT(0);
@@ -930,6 +1123,8 @@ pub fn hide_native_badge() {
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SW_HIDE, ShowWindow};
 
     let raw = NATIVE_BADGE.swap(0, Ordering::AcqRel);
+    BADGE_MENU_ACTIVE.store(false, Ordering::Release);
+    BADGE_HOVER_TRACKING.store(false, Ordering::Release);
     if let Some(frame) = NATIVE_BADGE_FRAME.get()
         && let Ok(mut frame) = frame.lock()
     {
@@ -1004,6 +1199,443 @@ pub fn place_window(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
                 SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOZORDER,
             );
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PinAction {
+    Translate,
+    Copy,
+    ToggleTopmost,
+    Close,
+}
+
+pub(crate) fn show_pin_menu(hwnd: isize, topmost: bool) -> Result<Option<PinAction>, String> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    };
+    use windows::core::HSTRING;
+    let items = [
+        ("OCR 翻译\tT", PinAction::Translate),
+        ("复制图片\tC", PinAction::Copy),
+        (
+            if topmost {
+                "取消置顶"
+            } else {
+                "贴图置顶"
+            },
+            PinAction::ToggleTopmost,
+        ),
+        ("关闭贴图\tEsc", PinAction::Close),
+    ];
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).map_err(|error| error.to_string())?;
+        let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
+        let result = items
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, (label, _))| {
+                AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(*label))
+            })
+            .map(|()| {
+                TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                    point.x,
+                    point.y,
+                    None,
+                    HWND(hwnd as *mut _),
+                    None,
+                )
+                .0
+            });
+        DestroyMenu(menu).map_err(|error| error.to_string())?;
+        let command = result.map_err(|error| format!("无法创建贴图菜单：{error}"))?;
+        Ok(command
+            .checked_sub(1)
+            .and_then(|index| items.get(index as usize))
+            .map(|item| item.1))
+    }
+}
+
+pub(crate) fn set_pin_topmost(hwnd: isize, topmost: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    let order = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        SetWindowPos(
+            HWND(hwnd as *mut _),
+            Some(order),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+    }
+    .map_err(|error| format!("无法更改贴图置顶状态：{error}"))
+}
+
+fn frame_pixels(image: &gpui_kit::RenderImage) -> Result<(i32, i32, &[u8]), String> {
+    let size = image.size(0);
+    let (width, height) = (size.width.0, size.height.0);
+    let pixels = image.as_bytes(0).ok_or("图片没有像素数据。")?;
+    if width <= 0
+        || height <= 0
+        || width as u64 * height as u64 * 4 != pixels.len() as u64
+        || pixels.len() > 128 * 1024 * 1024
+    {
+        return Err("图片尺寸无效或超过 128 MiB。".into());
+    }
+    Ok((width, height, pixels))
+}
+
+fn dib_header(width: i32, height: i32, scale: f32, v5: bool) -> [u8; 124] {
+    let mut header = [0; 124];
+    let size = if v5 { 124u32 } else { 40u32 };
+    let density = (96. * scale / 0.0254).round() as i32;
+    header[..4].copy_from_slice(&size.to_le_bytes());
+    header[4..8].copy_from_slice(&width.to_le_bytes());
+    header[8..12].copy_from_slice(&(-height).to_le_bytes());
+    header[12..14].copy_from_slice(&1u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32u16.to_le_bytes());
+    header[20..24].copy_from_slice(&(width * height * 4).to_le_bytes());
+    header[24..28].copy_from_slice(&density.to_le_bytes());
+    header[28..32].copy_from_slice(&density.to_le_bytes());
+    if v5 {
+        header[16..20]
+            .copy_from_slice(&windows::Win32::Graphics::Gdi::BI_BITFIELDS.0.to_le_bytes());
+        header[40..44].copy_from_slice(&0x00ff0000u32.to_le_bytes());
+        header[44..48].copy_from_slice(&0x0000ff00u32.to_le_bytes());
+        header[48..52].copy_from_slice(&0x000000ffu32.to_le_bytes());
+        header[52..56].copy_from_slice(&0xff000000u32.to_le_bytes());
+        header[56..60].copy_from_slice(&u32::from_be_bytes(*b"sRGB").to_le_bytes());
+        header[108..112].copy_from_slice(&4u32.to_le_bytes());
+    }
+    header
+}
+
+pub(crate) fn copy_snip_image(
+    owner: isize,
+    image: &gpui_kit::RenderImage,
+    scale: f32,
+) -> Result<(), String> {
+    use crate::selection::{ClipboardStamp, has_backup};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    use windows::core::w;
+
+    struct Block(HGLOBAL);
+    impl Drop for Block {
+        fn drop(&mut self) {
+            let _ = unsafe { GlobalFree(Some(self.0)) };
+        }
+    }
+    fn allocate(header: &[u8], data: &[u8]) -> Result<Block, String> {
+        unsafe {
+            let block = Block(
+                GlobalAlloc(GMEM_MOVEABLE, header.len() + data.len())
+                    .map_err(|error| format!("无法分配剪贴板内存：{error}"))?,
+            );
+            let ptr = GlobalLock(block.0).cast::<u8>();
+            if ptr.is_null() {
+                return Err("无法锁定剪贴板内存。".into());
+            }
+            std::ptr::copy_nonoverlapping(header.as_ptr(), ptr, header.len());
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(header.len()), data.len());
+            let _ = GlobalUnlock(block.0);
+            Ok(block)
+        }
+    }
+
+    let hwnd = HWND(owner as *mut _);
+    if owner == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() || has_backup() {
+        return Err("窗口不可用或剪贴板正在恢复，未复制图片。".into());
+    }
+    let expected = ClipboardStamp::current();
+    let (width, height, pixels) = frame_pixels(image)?;
+    let dib = allocate(&dib_header(width, height, scale, false)[..40], pixels)?;
+    let v5 = allocate(&dib_header(width, height, scale, true), pixels)?;
+    let exclude =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+    if exclude == 0 || history == 0 {
+        return Err("无法配置剪贴板隐私标记。".into());
+    }
+    let formats = [
+        (exclude, allocate(&[0; 4], &[])?),
+        (history, allocate(&[0; 4], &[])?),
+        (CF_DIBV5.0 as u32, v5),
+        (CF_DIB.0 as u32, dib),
+    ];
+    unsafe {
+        OpenClipboard(Some(hwnd)).map_err(|error| format!("剪贴板正忙，请重试：{error}"))?;
+        let publish = || -> Result<(), String> {
+            if ClipboardStamp::current() != expected || has_backup() {
+                return Err("剪贴板内容已变化，未覆盖。".into());
+            }
+            EmptyClipboard().map_err(|error| format!("无法清空剪贴板：{error}"))?;
+            for (format, block) in formats {
+                SetClipboardData(format, Some(HANDLE(block.0.0)))
+                    .map_err(|error| format!("无法写入图片格式 {format}：{error}"))?;
+                std::mem::forget(block);
+            }
+            Ok(())
+        };
+        let result = publish();
+        CloseClipboard().map_err(|error| format!("无法关闭剪贴板：{error}"))?;
+        result
+    }
+}
+
+fn edge_background(
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    area: windows::Win32::Foundation::RECT,
+) -> [u8; 3] {
+    let mut samples = [[0u8; 64]; 3];
+    for step in 0..16 {
+        let along_x = area.left + (area.right - area.left - 1) * step / 15;
+        let along_y = area.top + (area.bottom - area.top - 1) * step / 15;
+        let edges = [
+            (along_x, (area.top - 1).max(0)),
+            (along_x, area.bottom.min(height - 1)),
+            ((area.left - 1).max(0), along_y),
+            (area.right.min(width - 1), along_y),
+        ];
+        for (side, (column, row)) in edges.into_iter().enumerate() {
+            let offset = (row * width + column) as usize * 4;
+            for channel in 0..3 {
+                samples[channel][step as usize * 4 + side] = pixels[offset + 2 - channel];
+            }
+        }
+    }
+    samples.map(|mut channel| *channel.select_nth_unstable(32).1)
+}
+
+pub(crate) fn compose_snip_overlay(
+    frame: &gpui_kit::RenderImage,
+    blocks: &[(windows::Win32::Foundation::RECT, String)],
+) -> Result<Arc<gpui_kit::RenderImage>, String> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::core::w;
+
+    struct Surface(HDC);
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            let _ = unsafe { DeleteDC(self.0) };
+        }
+    }
+    struct Selected(HDC, HGDIOBJ, HGDIOBJ);
+    impl Selected {
+        fn new(dc: HDC, object: HGDIOBJ) -> Result<Self, String> {
+            if object.is_invalid() {
+                return Err("无法创建叠字绘图资源".into());
+            }
+            let previous = unsafe { SelectObject(dc, object) };
+            if previous.is_invalid() {
+                let _ = unsafe { DeleteObject(object) };
+                return Err("无法选入叠字绘图资源".into());
+            }
+            Ok(Self(dc, previous, object))
+        }
+    }
+    impl Drop for Selected {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.0, self.1);
+                let _ = DeleteObject(self.2);
+            }
+        }
+    }
+
+    let (width, height, pixels) = frame_pixels(frame)?;
+    if blocks.is_empty() || pixels.len() > 64 * 1024 * 1024 {
+        return Err("无有效文字区域或图片过大".into());
+    }
+    let surface = Surface(unsafe { CreateCompatibleDC(None) });
+    let dc = surface.0;
+    if dc.is_invalid() || unsafe { SetBkMode(dc, TRANSPARENT) } == 0 {
+        return Err("无法创建离屏绘图环境".into());
+    }
+    let mut output = pixels.to_vec();
+    for (area, text) in blocks {
+        if area.left < 0
+            || area.top < 0
+            || area.right > width
+            || area.bottom > height
+            || area.left >= area.right
+            || area.top >= area.bottom
+            || text.trim().is_empty()
+            || text.contains('\0')
+            || text.len() > 32_768
+        {
+            return Err("文字区域或译文无效".into());
+        }
+        let (wide, high) = (area.right - area.left, area.bottom - area.top);
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: wide,
+            bottom: high,
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: wide,
+                biHeight: -high,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .map_err(|error| format!("无法创建叠字位图：{error}"))?;
+        let _selected = Selected::new(dc, HGDIOBJ(bitmap.0))?;
+        let [red, green, blue] = edge_background(pixels, width, height, *area);
+        let background = COLORREF(u32::from_le_bytes([red, green, blue, 0]));
+        let light = 299 * red as u32 + 587 * green as u32 + 114 * blue as u32 > 140_000;
+        let ink = COLORREF(if light { 0x1b1818 } else { 0xeceff0 });
+        unsafe {
+            let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+            if bits.is_null()
+                || SetDCBrushColor(dc, background).0 == CLR_INVALID
+                || FillRect(dc, &bounds, brush) == 0
+                || SetTextColor(dc, ink).0 == CLR_INVALID
+            {
+                return Err("无法绘制叠字背景".into());
+            }
+        }
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        let flags = DT_NOPREFIX | DT_WORDBREAK;
+        let font = |size: i32| {
+            let handle = unsafe {
+                CreateFontW(
+                    -size,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY,
+                    0,
+                    w!("Microsoft YaHei UI"),
+                )
+            };
+            Selected::new(dc, HGDIOBJ(handle.0))
+        };
+        let (mut low, mut high_size) = (8, high.min(96));
+        let mut best = None;
+        while low <= high_size {
+            let size = (low + high_size) / 2;
+            let _font = font(size)?;
+            let mut measured = bounds;
+            let used = unsafe { DrawTextW(dc, &mut units, &mut measured, flags | DT_CALCRECT) };
+            if used > 0 && used <= high && measured.right <= wide && measured.bottom <= high {
+                best = Some((size, used));
+                low = size + 1;
+            } else {
+                high_size = size - 1;
+            }
+        }
+        let (size, used) = best.ok_or("译文过长，无法在原位清晰排版")?;
+        let _font = font(size)?;
+        let mut target = RECT {
+            top: (high - used) / 2,
+            ..bounds
+        };
+        unsafe {
+            if DrawTextW(dc, &mut units, &mut target, flags) != used || !GdiFlush().as_bool() {
+                return Err("叠字排版不完整".into());
+            }
+            let bytes = std::slice::from_raw_parts(bits.cast::<u8>(), (wide * high * 4) as usize);
+            for (row, source) in bytes.chunks_exact(wide as usize * 4).enumerate() {
+                let offset = ((area.top as usize + row) * width as usize + area.left as usize) * 4;
+                let destination = &mut output[offset..offset + source.len()];
+                destination.copy_from_slice(source);
+                for pixel in destination.as_chunks_mut::<4>().0 {
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
+    let composed = crate::screen::BgraImage::from_raw(width as u32, height as u32, output)
+        .ok_or("无法生成叠字图")?;
+    Ok(crate::ocr::bgra_frame(composed))
+}
+
+pub fn show_dictionary_entry(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Glosyn · 离线词典"),
+            MB_OK,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeClipboardResolution {
+    Restored,
+    KeptCurrent,
+}
+
+pub fn resolve_badge_clipboard(
+    owner: isize,
+    message: &str,
+) -> Result<BadgeClipboardResolution, String> {
+    use crate::selection;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    use windows::core::{HSTRING, w};
+
+    if !selection::has_backup() {
+        return Err(message.to_owned());
+    }
+    let expected = selection::ClipboardStamp::current();
+    let prompt = HSTRING::from(format!(
+        "{message}\n\n恢复划词前的剪贴板？选择“否”保留当前内容并丢弃备份。"
+    ));
+    match unsafe { MessageBoxW(None, &prompt, w!("Glosyn"), MB_ICONWARNING | MB_YESNO) } {
+        IDYES => {
+            selection::recover_backup(owner, expected)?;
+            Ok(BadgeClipboardResolution::Restored)
+        }
+        IDNO => {
+            selection::discard_backup();
+            Ok(BadgeClipboardResolution::KeptCurrent)
+        }
+        _ => Err("无法显示剪贴板恢复提示。".into()),
     }
 }
 
@@ -1964,6 +2596,122 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snip_dib_and_dibv5_roundtrip_top_down_bgra_at_fractional_dpi() {
+        let bgra = [
+            30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255,
+        ];
+        for (v5, size) in [(false, 40), (true, 124)] {
+            let header = dib_header(2, 2, 1.5, v5);
+            assert_eq!(&header[8..12], &(-2i32).to_le_bytes());
+            assert_eq!(&header[24..28], &5669i32.to_le_bytes());
+            assert_eq!(&header[28..32], &5669i32.to_le_bytes());
+            let bytes = [&header[..size], &bgra].concat();
+            let rgba = crate::selection::decode_dib_to_rgba(&bytes).unwrap();
+            assert_eq!(rgba.dimensions(), (2, 2));
+            assert_eq!(
+                rgba.into_raw(),
+                [
+                    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn snip_composition_paints_real_glyphs_only_inside_the_sampled_region() {
+        use windows::Win32::Foundation::RECT;
+        let background = [220, 229, 240, 255];
+        let mut source = image::RgbaImage::from_pixel(160, 50, image::Rgba(background));
+        let bounds = RECT {
+            left: 10,
+            top: 5,
+            right: 150,
+            bottom: 45,
+        };
+        for row in 5..45 {
+            for column in 10..150 {
+                source.put_pixel(column, row, image::Rgba([0, 0, 255, 255]));
+            }
+        }
+        let original = crate::ocr::bgra_frame(source);
+        let composed = compose_snip_overlay(&original, &[(bounds, "测试 A&B".into())]).unwrap();
+        let mut changed = 0;
+        let mut filled = 0;
+        let pixels = composed.as_bytes(0).unwrap().as_chunks::<4>().0;
+        for (index, &pixel) in pixels.iter().enumerate() {
+            assert_eq!(pixel[3], 255);
+            let inside = (10..150).contains(&(index % 160)) && (5..45).contains(&(index / 160));
+            if !inside {
+                assert_eq!(pixel, background);
+            } else if pixel == background {
+                filled += 1;
+            } else {
+                assert_ne!(pixel, [0, 0, 255, 255]);
+                changed += 1;
+            }
+        }
+        assert!(changed > 10 && filled > 100);
+        assert_eq!(
+            &original.as_bytes(0).unwrap()[4000..4004],
+            &[0, 0, 255, 255]
+        );
+        let tiny = RECT {
+            right: 14,
+            bottom: 8,
+            ..bounds
+        };
+        assert!(compose_snip_overlay(&original, &[(tiny, "长译文".into())]).is_err());
+    }
+
+    #[test]
+    fn resident_wait_distinguishes_external_commands_and_consumes_local_wakes() {
+        use std::time::Duration;
+        use windows::Win32::System::Threading::SetEvent;
+
+        let events = WakeupEvents(std::array::from_fn(|_| auto_reset_event(None).unwrap()));
+        let wake = ResidentWake::new().unwrap();
+        let poll = || events.wait_for_input(&wake, Some(Duration::ZERO)).unwrap();
+        let actions = [
+            WakeupAction::Bubble,
+            WakeupAction::Settings,
+            WakeupAction::Restart,
+        ];
+        for (handle, action) in events.handles().into_iter().zip(actions) {
+            unsafe { SetEvent(handle).unwrap() };
+            assert_eq!(poll(), Some(action));
+            assert_eq!(poll(), None);
+        }
+        wake.notify();
+        wake.notify();
+        assert_eq!(poll(), None);
+        assert!(!wake.take_notification());
+    }
+
+    #[test]
+    fn badge_menu_suppresses_pending_hover_and_late_timers() {
+        use super::badge_can_prewarm;
+
+        assert!(badge_can_prewarm(true, false));
+        assert!(!badge_can_prewarm(true, true));
+        assert!(!badge_can_prewarm(false, true));
+        assert!(!badge_can_prewarm(false, false));
+    }
+
+    #[test]
+    fn badge_menu_routes_every_item_and_ignores_cancel() {
+        use super::{BadgeAction, badge_menu_action};
+
+        assert_eq!(badge_menu_action(0), None);
+        assert_eq!(badge_menu_action(-1), None);
+        assert_eq!(badge_menu_action(1), Some(BadgeAction::Translate));
+        assert_eq!(badge_menu_action(2), Some(BadgeAction::Replace));
+        assert_eq!(badge_menu_action(3), Some(BadgeAction::Speak));
+        assert_eq!(badge_menu_action(4), Some(BadgeAction::Lookup));
+        assert_eq!(badge_menu_action(5), Some(BadgeAction::Copy));
+        assert_eq!(badge_menu_action(6), None);
+    }
+
     use super::*;
 
     #[test]

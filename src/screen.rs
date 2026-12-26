@@ -7,9 +7,10 @@ use image::RgbaImage;
 use std::mem::MaybeUninit;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, POINT, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetDeviceCaps,
+    GetMonitorInfoW, LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::BOOL;
@@ -92,9 +93,7 @@ impl MonitorInfo {
 
 #[derive(Clone)]
 pub struct Screenshot {
-    /// Native captures contain packed BGRA pixels. Manually constructed screenshots retain the
-    /// historical RGBA interpretation used by integration tests and external callers.
-    pub image: RgbaImage,
+    pub image: BgraImage,
     pub monitor: MonitorInfo,
 }
 
@@ -434,7 +433,7 @@ pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<BgraIma
     if dc.handle.0.is_null() {
         return Err("无法创建截图设备上下文".to_owned());
     }
-    let bitmap_info = BITMAPINFO {
+    let mut bitmap_info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width_i32,
@@ -446,18 +445,10 @@ pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<BgraIma
         },
         ..Default::default()
     };
-    let mut pixels = std::ptr::null_mut();
-    let bitmap = unsafe {
-        CreateDIBSection(
-            Some(dc.handle),
-            &bitmap_info,
-            DIB_RGB_COLORS,
-            &mut pixels,
-            None,
-            0,
-        )
+    let bitmap = unsafe { CreateCompatibleBitmap(screen.0, width_i32, height_i32) };
+    if bitmap.0.is_null() {
+        return Err("无法创建桌面兼容位图".to_owned());
     }
-    .map_err(|error| format!("无法分配截图像素缓冲：{error}"))?;
     let mut bitmap = CaptureBitmap {
         handle: bitmap,
         dc: dc.handle,
@@ -468,9 +459,6 @@ pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<BgraIma
         return Err("无法选择截图位图".to_owned());
     }
     bitmap.previous = Some(previous);
-    if pixels.is_null() {
-        return Err("截图位图没有可写像素缓冲".to_owned());
-    }
     if unsafe {
         windows::Win32::Graphics::Gdi::BitBlt(
             dc.handle,
@@ -488,16 +476,31 @@ pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<BgraIma
     {
         return Err("桌面区域复制失败".to_owned());
     }
-    let mut bytes = Vec::<MaybeUninit<u8>>::with_capacity(length);
-    unsafe { bytes.set_len(length) };
-    unsafe {
-        std::ptr::copy_nonoverlapping(pixels.cast::<u8>(), bytes.as_mut_ptr().cast(), length)
+    if unsafe { SelectObject(dc.handle, previous) }.0 != bitmap.handle.0 {
+        return Err("无法解除截图位图绑定".to_owned());
+    }
+    bitmap.previous = None;
+    let mut bytes = Vec::<u8>::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|error| format!("无法分配截图缓冲：{error}"))?;
+    let pixels = &mut bytes.spare_capacity_mut()[..length];
+    let copied = unsafe {
+        GetDIBits(
+            screen.0,
+            bitmap.handle,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bitmap_info,
+            DIB_RGB_COLORS,
+        )
     };
-    set_alpha_opaque(&mut bytes);
-    let pointer = bytes.as_mut_ptr().cast::<u8>();
-    let capacity = bytes.capacity();
-    std::mem::forget(bytes);
-    let bytes = unsafe { Vec::from_raw_parts(pointer, length, capacity) };
+    if copied != height_i32 {
+        return Err(format!("截图读取不完整：已读取 {copied} / {height} 行"));
+    }
+    set_alpha_opaque(pixels);
+    unsafe { bytes.set_len(length) };
     RgbaImage::from_raw(width, height, bytes).ok_or_else(|| "无法构建 BGRA 截图".to_owned())
 }
 
@@ -510,6 +513,13 @@ fn set_alpha_opaque(bytes: &mut [MaybeUninit<u8>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_capture_sizes_before_acquiring_the_screen() {
+        for (width, height) in [(0, 1), (1, 0), (u32::MAX, 1), (1, u32::MAX)] {
+            assert!(capture_region(0, 0, width, height).is_err());
+        }
+    }
 
     #[test]
     fn captured_bgra_pixels_receive_opaque_alpha() {

@@ -17,28 +17,22 @@ pub(super) fn take_display_image(image: &mut image::RgbaImage) -> Arc<RenderImag
     Arc::new(RenderImage::new([image::Frame::new(std::mem::take(image))]))
 }
 
-fn bgra_image(
-    photo: &RenderImage,
-    left: u32,
-    top: u32,
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
-    let size = photo.size(0);
-    let image_width = size.width.0.max(0) as u32;
-    let image_height = size.height.0.max(0) as u32;
-    if left.checked_add(width)? > image_width || top.checked_add(height)? > image_height {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnipAction {
+    Recognize(bool),
+    Pin,
+    Copy,
+}
+
+pub(super) fn image_shortcut(key: &Keystroke) -> Option<SnipAction> {
+    if key.modifiers != Modifiers::default() {
         return None;
     }
-    let source = photo.as_bytes(0)?;
-    let row_bytes = width as usize * 4;
-    let mut bgra = Vec::with_capacity(row_bytes.checked_mul(height as usize)?);
-    for row in top..top + height {
-        let start = (row as usize * image_width as usize + left as usize) * 4;
-        let slice = source.get(start..start + row_bytes)?;
-        bgra.extend_from_slice(slice);
+    match key.key.as_str() {
+        "p" | "P" => Some(SnipAction::Pin),
+        "c" | "C" => Some(SnipAction::Copy),
+        _ => None,
     }
-    Some(bgra)
 }
 
 /// Convert both corners independently so reversed drags and fractional DPI cover the same pixels.
@@ -202,66 +196,124 @@ impl Panel {
         cx.notify();
     }
 
-    pub(super) fn confirm_snip(&mut self, window: &Window, control: bool, cx: &mut Context<Self>) {
-        self.snip_edit = SnipEdit::Selecting;
-        let photo = self.screenshot.clone();
-        self.model.update(cx, |model, _| {
-            if model.mode != Mode::Snip {
-                return;
-            }
-            let (Some(start), Some(end), Some(shot)) = (
-                model.snip.start.take(),
-                model.snip.current.take(),
-                &model.snip.screenshot,
-            ) else {
-                return;
-            };
-            let dims = photo
-                .as_deref()
-                .map(|img| {
-                    let s = img.size(0);
-                    (s.width.0.max(0) as u32, s.height.0.max(0) as u32)
-                })
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .unwrap_or_else(|| shot.image.dimensions());
-            let Some(region) = crop_bounds(start, end, viewport_size(window), dims) else {
-                return;
-            };
-            let (left, top, width, height) = region;
-            let bgra_crop = photo
-                .as_deref()
-                .and_then(|img| bgra_image(img, left, top, width, height))
-                .map(|pixels| (width, height, pixels));
-            let crop = if bgra_crop.is_none() {
-                Some(
-                    (shot.image.width() >= left + width && shot.image.height() >= top + height)
-                        .then(|| {
-                            image::imageops::crop_imm(&shot.image, left, top, width, height)
-                                .to_image()
-                        }),
-                )
-                .flatten()
-            } else {
-                None
-            };
-            if bgra_crop.is_none() && crop.is_none() {
-                return;
-            }
-            let monitor = shot.monitor.clone();
-            let anchor = point(
-                monitor.logical_x() + start.x.min(end.x) + 8.,
-                monitor.logical_y() + start.y.max(end.y) + 8.,
+    pub(super) fn snip_overlay(&self, photo: &Arc<RenderImage>, cx: &App) -> Div {
+        let toolbar = h_flex()
+            .h(px(40.))
+            .px_2()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                command("snip-text", "返回文本卡")
+                    .tooltip("返回文本译文卡（Esc）")
+                    .on_click(action(&self.model, GlosynApp::return_to_snip_text)),
+            )
+            .child(drag_gap())
+            .child(
+                command("snip-copy-text", "复制译文")
+                    .on_click(action(&self.model, GlosynApp::copy_snip_translation)),
+            )
+            .child(
+                command("snip-copy-overlay", "复制叠字图")
+                    .on_click(action(&self.model, GlosynApp::copy_snip_overlay)),
             );
-            model.snip.text_only |= control;
-            model.remember_last_snip(&monitor, region, anchor);
-            if let Some((width, height, pixels)) = bgra_crop {
-                model.start_ocr_bgra_from_snip(width, height, pixels, anchor, &monitor);
-            } else if let Some(crop) = crop {
-                model.start_ocr_from_snip(crop, anchor, &monitor);
-            }
-            model.wake.send();
-        });
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(cx.theme().popover)
+            .child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    img(photo.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                ),
+            )
+            .child(toolbar)
+            .when_some(self.model.read(cx).notice.as_ref(), |view, message| {
+                view.child(
+                    div()
+                        .absolute()
+                        .bottom(px(44.))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .child(style::paper(cx).px_2().py_1().child(notice(message, cx))),
+                )
+            })
+    }
+
+    pub(super) fn confirm_snip(&mut self, window: &Window, control: bool, cx: &mut Context<Self>) {
+        self.submit_snip(SnipAction::Recognize(control), window, cx);
+    }
+
+    pub(super) fn submit_snip(
+        &mut self,
+        action: SnipAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.apply_snip_action(action, window, cx) {
+            self.model.update(cx, |model, _| {
+                model.notify(error, true);
+                model.request_ui_refresh();
+            });
+        } else {
+            self.snip_edit = SnipEdit::Selecting;
+        }
         cx.notify();
+    }
+
+    fn apply_snip_action(
+        &self,
+        action: SnipAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let model = self.model.read(cx);
+        let snip = &model.snip;
+        if model.mode != Mode::Snip {
+            return Ok(());
+        }
+        let (Some(start), Some(end), Some(shot)) = (snip.start, snip.current, &snip.screenshot)
+        else {
+            return Err("请先框选截图区域。".into());
+        };
+        let (source, dims) = if let Some(photo) = &self.screenshot {
+            let size = photo.size(0);
+            (
+                photo.as_bytes(0).ok_or("截图已释放，请重新框选。")?,
+                (size.width.0 as u32, size.height.0 as u32),
+            )
+        } else {
+            (shot.image.as_raw().as_slice(), shot.image.dimensions())
+        };
+        let monitor = shot.monitor.clone();
+        let region =
+            crop_bounds(start, end, viewport_size(window), dims).ok_or("选区过小，请重新框选。")?;
+        let (left, top, width, height) = region;
+        let pixels = crate::ocr::crop_bgra(dims.0, dims.1, source, left, top, width, height)?;
+        let image = screen::BgraImage::from_raw(width, height, pixels).ok_or("截图像素不完整。")?;
+        let frame = crate::ocr::bgra_frame(image);
+        let origin = (monitor.x + left as i32, monitor.y + top as i32);
+        match action {
+            SnipAction::Recognize(control) => {
+                let anchor = point(
+                    monitor.logical_x() + start.x.min(end.x) + 8.,
+                    monitor.logical_y() + start.y.max(end.y) + 8.,
+                );
+                self.model.update(cx, |model, _| {
+                    model.snip.text_only |= control;
+                    model.remember_last_snip(&monitor, region, anchor);
+                    model.start_ocr_frame(frame, origin, anchor, &monitor);
+                });
+                return Ok(());
+            }
+            SnipAction::Pin => pin_image::open(&self.model, frame, origin, monitor.scale, cx)?,
+            SnipAction::Copy => {
+                model.snip_copy_allowed()?;
+                platform::copy_snip_image(platform::main_window(), &frame, monitor.scale)?;
+            }
+        }
+        self.model.update(cx, |model, _| model.cancel_snip());
+        Ok(())
     }
 
     fn begin_snip_drag(
@@ -499,7 +551,7 @@ impl Panel {
                     );
                 }
                 if !dragging {
-                    let bar_w = 248.0_f32;
+                    let bar_w = 432.0_f32;
                     let bar_h = 34.0_f32;
                     let sel_right = a.x.max(b.x);
                     let sel_top = a.y.min(b.y);
@@ -533,6 +585,8 @@ impl Panel {
                             .left(px(bar_left))
                             .top(px(bar_top))
                             .flex()
+                            .flex_wrap()
+                            .max_w(px((width - 24.).max(1.)))
                             .items_center()
                             .gap(px(6.))
                             .px(px(6.))
@@ -540,18 +594,43 @@ impl Panel {
                             .cursor_default()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(pill("snip-act-translate", "翻译 (Enter)", true).on_click(
+                            .child(
+                                pill(
+                                    "snip-act-translate",
+                                    if m.snip.text_only {
+                                        "提字 (Enter)"
+                                    } else {
+                                        "翻译 (Enter)"
+                                    },
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |panel, _, window, cx| {
+                                        cx.stop_propagation();
+                                        panel.confirm_snip(window, false, cx);
+                                    },
+                                )),
+                            )
+                            .when(!m.snip.text_only, |bar| {
+                                bar.child(pill("snip-act-ocr", "仅提字", false).on_click(
+                                    cx.listener(|panel, _, window, cx| {
+                                        cx.stop_propagation();
+                                        panel.confirm_snip(window, true, cx);
+                                    }),
+                                ))
+                            })
+                            .child(pill("snip-act-pin", "贴图置顶 (P)", false).on_click(
                                 cx.listener(|panel, _, window, cx| {
                                     cx.stop_propagation();
-                                    panel.confirm_snip(window, false, cx);
+                                    panel.submit_snip(SnipAction::Pin, window, cx);
                                 }),
                             ))
-                            .child(pill("snip-act-ocr", "仅提字", false).on_click(cx.listener(
-                                |panel, _, window, cx| {
+                            .child(pill("snip-act-copy", "复制图片 (C)", false).on_click(
+                                cx.listener(|panel, _, window, cx| {
                                     cx.stop_propagation();
-                                    panel.confirm_snip(window, true, cx);
-                                },
-                            )))
+                                    panel.submit_snip(SnipAction::Copy, window, cx);
+                                }),
+                            ))
                             .child(pill("snip-act-reset", "重选", false).on_click(cx.listener(
                                 |panel, _, _, cx| {
                                     cx.stop_propagation();
@@ -595,7 +674,9 @@ impl Panel {
                 );
         }
         let ocr_label = m.ocr_language_display();
-        let top_badge = if m.snip.text_only {
+        let top_badge = if let Some(error) = m.notice.as_ref().filter(|notice| notice.error) {
+            error.text.clone()
+        } else if m.snip.text_only {
             format!("仅本机提字（不联网）  ·  OCR: {ocr_label}（L 切换）")
         } else {
             format!("OCR: {ocr_label}（L 切换）")
@@ -792,6 +873,17 @@ fn magnifier(
 #[cfg(test)]
 mod tests {
     use super::{Edge::*, Grip, Release, SnipDrag, crop_bounds, point, release_action};
+
+    #[test]
+    fn pin_and_copy_are_plain_shortcuts_without_stealing_modified_keys() {
+        use super::{Keystroke, SnipAction, image_shortcut};
+        let action = |key| image_shortcut(&Keystroke::parse(key).unwrap());
+        assert_eq!(action("p"), Some(SnipAction::Pin));
+        assert_eq!(action("c"), Some(SnipAction::Copy));
+        for other in ["ctrl-c", "alt-p", "r", "l", "escape", "tab", "enter"] {
+            assert_eq!(action(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn release_keeps_fast_path_and_holds_adjustments_until_confirmed() {

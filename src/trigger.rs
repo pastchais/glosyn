@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
@@ -51,7 +51,20 @@ unsafe extern "system" fn foreground_changed(
     FOREGROUND_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-pub(crate) fn watch_foreground() -> HWINEVENTHOOK {
+pub(crate) struct ForegroundWatch(HWINEVENTHOOK);
+
+impl Drop for ForegroundWatch {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+            FOREGROUND_EPOCH.store(0, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn watch_foreground() -> ForegroundWatch {
     use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT};
     let hook = unsafe {
         SetWinEventHook(
@@ -67,7 +80,7 @@ pub(crate) fn watch_foreground() -> HWINEVENTHOOK {
     if !hook.is_invalid() {
         FOREGROUND_EPOCH.fetch_add(1, Ordering::Release);
     }
-    hook
+    ForegroundWatch(hook)
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +105,7 @@ pub enum TriggerEvent {
     DismissBadge,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TriggerConfig {
     pub double_ctrl: bool,
     pub selection_badge: bool,
@@ -105,8 +118,19 @@ pub struct TriggerConfig {
 }
 
 fn hooks_needed(cfg: &TriggerConfig, badge_visible: bool) -> bool {
-    badge_visible
-        || (!cfg.paused && (cfg.double_ctrl || cfg.selection_badge || cfg.follow_selection))
+    mouse_worker_needed(cfg, badge_visible) || (!cfg.paused && cfg.double_ctrl)
+}
+
+fn mouse_worker_needed(cfg: &TriggerConfig, badge_visible: bool) -> bool {
+    badge_visible || (!cfg.paused && (cfg.selection_badge || cfg.follow_selection))
+}
+
+fn capture_still_enabled(
+    original: &TriggerConfig,
+    current: &Mutex<TriggerConfig>,
+    suspended: &AtomicBool,
+) -> bool {
+    !suspended.load(Ordering::Acquire) && current.lock().is_ok_and(|config| *config == *original)
 }
 
 /// Pure, deterministic state machine for detecting two clean consecutive taps
@@ -330,7 +354,22 @@ struct MouseDownState {
     point_hwnd: isize,
 }
 
-static HOOK_KEY_TX: OnceLock<Sender<GestureEvent>> = OnceLock::new();
+struct GestureSender {
+    sender: Sender<GestureEvent>,
+    resident: Option<Arc<platform::ResidentWake>>,
+}
+
+impl GestureSender {
+    fn send(&self, event: GestureEvent) {
+        if self.sender.try_send(event).is_ok()
+            && let Some(wake) = &self.resident
+        {
+            wake.notify();
+        }
+    }
+}
+
+static HOOK_KEY_TX: OnceLock<GestureSender> = OnceLock::new();
 static HOOK_MOUSE_TX: OnceLock<Sender<MouseEvent>> = OnceLock::new();
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOKS_NEEDED: AtomicBool = AtomicBool::new(false);
@@ -395,7 +434,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if (is_down || is_up)
                 && let Some(tx) = HOOK_KEY_TX.get()
             {
-                let _ = tx.send(GestureEvent::Key {
+                tx.send(GestureEvent::Key {
                     vk: info.vkCode,
                     is_down,
                     at: Instant::now(),
@@ -419,7 +458,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
         ) && let Some(tx) = HOOK_KEY_TX.get()
         {
-            let _ = tx.send(GestureEvent::PointerDown);
+            tx.send(GestureEvent::PointerDown);
         }
         if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN)
             && let Some(tx) = HOOK_MOUSE_TX.get()
@@ -448,24 +487,33 @@ unsafe extern "system" fn low_level_mouse_proc(
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+#[derive(Clone)]
 pub struct TriggerHandle {
     shared: Arc<Mutex<TriggerConfig>>,
     badge_visible: Arc<AtomicBool>,
     suspended: Arc<AtomicBool>,
     key_tx: Sender<GestureEvent>,
-    mouse_tx: Sender<MouseEvent>,
+    events: Sender<TriggerEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl TriggerHandle {
     pub fn update_config(&self, cfg: TriggerConfig) {
         let visible = self.badge_visible.load(Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.lock() {
-            if cfg.paused && !guard.paused {
+            if cfg.paused != guard.paused || cfg.double_ctrl != guard.double_ctrl {
                 let _ = self.key_tx.send(GestureEvent::Reset);
-                let _ = self.mouse_tx.send(MouseEvent::Reset);
+            }
+            if (cfg.paused != guard.paused
+                || cfg.follow_selection != guard.follow_selection
+                || cfg.selection_badge != guard.selection_badge)
+                && let Some(mouse) = HOOK_MOUSE_TX.get()
+            {
+                let _ = mouse.send(MouseEvent::Reset);
             }
             *guard = cfg.clone();
         }
+        self.ensure_mouse_worker(&cfg, visible);
         request_hook_reconcile(hooks_needed(&cfg, visible));
     }
 
@@ -477,11 +525,17 @@ impl TriggerHandle {
             .ok()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        self.ensure_mouse_worker(&cfg, visible);
         request_hook_reconcile(hooks_needed(&cfg, visible));
     }
 
     pub fn set_suspended(&self, suspended: bool) {
-        self.suspended.store(suspended, Ordering::Relaxed);
+        if self.suspended.swap(suspended, Ordering::AcqRel) != suspended {
+            let _ = self.key_tx.send(GestureEvent::Reset);
+            if let Some(mouse) = HOOK_MOUSE_TX.get() {
+                let _ = mouse.send(MouseEvent::Reset);
+            }
+        }
     }
 }
 
@@ -489,19 +543,47 @@ pub fn spawn(
     initial: TriggerConfig,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> (TriggerHandle, Receiver<TriggerEvent>) {
+    let (handle, events, mut keyboard) = spawn_inner(initial, wake, None);
+    std::thread::spawn(move || {
+        while let Ok(raw) = keyboard.receiver.recv() {
+            keyboard.process(raw);
+        }
+    });
+    (handle, events)
+}
+
+pub(crate) fn spawn_resident(
+    initial: TriggerConfig,
+    signal: Arc<platform::ResidentWake>,
+) -> (TriggerHandle, Receiver<TriggerEvent>, KeyboardPump) {
+    let wake = signal.clone();
+    spawn_inner(initial, Arc::new(move || wake.notify()), Some(signal))
+}
+
+fn spawn_inner(
+    initial: TriggerConfig,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    resident: Option<Arc<platform::ResidentWake>>,
+) -> (TriggerHandle, Receiver<TriggerEvent>, KeyboardPump) {
     let (ev_tx, ev_rx) = unbounded::<TriggerEvent>();
     let (key_tx, key_rx) = unbounded::<GestureEvent>();
-    let (mouse_tx, mouse_rx) = unbounded::<MouseEvent>();
-    let _ = HOOK_KEY_TX.set(key_tx.clone());
-    let _ = HOOK_MOUSE_TX.set(mouse_tx.clone());
+    let _ = HOOK_KEY_TX.set(GestureSender {
+        sender: key_tx.clone(),
+        resident,
+    });
     HOOKS_NEEDED.store(hooks_needed(&initial, false), Ordering::Release);
     HOOK_ACTIVE.store(false, Ordering::Release);
 
-    let shared = Arc::new(Mutex::new(initial));
-    let badge_visible = Arc::new(AtomicBool::new(false));
-    let suspended = Arc::new(AtomicBool::new(false));
+    let handle = TriggerHandle {
+        shared: Arc::new(Mutex::new(initial.clone())),
+        badge_visible: Arc::new(AtomicBool::new(false)),
+        suspended: Arc::new(AtomicBool::new(false)),
+        key_tx,
+        events: ev_tx,
+        wake,
+    };
+    handle.ensure_mouse_worker(&initial, false);
 
-    // 1. Dedicated Win32 message-pump thread for WH_KEYBOARD_LL + WH_MOUSE_LL (zero polling).
     std::thread::spawn(|| unsafe {
         let thread_id = GetCurrentThreadId();
         let mut msg = MSG::default();
@@ -512,14 +594,14 @@ pub fn spawn(
         let mut mouse = None;
         reconcile_low_level_hooks(&mut kbd, &mut mouse);
         let foreground = watch_foreground();
-        diagnostics::record_hook_status(kbd.is_some(), mouse.is_some(), !foreground.is_invalid());
+        diagnostics::record_hook_status(kbd.is_some(), mouse.is_some(), !foreground.0.is_invalid());
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == HOOK_RECONCILE_MESSAGE {
                 reconcile_low_level_hooks(&mut kbd, &mut mouse);
                 diagnostics::record_hook_status(
                     kbd.is_some(),
                     mouse.is_some(),
-                    !foreground.is_invalid(),
+                    !foreground.0.is_invalid(),
                 );
                 continue;
             }
@@ -536,97 +618,112 @@ pub fn spawn(
         HOOK_THREAD_ID.store(0, Ordering::Release);
     });
 
-    // 2. Key state-machine processor thread (completely decoupled from OS hook callback).
-    {
-        let shared_k = shared.clone();
-        let badge_vis_k = badge_visible.clone();
-        let suspended_k = suspended.clone();
-        let tx_k = ev_tx.clone();
-        let wake_k = wake.clone();
-        std::thread::spawn(move || {
-            let mut detector = DoubleCtrlDetector::default();
-            let mut was_paused = false;
-            while let Ok(raw) = key_rx.recv() {
-                if suspended_k.load(Ordering::Relaxed) {
-                    detector.reset();
-                    continue;
-                }
-                let cfg = shared_k
-                    .lock()
-                    .ok()
-                    .map(|guard| guard.clone())
-                    .unwrap_or_default();
-                if cfg.paused && !was_paused {
-                    detector.reset();
-                }
-                was_paused = cfg.paused;
-                let GestureEvent::Key {
-                    vk,
-                    is_down,
-                    at,
-                    source_hwnd,
-                } = raw
-                else {
-                    match raw {
-                        GestureEvent::PointerDown => detector.on_pointer_click(),
-                        GestureEvent::Reset => detector.reset(),
-                        GestureEvent::Key { .. } => unreachable!(),
-                    }
-                    continue;
-                };
-                let is_ctrl_vk = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
-                if badge_vis_k.load(Ordering::Relaxed) && is_down && !is_ctrl_vk {
-                    let _ = tx_k.send(TriggerEvent::DismissBadge);
-                    wake_k();
-                }
-                let mouse_down = unsafe {
-                    (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000 != 0)
-                        || (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0)
-                };
-                if mouse_down {
-                    detector.on_pointer_click();
-                    if is_down {
-                        continue;
-                    }
-                }
-                if detector.on_key_in_window(vk, is_down, at, source_hwnd)
-                    && cfg.double_ctrl
-                    && !cfg.paused
-                    && platform::foreground_window() == source_hwnd
-                {
-                    if let Some(reason) = window_block_reason(&cfg, source_hwnd) {
-                        diagnostics::info(
-                            diagnostics::Category::Trigger,
-                            "double_ctrl_blocked",
-                            serde_json::json!({
-                                "reason": reason,
-                                "exe": platform::process_executable_name(source_hwnd),
-                            }),
-                        );
-                    } else {
-                        let _ = tx_k.send(TriggerEvent::DoubleCtrl { source_hwnd });
-                        wake_k();
-                    }
-                }
-            }
-        });
+    let keyboard = KeyboardPump {
+        receiver: key_rx,
+        trigger: handle.clone(),
+        detector: DoubleCtrlDetector::default(),
+    };
+    (handle, ev_rx, keyboard)
+}
+
+pub(crate) struct KeyboardPump {
+    receiver: Receiver<GestureEvent>,
+    trigger: TriggerHandle,
+    detector: DoubleCtrlDetector,
+}
+
+impl KeyboardPump {
+    pub(crate) fn drain(&mut self) {
+        while let Ok(raw) = self.receiver.try_recv() {
+            self.process(raw);
+        }
     }
 
-    // 3. Event-driven passive mouse-selection watcher (0% CPU when idle).
-    {
-        let shared_m = shared.clone();
-        let badge_vis_m = badge_visible.clone();
-        let suspended_m = suspended.clone();
-        let tx_m = ev_tx;
-        let wake_m = wake;
+    fn process(&mut self, raw: GestureEvent) {
+        if self.trigger.suspended.load(Ordering::Relaxed) {
+            self.detector.reset();
+            return;
+        }
+        let GestureEvent::Key {
+            vk,
+            is_down,
+            at,
+            source_hwnd,
+        } = raw
+        else {
+            match raw {
+                GestureEvent::PointerDown => self.detector.on_pointer_click(),
+                GestureEvent::Reset => self.detector.reset(),
+                GestureEvent::Key { .. } => unreachable!(),
+            }
+            return;
+        };
+        let is_ctrl_vk = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+        if self.trigger.badge_visible.load(Ordering::Relaxed) && is_down && !is_ctrl_vk {
+            let _ = self.trigger.events.send(TriggerEvent::DismissBadge);
+            (self.trigger.wake)();
+        }
+        let mouse_down = unsafe {
+            (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000 != 0)
+                || (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0)
+        };
+        if mouse_down {
+            self.detector.on_pointer_click();
+            if is_down {
+                return;
+            }
+        }
+        if !self.detector.on_key_in_window(vk, is_down, at, source_hwnd) {
+            return;
+        }
+        let Ok(cfg) = self.trigger.shared.lock().map(|guard| guard.clone()) else {
+            return;
+        };
+        if !cfg.double_ctrl || cfg.paused || platform::foreground_window() != source_hwnd {
+            return;
+        }
+        if let Some(reason) = window_block_reason(&cfg, source_hwnd) {
+            diagnostics::info(
+                diagnostics::Category::Trigger,
+                "double_ctrl_blocked",
+                serde_json::json!({
+                    "reason": reason,
+                    "exe": platform::process_executable_name(source_hwnd),
+                }),
+            );
+        } else {
+            let _ = self
+                .trigger
+                .events
+                .send(TriggerEvent::DoubleCtrl { source_hwnd });
+            (self.trigger.wake)();
+        }
+    }
+}
+
+impl TriggerHandle {
+    fn ensure_mouse_worker(&self, cfg: &TriggerConfig, visible: bool) {
+        if mouse_worker_needed(cfg, visible) {
+            HOOK_MOUSE_TX.get_or_init(|| self.spawn_mouse_worker());
+        }
+    }
+
+    fn spawn_mouse_worker(&self) -> Sender<MouseEvent> {
+        let (mouse_tx, mouse_rx) = unbounded();
+        let shared_m = self.shared.clone();
+        let badge_vis_m = self.badge_visible.clone();
+        let suspended_m = self.suspended.clone();
+        let tx_m = self.events.clone();
+        let wake_m = self.wake.clone();
         std::thread::spawn(move || {
             let mut down_state: Option<MouseDownState> = None;
             let mut last_click_up: Option<(Instant, (i32, i32), isize)> = None;
             let mut was_paused = false;
 
             while let Ok(ev) = mouse_rx.recv() {
-                if suspended_m.load(Ordering::Relaxed) {
+                if suspended_m.load(Ordering::Relaxed) || platform::badge_menu_active() {
                     down_state = None;
+                    last_click_up = None;
                     continue;
                 }
                 let cfg = shared_m.lock().ok().map(|g| g.clone()).unwrap_or_default();
@@ -747,7 +844,9 @@ pub fn spawn(
                         // Give the target control a moment to commit its selection range.
                         std::thread::sleep(Duration::from_millis(55));
                         let fg = platform::foreground_window();
-                        if fg != source_hwnd {
+                        if fg != source_hwnd
+                            || !capture_still_enabled(&cfg, &shared_m, &suspended_m)
+                        {
                             continue;
                         }
                         if let Some(reason) = window_block_reason(&cfg, fg) {
@@ -769,6 +868,11 @@ pub fn spawn(
                                 (!trimmed.is_empty() && trimmed.chars().count() <= 4_000)
                                     .then(|| trimmed.to_owned())
                             });
+                        if platform::foreground_window() != fg
+                            || !capture_still_enabled(&cfg, &shared_m, &suspended_m)
+                        {
+                            continue;
+                        }
                         if let Some(text) = uia_text.as_deref() {
                             diagnostics::info(
                                 diagnostics::Category::Trigger,
@@ -840,23 +944,91 @@ pub fn spawn(
                 }
             }
         });
+        mouse_tx
     }
-
-    (
-        TriggerHandle {
-            shared,
-            badge_visible,
-            suspended,
-            key_tx: key_tx.clone(),
-            mouse_tx: mouse_tx.clone(),
-        },
-        ev_rx,
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_selection_stops_on_unpin_or_hotkey_recording() {
+        let follow = TriggerConfig {
+            follow_selection: true,
+            selection_badge: true,
+            ..Default::default()
+        };
+        let shared = Mutex::new(follow.clone());
+        let suspended = AtomicBool::new(false);
+        assert!(capture_still_enabled(&follow, &shared, &suspended));
+        suspended.store(true, Ordering::Release);
+        assert!(!capture_still_enabled(&follow, &shared, &suspended));
+        suspended.store(false, Ordering::Release);
+        shared.lock().unwrap().follow_selection = false;
+        assert!(!capture_still_enabled(&follow, &shared, &suspended));
+    }
+
+    #[test]
+    fn double_ctrl_keeps_pointer_hooks_but_does_not_require_a_selection_worker() {
+        let mut config = TriggerConfig {
+            double_ctrl: true,
+            ..Default::default()
+        };
+        assert!(hooks_needed(&config, false));
+        assert!(!mouse_worker_needed(&config, false));
+        config.selection_badge = true;
+        assert!(mouse_worker_needed(&config, false));
+        config.selection_badge = false;
+        config.follow_selection = true;
+        assert!(mouse_worker_needed(&config, false));
+        config.paused = true;
+        assert!(!mouse_worker_needed(&config, false));
+        assert!(mouse_worker_needed(&config, true));
+    }
+
+    #[test]
+    fn resident_keyboard_wake_drains_pointer_interrupts_and_badge_dismissals() {
+        let wake = platform::ResidentWake::new().unwrap();
+        let (sender, receiver) = unbounded();
+        let input = GestureSender {
+            sender: sender.clone(),
+            resident: Some(wake.clone()),
+        };
+        let (events, output) = unbounded();
+        let mut keyboard = KeyboardPump {
+            receiver,
+            trigger: TriggerHandle {
+                shared: Arc::new(Mutex::new(TriggerConfig::default())),
+                badge_visible: Arc::new(AtomicBool::new(true)),
+                suspended: Arc::new(AtomicBool::new(false)),
+                key_tx: sender,
+                events,
+                wake: Arc::new(|| {}),
+            },
+            detector: DoubleCtrlDetector::default(),
+        };
+        let now = Instant::now();
+        keyboard.detector.on_key(VK_CONTROL, true, now);
+        keyboard.detector.on_key(VK_CONTROL, false, now);
+        assert!(keyboard.detector.first_tap_up.is_some());
+        input.send(GestureEvent::PointerDown);
+        assert!(wake.take_notification());
+        keyboard.drain();
+        assert!(keyboard.detector.first_tap_up.is_none());
+        input.send(GestureEvent::Key {
+            vk: 0x41,
+            is_down: true,
+            at: now,
+            source_hwnd: 42,
+        });
+        input.send(GestureEvent::Reset);
+        assert!(wake.take_notification());
+        keyboard.drain();
+        assert!(matches!(output.try_recv(), Ok(TriggerEvent::DismissBadge)));
+        assert!(keyboard.receiver.is_empty());
+        assert_eq!(keyboard.detector.source_hwnd, 0);
+    }
 
     #[test]
     fn first_drag_accepts_target_point_after_glosyn_had_focus() {

@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ChatMessage, DictionaryEntry, PosItem, ProviderResult, RefineRequest, Request, SenseItem,
-    Service, ThinkFilter, TranslateError, dictionary, hunyuan_prompt, hunyuan_refine_prompt,
-    index_refine_prompt, index_translate_prompt, normalize_pos_tag, parse_pos_items,
-    refine_messages, short_detail_pos, split_thinking_blocks, translation_messages,
+    ChatMessage, DictionaryEntry, DictionaryMeta, PosItem, ProviderResult, RefineRequest, Request,
+    SenseItem, Service, ThinkFilter, TranslateError, dictionary, hunyuan_prompt,
+    hunyuan_refine_prompt, index_refine_prompt, index_translate_prompt, normalize_pos_tag,
+    parse_pos_items, refine_messages, short_detail_pos, split_thinking_blocks,
+    translation_messages,
 };
 use crate::config::Settings;
 use crate::keys::{self, Credentials};
@@ -618,6 +619,11 @@ fn model_client(url: &reqwest::Url) -> Result<reqwest::Client, TranslateError> {
         .map_err(|e| TranslateError::Message(format!("无法连接本地模型：{e}")))
 }
 
+struct ChatCompletion {
+    text: String,
+    thinking: Option<String>,
+}
+
 async fn chat_completion(
     provider: &str,
     endpoint: &str,
@@ -625,7 +631,7 @@ async fn chat_completion(
     source: &str,
     payload: Value,
     emit: &StreamCallback<'_>,
-) -> Result<String, TranslateError> {
+) -> Result<ChatCompletion, TranslateError> {
     let url = reqwest::Url::parse(endpoint)
         .map_err(|_| TranslateError::Message("翻译服务接口地址无效。".into()))?;
     let mut request = model_client(&url)?
@@ -680,6 +686,7 @@ async fn chat_completion(
     let mut decoder = SseDecoder::new();
     let mut text = String::new();
     let mut filter = ThinkFilter::new();
+    let mut thinking: Option<String> = None;
     let mut finish: Option<String> = None;
     let mut done = false;
 
@@ -723,6 +730,7 @@ async fn chat_completion(
     if sse == Some(true) {
         let tail = filter.finish();
         push_model_delta(&mut text, tail, emit)?;
+        thinking = filter.thinking().map(str::to_owned);
     }
     if sse == Some(true) && !done && finish.as_deref().is_none_or(str::is_empty) {
         return Err(TranslateError::Message(format!(
@@ -742,7 +750,9 @@ async fn chat_completion(
             )));
         }
         if let Some(content) = extract_json_chat(&value) {
-            text = split_thinking_blocks(&content).0;
+            let (body, captured) = split_thinking_blocks(&content);
+            text = body;
+            thinking = captured;
         }
         if let Some(reason) = finish_reason(&value) {
             finish = Some(reason);
@@ -772,7 +782,12 @@ async fn chat_completion(
     if cleaned.is_empty() {
         return Err(TranslateError::Message("未返回译文。".into()));
     }
-    Ok(cleaned)
+    Ok(ChatCompletion {
+        text: cleaned,
+        thinking: thinking
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
+    })
 }
 
 async fn index_translate(
@@ -792,7 +807,7 @@ async fn index_translate(
         "stream": true,
         "chat_template_kwargs": {"enable_thinking": false}
     });
-    let text = chat_completion(
+    let completion = chat_completion(
         "Bilibili",
         "https://index-translate.bilibili.com/v1/chat/completions",
         None,
@@ -802,7 +817,8 @@ async fn index_translate(
     )
     .await?;
     Ok(ProviderResult {
-        text,
+        text: completion.text,
+        thinking: completion.thinking,
         ..Default::default()
     })
 }
@@ -826,7 +842,7 @@ async fn openai(
         "temperature": 0.1,
         "stream": true
     });
-    let text = chat_completion(
+    let completion = chat_completion(
         service.label(&settings.services),
         endpoint.as_str(),
         (!key.is_empty()).then_some(key.as_str()),
@@ -836,7 +852,8 @@ async fn openai(
     )
     .await?;
     Ok(ProviderResult {
-        text,
+        text: completion.text,
+        thinking: completion.thinking,
         ..Default::default()
     })
 }
@@ -938,7 +955,7 @@ async fn siliconflow(
     if model.trim_start_matches("Pro/").starts_with("Qwen/Qwen3") {
         payload["enable_thinking"] = json!(false);
     }
-    let text = chat_completion(
+    let completion = chat_completion(
         "硅基流动",
         "https://api.siliconflow.cn/v1/chat/completions",
         Some(key),
@@ -948,7 +965,8 @@ async fn siliconflow(
     )
     .await?;
     Ok(ProviderResult {
-        text,
+        text: completion.text,
+        thinking: completion.thinking,
         ..Default::default()
     })
 }
@@ -970,7 +988,7 @@ async fn zhipu(
     {
         payload["thinking"] = json!({"type": "disabled"});
     }
-    let text = chat_completion(
+    let completion = chat_completion(
         "智谱",
         "https://open.bigmodel.cn/api/paas/v4/chat/completions",
         Some(key),
@@ -980,7 +998,8 @@ async fn zhipu(
     )
     .await?;
     Ok(ProviderResult {
-        text,
+        text: completion.text,
+        thinking: completion.thinking,
         ..Default::default()
     })
 }
@@ -1086,6 +1105,7 @@ async fn google(req: &Request) -> Result<ProviderResult, TranslateError> {
         text,
         detected_lang: detected,
         dictionary: dict_entry,
+        thinking: None,
     })
 }
 
@@ -1174,6 +1194,7 @@ async fn deepl(req: &Request, key: &str) -> Result<ProviderResult, TranslateErro
             text,
             detected_lang: detected,
             dictionary: None,
+            thinking: None,
         });
     }
     Err(last_error.unwrap_or(TranslateError::Message("DeepL: 请求失败。".into())))
@@ -1278,6 +1299,7 @@ async fn baidu(req: &Request, appid: &str, secret: &str) -> Result<ProviderResul
         text,
         detected_lang: detected,
         dictionary: None,
+        thinking: None,
     })
 }
 
@@ -1407,6 +1429,7 @@ fn parse_tencent_response(value: &Value) -> Result<ProviderResult, TranslateErro
         text,
         detected_lang: detected,
         dictionary: None,
+        thinking: None,
     })
 }
 
@@ -1539,6 +1562,7 @@ async fn youdao(
                     .unwrap_or("")
                     .to_owned(),
                 word_forms,
+                metadata: parse_youdao_meta(basic, &value),
                 ..Default::default()
             });
         }
@@ -1554,6 +1578,7 @@ async fn youdao(
         text,
         detected_lang: detected,
         dictionary: dict_entry,
+        thinking: None,
     })
 }
 
@@ -1819,6 +1844,7 @@ async fn youdao_web(
             text,
             detected_lang: detected,
             dictionary: lexical,
+            thinking: None,
         });
     }
     Err(TranslateError::Message(
@@ -2004,6 +2030,121 @@ fn parse_youdao_derivatives(value: &Value, headword: &str) -> Vec<(String, Strin
     derivatives
 }
 
+fn text_values(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.trim().to_owned()),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect(),
+        Some(Value::String(text)) => text
+            .split([',', ';', '，', '；', '|', ' '])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Number(number)) => vec![number.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_youdao_meta(primary: &Value, root: &Value) -> DictionaryMeta {
+    let mut meta = DictionaryMeta::default();
+    let containers = [
+        Some(primary),
+        root.pointer("/ec/word/0"),
+        root.pointer("/expand_ec/word/0"),
+    ];
+    for container in containers.into_iter().flatten() {
+        for key in ["collins", "collins_star", "collinsStar", "star"] {
+            if let Some(raw) = container.get(key) {
+                let parsed = match raw {
+                    Value::Number(number) => number.as_u64().map(|n| n as u8),
+                    Value::String(text) => text.trim().parse::<u8>().ok(),
+                    _ => None,
+                };
+                if let Some(stars) = parsed.filter(|stars| (1..=5).contains(stars)) {
+                    meta.collins = meta.collins.max(stars);
+                    break;
+                }
+            }
+        }
+        if let Some(raw) = container
+            .get("oxford")
+            .or_else(|| container.get("is_oxford"))
+        {
+            meta.oxford |= match raw {
+                Value::Bool(flag) => *flag,
+                Value::Number(number) => number.as_u64().is_some_and(|value| value > 0),
+                Value::String(text) => {
+                    let text = text.trim().to_ascii_lowercase();
+                    matches!(text.as_str(), "1" | "true" | "yes" | "y")
+                }
+                _ => false,
+            };
+        }
+        for key in ["exam_type", "examType", "tag", "tags"] {
+            for tag in text_values(container.get(key)) {
+                for part in tag.split([',', ';', '，', '；', '|', ' ']) {
+                    meta.add_exam_tag(part);
+                }
+            }
+        }
+        for (key, slot) in [("bnc", 0u8), ("frq", 1u8), ("frequency", 1u8)] {
+            if let Some(raw) = container.get(key) {
+                let parsed = match raw {
+                    Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
+                    Value::String(text) => text.trim().parse::<u32>().ok(),
+                    _ => None,
+                };
+                if let Some(value) = parsed.filter(|value| *value > 0) {
+                    if slot == 0 && meta.bnc.is_none() {
+                        meta.bnc = Some(value);
+                    } else if slot == 1 && meta.frq.is_none() {
+                        meta.frq = Some(value);
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+fn merge_exchange_forms(entry: &mut DictionaryEntry, exchange: Option<&Value>) {
+    let Some(raw) = exchange else {
+        return;
+    };
+    let text = match raw {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => return,
+    };
+    let (base_lemma, forms) = super::parse_exchange_forms(&text);
+    if entry.base_lemma.is_none()
+        && let Some(base) = base_lemma
+        && !base.eq_ignore_ascii_case(&entry.headword)
+    {
+        entry.base_lemma = Some(base);
+    }
+    for (label, value) in forms {
+        if !entry
+            .word_forms
+            .iter()
+            .any(|(_, existing)| existing.eq_ignore_ascii_case(&value))
+        {
+            entry.word_forms.push((label, value));
+        }
+    }
+}
+
 async fn youdao_lookup(
     http: &reqwest::Client,
     word: &str,
@@ -2076,7 +2217,8 @@ async fn youdao_lookup(
         .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(word.trim()))
         .map(ToOwned::to_owned);
 
-    Ok(DictionaryEntry {
+    let metadata = parse_youdao_meta(word_data, &value);
+    let mut entry = DictionaryEntry {
         headword: word.trim().to_owned(),
         base_lemma,
         meanings: lines.join("\n"),
@@ -2098,7 +2240,10 @@ async fn youdao_lookup(
             .to_string(),
         word_forms,
         derivatives,
-    })
+        metadata,
+    };
+    merge_exchange_forms(&mut entry, word_data.get("exchange"));
+    Ok(entry)
 }
 
 async fn youdao_lookup_cjk(
@@ -2242,6 +2387,7 @@ async fn azure(req: &Request, key: &str, region: &str) -> Result<ProviderResult,
         text,
         detected_lang: detected,
         dictionary: None,
+        thinking: None,
     })
 }
 
@@ -2340,6 +2486,7 @@ async fn volcengine(
         text,
         detected_lang: detected,
         dictionary: None,
+        thinking: None,
     })
 }
 
@@ -2595,14 +2742,15 @@ mod tests {
         .unwrap();
         server.await.unwrap();
 
-        assert_eq!(result, "你好 < 世界 😀<");
+        assert_eq!(result.text, "你好 < 世界 😀<");
+        assert_eq!(result.thinking.as_deref(), Some("草稿 <b>x</b>"));
         let emitted = emitted.into_inner().unwrap();
         let mut joined = String::new();
         for (offset, text) in &emitted {
             assert_eq!(*offset, joined.len());
             joined.push_str(text);
         }
-        assert_eq!(joined, result);
+        assert_eq!(joined, result.text);
         assert!(!joined.to_ascii_lowercase().contains("think"));
         assert!(!joined.contains("草稿"));
     }
@@ -2643,7 +2791,48 @@ mod tests {
             .await
             .unwrap();
         server.await.unwrap();
-        assert_eq!(result, "最终译文");
+        assert_eq!(result.text, "最终译文");
+        assert_eq!(result.thinking.as_deref(), Some("draft"));
+    }
+
+    #[tokio::test]
+    async fn chat_completion_without_think_blocks_does_not_invent_thinking() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let payload = json!({
+                "choices": [{
+                    "message": {"content": "普通译文"},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let payload = json!({"model": "test", "messages": [], "stream": false});
+        let result = chat_completion("test", &endpoint, None, "source", payload, &|_, _| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.text, "普通译文");
+        assert!(result.thinking.is_none());
     }
 
     #[test]
@@ -2805,5 +2994,66 @@ mod tests {
         // Offline dictionary and unconfigured engines complete without a probe.
         prewarm_engine(Service::Dictionary, &settings, &creds).await;
         prewarm_engine(Service::OpenAI, &settings, &creds).await;
+    }
+
+    #[test]
+    fn youdao_metadata_and_exchange_forms_are_parsed_and_deduplicated() {
+        let payload = json!({
+            "ec": {
+                "word": [{
+                    "collins": "4",
+                    "oxford": "1",
+                    "exam_type": ["CET6", "考研"],
+                    "bnc": 1234,
+                    "frq": "567",
+                    "exchange": "p:went/d:gone/i:going/3:goes/0:go"
+                }]
+            },
+            "expand_ec": {
+                "word": [{
+                    "collins": 5,
+                    "star": 3,
+                    "is_oxford": true,
+                    "tag": "ielts gre",
+                    "bnc": 9999,
+                    "frq": 8888
+                }]
+            }
+        });
+        let primary = payload.pointer("/ec/word/0").unwrap();
+        let meta = parse_youdao_meta(primary, &payload);
+        assert_eq!(meta.collins, 5);
+        assert!(meta.oxford);
+        assert_eq!(meta.exam_tags, ["CET6", "考研", "IELTS", "GRE"]);
+        assert_eq!(meta.bnc, Some(1234));
+        assert_eq!(meta.frq, Some(567));
+
+        let mut entry = DictionaryEntry {
+            headword: "go".into(),
+            meanings: "v. 去".into(),
+            word_forms: vec![("过去式".into(), "went".into())],
+            metadata: meta,
+            ..Default::default()
+        };
+        merge_exchange_forms(&mut entry, payload.pointer("/ec/word/0/exchange"));
+        assert_eq!(entry.base_lemma, None);
+        assert_eq!(
+            entry.word_forms,
+            vec![
+                ("过去式".into(), "went".into()),
+                ("过去分词".into(), "gone".into()),
+                ("现在分词".into(), "going".into()),
+                ("第三人称单数".into(), "goes".into()),
+            ]
+        );
+        merge_exchange_forms(&mut entry, Some(&json!("p:went/0:go")));
+        assert_eq!(entry.word_forms.len(), 4);
+
+        let mut inflected = DictionaryEntry {
+            headword: "went".into(),
+            ..Default::default()
+        };
+        merge_exchange_forms(&mut inflected, Some(&json!("p:went/0:go")));
+        assert_eq!(inflected.base_lemma.as_deref(), Some("go"));
     }
 }

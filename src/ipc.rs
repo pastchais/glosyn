@@ -1,9 +1,12 @@
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 
 const PIPE_PREFIX: &str = r"\\.\pipe\glosyn-ipc-";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -13,23 +16,83 @@ const OPEN_EXISTING: u32 = 3;
 const GENERIC_READ_WRITE: u32 = 0xC000_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeSelection {
+    pub source_hwnd: isize,
+    pub source_pid: u32,
+    pub text: Option<String>,
+    #[serde(skip)]
+    pub local_foreground_epoch: Option<u64>,
+}
+
+impl BadgeSelection {
+    pub fn new(source_hwnd: isize, text: Option<String>) -> Self {
+        Self {
+            source_hwnd,
+            source_pid: crate::platform::window_process_id(source_hwnd),
+            text,
+            local_foreground_epoch: crate::trigger::foreground_epoch(),
+        }
+    }
+
+    fn matches_foreground(&self, hwnd: isize, pid: u32, epoch: Option<u64>) -> bool {
+        self.source_hwnd != 0
+            && self.source_hwnd == hwnd
+            && self.source_pid != 0
+            && self.source_pid == pid
+            && pid != std::process::id()
+            && (self.local_foreground_epoch.is_none() || self.local_foreground_epoch == epoch)
+    }
+
+    pub fn matches_text(&self, captured: &str) -> bool {
+        self.text.as_deref().is_none_or(|expected| {
+            !expected.trim().is_empty() && expected.trim() == captured.trim()
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        let foreground = crate::platform::foreground_window();
+        self.matches_foreground(
+            foreground,
+            crate::platform::window_process_id(foreground),
+            crate::trigger::foreground_epoch(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResidentToUi {
     OpenPanel,
+    TogglePanel,
     OpenSettings,
     OpenSettingsAbout,
-    CaptureSelection,
-    ReplaceSelection,
+    CaptureSelection(Option<BadgeSelection>),
+    ReplaceSelection(BadgeSelection),
     StartSnip,
     TranslateClipboard,
     ToggleMinimal,
-    BadgeClicked,
+    TranslateBadge(BadgeSelection),
+    ReplaceBadge(BadgeSelection),
     FollowSelection { text: String, source_hwnd: isize },
     FollowCapture { source_hwnd: isize },
     DismissBadge,
     ReloadSettings,
+    HotkeyErrors(Vec<String>),
+    AutostartError(String),
     SelectionPaused(bool),
     PrepareUpdateRestart,
     Shutdown,
+}
+
+impl ResidentToUi {
+    pub fn selection_mut(&mut self) -> Option<&mut BadgeSelection> {
+        match self {
+            Self::CaptureSelection(Some(selection))
+            | Self::TranslateBadge(selection)
+            | Self::ReplaceBadge(selection)
+            | Self::ReplaceSelection(selection) => Some(selection),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,11 +104,9 @@ pub enum UiToResident {
     HotkeySuspend(bool),
     SelectionPaused(bool),
     TraySync {
-        paused: bool,
         pin_follow: bool,
         minimal: bool,
         pinned: bool,
-        hotkey_errors: Vec<String>,
         update_label: Option<String>,
         dark: bool,
     },
@@ -99,8 +160,10 @@ fn sid_hash(sid: &str) -> u64 {
     })
 }
 
+#[derive(Clone)]
 pub struct PipeServer {
-    handle: OwnedHandle,
+    handle: Arc<OwnedHandle>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl PipeServer {
@@ -116,7 +179,7 @@ impl PipeServer {
         let raw = unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED.0,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 MAX_FRAME_BYTES as u32,
@@ -129,26 +192,39 @@ impl PipeServer {
             return Err(io::Error::last_os_error().to_string());
         }
         Ok(Self {
-            handle: unsafe { OwnedHandle::from_raw_handle(raw) },
+            handle: Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) }),
+            cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    pub(crate) fn cancel_accept(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = CancelIoEx(raw(&self.handle), std::ptr::null_mut());
+        }
+    }
+
     pub fn accept(self) -> Result<PipeConnection, String> {
-        let connected = unsafe { ConnectNamedPipe(raw(&self.handle), std::ptr::null_mut()) };
-        if connected == 0 && unsafe { GetLastError() } != 535 {
-            return Err(io::Error::last_os_error().to_string());
+        let handle = raw(&self.handle);
+        let result = pipe_io(handle, Some(&self.cancelled), |operation| unsafe {
+            ConnectNamedPipe(handle, operation)
+        });
+        if let Err(error) = result
+            && error.raw_os_error() != Some(ERROR_PIPE_CONNECTED.0 as i32)
+        {
+            return Err(error.to_string());
         }
         Ok(PipeConnection::new(self.handle))
     }
 }
 
 pub struct PipeConnection {
-    handle: OwnedHandle,
+    handle: Arc<OwnedHandle>,
     write_lock: Mutex<()>,
 }
 
 impl PipeConnection {
-    fn new(handle: OwnedHandle) -> Self {
+    fn new(handle: Arc<OwnedHandle>) -> Self {
         Self {
             handle,
             write_lock: Mutex::new(()),
@@ -207,38 +283,76 @@ pub fn connect(name: &str) -> Result<PipeConnection, String> {
             0,
             std::ptr::null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_OVERLAPPED.0,
             std::ptr::null_mut(),
         )
     };
     if raw_handle as isize == -1 {
         return Err(io::Error::last_os_error().to_string());
     }
-    Ok(PipeConnection::new(unsafe {
+    Ok(PipeConnection::new(Arc::new(unsafe {
         OwnedHandle::from_raw_handle(raw_handle)
-    }))
+    })))
+}
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: [u32; 2],
+    event: *mut c_void,
+}
+
+fn pipe_io(
+    handle: *mut c_void,
+    cancelled: Option<&AtomicBool>,
+    start: impl FnOnce(*mut Overlapped) -> i32,
+) -> io::Result<usize> {
+    use windows::Win32::System::Threading::CreateEventW;
+
+    let event = unsafe { CreateEventW(None, true, false, None) }.map_err(io::Error::other)?;
+    let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+    let mut operation = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: [0; 2],
+        event: raw(&event),
+    };
+    let operation = &raw mut operation;
+    if start(operation) == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING.0 as i32) {
+            return Err(error);
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            unsafe {
+                let _ = CancelIoEx(handle, operation);
+            }
+        }
+    }
+    let mut transferred = 0;
+    if unsafe { GetOverlappedResult(handle, operation, &mut transferred, 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(transferred as usize)
 }
 
 fn read_exact(handle: *mut c_void, buffer: &mut [u8]) -> io::Result<()> {
     let mut offset = 0;
     while offset < buffer.len() {
-        let mut read = 0;
-        let result = unsafe {
+        let read = pipe_io(handle, None, |operation| unsafe {
             ReadFile(
                 handle,
                 buffer[offset..].as_mut_ptr(),
                 (buffer.len() - offset) as u32,
-                &mut read,
                 std::ptr::null_mut(),
+                operation,
             )
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        })?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "IPC 已关闭。"));
         }
-        offset += read as usize;
+        offset += read;
     }
     Ok(())
 }
@@ -246,23 +360,19 @@ fn read_exact(handle: *mut c_void, buffer: &mut [u8]) -> io::Result<()> {
 fn write_all(handle: *mut c_void, buffer: &[u8]) -> io::Result<()> {
     let mut offset = 0;
     while offset < buffer.len() {
-        let mut written = 0;
-        let result = unsafe {
+        let written = pipe_io(handle, None, |operation| unsafe {
             WriteFile(
                 handle,
                 buffer[offset..].as_ptr(),
                 (buffer.len() - offset) as u32,
-                &mut written,
                 std::ptr::null_mut(),
+                operation,
             )
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        })?;
         if written == 0 {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "IPC 写入失败。"));
         }
-        offset += written as usize;
+        offset += written;
     }
     Ok(())
 }
@@ -356,7 +466,6 @@ struct SecurityAttributes {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetLastError() -> u32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn CreateNamedPipeW(
         name: *const u16,
@@ -368,7 +477,14 @@ unsafe extern "system" {
         default_timeout: u32,
         attributes: *const SecurityAttributes,
     ) -> *mut c_void;
-    fn ConnectNamedPipe(handle: *mut c_void, overlapped: *mut c_void) -> i32;
+    fn ConnectNamedPipe(handle: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn CancelIoEx(handle: *mut c_void, overlapped: *mut Overlapped) -> i32;
+    fn GetOverlappedResult(
+        handle: *mut c_void,
+        overlapped: *mut Overlapped,
+        transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -383,14 +499,14 @@ unsafe extern "system" {
         buffer: *mut u8,
         bytes: u32,
         read: *mut u32,
-        overlapped: *mut c_void,
+        overlapped: *mut Overlapped,
     ) -> i32;
     fn WriteFile(
         handle: *mut c_void,
         buffer: *const u8,
         bytes: u32,
         written: *mut u32,
-        overlapped: *mut c_void,
+        overlapped: *mut Overlapped,
     ) -> i32;
 }
 
@@ -426,7 +542,39 @@ mod tests {
     }
 
     #[test]
+    fn badge_source_rejects_switches_recycled_handles_invalid_windows_and_own_process() {
+        let pid = std::process::id().saturating_add(1);
+        let mut badge = BadgeSelection {
+            source_hwnd: 42,
+            source_pid: pid,
+            text: None,
+            local_foreground_epoch: Some(7),
+        };
+        assert!(badge.matches_foreground(42, pid, Some(7)));
+        assert!(!badge.matches_foreground(43, pid, Some(7)));
+        assert!(!badge.matches_foreground(42, pid + 1, Some(7)));
+        assert!(!badge.matches_foreground(42, pid, Some(9)));
+        assert!(!badge.matches_foreground(42, 0, Some(7)));
+        badge.source_pid = std::process::id();
+        assert!(!badge.matches_foreground(42, std::process::id(), Some(7)));
+        badge.source_pid = 0;
+        assert!(!badge.matches_foreground(42, 0, Some(7)));
+        badge.source_hwnd = 0;
+        badge.source_pid = pid;
+        assert!(!badge.matches_foreground(0, pid, Some(7)));
+    }
+
+    #[test]
     fn protocol_round_trips_both_directions() {
+        for command in [
+            ResidentToUi::TogglePanel,
+            ResidentToUi::HotkeyErrors(vec!["快捷键被占用".into()]),
+            ResidentToUi::HotkeyErrors(Vec::new()),
+        ] {
+            let packet = Message::Resident(command);
+            let bytes = serde_json::to_vec(&packet).unwrap();
+            assert_eq!(serde_json::from_slice::<Message>(&bytes).unwrap(), packet);
+        }
         let request = Message::Resident(ResidentToUi::FollowSelection {
             text: "hello".into(),
             source_hwnd: 42,
@@ -466,6 +614,94 @@ mod tests {
     fn rejects_oversized_frames_and_invalid_messages() {
         assert!(validate_frame_length((MAX_FRAME_BYTES + 1) as u32).is_err());
         assert!(serde_json::from_slice::<Message>(b"not json").is_err());
+    }
+
+    #[test]
+    fn abandoning_a_host_cancels_accept_before_or_during_the_wait() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for cancel_first in [true, false] {
+            let server = PipeServer::new(&test_pipe_name()).unwrap();
+            let listener = server.clone();
+            let (done, result) = mpsc::channel();
+            if cancel_first {
+                server.cancel_accept();
+            }
+            std::thread::spawn(move || {
+                let _ = done.send(listener.accept().is_err());
+            });
+            if !cancel_first {
+                assert!(matches!(
+                    result.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                server.cancel_accept();
+            }
+            assert!(result.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+    }
+
+    #[test]
+    fn duplex_writes_complete_while_both_pipe_readers_are_waiting() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(3);
+        let (setup, endpoints) = mpsc::channel();
+        std::thread::spawn(move || {
+            let name = test_pipe_name();
+            let server = PipeServer::new(&name).unwrap();
+            let client = connect(&name).unwrap();
+            let server = server.accept().unwrap();
+            setup.send((Arc::new(server), Arc::new(client))).unwrap();
+        });
+        let (resident, host) = endpoints.recv_timeout(timeout).expect("pipe setup");
+        let (started, readers) = mpsc::channel();
+        let (finished, results) = mpsc::channel();
+        for (side, pipe, expected) in [
+            (
+                "resident read",
+                resident.clone(),
+                (None, Some(UiToResident::Ready)),
+            ),
+            (
+                "host read",
+                host.clone(),
+                (Some(ResidentToUi::OpenPanel), None),
+            ),
+        ] {
+            let started = started.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let received = pipe.receive().map(|message| assert_eq!(message, expected));
+                let _ = finished.send((side, received));
+            });
+        }
+        readers.recv_timeout(timeout).expect("first reader");
+        readers.recv_timeout(timeout).expect("second reader");
+        assert!(matches!(
+            results.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        let writer = finished.clone();
+        std::thread::spawn(move || {
+            let sent = resident.send_resident(ResidentToUi::OpenPanel);
+            let _ = writer.send(("resident write", sent));
+        });
+        std::thread::spawn(move || {
+            let sent = host.send_ui(UiToResident::Ready);
+            let _ = finished.send(("host write", sent));
+        });
+        let mut completed = Vec::new();
+        for _ in 0..4 {
+            let (side, result) = results
+                .recv_timeout(timeout)
+                .unwrap_or_else(|error| panic!("duplex IPC: {error}; finished: {completed:?}"));
+            result.unwrap_or_else(|error| panic!("{side}: {error}"));
+            completed.push(side);
+        }
     }
 
     #[test]

@@ -138,6 +138,7 @@ fn measure_v06_baseline() {
                 text: format!("缓存译文内容 {i}"),
                 detected_lang: "en".into(),
                 dictionary: None,
+                thinking: None,
             },
         );
         keys.push(key);
@@ -150,7 +151,7 @@ fn measure_v06_baseline() {
     // 7. HistoryStore lookup & save (500 entries: 300 starred + 200 unstarred)
     let mut store = HistoryStore::default();
     for i in 0..500 {
-        store.entries.push(HistoryEntry {
+        store.entries.push(std::sync::Arc::new(HistoryEntry {
             timestamp: 1_700_000_000 + i as u64,
             source: format!("sample phrase number {i}"),
             translation: format!("示例译文内容编号 {i}，用于评估历史查找与落盘性能。"),
@@ -165,7 +166,7 @@ fn measure_v06_baseline() {
             service: "google".into(),
             starred: i < 300,
             ..Default::default()
-        });
+        }));
     }
     let (hist_lookup_p50_us, hist_lookup_p95_us) = measure_us(21, 500, || {
         black_box(store.lookup(black_box("sample phrase number 450"), "zh-HANS"));

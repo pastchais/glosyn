@@ -1,9 +1,10 @@
 //! Offline OCR through the Windows Media OCR engine (WinRT).
 
+use gpui_kit::RenderImage;
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
@@ -84,54 +85,28 @@ fn engine(
     })
 }
 
-pub fn recognize_with_language(
-    image: &RgbaImage,
-    language_tag: Option<&str>,
-) -> std::result::Result<String, String> {
-    recognize_pixels(
-        image.width(),
-        image.height(),
-        image.as_raw(),
-        language_tag,
-        false,
-    )
+pub(crate) struct Recognition {
+    pub text: String,
+    pub lines: Vec<OcrLineBox>,
 }
 
-pub fn recognize_bgra_with_language(
-    width: u32,
-    height: u32,
-    bgra: &[u8],
-    language_tag: Option<&str>,
-) -> std::result::Result<String, String> {
-    recognize_pixels(width, height, bgra, language_tag, true)
+pub(crate) fn bgra_frame(image: crate::screen::BgraImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new([image::Frame::new(image)]))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn recognize_bgra_crop_with_language(
-    source_width: u32,
-    source_height: u32,
-    bgra: &[u8],
-    left: u32,
-    top: u32,
-    width: u32,
-    height: u32,
-    language_tag: Option<&str>,
-) -> Result<String, String> {
-    if left == 0 && top == 0 && width == source_width && height == source_height {
-        return recognize_bgra_with_language(width, height, bgra, language_tag);
+pub(crate) fn rgba_frame(mut image: RgbaImage) -> Arc<RenderImage> {
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
     }
-    let crop = crop_bgra(source_width, source_height, bgra, left, top, width, height)?;
-    recognize_bgra_with_language(width, height, &crop, language_tag)
+    bgra_frame(image)
 }
 
 enum WorkerRequest {
     Languages(mpsc::SyncSender<Result<Vec<(String, String)>, String>>),
     Recognize {
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
+        frame: Arc<RenderImage>,
         language_tag: String,
-        reply: mpsc::SyncSender<Result<String, String>>,
+        reply: mpsc::SyncSender<Result<Recognition, String>>,
     },
 }
 
@@ -219,20 +194,12 @@ fn worker_loop(
                 let _ = reply.send(result);
             }
             WorkerRequest::Recognize {
-                width,
-                height,
-                pixels,
+                frame,
                 language_tag,
                 reply,
             } => {
-                let result = recognize_on_worker(
-                    width,
-                    height,
-                    &pixels,
-                    &language_tag,
-                    &mut languages,
-                    &mut engines,
-                );
+                let result =
+                    recognize_on_worker(&frame, &language_tag, &mut languages, &mut engines);
                 let _ = reply.send(result);
             }
         }
@@ -240,39 +207,23 @@ fn worker_loop(
     reset_worker(generation);
 }
 
-fn recognize_pixels(
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    language_tag: Option<&str>,
-    bgra: bool,
-) -> Result<String, String> {
-    if width == 0 || height == 0 {
+pub(crate) fn recognize(
+    frame: &Arc<RenderImage>,
+    language_tag: &str,
+) -> Result<Recognition, String> {
+    let size = frame.size(0);
+    if size.width.0 <= 0 || size.height.0 <= 0 {
         return Err("截图区域为空".to_owned());
     }
-    let expected = pixel_bytes(width, height)?;
-    let source = pixels
-        .get(..expected)
-        .ok_or_else(|| "OCR 图片像素数据不足".to_owned())?;
-    let mut owned = source.to_vec();
-    if !bgra {
-        for pixel in owned.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
-    let tag = language_tag
-        .filter(|tag| !tag.trim().is_empty() && !tag.eq_ignore_ascii_case("auto"))
-        .unwrap_or("auto")
-        .trim()
-        .to_ascii_lowercase();
-    let owned = std::sync::Arc::<[u8]>::from(owned);
+    let tag = match language_tag.trim() {
+        "" => "auto".to_owned(),
+        tag => tag.to_ascii_lowercase(),
+    };
     for _ in 0..2 {
         let (generation, sender) = worker_sender()?;
         let (reply, result) = mpsc::sync_channel(1);
         let command = WorkerRequest::Recognize {
-            width,
-            height,
-            pixels: owned.to_vec(),
+            frame: Arc::clone(frame),
             language_tag: tag.clone(),
             reply,
         };
@@ -310,13 +261,11 @@ fn enumerate_languages() -> Result<Vec<(String, String)>, String> {
 }
 
 fn recognize_on_worker(
-    mut width: u32,
-    mut height: u32,
-    pixels: &[u8],
+    frame: &RenderImage,
     language_tag: &str,
     languages: &mut Option<Vec<(String, String)>>,
     engines: &mut HashMap<String, OcrEngine>,
-) -> Result<String, String> {
+) -> Result<Recognition, String> {
     let available = match languages.as_ref() {
         Some(languages) => languages.clone(),
         None => {
@@ -343,30 +292,12 @@ fn recognize_on_worker(
     if max_dimension == 0 {
         return Err("系统 OCR 返回了无效的图片尺寸上限。".into());
     }
-    let (scaled_width, scaled_height) = scaled_dimensions(width, height, max_dimension)?;
-    let mut resized;
-    let image = if scaled_width != width || scaled_height != height {
-        let original = RgbaImage::from_raw(width, height, pixels.to_vec())
-            .ok_or_else(|| "OCR 图片像素数据不足".to_owned())?;
-        let mut original = original;
-        for pixel in original.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        resized = image::imageops::resize(
-            &original,
-            scaled_width,
-            scaled_height,
-            image::imageops::FilterType::Triangle,
-        );
-        for pixel in resized.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        width = scaled_width;
-        height = scaled_height;
-        resized.as_raw().as_slice()
-    } else {
-        pixels
-    };
+    let size = frame.size(0);
+    let original = (size.width.0 as u32, size.height.0 as u32);
+    let pixels = frame.as_bytes(0).ok_or("OCR 图片像素数据不足")?;
+    let (width, height) = scaled_dimensions(original.0, original.1, max_dimension.min(4096))?;
+    let resized = resize_bgra(pixels, original, (width, height))?;
+    let image = resized.as_deref().unwrap_or(pixels);
     let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, width as i32, height as i32)
         .map_err(|error| error.to_string())?;
     {
@@ -396,11 +327,17 @@ fn recognize_on_worker(
             destination,
         )?;
     }
+    drop(resized);
     let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(|error| error.to_string())?
         .get()
         .map_err(|error| error.to_string())?;
+    let angle = result
+        .TextAngle()
+        .and_then(|angle| angle.Value())
+        .unwrap_or(0.0) as f32;
+    let mut precise = true;
     let lines = result.Lines().map_err(|error| error.to_string())?;
     let mut boxes = Vec::with_capacity(lines.Size().map_err(|error| error.to_string())? as usize);
     for line in lines {
@@ -446,6 +383,7 @@ fn recognize_on_worker(
                 });
             }
         }
+        precise &= bounds.is_some() && word_count == Some(word_boxes.len() as u32);
         let index = boxes.len() as f32;
         let (x, y, width, height) = bounds
             .map(|(x, y, far_x, far_y)| (x, y, (far_x - x).max(1.0), (far_y - y).max(1.0)))
@@ -469,7 +407,10 @@ fn recognize_on_worker(
     if text.is_empty() {
         Err("未识别到文字，请重新框选。".into())
     } else {
-        Ok(text)
+        if !precise || !restore_bounds(&mut boxes, original, (width, height), angle) {
+            boxes.clear();
+        }
+        Ok(Recognition { text, lines: boxes })
     }
 }
 
@@ -549,7 +490,60 @@ fn scaled_dimensions(width: u32, height: u32, maximum: u32) -> Result<(u32, u32)
     Ok((scaled_width, scaled_height))
 }
 
-fn crop_bgra(
+fn resize_bgra(
+    pixels: &[u8],
+    original: (u32, u32),
+    target: (u32, u32),
+) -> Result<Option<Vec<u8>>, String> {
+    if original == target {
+        return Ok(None);
+    }
+    let borrowed =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(original.0, original.1, pixels)
+            .ok_or("OCR 图片像素数据不足")?;
+    Ok(Some(
+        image::imageops::thumbnail(&borrowed, target.0, target.1).into_raw(),
+    ))
+}
+
+fn restore_bounds(
+    lines: &mut [OcrLineBox],
+    original: (u32, u32),
+    scaled: (u32, u32),
+    angle: f32,
+) -> bool {
+    let angle = (angle + 180.).rem_euclid(360.) - 180.;
+    if !angle.is_finite() || angle.abs() > 5. {
+        return false;
+    }
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let center_x = scaled.0 as f32 / 2.;
+    let center_y = scaled.1 as f32 / 2.;
+    let scale_x = original.0 as f32 / scaled.0 as f32;
+    let scale_y = original.1 as f32 / scaled.1 as f32;
+    for line in lines {
+        if angle != 0. {
+            if line.width * sin.abs() > line.height / 2. {
+                return false;
+            }
+            let offset_x = line.x + line.width / 2. - center_x;
+            let offset_y = line.y + line.height / 2. - center_y;
+            let width = line.width * cos + line.height * sin.abs();
+            let height = line.height * cos + line.width * sin.abs();
+            line.x = center_x + offset_x * cos - offset_y * sin - width / 2.;
+            line.y = center_y + offset_x * sin + offset_y * cos - height / 2.;
+            line.width = width;
+            line.height = height;
+        }
+        line.x *= scale_x;
+        line.width *= scale_x;
+        line.y *= scale_y;
+        line.height *= scale_y;
+    }
+    true
+}
+
+pub(crate) fn crop_bgra(
     source_width: u32,
     source_height: u32,
     source: &[u8],
@@ -1042,6 +1036,90 @@ pub(crate) fn clean_cjk_spaces(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local Windows OCR language pack"]
+    fn windows_ocr_recognizes_rgba_and_bgra_screenshot_regions() {
+        let fixture = std::env::var_os("GLOSYN_OCR_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "assets/screenshots/hero-light.png".into());
+        let image = image::open(fixture).unwrap().into_rgba8();
+        let recognized = recognize(&rgba_frame(image.clone()), "auto").expect("RGBA recognition");
+        assert!(!recognized.text.trim().is_empty());
+        let mut bgra = image;
+        for pixel in bgra.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let (width, height) = bgra.dimensions();
+        let mut desktop = RgbaImage::from_pixel(width + 96, height + 96, image::Rgba([255; 4]));
+        image::imageops::replace(&mut desktop, &bgra, 48, 48);
+        let cropped = crop_bgra(
+            desktop.width(),
+            desktop.height(),
+            desktop.as_raw(),
+            48,
+            48,
+            width,
+            height,
+        )
+        .expect("BGRA region recognition");
+        let frame = bgra_frame(RgbaImage::from_raw(width, height, cropped).unwrap());
+        let repeated = recognize(&frame, "auto").unwrap();
+        assert_eq!(recognized.text, repeated.text);
+        assert_eq!(recognized.lines, repeated.lines);
+        assert!(!recognized.lines.is_empty());
+    }
+
+    #[test]
+    fn shared_bgra_frame_preserves_allocation_and_swaps_rgba_only_once() {
+        let pixels = vec![15, 77, 225, 255, 10, 20, 30, 255];
+        let address = pixels.as_ptr();
+        let frame = rgba_frame(RgbaImage::from_raw(2, 1, pixels).unwrap());
+        for attempt in [frame.clone(), frame] {
+            let source = attempt.as_bytes(0).unwrap();
+            assert_eq!(source.as_ptr(), address);
+            assert_eq!(source, [225, 77, 15, 255, 30, 20, 10, 255]);
+            assert!(resize_bgra(source, (2, 1), (2, 1)).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn scaled_bgra_preserves_channels_and_maps_each_axis_back_to_crop_pixels() {
+        let pixels = [11, 77, 240, 255].repeat(35);
+        let resized = resize_bgra(&pixels, (7, 5), (4, 3)).unwrap().unwrap();
+        assert_eq!(resized, [11, 77, 240, 255].repeat(12));
+        let mut boxes = [OcrLineBox {
+            text: "line".into(),
+            x: 1.,
+            y: 1.5,
+            width: 3.,
+            height: 1.5,
+        }];
+        assert!(restore_bounds(&mut boxes, (7, 5), (4, 3), 0.));
+        assert_eq!((boxes[0].x, boxes[0].y), (1.75, 2.5));
+        assert_eq!((boxes[0].width, boxes[0].height), (5.25, 2.5));
+    }
+
+    #[test]
+    fn overlay_maps_small_ocr_tilt_back_to_image_and_rejects_risky_angles() {
+        let size = (720, 240);
+        let mut boxes = [OcrLineBox {
+            text: "Open this file".into(),
+            x: 65.,
+            y: 91.,
+            width: 346.,
+            height: 58.,
+        }];
+        assert!(restore_bounds(&mut boxes, size, size, -1.6));
+        let area = &boxes[0];
+        assert!((area.x - 64.3).abs() < 0.2);
+        assert!((area.y - 89.6).abs() < 0.2);
+        assert!(area.width > 347. && area.height > 67.);
+        assert!(!restore_bounds(&mut boxes, size, size, 90.));
+        assert!(!restore_bounds(&mut boxes, size, size, f32::NAN));
+        boxes[0].height = 8.;
+        assert!(!restore_bounds(&mut boxes, size, size, 2.));
+    }
 
     #[test]
     fn bgra_crop_preserves_channel_order_and_checks_bounds() {

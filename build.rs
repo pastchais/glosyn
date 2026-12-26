@@ -111,5 +111,17 @@ fn main() {
     println!("cargo:rustc-env=GLOSYN_GIT_HASH={git_hash}");
     println!("cargo:rustc-env=GLOSYN_RUSTC_VER={rustc_ver}");
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        for library in ["d3d11", "dcomp", "dwrite", "dxgi"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+        }
+        if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
+            println!("cargo:rustc-link-arg-bins=/STACK:4194304");
+        }
+    }
+
     try_embed_windows_icon();
 }

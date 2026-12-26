@@ -1,3 +1,4 @@
+pub mod bilingual;
 pub mod cache;
 pub mod dictionary;
 pub mod providers;
@@ -13,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ServiceSettings, Settings};
@@ -226,6 +227,27 @@ pub fn split_thinking_blocks(raw: &str) -> (String, Option<String>) {
     (body, filter.thinking().map(str::to_owned))
 }
 
+fn merge_thinking(target: &mut Option<String>, value: Option<String>) {
+    let Some(value) = value else {
+        return;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    let target = target.get_or_insert_with(String::new);
+    if !target.is_empty() {
+        let remaining = MAX_THINKING_BYTES.saturating_sub(target.len());
+        if remaining <= 2 {
+            return;
+        }
+        target.push_str("\n\n");
+    }
+    let remaining = MAX_THINKING_BYTES.saturating_sub(target.len());
+    let len = truncate_utf8(value, remaining).len();
+    target.push_str(&value[..len]);
+}
+
 #[derive(Clone, Debug)]
 pub struct Request {
     pub text: String,
@@ -245,7 +267,8 @@ pub struct RefineRequest {
     pub instruction: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SenseItem {
     /// Core localized meaning for this distinct sense.
     pub meaning: String,
@@ -257,7 +280,8 @@ pub struct SenseItem {
     pub example_zh: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PosItem {
     pub pos: String,
     pub meaning: String,
@@ -355,7 +379,156 @@ pub fn short_detail_pos(raw: &str, parent_pos: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Optional exam/frequency metadata from full ECDICT CSV rows or Youdao
+/// dictionary payloads. Word forms stay in `DictionaryEntry::word_forms`
+/// so the same form is never represented twice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DictionaryMeta {
+    /// Collins star rating (1-5), 0 when absent.
+    pub collins: u8,
+    pub oxford: bool,
+    /// Canonical exam tags such as `CET4`, `CET6`, `考研`, `IELTS`, `GRE`.
+    pub exam_tags: Vec<String>,
+    pub bnc: Option<u32>,
+    pub frq: Option<u32>,
+}
+
+impl DictionaryMeta {
+    pub fn is_empty(&self) -> bool {
+        self.collins == 0
+            && !self.oxford
+            && self.exam_tags.is_empty()
+            && self.bnc.is_none()
+            && self.frq.is_none()
+    }
+
+    pub fn display_tags(&self) -> Vec<String> {
+        let mut tags = Vec::new();
+        if self.oxford {
+            tags.push("牛津3000".to_owned());
+        }
+        for tag in &self.exam_tags {
+            tags.push(tag.clone());
+        }
+        if self.collins > 0 {
+            let stars = "★".repeat(self.collins.min(5) as usize);
+            tags.push(format!("柯林斯 {stars}"));
+        }
+        if let Some(bnc) = self.bnc {
+            tags.push(format!("BNC {bnc}"));
+        }
+        if let Some(frq) = self.frq {
+            tags.push(format!("词频 {frq}"));
+        }
+        tags
+    }
+
+    pub fn add_exam_tag(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let tag = match lower.as_str() {
+            "zk" | "中考" => "中考",
+            "gk" | "高考" => "高考",
+            "cet4" | "四级" | "大学英语四级" => "CET4",
+            "cet6" | "六级" | "大学英语六级" => "CET6",
+            "ky" | "考研" => "考研",
+            "toefl" | "托福" => "TOEFL",
+            "ielts" | "雅思" => "IELTS",
+            "gre" => "GRE",
+            "tem4" | "专四" => "TEM4",
+            "tem8" | "专八" => "TEM8",
+            other
+                if other.len() <= 12
+                    && other
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-') =>
+            {
+                if self
+                    .exam_tags
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(other))
+                {
+                    return;
+                }
+                self.exam_tags.push(other.to_ascii_uppercase());
+                return;
+            }
+            _ => return,
+        };
+        if !self.exam_tags.iter().any(|existing| existing == tag) {
+            self.exam_tags.push(tag.to_owned());
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if self.collins == 0 {
+            self.collins = other.collins;
+        }
+        self.oxford |= other.oxford;
+        for tag in &other.exam_tags {
+            self.add_exam_tag(tag);
+        }
+        if self.bnc.is_none() {
+            self.bnc = other.bnc;
+        }
+        if self.frq.is_none() {
+            self.frq = other.frq;
+        }
+    }
+}
+
+fn exchange_form_label(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "p" => "过去式",
+        "d" => "过去分词",
+        "i" => "现在分词",
+        "3" => "第三人称单数",
+        "r" => "比较级",
+        "t" => "最高级",
+        "s" => "复数",
+        _ => return None,
+    })
+}
+
+/// Parse ECDICT/Youdao `exchange` codes (`p:did/d:done/0:do`) into an optional
+/// base lemma and unique labeled word forms.
+pub fn parse_exchange_forms(raw: &str) -> (Option<String>, Vec<(String, String)>) {
+    let mut base_lemma = None;
+    let mut forms: Vec<(String, String)> = Vec::new();
+    for part in raw.split('/') {
+        let Some((code, value)) = part.split_once(':') else {
+            continue;
+        };
+        let code = code.trim();
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if code == "0" {
+            if base_lemma.is_none() {
+                base_lemma = Some(value.to_owned());
+            }
+            continue;
+        }
+        let Some(label) = exchange_form_label(code) else {
+            continue;
+        };
+        if !forms
+            .iter()
+            .any(|(_, existing)| existing.eq_ignore_ascii_case(value))
+        {
+            forms.push((label.to_owned(), value.to_owned()));
+        }
+    }
+    (base_lemma, forms)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DictionaryEntry {
     pub headword: String,
     pub base_lemma: Option<String>,
@@ -366,6 +539,8 @@ pub struct DictionaryEntry {
     pub us_phonetic: String,
     pub word_forms: Vec<(String, String)>,
     pub derivatives: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "DictionaryMeta::is_empty")]
+    pub metadata: DictionaryMeta,
 }
 
 pub fn normalize_pos_tag(raw: &str) -> String {
@@ -496,6 +671,13 @@ impl DictionaryEntry {
         for (key, value) in self.word_forms.iter().chain(&self.derivatives) {
             bytes += size_of::<(String, String)>() + key.len() + value.len();
         }
+        bytes += size_of::<DictionaryMeta>()
+            + self
+                .metadata
+                .exam_tags
+                .iter()
+                .map(|tag| tag.len() + size_of::<String>())
+                .sum::<usize>();
         for pos in &self.pos_items {
             bytes += size_of::<PosItem>() + pos.pos.len() + pos.meaning.len();
             for sense in &pos.senses {
@@ -522,6 +704,7 @@ impl DictionaryEntry {
         if self.derivatives.is_empty() {
             self.derivatives.clone_from(&other.derivatives);
         }
+        self.metadata.merge_from(&other.metadata);
     }
 
     pub fn resolved_pos_items(&self) -> Cow<'_, [PosItem]> {
@@ -553,6 +736,8 @@ pub struct ProviderResult {
     pub text: String,
     pub detected_lang: String,
     pub dictionary: Option<DictionaryEntry>,
+    /// Reasoning blocks returned by the service, kept apart from translation text.
+    pub thinking: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1241,6 +1426,7 @@ async fn run_hedge_candidate(
     let mut completed = String::new();
     let mut detected = String::new();
     let mut dictionary = None;
+    let mut thinking = None;
     let mut chunks = chunks.into_iter().peekable();
     while let Some((before, chunk)) = chunks.next() {
         let chunk_req = Request {
@@ -1276,6 +1462,7 @@ async fn run_hedge_candidate(
                 if result.dictionary.is_some() {
                     dictionary = result.dictionary;
                 }
+                merge_thinking(&mut thinking, result.thinking);
                 completed.push_str(separator);
                 completed.push_str(&result.text);
                 if completed.len() > MAX_RESULT_BYTES {
@@ -1309,6 +1496,7 @@ async fn run_hedge_candidate(
             text: completed,
             detected_lang: detected,
             dictionary,
+            thinking,
         }),
         partial: String::new(),
     }
@@ -2471,6 +2659,7 @@ pub fn run(
                 let mut completed = String::new();
                 let mut detected = String::new();
                 let mut dictionary = None;
+                let mut thinking = None;
                 let mut chunks = chunks.into_iter().peekable();
                 while let Some((before, chunk)) = chunks.next() {
                     let chunk_req = Request {
@@ -2508,6 +2697,7 @@ pub fn run(
                             if result.dictionary.is_some() {
                                 dictionary = result.dictionary;
                             }
+                            merge_thinking(&mut thinking, result.thinking);
                             completed.push_str(separator);
                             completed.push_str(&result.text);
                             if completed.len() > MAX_RESULT_BYTES {
@@ -2562,6 +2752,7 @@ pub fn run(
                         text: completed,
                         detected_lang: detected,
                         dictionary,
+                        thinking,
                     }),
                 });
                 wake();
@@ -3177,6 +3368,27 @@ mod tests {
         assert!(thinking.len() <= MAX_THINKING_BYTES);
         assert!(thinking.len() >= MAX_THINKING_BYTES - 3);
         assert!(thinking.chars().all(|ch| ch == '思'));
+    }
+
+    #[test]
+    fn merged_thinking_separates_chunks_and_respects_the_byte_limit() {
+        let mut thinking = None;
+        merge_thinking(&mut thinking, Some("  第一段  ".into()));
+        merge_thinking(&mut thinking, Some(" \n ".into()));
+        merge_thinking(&mut thinking, Some("第二段".into()));
+        assert_eq!(thinking.as_deref(), Some("第一段\n\n第二段"));
+
+        let mut thinking = None;
+        merge_thinking(&mut thinking, Some("思".repeat(MAX_THINKING_BYTES)));
+        let first = thinking.expect("bounded thinking");
+        assert!(first.len() <= MAX_THINKING_BYTES);
+        assert!(first.len() >= MAX_THINKING_BYTES - 3);
+        assert!(first.chars().all(|ch| ch == '思'));
+        let mut thinking = Some(first);
+        merge_thinking(&mut thinking, Some("尾".into()));
+        let merged = thinking.unwrap();
+        assert!(merged.len() <= MAX_THINKING_BYTES);
+        assert!(merged.chars().all(|ch| ch == '思'));
     }
 
     #[test]

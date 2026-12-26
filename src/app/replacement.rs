@@ -13,7 +13,67 @@ pub(super) struct Replacement {
     writing: bool,
     issue: Option<&'static str>,
     polish: bool,
+    bilingual: bool,
     back_translation: Option<BackTranslation>,
+    tone: Option<ToneState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplacementTone {
+    BusinessEmail,
+    FriendlyChat,
+    GithubIssue,
+    ConciseReply,
+}
+
+impl ReplacementTone {
+    fn from_slug(slug: &str) -> Option<Self> {
+        Some(match slug {
+            "business-email" => Self::BusinessEmail,
+            "friendly-chat" => Self::FriendlyChat,
+            "github-issue" => Self::GithubIssue,
+            "concise-reply" => Self::ConciseReply,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::BusinessEmail => "商务邮件",
+            Self::FriendlyChat => "友好聊天",
+            Self::GithubIssue => "GitHub Issue",
+            Self::ConciseReply => "简洁回复",
+        }
+    }
+
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::BusinessEmail => {
+                "将译文改写为得体的商务邮件语气，措辞专业清晰，保留原意、事实和必要信息；只输出调整后的译文，不要解释。"
+            }
+            Self::FriendlyChat => {
+                "将译文改写为轻松友好的日常聊天语气，自然亲切，保留原意；只输出调整后的译文，不要解释。"
+            }
+            Self::GithubIssue => {
+                "将译文改写为简洁准确的 GitHub Issue 风格，结构清晰、事实明确，保留技术术语和原意；只输出调整后的译文，不要解释。"
+            }
+            Self::ConciseReply => {
+                "将译文改写为简洁直接的回复，删去冗余表达，保留原意和关键信息；只输出调整后的译文，不要解释。"
+            }
+        }
+    }
+}
+
+struct ToneState {
+    tone: ReplacementTone,
+    candidate: (u64, Service),
+    source_text: String,
+    base_text: String,
+    target_lang: String,
+    request_id: u64,
+    pending: bool,
+    error: Option<String>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) struct BackTranslation {
@@ -28,7 +88,10 @@ pub(crate) struct BackTranslation {
 
 impl GlosynApp {
     pub(super) fn capture_replacement(&mut self) {
-        let root = platform::foreground_window();
+        self.capture_replacement_from(platform::foreground_window(), None);
+    }
+
+    pub(super) fn capture_replacement_from(&mut self, root: isize, badge: Option<BadgeSelection>) {
         if self.replacement_writing()
             || !trigger::window_allowed(&build_trigger_config(&self.settings), root)
         {
@@ -41,6 +104,7 @@ impl GlosynApp {
             self.set_mode(Mode::Hidden);
         }
         let seq = self.next_capture_seq();
+        self.badge_capture = badge.clone();
         let cancelled = selection::CaptureCancellation::default();
         self.selection_cancel = Some(cancelled.clone());
         let owner = self.tray_popup_hwnd;
@@ -48,7 +112,11 @@ impl GlosynApp {
         let tx = self.event_sender();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let result = selection::replacement::capture(root, owner, epoch, &cancelled);
+            let result = if badge.is_some_and(|selection| !selection.is_current()) {
+                Err(selection::CaptureError::Cancelled)
+            } else {
+                selection::replacement::capture(root, owner, epoch, &cancelled)
+            };
             let _ = tx.send(AppEvent::ReplacementCaptured { seq, result });
             wake.send();
         });
@@ -77,7 +145,9 @@ impl GlosynApp {
             writing: false,
             issue: default_issue,
             polish: false,
+            bilingual: false,
             back_translation: None,
+            tone: None,
         });
         self.open_with_text(captured.text, true);
         let policy = self
@@ -192,6 +262,9 @@ impl GlosynApp {
     }
 
     pub(super) fn sync_replacement_texts(&mut self) {
+        let candidate_now = self.primary_card().map(|card| (card.run_id, card.service));
+        let source_now = self.bubble.source.clone();
+        let target_now = self.bubble.target_lang.clone();
         let Some(preview) = &mut self.replacement else {
             return;
         };
@@ -209,6 +282,15 @@ impl GlosynApp {
                 card.service,
                 (card.run_id, crate::ui::plain_text(&card.text)),
             );
+        }
+        if preview.tone.as_ref().is_some_and(|state| {
+            Some(state.candidate) != candidate_now
+                || state.source_text != source_now
+                || state.target_lang != target_now
+        }) && let Some(mut state) = preview.tone.take()
+            && let Some(handle) = state.handle.take()
+        {
+            handle.abort();
         }
         if preview.back_translation.is_some() && self.replacement_back_translation().is_none() {
             self.clear_replacement_back_translation();
@@ -261,8 +343,279 @@ impl GlosynApp {
         {
             let (task, service) = key;
             r.texts.insert(service, (task, text));
+            if let Some(mut state) = r.tone.take()
+                && let Some(handle) = state.handle.take()
+            {
+                handle.abort();
+            }
             self.clear_replacement_back_translation();
         }
+    }
+
+    pub fn replacement_tone_options() -> [(&'static str, &'static str); 4] {
+        [
+            ("business-email", ReplacementTone::BusinessEmail.label()),
+            ("friendly-chat", ReplacementTone::FriendlyChat.label()),
+            ("github-issue", ReplacementTone::GithubIssue.label()),
+            ("concise-reply", ReplacementTone::ConciseReply.label()),
+        ]
+    }
+
+    fn active_tone_state(&self) -> Option<&ToneState> {
+        let state = self.current_replacement()?.tone.as_ref()?;
+        let card = self.primary_card()?;
+        (state.candidate == (card.run_id, card.service)
+            && state.source_text == self.bubble.source
+            && state.target_lang == self.bubble.target_lang)
+            .then_some(state)
+    }
+
+    pub fn replacement_toning(&self) -> Option<&'static str> {
+        let state = self.active_tone_state()?;
+        Some(match state.tone {
+            ReplacementTone::BusinessEmail => "business-email",
+            ReplacementTone::FriendlyChat => "friendly-chat",
+            ReplacementTone::GithubIssue => "github-issue",
+            ReplacementTone::ConciseReply => "concise-reply",
+        })
+    }
+
+    pub fn replacement_tone_pending(&self) -> bool {
+        self.active_tone_state().is_some_and(|state| state.pending)
+    }
+
+    pub fn replacement_tone_error(&self) -> Option<String> {
+        self.active_tone_state()?.error.clone()
+    }
+
+    fn tone_service(&self) -> Option<Service> {
+        let card = self.primary_card()?;
+        if card.service.supports_polish()
+            && self
+                .credentials
+                .require(card.service.required_keys())
+                .is_ok()
+        {
+            return Some(card.service);
+        }
+        self.settings.services.active().find(|service| {
+            service.supports_polish() && self.credentials.require(service.required_keys()).is_ok()
+        })
+    }
+
+    pub fn can_tone_replacement(&self) -> bool {
+        self.current_replacement()
+            .is_some_and(|preview| !preview.direct && !preview.writing)
+            && self.tone_service().is_some()
+    }
+
+    fn replacement_source_lang(&self) -> String {
+        let detected = self.bubble.detected.trim();
+        if !detected.is_empty() && detected != "unknown" && detected != "latin" {
+            return detected.to_owned();
+        }
+        if !self.bubble.source_lang.is_empty() && self.bubble.source_lang != "auto" {
+            return self.bubble.source_lang.clone();
+        }
+        self.polish_language()
+    }
+
+    pub fn toggle_replacement_tone(
+        &mut self,
+        slug: &str,
+    ) -> Option<(u64, tokio::sync::oneshot::Receiver<Result<String, String>>)> {
+        let tone = ReplacementTone::from_slug(slug)?;
+        if self.replacement_writing() || !self.translation_change_allowed() {
+            return None;
+        }
+        if !self
+            .current_replacement()
+            .is_some_and(|preview| !preview.direct && !preview.writing)
+        {
+            return None;
+        }
+        let card = self.primary_card()?;
+        let card_run_id = card.run_id;
+        let card_service = card.service;
+        let candidate = (card_run_id, card_service);
+        let current_text = self.replacement_text()?.to_owned();
+        if current_text.trim().is_empty() || current_text.contains('\0') {
+            return None;
+        }
+        let source_text = self.bubble.source.clone();
+        let target_lang = self.bubble.target_lang.clone();
+        let existing = {
+            let preview = self.current_replacement()?;
+            preview.tone.as_ref().and_then(|state| {
+                (state.candidate == candidate
+                    && state.source_text == source_text
+                    && state.target_lang == target_lang)
+                    .then(|| (state.tone, state.base_text.clone()))
+            })
+        };
+        if existing.as_ref().is_some_and(|(active, _)| *active == tone) {
+            let base_text = existing.map(|(_, base)| base).unwrap_or_default();
+            if let Some(preview) = self.replacement.as_mut() {
+                if let Some(mut state) = preview.tone.take()
+                    && let Some(handle) = state.handle.take()
+                {
+                    handle.abort();
+                }
+                preview.texts.insert(card_service, (card_run_id, base_text));
+            }
+            self.clear_replacement_back_translation();
+            return None;
+        }
+        let switching = existing.is_some();
+        let base_text = existing
+            .map(|(_, base)| base)
+            .unwrap_or_else(|| current_text.clone());
+        let service = match self.tone_service() {
+            Some(service) => service,
+            None => {
+                self.notify(
+                    "当前没有支持润色的翻译服务，请启用 Bilibili 或大模型服务。".into(),
+                    true,
+                );
+                return None;
+            }
+        };
+        let Some(runtime) = self.ensure_runtime() else {
+            self.notify("异步运行时初始化失败，无法调整语气。".into(), true);
+            return None;
+        };
+        let mut settings = self.settings.clone();
+        settings.llm_profile = self.active_llm_profile().to_owned();
+        let credentials = self.credentials.clone();
+        let source_lang = self.replacement_source_lang();
+        let request_source = source_text.clone();
+        let request_base = base_text.clone();
+        let request_target = target_lang.clone();
+        let instruction = tone.instruction().to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let request_id = self.next_run_id;
+        self.next_run_id += 1;
+        let handle = runtime.spawn(async move {
+            let request = translate::RefineRequest {
+                source: request_source,
+                current_translation: request_base,
+                source_lang,
+                target_lang: request_target,
+                instruction,
+            };
+            let result = providers::refine(service, &request, &settings, &credentials, &|_, _| {})
+                .await
+                .map(|result| result.text.trim().to_owned())
+                .map_err(|error| error.user_message())
+                .and_then(|text| {
+                    if text.is_empty() {
+                        Err("服务未返回语气调整结果。".into())
+                    } else {
+                        Ok(text)
+                    }
+                });
+            let _ = tx.send(result);
+        });
+        let preview = self.replacement.as_mut()?;
+        if let Some(mut old) = preview.tone.take()
+            && let Some(old_handle) = old.handle.take()
+        {
+            old_handle.abort();
+        }
+        if switching {
+            preview
+                .texts
+                .insert(card_service, (card_run_id, base_text.clone()));
+        }
+        preview.tone = Some(ToneState {
+            tone,
+            candidate,
+            source_text,
+            base_text,
+            target_lang,
+            request_id,
+            pending: true,
+            error: None,
+            handle: Some(handle),
+        });
+        if switching {
+            self.clear_replacement_back_translation();
+        }
+        Some((request_id, rx))
+    }
+
+    pub fn finish_replacement_tone(&mut self, request_id: u64, result: Result<String, String>) {
+        let Some(preview) = self.replacement.as_ref() else {
+            return;
+        };
+        let Some(state) = preview.tone.as_ref() else {
+            return;
+        };
+        if state.request_id != request_id || !state.pending {
+            return;
+        }
+        let candidate = state.candidate;
+        let source_text = state.source_text.clone();
+        let target_lang = state.target_lang.clone();
+        let base_text = state.base_text.clone();
+        let candidate_now = self.primary_card().map(|card| (card.run_id, card.service));
+        let current_valid = self.current_replacement().is_some();
+        let still_current = current_valid
+            && candidate_now == Some(candidate)
+            && source_text == self.bubble.source
+            && target_lang == self.bubble.target_lang
+            && self
+                .replacement_text()
+                .is_some_and(|text| text == base_text);
+        if !still_current {
+            if let Some(preview) = self.replacement.as_mut()
+                && preview
+                    .tone
+                    .as_ref()
+                    .is_some_and(|state| state.request_id == request_id)
+            {
+                preview.tone = None;
+            }
+            return;
+        }
+        let mut clear_back_translation = false;
+        {
+            let Some(preview) = self.replacement.as_mut() else {
+                return;
+            };
+            let Some(state) = preview.tone.as_mut() else {
+                return;
+            };
+            state.pending = false;
+            state.handle = None;
+            match result {
+                Ok(text) if !text.trim().is_empty() => {
+                    state.error = None;
+                    preview
+                        .texts
+                        .insert(candidate.1, (candidate.0, text.trim().to_owned()));
+                    clear_back_translation = true;
+                }
+                Ok(_) => {
+                    state.error = Some("服务未返回语气调整结果。".into());
+                }
+                Err(error) => {
+                    state.error = Some(if error.trim().is_empty() {
+                        "语气调整失败，请重试。".into()
+                    } else {
+                        error
+                    });
+                }
+            }
+        }
+        if clear_back_translation {
+            self.clear_replacement_back_translation();
+        }
+    }
+
+    pub fn replacement_tone_service_label(&self) -> Option<String> {
+        let service = self.tone_service()?;
+        Some(service.label(&self.settings.services).to_owned())
     }
 
     pub fn replacement_back_translation_target(&self) -> Option<String> {
@@ -434,6 +787,46 @@ impl GlosynApp {
         self.replacement.as_ref().is_some_and(|r| r.polish)
     }
 
+    pub fn replacement_bilingual(&self) -> bool {
+        self.current_replacement()
+            .is_some_and(|r| r.bilingual && !r.polish && !r.direct)
+    }
+
+    pub fn can_toggle_replacement_bilingual(&self) -> bool {
+        self.current_replacement()
+            .is_some_and(|r| !r.writing && !r.direct && !r.polish)
+    }
+
+    pub fn toggle_replacement_bilingual(&mut self) {
+        if self.replacement_writing()
+            || !self.translation_change_allowed()
+            || !self
+                .current_replacement()
+                .is_some_and(|r| !r.writing && !r.direct && !r.polish)
+        {
+            return;
+        }
+        if let Some(preview) = self.replacement.as_mut() {
+            preview.bilingual = !preview.bilingual;
+            if preview.bilingual {
+                preview.direct = false;
+            }
+        }
+    }
+
+    /// Text actually written or copied: translation only by default, or
+    /// translation followed by the original when bilingual write-back is on.
+    pub fn replacement_output_text(&self) -> Option<String> {
+        let text = self.replacement_text()?;
+        if self.replacement_bilingual() {
+            let source = self.bubble.source.trim_end();
+            if !source.is_empty() && !text.trim().is_empty() {
+                return Some(format!("{}\n\n{source}", text.trim_end()));
+            }
+        }
+        Some(text.to_owned())
+    }
+
     pub fn can_polish_replacement(&self) -> bool {
         self.replacement.is_some()
             && self
@@ -464,6 +857,7 @@ impl GlosynApp {
         } else if same && can_polish {
             replacement.polish = true;
             replacement.direct = false;
+            replacement.bilingual = false;
         } else if !same {
             replacement.polish = false;
         }
@@ -583,6 +977,7 @@ impl GlosynApp {
         if let Some(replacement) = &mut self.replacement {
             replacement.polish = true;
             replacement.direct = false;
+            replacement.bilingual = false;
         }
         self.bubble.target_lang = target;
         self.bubble.target_lang_manual = true;
@@ -662,8 +1057,9 @@ impl GlosynApp {
 
     pub fn accept_replacement(&mut self) {
         if self.replacement_copy_only() {
-            let text = self.replacement_text().unwrap().to_owned();
-            self.copy_text(&text, "译文已复制");
+            if let Some(text) = self.replacement_output_text() {
+                self.copy_text(&text, "译文已复制");
+            }
         } else {
             self.confirm_replacement();
         }
@@ -692,7 +1088,7 @@ impl GlosynApp {
         if self.quitting || !self.can_replace() {
             return None;
         }
-        let translation = self.replacement_text()?.to_owned();
+        let translation = self.replacement_output_text()?;
         self.clear_replacement_back_translation();
         let r = self.replacement.as_mut()?;
         // Consume the target before dispatch. A double click, retry or late
@@ -831,6 +1227,31 @@ mod tests {
             warning: None,
         });
         app
+    }
+
+    #[test]
+    fn badge_replacement_requires_the_original_text_and_a_live_source_on_completion() {
+        let mut badge = BadgeSelection::new(0, Some("original".into()));
+        assert!(badge.matches_text(" original "));
+        assert!(!badge.matches_text("Original"));
+        assert!(!badge.matches_text("changed"));
+        badge.text = None;
+        assert!(badge.matches_text("deferred"));
+
+        let mut app = GlosynApp::for_test();
+        app.settings.direct_replacement = true;
+        let seq = app.next_capture_seq();
+        app.badge_capture = Some(badge);
+        app.handle_app_event(AppEvent::ReplacementCaptured {
+            seq,
+            result: Ok(Captured {
+                text: "deferred".into(),
+                target: Some(Target::browser_for_test()),
+                warning: None,
+            }),
+        });
+        assert!(!app.replacing());
+        assert!(app.take_replacement_write().is_none());
     }
 
     #[test]
@@ -1463,5 +1884,128 @@ mod tests {
         assert!(app.replacement_copy_only());
         assert_eq!(app.replacement_text(), Some("再见"));
         assert!(!app.can_replace());
+    }
+
+    #[test]
+    fn tone_presets_are_preview_only_guarded_and_disabled_without_polish_service() {
+        let mut app = preview();
+        app.bubble.detected = "en".into();
+        complete(&mut app, Service::Google, "你好");
+        assert_eq!(
+            GlosynApp::replacement_tone_options().map(|(_, label)| label),
+            ["商务邮件", "友好聊天", "GitHub Issue", "简洁回复"]
+        );
+        assert!(!app.can_tone_replacement());
+        assert!(app.replacement_tone_service_label().is_none());
+        assert!(app.toggle_replacement_tone("concise-reply").is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.error && n.text.contains("支持润色"))
+        );
+        assert!(app.replacement_toning().is_none());
+        assert_eq!(app.replacement_text(), Some("你好"));
+
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        assert!(app.can_tone_replacement());
+        assert!(app.replacement_tone_service_label().is_some());
+        for slug in [
+            "business-email",
+            "friendly-chat",
+            "github-issue",
+            "concise-reply",
+        ] {
+            let (_, _rx) = app.toggle_replacement_tone(slug).unwrap();
+            assert_eq!(app.replacement_toning(), Some(slug));
+            app.edit_replacement(app.replacement_key().unwrap(), "你好".into());
+        }
+
+        let (request_id, _rx) = app.toggle_replacement_tone("business-email").unwrap();
+        assert!(app.replacement_tone_pending());
+        assert_eq!(app.replacement_text(), Some("你好"));
+        app.finish_replacement_tone(request_id + 1, Ok("过期语气".into()));
+        assert!(app.replacement_tone_pending());
+        assert_eq!(app.replacement_text(), Some("你好"));
+        app.finish_replacement_tone(request_id, Ok("您好，请查收。".into()));
+        assert!(!app.replacement_tone_pending());
+        assert_eq!(app.replacement_toning(), Some("business-email"));
+        assert_eq!(app.replacement_text(), Some("您好，请查收。"));
+        assert_eq!(app.primary_card().unwrap().text, "你好");
+        assert_eq!(app.bubble.source, "See you soon");
+
+        let (next_id, _rx) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        assert_ne!(next_id, request_id);
+        app.finish_replacement_tone(next_id, Ok("嗨！".into()));
+        assert_eq!(app.replacement_text(), Some("嗨！"));
+        app.toggle_replacement_tone("friendly-chat");
+        assert!(app.replacement_toning().is_none());
+        assert_eq!(app.replacement_text(), Some("你好"));
+
+        let (old_id, _rx) = app.toggle_replacement_tone("concise-reply").unwrap();
+        app.edit_replacement(app.replacement_key().unwrap(), "手动修改".into());
+        app.finish_replacement_tone(old_id, Ok("迟到语气".into()));
+        assert_eq!(app.replacement_text(), Some("手动修改"));
+        assert!(app.replacement_toning().is_none());
+
+        let (error_id, _rx) = app.toggle_replacement_tone("github-issue").unwrap();
+        app.finish_replacement_tone(error_id, Err("timeout".into()));
+        assert!(!app.replacement_tone_pending());
+        assert_eq!(app.replacement_tone_error().as_deref(), Some("timeout"));
+        assert_eq!(app.replacement_text(), Some("手动修改"));
+
+        let (lang_id, _rx) = app.toggle_replacement_tone("business-email").unwrap();
+        app.bubble.target_lang = "ja".into();
+        app.finish_replacement_tone(lang_id, Ok("语言切换后迟到".into()));
+        assert!(app.replacement_toning().is_none());
+        assert!(app.replacement.as_ref().unwrap().tone.is_none());
+        assert_ne!(app.replacement_text(), Some("语言切换后迟到"));
+    }
+
+    #[test]
+    fn bilingual_write_back_is_opt_in_and_keeps_the_protected_write_path() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "再见");
+        assert!(!app.replacement_bilingual());
+        assert!(app.can_toggle_replacement_bilingual());
+        assert_eq!(app.replacement_output_text().as_deref(), Some("再见"));
+        app.toggle_replacement_bilingual();
+        assert!(app.replacement_bilingual());
+        assert_eq!(app.replacement_text(), Some("再见"));
+        assert_eq!(
+            app.replacement_output_text().as_deref(),
+            Some("再见\n\nSee you soon")
+        );
+        assert_eq!(app.primary_card().unwrap().text, "再见");
+
+        let (_, text, direct) = app.take_replacement_write().unwrap();
+        assert_eq!(text, "再见\n\nSee you soon");
+        assert!(!direct);
+        assert!(app.take_replacement_write().is_none());
+
+        let mut blurred = preview();
+        complete(&mut blurred, Service::Google, "再见");
+        blurred.toggle_replacement_bilingual();
+        blurred.blur_replacement();
+        assert!(blurred.replacement_copy_only());
+        assert!(!blurred.can_replace());
+        assert!(blurred.take_replacement_write().is_none());
+        assert_eq!(
+            blurred.replacement_output_text().as_deref(),
+            Some("再见\n\nSee you soon")
+        );
+
+        let mut direct = preview();
+        complete(&mut direct, Service::Google, "**再见**");
+        direct.replacement.as_mut().unwrap().direct = true;
+        assert!(!direct.can_toggle_replacement_bilingual());
+        direct.toggle_replacement_bilingual();
+        assert!(!direct.replacement_bilingual());
+        assert_eq!(direct.replacement_output_text().as_deref(), Some("再见"));
+        let (_, text, is_direct) = direct.take_replacement_write().unwrap();
+        assert!(is_direct);
+        assert_eq!(text, "再见");
     }
 }

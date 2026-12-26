@@ -1,5 +1,6 @@
 use crate::{config::BackdropStyle, translate::Service};
 use gpui_kit::{
+    base::input::CursorBlink,
     component::{ActiveTheme, Theme, ThemeMode, scroll::ScrollbarMode},
     *,
 };
@@ -80,7 +81,7 @@ impl AssetSource for Assets {
 }
 
 fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x131417 } else { 0xf0efec });
+    let mut color = rgb(if dark { 0x181715 } else { 0xf0efec });
     color.a = match style {
         BackdropStyle::Solid => 1.,
         BackdropStyle::Mica => {
@@ -103,7 +104,7 @@ fn backdrop_color(dark: bool, style: BackdropStyle) -> Rgba {
 
 fn sidebar_color(dark: bool, style: BackdropStyle) -> Rgba {
     match style {
-        BackdropStyle::Solid => rgb(if dark { 0x0f1013 } else { 0xebe9e4 }),
+        BackdropStyle::Solid => rgb(if dark { 0x141311 } else { 0xebe9e4 }),
         // Painted on top of Root's translucent backdrop (and over popover in segmented
         // tracks), so use a light veil rather than a second opaque layer.
         BackdropStyle::Mica => rgba(if dark { 0x00000024 } else { 0x1c19170c }),
@@ -112,7 +113,7 @@ fn sidebar_color(dark: bool, style: BackdropStyle) -> Rgba {
 }
 
 fn surface_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x1a1c21 } else { 0xffffff });
+    let mut color = rgb(if dark { 0x22211f } else { 0xffffff });
     color.a = match style {
         BackdropStyle::Solid => 1.,
         BackdropStyle::Mica => {
@@ -134,7 +135,7 @@ fn surface_color(dark: bool, style: BackdropStyle) -> Rgba {
 }
 
 fn well_color(dark: bool, style: BackdropStyle) -> Rgba {
-    let mut color = rgb(if dark { 0x20232a } else { 0xeceae4 });
+    let mut color = rgb(if dark { 0x2b2926 } else { 0xeceae4 });
     color.a = match style {
         BackdropStyle::Solid => 1.,
         BackdropStyle::Mica | BackdropStyle::Acrylic => {
@@ -150,10 +151,21 @@ fn well_color(dark: bool, style: BackdropStyle) -> Rgba {
 
 fn text_colors(dark: bool) -> (Rgba, Rgba) {
     if dark {
-        (rgb(0xf3f4f6), rgb(0xa6acb8))
+        (rgb(0xf4f2ee), rgb(0xc1bbb3))
     } else {
         (rgb(0x18181b), rgb(0x57534e))
     }
+}
+
+pub(super) fn pos_ink(pos: &str, dark: bool) -> Rgba {
+    let (light, charcoal) = match pos.trim_end_matches('.') {
+        "n" | "pl" | "n./v" => (0x334d6a, 0xb1cce8),
+        "v" | "vt" | "vi" | "aux" | "vt./vi" | "vt.&vi" | "vi./vt" | "v./n" => (0x35583e, 0xb4d5ae),
+        "a" | "adj" => (0x704609, 0xe9c489),
+        "ad" | "adv" => (0x803e2d, 0xefbaa8),
+        _ => return text_colors(dark).1,
+    };
+    rgb(if dark { charcoal } else { light })
 }
 
 pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx: &mut App) {
@@ -174,7 +186,13 @@ pub(crate) fn install(dark: bool, scale: f32, backdrop_style: BackdropStyle, cx:
         None,
         cx,
     );
+    let cursor_blink = if cx.reduce_motion() {
+        CursorBlink::steady()
+    } else {
+        CursorBlink::default().with_idle_timeout(std::time::Duration::from_millis(1500))
+    };
     Theme::update(cx, |t| {
+        t.cursor_blink = cursor_blink;
         let color = |d, l| Hsla::from(rgb(if dark { d } else { l }));
         let overlay = |d, l| Hsla::from(rgba(if dark { d } else { l }));
         t.font_family = if has_variable_text {
@@ -251,12 +269,11 @@ pub(super) fn logo(dark: bool, sz: f32) -> Img {
     });
     img(image.clone()).size(px(sz)).flex_shrink_0()
 }
+pub(super) fn paper(cx: &App) -> Div {
+    div().bg(cx.theme().popover).rounded(px(8.))
+}
 pub(super) fn surface(cx: &App) -> Div {
-    div()
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(8.))
+    paper(cx).border_1().border_color(cx.theme().border)
 }
 pub(super) fn kbd(label: impl Into<SharedString>, cx: &App) -> Div {
     let label = label.into();
@@ -322,6 +339,15 @@ mod tests {
 
     #[test]
     fn light_theme_preserves_warm_paper_surfaces_and_ink() {
+        let solid = BackdropStyle::Solid;
+        assert_eq!(backdrop_color(false, solid), super::rgb(0xf0efec));
+        assert_eq!(sidebar_color(false, solid), super::rgb(0xebe9e4));
+        assert_eq!(well_color(false, solid), super::rgb(0xeceae4));
+        assert_eq!(surface_color(false, solid), super::rgb(0xffffff));
+        assert_eq!(
+            text_colors(false),
+            (super::rgb(0x18181b), super::rgb(0x57534e))
+        );
         for surface in [
             backdrop_color(false, BackdropStyle::Solid),
             sidebar_color(false, BackdropStyle::Solid),
@@ -375,17 +401,30 @@ mod tests {
         }
         fn check_contrast(dark: bool, bg: Rgba, behind: f32) {
             let blend = |channel: f32| channel * bg.a + behind * (1. - bg.a);
-            let background = luminance(Rgba {
+            let base = Rgba {
                 r: blend(bg.r),
                 g: blend(bg.g),
                 b: blend(bg.b),
                 a: 1.,
-            });
+            };
+            let background = luminance(base);
             let (primary, secondary) = text_colors(dark);
             for color in [primary, secondary] {
                 let text = luminance(color);
                 let ratio = (text.max(background) + 0.05) / (text.min(background) + 0.05);
                 assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
+            }
+            for pos in ["n.", "v.", "adj.", "adv.", "[医]"] {
+                let ink = super::pos_ink(pos, dark);
+                let badge = luminance(Rgba {
+                    r: 0.92 * base.r + 0.08 * ink.r,
+                    g: 0.92 * base.g + 0.08 * ink.g,
+                    b: 0.92 * base.b + 0.08 * ink.b,
+                    a: 1.,
+                });
+                let text = luminance(ink);
+                let ratio = (text.max(badge) + 0.05) / (text.min(badge) + 0.05);
+                assert!(ratio >= 4.5, "dark={dark}, pos={pos}, contrast={ratio}");
             }
         }
         for dark in [false, true] {

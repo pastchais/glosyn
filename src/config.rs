@@ -369,6 +369,8 @@ pub struct Settings {
     /// configs keep their current behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_minimal: Option<bool>,
+    #[serde(default)]
+    pub snip_overlay_default: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark_mode: Option<bool>,
     pub open_at_login: bool,
@@ -416,6 +418,16 @@ pub struct Settings {
     /// Optional local AnkiConnect sync settings.
     #[serde(default)]
     pub anki: AnkiSettings,
+    /// Persist translated results to the local cache file; effective only while
+    /// `history_enabled` is on.
+    #[serde(default = "default_true")]
+    pub disk_cache_enabled: bool,
+    /// In minimal mode, run a hedged backup request when no token arrives in 900 ms.
+    #[serde(default = "default_true")]
+    pub hedged_minimal_enabled: bool,
+    /// Collapse `<think>` reasoning blocks in LLM translation output.
+    #[serde(default = "default_true")]
+    pub collapse_llm_thinking: bool,
 }
 
 impl Default for ServiceSettings {
@@ -490,11 +502,27 @@ impl ServiceSettings {
             .filter_map(|id| self.resolve(id))
     }
 
-    pub fn move_service(&mut self, name: &str, insertion: usize) {
-        if let Some(from) = self.order.iter().position(|id| id == name) {
-            let item = self.order.remove(from);
-            let to = insertion.saturating_sub(usize::from(from < insertion));
-            self.order.insert(to.min(self.order.len()), item);
+    pub fn move_service(&mut self, name: &str, group_insertion: usize) {
+        let enabled = self.enabled.iter().any(|id| id == name);
+        let slots: Vec<_> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| self.enabled.contains(id) == enabled)
+            .map(|(index, _)| index)
+            .collect();
+        let Some(from) = slots.iter().position(|&index| self.order[index] == name) else {
+            return;
+        };
+        let insertion = group_insertion.min(slots.len());
+        if from < insertion {
+            for adjacent in slots[from..insertion].windows(2) {
+                self.order.swap(adjacent[0], adjacent[1]);
+            }
+        } else {
+            for adjacent in slots[insertion..=from].windows(2).rev() {
+                self.order.swap(adjacent[0], adjacent[1]);
+            }
         }
     }
 
@@ -718,6 +746,7 @@ impl Default for Settings {
             bubble: BubbleSettings::default(),
             minimal_translation: false,
             ocr_minimal: None,
+            snip_overlay_default: false,
             dark_mode: None,
             open_at_login: false,
             history_enabled: true,
@@ -741,6 +770,9 @@ impl Default for Settings {
             onboarding_dismissed: false,
             context_vocab_enabled: false,
             anki: AnkiSettings::default(),
+            disk_cache_enabled: true,
+            hedged_minimal_enabled: true,
+            collapse_llm_thinking: true,
         }
     }
 }
@@ -871,6 +903,12 @@ pub fn dictionary_dir() -> PathBuf {
     storage_paths().effective_dictionary_dir()
 }
 
+pub const TRANSLATION_CACHE_FILE: &str = "translate-cache.bin";
+
+pub fn translation_cache_path() -> PathBuf {
+    data_dir().join(TRANSLATION_CACHE_FILE)
+}
+
 pub fn settings_path() -> PathBuf {
     data_dir().join("settings.json")
 }
@@ -887,17 +925,12 @@ pub fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
 struct FileChanges(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl FileChanges {
-    fn replace(
-        &mut self,
-        path: &Path,
-        write: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn backup(&mut self, path: &Path) -> Result<(), String> {
         let original = match fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("无法备份 {}：{e}", path.display())),
         };
-        write()?;
         self.0.push((path.to_owned(), original));
         Ok(())
     }
@@ -906,7 +939,11 @@ impl FileChanges {
         for (path, original) in self.0.into_iter().rev() {
             let result = match original {
                 Some(bytes) => atomic_file::write_bytes(&path, &bytes, "restore", "原文件"),
-                None => fs::remove_file(&path).map_err(|e| e.to_string()),
+                None => match fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                },
             };
             if let Err(err) = result {
                 error.push_str(&format!("；还原 {} 失败：{err}", path.display()));
@@ -1017,10 +1054,13 @@ fn persist_migration(
     let result = (|| {
         migrate_storage_files(old, new, &mut changes)?;
         if let Some(merged) = &migrated {
-            changes.replace(&history_path, || merged.save_to(&history_path))?;
+            changes.backup(&history_path)?;
+            changes.backup(&crate::history::wal_path_for(&history_path))?;
+            merged.save_to(&history_path)?;
         }
         let settings_path = new_dir.join("settings.json");
-        changes.replace(&settings_path, || save_to(settings, &settings_path))?;
+        changes.backup(&settings_path)?;
+        save_to(settings, &settings_path)?;
         let json = serde_json::to_string_pretty(new).map_err(|e| e.to_string())?;
         atomic_file::write_text(bootstrap, &json, "bootstrap", "路径引导配置")
     })();
@@ -1123,6 +1163,11 @@ impl Settings {
     /// Whether OCR opens the compact translation window.
     pub fn screenshot_minimal(&self) -> bool {
         self.ocr_minimal.unwrap_or(self.minimal_translation)
+    }
+
+    /// Disk cache is only effective while local history is enabled.
+    pub fn disk_cache_active(&self) -> bool {
+        self.history_enabled && self.disk_cache_enabled
     }
 
     pub fn normalize(&mut self) {
@@ -1255,6 +1300,343 @@ impl Settings {
     pub fn service_enabled(&self, name: &str) -> bool {
         self.services.enabled.iter().any(|s| s == name)
     }
+
+    /// Revert only the fields changed between `before` and `after` when they
+    /// still hold the `after` value. Draft-only edits in untouched fields (or
+    /// nested entries such as unsaved custom services) are preserved.
+    pub fn restore_instant_delta(&mut self, before: &Settings, after: &Settings) {
+        fn revert<T: PartialEq + Clone>(target: &mut T, before: &T, after: &T) {
+            if before != after && target == after {
+                *target = before.clone();
+            }
+        }
+        revert(
+            &mut self.services.enabled,
+            &before.services.enabled,
+            &after.services.enabled,
+        );
+        revert(
+            &mut self.services.order,
+            &before.services.order,
+            &after.services.order,
+        );
+        revert(
+            &mut self.services.index_translate,
+            &before.services.index_translate,
+            &after.services.index_translate,
+        );
+        revert(
+            &mut self.services.openai,
+            &before.services.openai,
+            &after.services.openai,
+        );
+        revert(
+            &mut self.services.siliconflow,
+            &before.services.siliconflow,
+            &after.services.siliconflow,
+        );
+        revert(
+            &mut self.services.zhipu,
+            &before.services.zhipu,
+            &after.services.zhipu,
+        );
+        revert(
+            &mut self.services.custom,
+            &before.services.custom,
+            &after.services.custom,
+        );
+        revert(
+            &mut self.target_language,
+            &before.target_language,
+            &after.target_language,
+        );
+        revert(
+            &mut self.language_pair,
+            &before.language_pair,
+            &after.language_pair,
+        );
+        revert(
+            &mut self.identifier.auto_split,
+            &before.identifier.auto_split,
+            &after.identifier.auto_split,
+        );
+        revert(
+            &mut self.identifier.strip_code_comments,
+            &before.identifier.strip_code_comments,
+            &after.identifier.strip_code_comments,
+        );
+        revert(
+            &mut self.identifier.flatten_newlines,
+            &before.identifier.flatten_newlines,
+            &after.identifier.flatten_newlines,
+        );
+        revert(
+            &mut self.identifier.strip_markdown,
+            &before.identifier.strip_markdown,
+            &after.identifier.strip_markdown,
+        );
+        revert(
+            &mut self.copy_formats,
+            &before.copy_formats,
+            &after.copy_formats,
+        );
+        revert(
+            &mut self.hotkeys.panel,
+            &before.hotkeys.panel,
+            &after.hotkeys.panel,
+        );
+        revert(
+            &mut self.hotkeys.ocr,
+            &before.hotkeys.ocr,
+            &after.hotkeys.ocr,
+        );
+        revert(
+            &mut self.hotkeys.selection,
+            &before.hotkeys.selection,
+            &after.hotkeys.selection,
+        );
+        revert(
+            &mut self.hotkeys.replace,
+            &before.hotkeys.replace,
+            &after.hotkeys.replace,
+        );
+        revert(
+            &mut self.hotkeys.minimal_translation,
+            &before.hotkeys.minimal_translation,
+            &after.hotkeys.minimal_translation,
+        );
+        revert(
+            &mut self.hotkeys.disabled,
+            &before.hotkeys.disabled,
+            &after.hotkeys.disabled,
+        );
+        revert(
+            &mut self.hotkeys.double_ctrl,
+            &before.hotkeys.double_ctrl,
+            &after.hotkeys.double_ctrl,
+        );
+        revert(
+            &mut self.hotkeys.selection_badge,
+            &before.hotkeys.selection_badge,
+            &after.hotkeys.selection_badge,
+        );
+        revert(
+            &mut self.hotkeys.selection_badge_ibeam,
+            &before.hotkeys.selection_badge_ibeam,
+            &after.hotkeys.selection_badge_ibeam,
+        );
+        revert(
+            &mut self.hotkeys.excluded_apps,
+            &before.hotkeys.excluded_apps,
+            &after.hotkeys.excluded_apps,
+        );
+        revert(
+            &mut self.hotkeys.app.submit_with_ctrl_enter,
+            &before.hotkeys.app.submit_with_ctrl_enter,
+            &after.hotkeys.app.submit_with_ctrl_enter,
+        );
+        revert(
+            &mut self.hotkeys.app.legacy_quick_copy,
+            &before.hotkeys.app.legacy_quick_copy,
+            &after.hotkeys.app.legacy_quick_copy,
+        );
+        revert(
+            &mut self.hotkeys.app.pin,
+            &before.hotkeys.app.pin,
+            &after.hotkeys.app.pin,
+        );
+        revert(
+            &mut self.hotkeys.app.history,
+            &before.hotkeys.app.history,
+            &after.hotkeys.app.history,
+        );
+        revert(
+            &mut self.hotkeys.app.copy_primary,
+            &before.hotkeys.app.copy_primary,
+            &after.hotkeys.app.copy_primary,
+        );
+        revert(
+            &mut self.hotkeys.app.copy_numbered,
+            &before.hotkeys.app.copy_numbered,
+            &after.hotkeys.app.copy_numbered,
+        );
+        revert(
+            &mut self.update.auto_check,
+            &before.update.auto_check,
+            &after.update.auto_check,
+        );
+        revert(
+            &mut self.update.auto_update,
+            &before.update.auto_update,
+            &after.update.auto_update,
+        );
+        revert(
+            &mut self.update.include_prerelease,
+            &before.update.include_prerelease,
+            &after.update.include_prerelease,
+        );
+        revert(
+            &mut self.update.mirror,
+            &before.update.mirror,
+            &after.update.mirror,
+        );
+        revert(
+            &mut self.update.skipped_version,
+            &before.update.skipped_version,
+            &after.update.skipped_version,
+        );
+        revert(
+            &mut self.update.last_seen_version,
+            &before.update.last_seen_version,
+            &after.update.last_seen_version,
+        );
+        revert(
+            &mut self.bubble.auto_hide,
+            &before.bubble.auto_hide,
+            &after.bubble.auto_hide,
+        );
+        revert(
+            &mut self.minimal_translation,
+            &before.minimal_translation,
+            &after.minimal_translation,
+        );
+        revert(
+            &mut self.ocr_minimal,
+            &before.ocr_minimal,
+            &after.ocr_minimal,
+        );
+        revert(
+            &mut self.snip_overlay_default,
+            &before.snip_overlay_default,
+            &after.snip_overlay_default,
+        );
+        revert(&mut self.dark_mode, &before.dark_mode, &after.dark_mode);
+        revert(
+            &mut self.open_at_login,
+            &before.open_at_login,
+            &after.open_at_login,
+        );
+        revert(
+            &mut self.history_enabled,
+            &before.history_enabled,
+            &after.history_enabled,
+        );
+        revert(
+            &mut self.auto_translate_ms,
+            &before.auto_translate_ms,
+            &after.auto_translate_ms,
+        );
+        revert(
+            &mut self.direct_replacement,
+            &before.direct_replacement,
+            &after.direct_replacement,
+        );
+        revert(
+            &mut self.online_pronunciation,
+            &before.online_pronunciation,
+            &after.online_pronunciation,
+        );
+        revert(
+            &mut self.llm_profile,
+            &before.llm_profile,
+            &after.llm_profile,
+        );
+        revert(&mut self.glossary, &before.glossary, &after.glossary);
+        revert(
+            &mut self.fullscreen_dnd,
+            &before.fullscreen_dnd,
+            &after.fullscreen_dnd,
+        );
+        revert(
+            &mut self.diagnostics_logging,
+            &before.diagnostics_logging,
+            &after.diagnostics_logging,
+        );
+        revert(&mut self.ui_scale, &before.ui_scale, &after.ui_scale);
+        revert(
+            &mut self.bubble_width,
+            &before.bubble_width,
+            &after.bubble_width,
+        );
+        revert(
+            &mut self.dict_sense_limit,
+            &before.dict_sense_limit,
+            &after.dict_sense_limit,
+        );
+        revert(
+            &mut self.ocr_language,
+            &before.ocr_language,
+            &after.ocr_language,
+        );
+        revert(
+            &mut self.pin_follow_selection,
+            &before.pin_follow_selection,
+            &after.pin_follow_selection,
+        );
+        revert(
+            &mut self.app_scene_presets,
+            &before.app_scene_presets,
+            &after.app_scene_presets,
+        );
+        revert(
+            &mut self.custom_styles,
+            &before.custom_styles,
+            &after.custom_styles,
+        );
+        revert(
+            &mut self.app_scene_rules,
+            &before.app_scene_rules,
+            &after.app_scene_rules,
+        );
+        revert(
+            &mut self.backdrop_style,
+            &before.backdrop_style,
+            &after.backdrop_style,
+        );
+        revert(
+            &mut self.merge_dictionary_cards,
+            &before.merge_dictionary_cards,
+            &after.merge_dictionary_cards,
+        );
+        revert(
+            &mut self.onboarding_dismissed,
+            &before.onboarding_dismissed,
+            &after.onboarding_dismissed,
+        );
+        revert(
+            &mut self.context_vocab_enabled,
+            &before.context_vocab_enabled,
+            &after.context_vocab_enabled,
+        );
+        revert(
+            &mut self.anki.enabled,
+            &before.anki.enabled,
+            &after.anki.enabled,
+        );
+        revert(
+            &mut self.anki.endpoint,
+            &before.anki.endpoint,
+            &after.anki.endpoint,
+        );
+        revert(&mut self.anki.deck, &before.anki.deck, &after.anki.deck);
+        revert(&mut self.anki.model, &before.anki.model, &after.anki.model);
+        revert(&mut self.anki.tags, &before.anki.tags, &after.anki.tags);
+        revert(
+            &mut self.disk_cache_enabled,
+            &before.disk_cache_enabled,
+            &after.disk_cache_enabled,
+        );
+        revert(
+            &mut self.hedged_minimal_enabled,
+            &before.hedged_minimal_enabled,
+            &after.hedged_minimal_enabled,
+        );
+        revert(
+            &mut self.collapse_llm_thinking,
+            &before.collapse_llm_thinking,
+            &after.collapse_llm_thinking,
+        );
+    }
 }
 
 fn dedupe(items: &mut Vec<String>) {
@@ -1306,6 +1688,10 @@ mod tests {
         fs::write(source.join("vocabulary.md"), "personal notes").unwrap();
         fs::write(target.join("settings.json"), "original settings").unwrap();
         fs::write(target.join("history.json"), "{\"entries\":[]}").unwrap();
+        let journal = target.join("history.json.wal");
+        let record =
+            r#"{"op":"put","entry":{"source":"pending","translation":"保留增量","starred":true}}"#;
+        fs::write(&journal, record).unwrap();
         let blocked = dir.path().join("bootstrap.json");
         fs::create_dir(&blocked).unwrap();
         assert!(
@@ -1326,6 +1712,10 @@ mod tests {
             fs::read_to_string(target.join("history.json")).unwrap(),
             "{\"entries\":[]}"
         );
+        assert_eq!(fs::read_to_string(&journal).unwrap(), record);
+        let restored =
+            crate::history::HistoryStore::try_load_from(&target.join("history.json")).unwrap();
+        assert!(restored.is_starred("pending", "zh-HANS"));
         assert!(!target.join("vocabulary.md").exists());
     }
 
@@ -1425,6 +1815,21 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_overlay_is_opt_in_persisted_and_undoable() {
+        let before: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!before.snip_overlay_default);
+        let mut after = before.clone();
+        after.snip_overlay_default = true;
+        let json = serde_json::to_value(&after).unwrap();
+        assert_eq!(json["snipOverlayDefault"], true);
+        let mut draft: Settings = serde_json::from_value(json).unwrap();
+        draft.ocr_language = "fr".into();
+        draft.restore_instant_delta(&before, &after);
+        assert!(!draft.snip_overlay_default);
+        assert_eq!(draft.ocr_language, "fr");
+    }
+
+    #[test]
     fn screenshot_minimal_inherits_until_overridden() {
         let mut s = Settings {
             minimal_translation: true,
@@ -1433,6 +1838,23 @@ mod tests {
         assert!(s.screenshot_minimal());
         s.ocr_minimal = Some(false);
         assert!(!s.screenshot_minimal());
+    }
+
+    #[test]
+    fn service_reorder_moves_only_within_the_visible_group() {
+        let mut list = ServiceSettings::default();
+        let original = list.order.clone();
+        list.move_service("index-translate", 2);
+        assert_eq!(list.order[0], "dictionary");
+        assert_eq!(list.order.last().unwrap(), "index-translate");
+        assert_eq!(list.order[1..12], original[1..12]);
+        list.move_service("index-translate", 0);
+        assert_eq!(list.order, original);
+        list.move_service("google", usize::MAX);
+        assert_eq!(list.order[11], "google");
+        assert_eq!(list.order[12], "dictionary");
+        list.move_service("google", 0);
+        assert_eq!(list.order, original);
     }
 
     #[test]
@@ -1761,5 +2183,155 @@ mod tests {
             assert_eq!(restored, settings);
             assert_eq!(restored.backdrop_style, style);
         }
+    }
+
+    #[test]
+    fn legacy_settings_without_wave_b1_keys_keep_existing_values_compatible() {
+        // A v0.7.x file stays loadable and keeps every existing value intact.
+        let legacy = r#"{
+            "targetLanguage": "ja",
+            "historyEnabled": false,
+            "glossary": "swapchain = 交换链",
+            "contextVocabEnabled": false,
+            "services": { "enabled": ["dictionary"], "order": ["dictionary"] }
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, legacy).unwrap();
+        let loaded = load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.target_language, "ja");
+        assert!(!loaded.history_enabled);
+        assert_eq!(loaded.glossary, "swapchain = 交换链");
+        assert!(!loaded.context_vocab_enabled);
+        assert!(loaded.disk_cache_enabled);
+        assert!(loaded.hedged_minimal_enabled);
+        assert!(loaded.collapse_llm_thinking);
+        assert!(!loaded.disk_cache_active());
+
+        save_to(&loaded, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"diskCacheEnabled\": true",
+            "\"hedgedMinimalEnabled\": true",
+            "\"collapseLlmThinking\": true",
+        ] {
+            assert!(
+                written.contains(key),
+                "missing defaulted setting {key}: {written}"
+            );
+        }
+        let reloaded = load_from(&path).unwrap().unwrap();
+        assert_eq!(reloaded, loaded);
+    }
+
+    #[test]
+    fn wave_b1_switches_default_toggle_roundtrip_and_undo() {
+        let defaults = Settings::default();
+        assert!(defaults.disk_cache_enabled);
+        assert!(defaults.hedged_minimal_enabled);
+        assert!(defaults.collapse_llm_thinking);
+        assert!(defaults.disk_cache_active());
+
+        let legacy: Settings = serde_json::from_str(r#"{"targetLanguage":"ja"}"#).unwrap();
+        assert!(legacy.disk_cache_enabled);
+        assert!(legacy.hedged_minimal_enabled);
+        assert!(legacy.collapse_llm_thinking);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut toggled = Settings {
+            disk_cache_enabled: false,
+            hedged_minimal_enabled: false,
+            collapse_llm_thinking: false,
+            ..Settings::default()
+        };
+        save_to(&toggled, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"diskCacheEnabled\": false",
+            "\"hedgedMinimalEnabled\": false",
+            "\"collapseLlmThinking\": false",
+        ] {
+            assert!(
+                written.contains(key),
+                "toggled setting not saved {key}: {written}"
+            );
+        }
+        let restored = load_from(&path).unwrap().unwrap();
+        assert!(!restored.disk_cache_enabled);
+        assert!(!restored.hedged_minimal_enabled);
+        assert!(!restored.collapse_llm_thinking);
+        assert!(!restored.disk_cache_active());
+
+        toggled.disk_cache_enabled = true;
+        assert!(toggled.disk_cache_active());
+        toggled.history_enabled = false;
+        assert!(toggled.disk_cache_enabled);
+        assert!(!toggled.disk_cache_active());
+        toggled.history_enabled = true;
+        assert!(toggled.disk_cache_active());
+
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.disk_cache_enabled = false;
+        after.hedged_minimal_enabled = false;
+        after.collapse_llm_thinking = false;
+        let mut current = after.clone();
+        current.glossary = "draft untouched".into();
+        current.restore_instant_delta(&before, &after);
+        assert_eq!(current.disk_cache_enabled, before.disk_cache_enabled);
+        assert_eq!(
+            current.hedged_minimal_enabled,
+            before.hedged_minimal_enabled
+        );
+        assert_eq!(current.collapse_llm_thinking, before.collapse_llm_thinking);
+        assert_eq!(current.glossary, "draft untouched");
+    }
+
+    #[test]
+    fn translation_cache_path_targets_the_active_data_dir() {
+        let path = translation_cache_path();
+        assert_eq!(path.file_name().unwrap(), TRANSLATION_CACHE_FILE);
+        assert_eq!(path.parent().unwrap(), data_dir());
+    }
+
+    #[test]
+    fn restore_instant_delta_reverts_only_the_last_instant_fields() {
+        let mut before = Settings::default();
+        before.normalize();
+        let mut after = before.clone();
+        after.dark_mode = Some(false);
+        after.merge_dictionary_cards = false;
+        after.disk_cache_enabled = false;
+        after.hedged_minimal_enabled = false;
+        after.collapse_llm_thinking = false;
+        after.services.enabled.retain(|name| name != "dictionary");
+        after.ui_scale = 1.10;
+
+        let mut draft = after.clone();
+        draft.glossary = "draft = 草稿".into();
+        draft.services.custom.push(CustomService {
+            id: Uuid::new_v4(),
+            name: "草稿服务".into(),
+            api: OpenAISettings {
+                base_url: "https://draft.example/v1".into(),
+                model: "draft".into(),
+            },
+        });
+        // A field the user edited after the instant change keeps the newer draft value.
+        draft.ui_scale = 1.22;
+
+        draft.restore_instant_delta(&before, &after);
+
+        assert_eq!(draft.dark_mode, before.dark_mode);
+        assert!(draft.merge_dictionary_cards);
+        assert!(draft.disk_cache_enabled);
+        assert!(draft.hedged_minimal_enabled);
+        assert!(draft.collapse_llm_thinking);
+        assert_eq!(draft.services.enabled, before.services.enabled);
+        assert_eq!(draft.ui_scale, 1.22, "manually edited draft field wins");
+        assert_eq!(draft.glossary, "draft = 草稿");
+        assert_eq!(draft.services.custom.len(), 1);
+        assert_eq!(draft.services.custom[0].name, "草稿服务");
     }
 }

@@ -2,6 +2,7 @@ pub(super) mod actions;
 mod bubble;
 mod markdown;
 mod onboarding;
+pub(crate) mod pin_image;
 mod settings;
 mod snip;
 pub(crate) mod style;
@@ -52,12 +53,17 @@ pub struct Panel {
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
     selected_card: Option<usize>,
+    slash_index: usize,
+    pending_cycle: Option<EngineCycle>,
     history_list: bubble::HistoryList,
+    bilingual: bubble::BilingualView,
     resize_drag: Option<ResizeDrag>,
     result_text: markdown::ResultTextCache,
+    merged_dictionary: std::cell::RefCell<actions::CardViewMemo<crate::translate::DictionaryEntry>>,
     screenshot: Option<Arc<RenderImage>>,
     magnifier: snip::MagnifierCache,
-    settings_scroll: HashMap<crate::app::SettingsTab, ScrollHandle>,
+    settings_scenario: settings::Scenario,
+    settings_scroll: HashMap<settings::ScrollSlot, ScrollHandle>,
     translation_scroll: ScrollHandle,
     whats_new_scroll: ScrollHandle,
     pending_compare_scroll: bool,
@@ -104,6 +110,67 @@ struct ReplacementEditor {
     input: Entity<TextareaState>,
 }
 
+#[derive(Clone, Copy)]
+struct EngineCycle {
+    service: crate::translate::Service,
+    run_id: u64,
+    forward: bool,
+}
+
+impl EngineCycle {
+    fn start(model: &GlosynApp, forward: bool) -> Option<Self> {
+        if model.mode != Mode::Minimal
+            || model.replacing()
+            || model.minimal.ocr_text.is_some()
+            || model.minimal.loading
+            || model.minimal.recognizing
+            || model.minimal.streaming
+            || model.bubble.dirty
+        {
+            return None;
+        }
+        let card = model.primary_card()?;
+        Some(Self {
+            service: card.service,
+            run_id: card.run_id,
+            forward,
+        })
+    }
+
+    fn target(&self, cards: &[crate::app::CardState]) -> Option<crate::translate::Service> {
+        use crate::translate::Service;
+
+        let current = cards
+            .iter()
+            .position(|card| card.service == self.service && card.run_id == self.run_id)?;
+        (1..cards.len()).find_map(|step| {
+            let offset = if self.forward {
+                step
+            } else {
+                cards.len() - step
+            };
+            let card = &cards[(current + offset) % cards.len()];
+            (card.complete() && !matches!(card.service, Service::Dictionary | Service::SavedResult))
+                .then_some(card.service)
+        })
+    }
+}
+
+fn slash_suggestions(model: &GlosynApp) -> Vec<crate::slash::SlashSuggestion> {
+    if !model.bubble.dirty || model.bubble.composing || model.bubble.local_ocr {
+        return Vec::new();
+    }
+    crate::slash::suggestions(&model.bubble.source, &model.settings, 5)
+}
+
+fn move_slash_selection(index: usize, forward: bool, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let index = index.min(count - 1);
+    (index + if forward { 1 } else { count - 1 }) % count
+}
+
 enum FieldKind<'a> {
     Text(&'a str),
     Multiline(&'a str),
@@ -124,6 +191,11 @@ impl Panel {
     #[cfg(test)]
     pub(crate) fn composer_for_test(&self) -> Entity<TextareaState> {
         self.composer.clone().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_search_for_test(&self) -> Entity<InputState> {
+        self.fields["settings-search"].0.clone()
     }
 
     #[cfg(test)]
@@ -160,6 +232,17 @@ impl Panel {
                     }
                     return;
                 }
+                if m.snip_overlay_image().is_some() {
+                    if !this.focus.is_focused(win) {
+                        this.focus.focus(win, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if this.pending_cycle.is_some() {
+                    this.finish_cycle(cx);
+                }
+                let m = this.model.read(cx);
                 if this
                     .replacement_editor
                     .as_ref()
@@ -187,6 +270,7 @@ impl Panel {
                         this.style_bar_expanded = false;
                         this.expanded_refine = None;
                         this.selected_card = None;
+                        this.slash_index = 0;
                         this.copy_feedback_until.clear();
                         editor.update(cx, |input, c| input.set_value(source, win, c));
                     }
@@ -229,7 +313,7 @@ impl Panel {
                         if !marked && m.bubble.dirty {
                             m.bubble.last_edit = Some(std::time::Instant::now());
                         }
-                        m.wake.send();
+                        m.request_ui_refresh();
                     });
                 }
             }));
@@ -244,9 +328,20 @@ impl Panel {
                                 this.style_bar_expanded = false;
                                 this.expanded_refine = None;
                                 this.selected_card = None;
+                                this.slash_index = 0;
                                 this.copy_feedback_until.clear();
+                                let first_input = m.bubble.source.trim().is_empty();
                                 m.on_source_edited(value);
-                                m.wake.send();
+                                let source = m.bubble.source.trim_start();
+                                if first_input
+                                    && !source.is_empty()
+                                    && !source.starts_with('/')
+                                    && m.settings.auto_translate_ms > 0
+                                    && !m.bubble.local_ocr
+                                {
+                                    m.prewarm_engines();
+                                }
+                                m.request_ui_refresh();
                             }
                         });
                     }
@@ -288,11 +383,16 @@ impl Panel {
             expanded_custom_style: None,
             expanded_scene_rule: None,
             selected_card: None,
+            slash_index: 0,
+            pending_cycle: None,
             history_list: bubble::HistoryList::default(),
+            bilingual: bubble::BilingualView::default(),
             resize_drag: None,
             result_text: markdown::ResultTextCache::default(),
+            merged_dictionary: Default::default(),
             screenshot,
             magnifier: None,
+            settings_scenario: settings::Scenario::Appearance,
             settings_scroll: HashMap::new(),
             translation_scroll: ScrollHandle::new(),
             whats_new_scroll: ScrollHandle::new(),
@@ -410,7 +510,7 @@ impl Panel {
         if let Some(rating) = rating {
             self.model.update(cx, |m, _| {
                 m.record_flashcard_review_grade(&rating.source, &rating.target_lang, rating.grade);
-                m.wake.send();
+                m.request_ui_refresh();
             });
         }
         cx.notify();
@@ -484,7 +584,7 @@ impl Panel {
                             let v = input.read(cx).value().to_string();
                             this.model.update(cx, |m, _| {
                                 set(m, v);
-                                m.wake.send();
+                                m.request_ui_refresh();
                             });
                         }
                     },
@@ -512,7 +612,7 @@ impl Panel {
                         let value = input.read(cx).value().to_string();
                         this.model.update(cx, |m, _| {
                             set(m, value);
-                            m.wake.send();
+                            m.request_ui_refresh();
                         });
                     }
                 },
@@ -560,13 +660,13 @@ impl Panel {
             if value.trim().is_empty() {
                 self.model.update(cx, |m, _| {
                     m.notify("请输入替换内容".into(), true);
-                    m.wake.send();
+                    m.request_ui_refresh();
                 });
                 return;
             }
             self.model.update(cx, |m, _| {
                 m.edit_replacement(editor.key, value);
-                m.wake.send();
+                m.request_ui_refresh();
             });
         }
         self.replacement_editor = None;
@@ -774,8 +874,111 @@ impl Panel {
             .on_click(copy_action(cx.weak_entity(), id, callback))
     }
 
+    fn finish_cycle(&mut self, cx: &mut Context<Self>) {
+        let Some(cycle) = self.pending_cycle.take() else {
+            return;
+        };
+        let model = self.model.read(cx);
+        let Some(current) = EngineCycle::start(model, cycle.forward) else {
+            return;
+        };
+        if current.service != cycle.service || current.run_id != cycle.run_id {
+            return;
+        }
+        if let Some(service) = cycle.target(&model.bubble.cards) {
+            self.compare_run = None;
+            self.translation_scroll.set_offset(point(px(0.), px(0.)));
+            self.model.update(cx, |model, _| {
+                model.choose_primary(service);
+                model.request_ui_refresh();
+            });
+        } else if model.bubble.cards.iter().any(|card| !card.is_terminal()) {
+            self.pending_cycle = Some(cycle);
+        } else {
+            self.compare_run = Some(cycle.run_id);
+        }
+    }
+
+    fn cycle_minimal(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let model = self.model.read(cx);
+        let Some(cycle) = EngineCycle::start(model, forward) else {
+            return false;
+        };
+        if cycle.target(&model.bubble.cards).is_none() {
+            if model.has_deferred_services() {
+                self.model.update(cx, |model, _| {
+                    model.dispatch_deferred_services();
+                    model.request_ui_refresh();
+                });
+            } else if !model.bubble.cards.iter().any(|card| {
+                card.service != crate::translate::Service::Dictionary && !card.is_terminal()
+            }) {
+                return false;
+            }
+        }
+        self.pending_cycle = Some(cycle);
+        self.finish_cycle(cx);
+        cx.notify();
+        true
+    }
+
+    fn cycle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_cheatsheet
+            || window.has_active_dialog(cx)
+            || event.modifiers != Modifiers::default()
+        {
+            return;
+        }
+        if let ScrollDelta::Lines(delta) = event.delta
+            && delta.y != 0.
+            && self.cycle_minimal(delta.y < 0., cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn slash_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let items = slash_suggestions(self.model.read(cx));
+        if items.is_empty() {
+            return false;
+        }
+        if key == "tab" {
+            let item = &items[self.slash_index.min(items.len() - 1)];
+            self.model.update(cx, |model, _| {
+                model.on_source_edited(format!("{} ", item.trigger));
+                model.bubble.last_edit = None;
+                model.bubble.focus_composer = true;
+                model.request_ui_refresh();
+            });
+            self.slash_index = 0;
+        } else {
+            self.slash_index = move_slash_selection(self.slash_index, key == "down", items.len());
+        }
+        cx.notify();
+        true
+    }
+
     fn key_down(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if self.model.read(cx).snip_overlay_image().is_some() && !window.has_active_dialog(cx) {
+            if key.key == "escape" || (key.modifiers.alt && key.key.eq_ignore_ascii_case("o")) {
+                self.model
+                    .update(cx, |model, _| model.return_to_snip_text());
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.mode == Mode::Snip
+            && matches!(self.snip_edit, snip::SnipEdit::Adjusting)
+            && !window.has_active_dialog(cx)
+            && let Some(action) = snip::image_shortcut(key)
+        {
+            self.submit_snip(action, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.show_cheatsheet && key.key == "escape" {
             self.toggle_cheatsheet(window, cx);
             window.prevent_default();
@@ -813,10 +1016,15 @@ impl Panel {
                 return;
             }
         }
+        if self.focus_settings_search_from_shortcut(event, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if event.input_preference == InputPreference::CharacterInput || self.show_cheatsheet {
             return;
         }
-        if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down")
+        if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab")
             && (self
                 .composer
                 .iter()
@@ -858,14 +1066,16 @@ impl Panel {
             return;
         }
         // Let the open menu confirm or dismiss before the panel handles the same keys.
-        if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab")
-            && (event
-                .context_stack
-                .iter()
-                .any(|context| context.contains("PopupMenu"))
-                || (self.mode == Mode::Minimal
-                    && self.model.read(cx).replacing()
-                    && !self.focus.is_focused(window)))
+        if matches!(
+            key.key.as_str(),
+            "enter" | "escape" | "up" | "down" | "tab" | "left" | "right"
+        ) && (event
+            .context_stack
+            .iter()
+            .any(|context| context.contains("PopupMenu"))
+            || (self.mode == Mode::Minimal
+                && self.model.read(cx).replacing()
+                && !self.focus.is_focused(window)))
         {
             return;
         }
@@ -878,6 +1088,22 @@ impl Panel {
             .composer
             .as_ref()
             .is_some_and(|i| i.focus_handle(cx).is_focused(window));
+        if key.modifiers == Modifiers::default()
+            && ((focused_composer
+                && matches!(key.key.as_str(), "up" | "down" | "tab")
+                && self.slash_key(&key.key, cx))
+                || (self.mode == Mode::Minimal
+                    && matches!(key.key.as_str(), "left" | "right")
+                    && !event
+                        .context_stack
+                        .iter()
+                        .any(|context| context.contains("Input") || context.contains("Dropdown"))
+                    && self.cycle_minimal(key.key == "right", cx)))
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.mode == Mode::Bubble
             && self.flashcard.is_some()
             && self.model.read(cx).bubble.show_history
@@ -950,7 +1176,7 @@ impl Panel {
                         self.history_list.clear_selection();
                         self.model.update(cx, |m, _| {
                             m.load_history_entry(entry);
-                            m.wake.send();
+                            m.request_ui_refresh();
                         });
                         true
                     } else {
@@ -1022,7 +1248,7 @@ impl Panel {
                                     if !m.bubble.pinned {
                                         m.request_hide();
                                     }
-                                    m.wake.send();
+                                    m.request_ui_refresh();
                                 });
                             }
                             window.prevent_default();
@@ -1062,7 +1288,7 @@ impl Panel {
                     s.recording = None;
                     s.hold_hotkeys = false;
                 }
-                m.wake.send();
+                m.request_ui_refresh();
                 return true;
             }
             if m.mode == Mode::WhatsNew
@@ -1179,6 +1405,8 @@ impl Panel {
                     && let Some(profile) = alt_style_profile(&m.settings, combo)
                 {
                     m.set_temp_llm_profile(&profile);
+                } else if alt_only && key_is("o") && m.can_show_snip_overlay() {
+                    m.show_snip_overlay();
                 } else if alt_only && key_is("s") {
                     speak_primary(m);
                 } else if ctrl_only && key_is("d") {
@@ -1189,7 +1417,7 @@ impl Panel {
                     return false;
                 }
             }
-            m.wake.send();
+            m.request_ui_refresh();
             true
         });
         if handled {
@@ -1255,6 +1483,26 @@ fn cheatsheet_shortcut(mode: Mode, key: &Keystroke, editing: bool) -> bool {
             || (key.modifiers.shift && key.key == "/"))
 }
 
+/// Settings search focus shortcut: Ctrl+K anywhere in settings (outside IME),
+/// or a plain `/` only when no text input or menu is taking characters.
+fn settings_search_shortcut(key: &Keystroke, typing: bool, blocked: bool) -> bool {
+    if blocked {
+        return false;
+    }
+    let ctrl_k = key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.platform
+        && !key.modifiers.shift
+        && (key.key.eq_ignore_ascii_case("k")
+            || key
+                .key_char
+                .as_deref()
+                .is_some_and(|ch| ch.eq_ignore_ascii_case("k")));
+    let plain_slash = key.modifiers == Modifiers::default()
+        && (key.key == "/" || key.key_char.as_deref() == Some("/"));
+    ctrl_k || (plain_slash && !typing)
+}
+
 fn clipboard_has_text() -> bool {
     arboard::Clipboard::new()
         .ok()
@@ -1310,61 +1558,8 @@ fn selected_card_copy_text(
 ) -> Option<String> {
     use crate::translate::Service;
 
-    if merge_dictionary && matches!(service, Service::Dictionary | Service::YoudaoWeb) {
-        let offline = cards
-            .iter()
-            .find(|card| card.service == Service::Dictionary);
-        let online = cards.iter().find(|card| card.service == Service::YoudaoWeb);
-        if let (Some(offline), Some(online)) = (offline, online) {
-            let anchor = cards
-                .iter()
-                .find(|card| {
-                    !card.is_suppressed()
-                        && matches!(card.service, Service::Dictionary | Service::YoudaoWeb)
-                })
-                .map(|card| card.service);
-            let headwords_match = match (&offline.dictionary, &online.dictionary) {
-                (Some(local), Some(web)) => web
-                    .headword
-                    .trim()
-                    .eq_ignore_ascii_case(local.headword.trim()),
-                _ => true,
-            };
-            if anchor == Some(service) && headwords_match {
-                let display = if online.complete() { online } else { offline };
-                if display.complete() {
-                    let mut entry = match (&offline.dictionary, &online.dictionary) {
-                        (_, Some(web)) => Some(web.clone()),
-                        (Some(local), None) => Some(local.clone()),
-                        (None, None) => None,
-                    };
-                    if let Some(entry) = &mut entry {
-                        if entry.base_lemma.is_none() {
-                            entry.base_lemma = offline
-                                .dictionary
-                                .as_ref()
-                                .and_then(|local| local.base_lemma.clone());
-                        }
-                        if entry.phonetic.is_empty()
-                            && let Some(local) = &offline.dictionary
-                        {
-                            entry.phonetic.clone_from(&local.phonetic);
-                        }
-                        if entry.pos_items.is_empty()
-                            && entry.meanings.trim().is_empty()
-                            && let Some(local) = &offline.dictionary
-                        {
-                            entry.pos_items.clone_from(&local.pos_items);
-                            entry.meanings.clone_from(&local.meanings);
-                        }
-                        let text = entry.display_text();
-                        if !text.trim().is_empty() {
-                            return Some(text);
-                        }
-                    }
-                }
-            }
-        }
+    if merge_dictionary && let Some(text) = bubble::merged_copy_text(cards, service) {
+        return Some(text);
     }
 
     let card = cards.iter().find(|card| card.service == service)?;
@@ -1590,7 +1785,7 @@ fn action(
     move |_, _, cx| {
         model.update(cx, |m, _| {
             f(m);
-            m.wake.send();
+            m.request_ui_refresh();
         })
     }
 }
@@ -1769,10 +1964,13 @@ impl Render for Panel {
                     if let Some(ui) = &mut m.settings_ui
                         && ui.recording.take().is_some()
                     {
-                        m.wake.send();
+                        m.request_ui_refresh();
                     }
                 });
             }
+        }
+        if let Some(image) = self.model.read(cx).snip_overlay_image() {
+            return self.snip_overlay(image, cx).track_focus(&self.focus);
         }
         let inner = match mode {
             Mode::Badge => div()
@@ -1931,6 +2129,37 @@ mod tests {
     }
 
     #[test]
+    fn settings_search_shortcut_only_consumes_ctrl_k_and_plain_slash_when_allowed() {
+        use super::{Keystroke, settings_search_shortcut};
+        let ctrl_k = Keystroke::parse("ctrl-k").unwrap();
+        assert!(settings_search_shortcut(&ctrl_k, false, false));
+        assert!(settings_search_shortcut(&ctrl_k, true, false));
+        assert!(!settings_search_shortcut(&ctrl_k, false, true));
+
+        let slash = Keystroke::parse("/").unwrap();
+        assert!(settings_search_shortcut(&slash, false, false));
+        assert!(!settings_search_shortcut(&slash, true, false));
+        assert!(!settings_search_shortcut(&slash, false, true));
+
+        for raw in [
+            "?",
+            "shift-/",
+            "shift-?",
+            "k",
+            "ctrl-shift-k",
+            "alt-k",
+            "ctrl-alt-k",
+            "ctrl-shift-/",
+        ] {
+            let key = Keystroke::parse(raw).unwrap();
+            assert!(
+                !settings_search_shortcut(&key, false, false),
+                "{raw} must not focus settings search"
+            );
+        }
+    }
+
+    #[test]
     fn shifted_symbols_record_as_shift_plus_base_key() {
         use gpui_kit::{Keystroke, Modifiers as GpuiModifiers};
         let mut key = Keystroke::parse("ctrl-shift-1").unwrap();
@@ -2015,6 +2244,54 @@ mod tests {
         card.text = text.to_owned();
         card.finished = true;
         card
+    }
+
+    #[test]
+    fn slash_selection_wraps_and_yields_to_ime_and_ocr() {
+        use super::{GlosynApp, move_slash_selection, slash_suggestions};
+
+        let mut model = GlosynApp::for_test();
+        model.bubble.source = "/".into();
+        model.bubble.dirty = true;
+        let items = slash_suggestions(&model);
+        assert_eq!(
+            items[move_slash_selection(0, true, items.len())].trigger,
+            "/zh"
+        );
+        let last = move_slash_selection(0, false, items.len());
+        assert_eq!(last, items.len() - 1);
+        assert_eq!(move_slash_selection(last, true, items.len()), 0);
+        assert_eq!(move_slash_selection(last, false, 1), 0);
+        model.bubble.composing = true;
+        assert!(slash_suggestions(&model).is_empty());
+        model.bubble.composing = false;
+        model.bubble.local_ocr = true;
+        assert!(slash_suggestions(&model).is_empty());
+    }
+
+    #[test]
+    fn minimal_cycle_skips_missing_failed_or_pending_results_and_expires_on_retry() {
+        use super::{EngineCycle, GlosynApp, Mode};
+
+        let mut model = GlosynApp::for_test();
+        model.mode = Mode::Minimal;
+        model.bubble.cards = vec![
+            card_with_text(Service::Google, "first"),
+            card_with_text(Service::Dictionary, "word"),
+            card_with_text(Service::DeepL, "second"),
+            card_with_text(Service::Youdao, "partial"),
+            card_with_text(Service::OpenAI, "third"),
+            crate::app::CardState::new(Service::Baidu),
+        ];
+        model.bubble.cards[3].error = Some("超时".into());
+        let next = EngineCycle::start(&model, true).unwrap();
+        let previous = EngineCycle::start(&model, false).unwrap();
+        assert_eq!(next.target(&model.bubble.cards), Some(Service::DeepL));
+        assert_eq!(previous.target(&model.bubble.cards), Some(Service::OpenAI));
+        model.bubble.cards[0].run_id += 1;
+        assert_eq!(next.target(&model.bubble.cards), None);
+        model.minimal.ocr_text = Some("local".into());
+        assert!(EngineCycle::start(&model, true).is_none());
     }
 
     #[test]

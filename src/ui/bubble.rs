@@ -1,13 +1,121 @@
+use super::actions::{CardViewMemo, UiAction};
 use super::*;
 use crate::{
     app::CardState,
     audio::VoiceAccent,
     history, languages, naming,
-    translate::{DictionaryEntry, Service},
+    translate::{
+        DictionaryEntry, Service,
+        bilingual::{
+            BilingualDoc, BilingualSegment, DocKey, SegmentJobs, SegmentOperation, SegmentRequest,
+            has_multiple_segments, segment_page,
+        },
+    },
 };
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::scroll::ScrollableElement;
-use std::{borrow::Cow, rc::Rc, sync::Weak};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Weak,
+};
+
+#[derive(Default)]
+pub(super) struct BilingualView {
+    open: Cell<bool>,
+    active: Cell<Option<(u64, Service)>>,
+    doc: RefCell<Option<BilingualDoc>>,
+    stamp: Cell<u64>,
+    jobs: RefCell<SegmentJobs>,
+    errors: RefCell<HashMap<usize, String>>,
+    editing: Cell<Option<(usize, bool)>>,
+    page: Cell<usize>,
+}
+
+impl BilingualView {
+    fn is_active(&self, run_id: u64, service: Service) -> bool {
+        self.open.get() && self.active.get() == Some((run_id, service))
+    }
+
+    fn toggle(&mut self, run_id: u64, service: Service) {
+        if self.active.get() == Some((run_id, service)) && self.open.get() {
+            self.open.set(false);
+        } else {
+            self.open.set(true);
+            self.active.set(Some((run_id, service)));
+        }
+        self.bump_stamp();
+        self.jobs.borrow_mut().clear();
+        self.errors.borrow_mut().clear();
+        self.editing.set(None);
+        self.page.set(0);
+    }
+
+    fn bump_stamp(&self) {
+        self.stamp.set(self.stamp.get().wrapping_add(1).max(1));
+    }
+
+    fn ensure_doc(
+        &self,
+        run_id: u64,
+        service: Service,
+        source_lang: &str,
+        target_lang: &str,
+        source: &str,
+        translation: &str,
+    ) -> bool {
+        let mut doc = self.doc.borrow_mut();
+        if let Some(existing) = doc.as_ref()
+            && existing.key.run_id == run_id
+            && existing.key.service == service
+            && existing.key.source_lang == source_lang
+            && existing.key.target_lang == target_lang
+            && existing.key.source == source
+            && existing.key.base_translation == translation
+        {
+            return false;
+        }
+        *doc = Some(BilingualDoc::from_texts(
+            DocKey {
+                run_id,
+                service,
+                source_lang: source_lang.to_owned(),
+                target_lang: target_lang.to_owned(),
+                source: source.to_owned(),
+                base_translation: translation.to_owned(),
+            },
+            source,
+            translation,
+        ));
+        self.jobs.borrow_mut().clear();
+        self.errors.borrow_mut().clear();
+        self.editing.set(None);
+        self.page.set(0);
+        self.bump_stamp();
+        true
+    }
+
+    fn markdown(&self) -> Option<String> {
+        self.doc.borrow().as_ref().map(BilingualDoc::markdown)
+    }
+
+    /// Resolve a stamped click back to the live document so per-segment
+    /// closures only carry Copy ids instead of full source/translation keys.
+    fn current_segment(&self, stamp: u64, segment_id: usize) -> Option<(DocKey, BilingualSegment)> {
+        if !self.open.get() || self.stamp.get() != stamp {
+            return None;
+        }
+        let doc = self.doc.borrow();
+        let doc = doc.as_ref()?;
+        if let Some((run_id, service)) = self.active.get()
+            && (doc.key.run_id != run_id || doc.key.service != service)
+        {
+            return None;
+        }
+        Some((doc.key.clone(), doc.segment(segment_id)?.clone()))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct HistoryList {
@@ -75,7 +183,7 @@ impl HistoryList {
     pub(super) fn selected_entry(&self) -> Option<history::HistoryEntry> {
         let store = self.snapshot.upgrade()?;
         let index = self.selected_index()?;
-        store.entries.get(index).cloned()
+        store.entries.get(index).map(|entry| entry.as_ref().clone())
     }
 }
 
@@ -266,6 +374,26 @@ impl DictionaryPair<'_> {
 }
 
 fn dictionary_pair(cards: &[CardState], enabled: bool) -> Option<DictionaryPair<'_>> {
+    cached_dictionary_pair(cards, enabled, None)
+}
+
+pub(super) fn merged_copy_text(cards: &[CardState], service: Service) -> Option<String> {
+    if !matches!(service, Service::Dictionary | Service::YoudaoWeb) {
+        return None;
+    }
+    let pair = dictionary_pair(cards, true)?;
+    if pair.anchor != service || !(pair.online.complete() || pair.offline.complete()) {
+        return None;
+    }
+    let text = pair.entry.display_text();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn cached_dictionary_pair<'a>(
+    cards: &'a [CardState],
+    enabled: bool,
+    memo: Option<&'a mut CardViewMemo<DictionaryEntry>>,
+) -> Option<DictionaryPair<'a>> {
     if !enabled {
         return None;
     }
@@ -293,37 +421,14 @@ fn dictionary_pair(cards: &[CardState], enabled: bool) -> Option<DictionaryPair<
             {
                 return None;
             }
-            let mut entry = Cow::Borrowed(web);
-            if web.base_lemma.is_none() && local.base_lemma.is_some() {
-                entry.to_mut().base_lemma.clone_from(&local.base_lemma);
+            if let Some(memo) = memo {
+                let entry = memo.get_or_build(offline.run_id, online.run_id, enabled, || {
+                    combine_entries(local, web).into_owned()
+                });
+                Cow::Borrowed(entry)
+            } else {
+                combine_entries(local, web)
             }
-            if web.phonetic.is_empty() && !local.phonetic.is_empty() {
-                entry.to_mut().phonetic.clone_from(&local.phonetic);
-            }
-            if web.pos_items.is_empty() && web.meanings.trim().is_empty() {
-                entry.to_mut().pos_items.clone_from(&local.pos_items);
-                entry.to_mut().meanings.clone_from(&local.meanings);
-            }
-            for form in &local.word_forms {
-                if !entry
-                    .word_forms
-                    .iter()
-                    .any(|(_, word)| word.eq_ignore_ascii_case(&form.1))
-                {
-                    entry.to_mut().word_forms.push(form.clone());
-                }
-            }
-            for derivative in &local.derivatives {
-                let word = derivative.1.split_whitespace().next();
-                if !entry
-                    .derivatives
-                    .iter()
-                    .any(|(_, desc)| desc.split_whitespace().next() == word)
-                {
-                    entry.to_mut().derivatives.push(derivative.clone());
-                }
-            }
-            entry
         }
     };
     Some(DictionaryPair {
@@ -332,6 +437,48 @@ fn dictionary_pair(cards: &[CardState], enabled: bool) -> Option<DictionaryPair<
         online,
         entry,
     })
+}
+
+fn combine_entries<'a>(
+    local: &DictionaryEntry,
+    web: &'a DictionaryEntry,
+) -> Cow<'a, DictionaryEntry> {
+    let mut entry = Cow::Borrowed(web);
+    if web.base_lemma.is_none() && local.base_lemma.is_some() {
+        entry.to_mut().base_lemma.clone_from(&local.base_lemma);
+    }
+    if web.phonetic.is_empty() && !local.phonetic.is_empty() {
+        entry.to_mut().phonetic.clone_from(&local.phonetic);
+    }
+    if web.pos_items.is_empty() && web.meanings.trim().is_empty() {
+        entry.to_mut().pos_items.clone_from(&local.pos_items);
+        entry.to_mut().meanings.clone_from(&local.meanings);
+    }
+    for form in &local.word_forms {
+        if !entry
+            .word_forms
+            .iter()
+            .any(|(_, word)| word.eq_ignore_ascii_case(&form.1))
+        {
+            entry.to_mut().word_forms.push(form.clone());
+        }
+    }
+    for derivative in &local.derivatives {
+        let word = derivative.1.split_whitespace().next();
+        if !entry
+            .derivatives
+            .iter()
+            .any(|(_, desc)| desc.split_whitespace().next() == word)
+        {
+            entry.to_mut().derivatives.push(derivative.clone());
+        }
+    }
+    let mut metadata = web.metadata.clone();
+    metadata.merge_from(&local.metadata);
+    if metadata != web.metadata {
+        entry.to_mut().metadata = metadata;
+    }
+    entry
 }
 
 pub(super) fn visible_card_services(m: &GlosynApp) -> Vec<Service> {
@@ -465,6 +612,13 @@ fn history_row(
                     .tooltip("发送该词条到本机 Anki")
                     .on_click(on_entry(|m, e| m.send_entry_to_anki(e.clone()))),
             )
+            .child(
+                command(("anki-update", index), "更新")
+                    .ghost()
+                    .disabled(anki_syncing)
+                    .tooltip("仅当能唯一确认当前词条对应的 Anki 卡片时更新，不覆盖其他卡片")
+                    .on_click(on_entry(|m, e| m.update_entry_in_anki(e.clone()))),
+            )
         })
         .child(
             favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
@@ -501,7 +655,229 @@ fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
 }
 
+fn minimal_body<'a>(result: &'a str, dictionary: Option<&DictionaryEntry>) -> &'a str {
+    let Some(entry) = dictionary.filter(|entry| !entry.headword.trim().is_empty()) else {
+        return result;
+    };
+    let trimmed = result.trim_start();
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    let heading = first.trim().trim_start_matches('#').trim();
+    let word = heading.trim_matches(['*', '_', '`']).trim();
+    if !word.eq_ignore_ascii_case(entry.headword.trim()) {
+        return result;
+    }
+    let rest = rest.trim_start();
+    if rest.trim_end() == entry.meanings.trim() {
+        return "";
+    }
+    rest
+}
+
+fn thinking_text(card: &CardState) -> Option<&str> {
+    card.thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn thinking_expanded(card: &CardState, collapse_default: bool) -> bool {
+    card.thinking_expanded.unwrap_or(!collapse_default)
+}
+
+fn thinking_section(
+    model: &Entity<GlosynApp>,
+    card: &CardState,
+    id: &str,
+    m: &GlosynApp,
+    cx: &App,
+) -> Option<Div> {
+    if m.replacing() {
+        return None;
+    }
+    let thinking = thinking_text(card)?;
+    let expanded = thinking_expanded(card, m.settings.collapse_llm_thinking);
+    let service = card.service;
+    let toggle = command(format!("thinking-toggle-{id}"), "思考过程")
+        .ghost()
+        .text_xs()
+        .px_1()
+        .aria_expanded(expanded)
+        .icon(Icon::empty().path(if expanded {
+            "icons/chevron-down.svg"
+        } else {
+            "icons/chevron-right.svg"
+        }))
+        .tooltip("展开或折叠思考过程")
+        .on_click(action(model, move |app| app.toggle_thinking(service)));
+    let mut section = v_flex().gap_1().child(row().child(toggle));
+    if expanded {
+        section = section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl_3()
+                .border_l_2()
+                .border_color(cx.theme().border)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .line_height(relative(1.55))
+                .child(thinking.to_owned()),
+        );
+    }
+    Some(section)
+}
+
+fn translation_body(
+    id: &str,
+    result: &markdown::ResultText,
+    body: &str,
+    streaming: bool,
+    cx: &App,
+) -> AnyElement {
+    if result.is_markdown() && body == result.raw.as_ref() {
+        return markdown::render_result(id, result, streaming, cx);
+    }
+    if markdown::looks_like_markdown(body) {
+        return markdown::render_markdown_document(id, body, cx);
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .line_height(relative(1.62))
+        .child(text(id.to_owned(), body.to_owned()))
+        .into_any_element()
+}
+
+fn panel_action(
+    model: &Entity<GlosynApp>,
+    command: UiAction,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    action(model, move |app| match command {
+        UiAction::SetPrimary { service } => app.choose_primary(service),
+        UiAction::Retry { service } => app.retry_card(service),
+        UiAction::RetryMinimal => app.retry_minimal(),
+        UiAction::Stop { service } => app.stop_card(service),
+        UiAction::OpenServiceSettings { service } => app.open_settings_for_service(service),
+        UiAction::BeginSnip => app.begin_snip(),
+        UiAction::ToggleCard { service } => {
+            if let Some(card) = app
+                .bubble
+                .cards
+                .iter_mut()
+                .find(|card| card.service == service)
+            {
+                card.collapsed = !card.collapsed;
+            }
+        }
+        _ => unreachable!("unsupported result action {command:?}"),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Repair {
+    LanguagePack,
+    Screenshot,
+    Configure(Service),
+    Switch(Service),
+    RetryAlternate(Service),
+}
+
+fn credential_error(message: &str) -> bool {
+    message.starts_with("未配置") || message.contains("凭据") || message.contains("API Key")
+}
+
+fn repair_for(message: &str, service: Option<Service>, model: &GlosynApp) -> Option<Repair> {
+    if message.contains("OCR") && message.contains("语言包") {
+        return Some(Repair::LanguagePack);
+    }
+    if message.contains("管理员") && (message.contains("窗口") || message.contains("取词")) {
+        return Some(Repair::Screenshot);
+    }
+    let service = service?;
+    if credential_error(message) {
+        return Some(Repair::Configure(service));
+    }
+    if model.replacing() || model.bubble.dirty || !message.contains("超时") {
+        return None;
+    }
+    let mut alternatives = model.bubble.cards.iter().filter(|card| {
+        card.service != service
+            && !matches!(card.service, Service::Dictionary | Service::SavedResult)
+    });
+    if let Some(card) = alternatives.clone().find(|card| card.complete()) {
+        return Some(Repair::Switch(card.service));
+    }
+    alternatives
+        .find(|card| {
+            card.error
+                .as_deref()
+                .is_some_and(|message| !credential_error(message) && message != "已停止生成")
+        })
+        .map(|card| Repair::RetryAlternate(card.service))
+}
+
 impl Panel {
+    fn error_bar(
+        &self,
+        id: &str,
+        message: &str,
+        service: Option<Service>,
+        retry: Option<UiAction>,
+        cx: &App,
+    ) -> Div {
+        let model = self.model.read(cx);
+        let repair = repair_for(message, service, model);
+        let button_id = format!("repair-{id}");
+        let mut bar = row().w_full().flex_wrap().gap_1().py_1().text_sm().child(
+            div()
+                .min_w_0()
+                .text_color(cx.theme().danger)
+                .child(message.to_owned()),
+        );
+        if let Some(repair) = repair {
+            let button = match repair {
+                Repair::LanguagePack => command(button_id, "安装语言包")
+                    .on_click(|_, _, cx| cx.open_url("ms-settings:regionlanguage")),
+                Repair::Screenshot => command(button_id, "改用截图 OCR")
+                    .on_click(panel_action(&self.model, UiAction::BeginSnip)),
+                Repair::Configure(service) => command(button_id, "去配置").on_click(panel_action(
+                    &self.model,
+                    UiAction::OpenServiceSettings { service },
+                )),
+                Repair::Switch(service) => command(
+                    button_id,
+                    format!("切换到 {}", service.label(&model.settings.services)),
+                )
+                .on_click(panel_action(&self.model, UiAction::SetPrimary { service })),
+                Repair::RetryAlternate(service) => command(
+                    button_id,
+                    format!("改用 {}", service.label(&model.settings.services)),
+                )
+                .on_click(panel_action(&self.model, UiAction::Retry { service })),
+            };
+            bar = bar.child(button);
+        }
+        if let Some(retry) = retry
+            && message != "已停止生成"
+            && (service.is_none() || !credential_error(message))
+        {
+            bar = bar.child(
+                command(format!("retry-error-{id}"), "重试")
+                    .on_click(panel_action(&self.model, retry)),
+            );
+        }
+        bar
+    }
+
+    fn translation_notice(&self, note: &crate::app::Notice, cx: &App) -> AnyElement {
+        if note.error && repair_for(&note.text, None, self.model.read(cx)).is_some() {
+            return self
+                .error_bar("notice", &note.text, None, None, cx)
+                .into_any_element();
+        }
+        notice(note, cx)
+    }
+
     fn result_copy_button(
         &self,
         id: &str,
@@ -548,27 +924,14 @@ impl Panel {
 }
 
 fn pos_badge(pos: &str, cx: &App) -> Div {
-    let color = if pos.starts_with('v') || pos == "aux." {
-        cx.theme().success
-    } else if pos.starts_with('n') || pos == "pl." {
-        cx.theme().accent_foreground
-    } else if pos.starts_with('a') {
-        rgb(if cx.theme().is_dark() {
-            0xffce75
-        } else {
-            0x854809
-        })
-        .into()
-    } else {
-        cx.theme().muted_foreground
-    };
+    let color = Hsla::from(style::pos_ink(pos, cx.theme().is_dark()));
     div()
         .flex_shrink_0()
         .px_1()
         .rounded(px(4.))
         .text_xs()
         .text_color(color)
-        .bg(color.opacity(0.12))
+        .bg(color.opacity(0.08))
         .child(pos.to_owned())
 }
 
@@ -644,7 +1007,11 @@ impl Panel {
             .ghost()
             .selected(expanded)
             .flex_shrink_0()
-            .tooltip("展开对比其他已启用翻译引擎的结果，点击任意译文可设为首选")
+            .tooltip(if m.replacing() {
+                "展开对比其他已启用翻译引擎的结果，点击任意译文可设为首选"
+            } else {
+                "展开对照，按 ← / → 或在底栏滚动切换译文"
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if expanded {
                     this.pending_compare_scroll = false;
@@ -655,7 +1022,7 @@ impl Panel {
                     this.model.update(cx, |app, _| {
                         if app.has_deferred_services() {
                             app.dispatch_deferred_services();
-                            app.wake.send();
+                            app.request_ui_refresh();
                         }
                     });
                 }
@@ -699,24 +1066,18 @@ impl Panel {
                             .child(service.label(&m.settings.services).to_owned()),
                     );
                 if let Some(err) = failed {
-                    let configure = err.starts_with("未配置") || err.contains("凭据");
-                    item = item
-                        .child(div().text_sm().text_color(cx.theme().danger).child(err))
-                        .child(if configure {
-                            command(format!("alt-config-{}", service.name()), "去配置").on_click(
-                                action(&self.model, move |app| {
-                                    app.open_settings_for_service(service)
-                                }),
-                            )
-                        } else {
-                            command(format!("alt-retry-{}", service.name()), "重试")
-                                .on_click(action(&self.model, move |app| app.retry_card(service)))
-                        });
+                    item = item.child(self.error_bar(
+                        &format!("alt-{}", service.name()),
+                        &err,
+                        Some(service),
+                        Some(UiAction::Retry { service }),
+                        cx,
+                    ));
                 } else {
                     item = if preview.is_empty() && !card.is_terminal() {
                         item.child(loading_lines(cx))
                     } else {
-                        item.child(div().text_sm().line_height(relative(1.6)).child(preview))
+                        item.child(div().text_sm().line_height(relative(1.62)).child(preview))
                     };
                 }
                 if card.complete() {
@@ -727,7 +1088,7 @@ impl Panel {
                             this.compare_run = None;
                             this.model.update(cx, |app, _| {
                                 app.choose_primary(service);
-                                app.wake.send();
+                                app.request_ui_refresh();
                             });
                             cx.notify();
                         }));
@@ -751,10 +1112,10 @@ impl Panel {
                 ));
         }
         let copy_only = m.replacement_copy_only();
-        if let Some(value) = m.replacement_text()
+        if let Some(value) = m.replacement_output_text()
             && !copy_only
         {
-            dock = dock.child(self.copy_button("replace-copy", value.to_owned(), cx));
+            dock = dock.child(self.copy_button("replace-copy", value, cx));
         }
         if m.replacement_key().is_some() && !m.replacement_writing() {
             dock = dock.child(
@@ -768,10 +1129,26 @@ impl Panel {
             );
         }
         let accept = action(&self.model, GlosynApp::accept_replacement);
+        let bilingual = m.replacement_bilingual();
         let confirm = if copy_only {
-            self.copy_label_button("confirm-replace".into(), "复制译文  Enter", accept, cx)
+            self.copy_label_button(
+                "confirm-replace".into(),
+                if bilingual {
+                    "复制双语  Enter"
+                } else {
+                    "复制译文  Enter"
+                },
+                accept,
+                cx,
+            )
         } else {
-            let label = if m.replacement_uses_paste_fallback() {
+            let label = if bilingual {
+                if m.replacement_uses_paste_fallback() {
+                    "粘贴双语  Enter"
+                } else {
+                    "替换双语  Enter"
+                }
+            } else if m.replacement_uses_paste_fallback() {
                 "粘贴替换  Enter"
             } else {
                 "替换  Enter"
@@ -820,8 +1197,8 @@ impl Panel {
         };
         let revision = m.window_revision;
         if compact {
-            let result = m.minimal_text();
-            let pair = dictionary_pair(
+            let mut memo = self.merged_dictionary.borrow_mut();
+            let pair = cached_dictionary_pair(
                 &m.bubble.cards,
                 m.settings.merge_dictionary_cards
                     && !m.replacing()
@@ -830,11 +1207,13 @@ impl Panel {
                         m.minimal.service,
                         None | Some(Service::Dictionary | Service::YoudaoWeb)
                     ),
+                Some(&mut memo),
             );
             let dictionary = pair
                 .as_ref()
                 .map(|pair| pair.entry.as_ref())
                 .or(m.minimal.dictionary.as_ref());
+            let result = minimal_body(m.minimal_text(), dictionary);
             let derived = m
                 .minimal
                 .service
@@ -958,6 +1337,91 @@ impl Panel {
                         .on_click(action(&model, GlosynApp::toggle_replacement_polish)),
                 );
                 top = top.child(route);
+                let tone_service = m.replacement_tone_service_label();
+                let can_tone = m.can_tone_replacement() && !locked;
+                let tone_tip = match tone_service {
+                    Some(service) => format!("使用 {service} 调整语气"),
+                    None => "需启用支持润色的翻译服务（Bilibili 或大模型）".to_owned(),
+                };
+                let mut tone_row = row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .child(div().text_color(cx.theme().muted_foreground).child("语气"));
+                for (slug, label) in GlosynApp::replacement_tone_options() {
+                    let active = m.replacement_toning() == Some(slug);
+                    let tip = tone_tip.clone();
+                    tone_row = tone_row.child(
+                        command(format!("replace-tone-{slug}"), label)
+                            .ghost()
+                            .text_xs()
+                            .h(rems(1.65))
+                            .px_1()
+                            .selected(active)
+                            .disabled(locked || !can_tone)
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let request = this
+                                    .model
+                                    .update(cx, |app, _| app.toggle_replacement_tone(slug));
+                                if let Some((request_id, rx)) = request {
+                                    cx.spawn(async move |panel, cx| {
+                                        let result = match rx.await {
+                                            Ok(result) => result,
+                                            Err(_) => Err("语气调整已取消。".to_owned()),
+                                        };
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            panel.model.update(cx, |app, _| {
+                                                app.finish_replacement_tone(request_id, result);
+                                                app.request_ui_refresh();
+                                            });
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if m.replacement_tone_pending() {
+                    tone_row = tone_row.child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("调整中…"),
+                    );
+                }
+                let bilingual_tip = if polishing {
+                    "润色结果与原文同语种，不适用双语写回"
+                } else {
+                    "写回或复制时，在译文后附上原文"
+                };
+                tone_row = tone_row.child(div().flex_1()).child(
+                    command("replace-bilingual", "双语写回")
+                        .ghost()
+                        .text_xs()
+                        .h(rems(1.65))
+                        .px_1()
+                        .selected(m.replacement_bilingual())
+                        .aria_expanded(m.replacement_bilingual())
+                        .disabled(locked || !m.can_toggle_replacement_bilingual())
+                        .tooltip(bilingual_tip)
+                        .on_click(action(&model, GlosynApp::toggle_replacement_bilingual)),
+                );
+                top = top.child(tone_row);
+                if let Some(error) = m.replacement_tone_error() {
+                    top = top.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    );
+                }
                 if let Some(pair) = m.suggested_pair() {
                     top = top.child(
                         row()
@@ -1050,12 +1514,19 @@ impl Panel {
                     )
                     .child(text("ocr-source", source.to_owned()));
             } else if let Some(err) = &m.minimal.error {
-                content = content.child(div().text_color(cx.theme().danger).child(err.clone()));
-                if m.can_retry_minimal() {
-                    content = content.child(
-                        command("retry", "重试").on_click(action(&model, GlosynApp::retry_minimal)),
-                    );
-                }
+                let failed = m
+                    .bubble
+                    .cards
+                    .iter()
+                    .find(|card| card.error.as_ref() == Some(err))
+                    .map(|card| card.service);
+                content = content.child(self.error_bar(
+                    "minimal",
+                    err,
+                    failed,
+                    m.can_retry_minimal().then_some(UiAction::RetryMinimal),
+                    cx,
+                ));
             } else if m.minimal.loading || m.minimal.recognizing {
                 if m.minimal.recognizing {
                     content = content.child("正在识别截图文字…");
@@ -1069,11 +1540,11 @@ impl Panel {
                         .text_size(rems(15. / 14.)),
                 );
             } else if m.replacing() {
-                if let Some(value) = m.replacement_text() {
+                if let Some(value) = m.replacement_output_text() {
                     content = content.child(
                         div()
-                            .line_height(relative(1.6))
-                            .child(text("replace-preview", value.to_owned())),
+                            .line_height(relative(1.62))
+                            .child(text("replace-preview", value)),
                     );
                     if let Some(check) = m.replacement_back_translation() {
                         let message = if check.loading {
@@ -1083,7 +1554,7 @@ impl Panel {
                         };
                         let preview = message.split_whitespace().collect::<Vec<_>>().join(" ");
                         content = content.child(
-                            style::surface(cx)
+                            style::paper(cx)
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -1128,19 +1599,29 @@ impl Panel {
                     content = content.child(loading_lines(cx));
                 }
             } else if !result.is_empty()
-                && !dictionary
-                    .is_some_and(|entry| result.trim().eq_ignore_ascii_case(entry.headword.trim()))
                 && !pair
                     .as_ref()
                     .is_some_and(|pair| pair.covers_translation(result))
                 && (m.minimal.service != Some(Service::Dictionary) || dictionary.is_none())
             {
-                content = content.child(markdown::render_result(
+                content = content.child(translation_body(
                     "minimal-result",
                     &derived,
+                    result,
                     m.minimal.streaming,
                     cx,
                 ));
+            }
+            if !m.replacing()
+                && m.minimal.ocr_text.is_none()
+                && let Some(card) = m
+                    .bubble
+                    .cards
+                    .iter()
+                    .find(|card| Some(card.service) == m.minimal.service)
+                && let Some(section) = thinking_section(&model, card, "minimal", m, cx)
+            {
+                content = content.child(section);
             }
             if let Some(d) = dictionary
                 && !m.replacing()
@@ -1148,6 +1629,7 @@ impl Panel {
             {
                 content = content.child(self.dictionary("minimal", d, cx));
             }
+            drop(memo);
             if !m.replacing() && m.minimal.ocr_text.is_none() {
                 let suggestions = self.cached_suggestions(m, &m.bubble.source);
                 if let Some(strip) = spelling_suggestions_bar(&model, m, "mini", &suggestions.1, cx)
@@ -1186,8 +1668,6 @@ impl Panel {
             if let Some((prefix, source)) = naming_source {
                 content = content.child(
                     div()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
                         .pt(px(8.))
                         .text_color(cx.theme().muted_foreground)
                         .child(self.naming_buttons(prefix, &source, &m.settings.copy_formats, cx)),
@@ -1198,13 +1678,13 @@ impl Panel {
                 .items_center()
                 .px(px(6.))
                 .h(rems(3.))
-                .bg(cx.theme().sidebar)
-                .border_t_1()
-                .border_color(cx.theme().border);
+                .on_scroll(cx.listener(Self::cycle_scroll))
+                .bg(cx.theme().sidebar);
             if let Some(n) = &m.notice
                 && inline_notice.is_none()
+                && m.minimal.error.as_ref() != Some(&n.text)
             {
-                bottom = bottom.child(div().px_3().pb_1().child(notice(n, cx)));
+                bottom = bottom.child(div().px_3().pb_1().child(self.translation_notice(n, cx)));
             }
             let compare = self.replacement_editor.is_none()
                 && !m.replacement_writing()
@@ -1292,7 +1772,8 @@ impl Panel {
                             .primary(),
                         );
                 } else {
-                    let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some();
+                    let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some()
+                        || m.can_show_snip_overlay();
                     dock = dock
                         .when_some(inline_notice.filter(|_| !compare_open), |r, n| {
                             r.child(notice(n, cx))
@@ -1341,6 +1822,16 @@ impl Panel {
                             tool("repeat-snip-mini", "crop", repeat_tip)
                                 .flex_shrink_0()
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
+                        )
+                    })
+                    .when(m.can_show_snip_overlay(), |row| {
+                        row.child(
+                            command("snip-overlay-mini", "叠字")
+                                .ghost()
+                                .px_1()
+                                .text_xs()
+                                .tooltip("在截图原位显示译文  Alt+O")
+                                .on_click(action(&model, GlosynApp::show_snip_overlay)),
                         )
                     })
                     .child(
@@ -1400,11 +1891,7 @@ impl Panel {
             let has_profiles = super::llm_style_available(m);
             let compact_profiles = has_profiles
                 && compact_style_query(&m.bubble.source, m.bubble.llm_profile_override.is_some());
-            let mut actions = row()
-                .flex_wrap()
-                .pt_1()
-                .border_t_1()
-                .border_color(cx.theme().border);
+            let mut actions = row().flex_wrap().pt_1();
             if has_text {
                 if m.bubble.local_ocr {
                     actions = actions.child(
@@ -1436,7 +1923,7 @@ impl Panel {
                         command("screenshot", "截图翻译")
                             .icon(Icon::empty().path("icons/crop.svg"))
                             .ghost()
-                            .on_click(action(&model, |m| m.begin_snip())),
+                            .on_click(panel_action(&model, UiAction::BeginSnip)),
                     )
                     .child(
                         command("paste", "粘贴并翻译")
@@ -1514,9 +2001,9 @@ impl Panel {
                     .bg(cx.theme().muted)
                     .border_1()
                     .border_color(if composer_focused {
-                        cx.theme().accent.opacity(0.45)
+                        cx.theme().accent_foreground.opacity(0.68)
                     } else {
-                        cx.theme().border
+                        cx.theme().border.opacity(0.)
                     })
                     .child(
                         Textarea::new(input)
@@ -1538,7 +2025,7 @@ impl Panel {
                         },
                     );
                 let completions = if m.bubble.dirty && has_text {
-                    slash_commands_bar(&model, &m.bubble.source, &m.settings, cx)
+                    slash_commands_bar(&model, slash_suggestions(m), self.slash_index, cx)
                         .or_else(|| prefix_completions_bar(&model, &suggestions.0, cx))
                 } else {
                     None
@@ -1634,7 +2121,7 @@ impl Panel {
             let failed = visible.filter(|c| c.error.is_some()).count();
             let pending = count - completed - failed;
             if m.bubble.recognizing {
-                content = content.child(style::surface(cx).p_3().child("正在识别截图文字…"));
+                content = content.child(style::paper(cx).p_3().child("正在识别截图文字…"));
             }
             if count > 0 || m.bubble.lexical.is_some() {
                 content = content.child(div().px(px(14.)).py_1().child(self.result_cards(cx)));
@@ -1642,7 +2129,7 @@ impl Panel {
                     && !m.bubble.cards.iter().any(|c| c.dictionary.is_some())
                 {
                     content = content.child(
-                        style::surface(cx)
+                        style::paper(cx)
                             .mx(px(14.))
                             .p_3()
                             .child(self.dictionary("lexical", d, cx)),
@@ -1659,13 +2146,11 @@ impl Panel {
                     .map(str::to_owned);
                 let mut status = row()
                     .px(px(14.))
-                    .py_1()
+                    .py_2()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .border_t_1()
-                    .border_color(cx.theme().border);
+                    .text_color(cx.theme().muted_foreground);
                 if let Some(n) = &m.notice {
-                    status = status.child(notice(n, cx));
+                    status = status.child(self.translation_notice(n, cx));
                 } else if let Some(hk) = hk {
                     status = status.child(style::kbd(hk, cx)).child("复制首选");
                 }
@@ -1687,6 +2172,16 @@ impl Panel {
                         m.selection_paused,
                         cx,
                     ));
+                }
+                if m.can_show_snip_overlay() {
+                    status = status.child(
+                        command("snip-overlay", "原位叠字")
+                            .ghost()
+                            .px_1()
+                            .text_xs()
+                            .tooltip("在截图原位显示译文  Alt+O")
+                            .on_click(action(&model, GlosynApp::show_snip_overlay)),
+                    );
                 }
                 if has_text && let Some(region) = &m.last_snip_region {
                     let tip = if region.text_only {
@@ -1718,6 +2213,13 @@ impl Panel {
         };
         v_flex()
             .size_full()
+            .when(compact, |panel| {
+                panel.on_scroll(cx.listener(|panel, event, window, cx| {
+                    if panel.translation_scroll.max_offset().y <= px(0.) {
+                        panel.cycle_scroll(event, window, cx);
+                    }
+                }))
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1939,7 +2441,7 @@ impl Panel {
                     if event.click_count >= 2 {
                         this.model.update(cx, |m, _| {
                             m.reset_bubble_width();
-                            m.wake.send();
+                            m.request_ui_refresh();
                         });
                     }
                 }),
@@ -2055,7 +2557,7 @@ impl Panel {
                         .any(|card| card.service == service && card.run_id == run_id)
                     {
                         app.refine_card(service, instruction);
-                        app.wake.send();
+                        app.request_ui_refresh();
                     }
                 });
                 this.focus.focus(window, cx);
@@ -2085,7 +2587,7 @@ impl Panel {
                         this.fields.retain(|name, _| !name.starts_with("refine-"));
                         this.model.update(cx, |app, _| {
                             app.refine_card(service, instruction.to_owned());
-                            app.wake.send();
+                            app.request_ui_refresh();
                         });
                         cx.notify();
                     })),
@@ -2120,7 +2622,12 @@ impl Panel {
         let mut content = v_flex().gap_2();
         let primary = m.primary_card().map(|c| c.service);
         let keyboard_selected = self.selected_card_service(m);
-        let pair = dictionary_pair(&m.bubble.cards, m.settings.merge_dictionary_cards);
+        let mut memo = self.merged_dictionary.borrow_mut();
+        let pair = cached_dictionary_pair(
+            &m.bubble.cards,
+            m.settings.merge_dictionary_cards,
+            Some(&mut memo),
+        );
         let multiple = m
             .bubble
             .cards
@@ -2160,11 +2667,12 @@ impl Panel {
             let selected = primary == Some(svc);
             let speak_id = format!("speak-{}", source.service.name());
             let playing = crate::audio::is_playing(&speak_id);
+            let focused = keyboard_selected == Some(fold_service);
             let mut secondary = row()
                 .gap(px(2.))
-                .when(!playing && card.error.is_none(), |tools| {
+                .when(!playing && !focused && card.error.is_none(), |tools| {
                     tools
-                        .opacity(0.83)
+                        .opacity(0.68)
                         .group_hover("result-card", |style| style.opacity(1.))
                 })
                 .when(can_choose && !selected, |tools| {
@@ -2172,7 +2680,7 @@ impl Panel {
                         command(format!("primary-{id}"), "设为首选")
                             .ghost()
                             .px_1()
-                            .on_click(action(&model, move |app| app.choose_primary(svc))),
+                            .on_click(panel_action(&model, UiAction::SetPrimary { service: svc })),
                     )
                 })
                 .when_some(card.elapsed, |tools, elapsed| {
@@ -2180,12 +2688,39 @@ impl Panel {
                         div()
                             .text_xs()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
                             .child(format!("{} ms", elapsed.as_millis())),
                     )
                 });
             let can_refine = card.complete() && svc.supports_polish() && !m.bubble.dirty;
             let refine_open = can_refine && self.expanded_refine == Some((svc, card.run_id));
+            let can_bilingual = card.complete()
+                && !m.replacing()
+                && !m.bubble.dirty
+                && merged.is_none()
+                && !matches!(svc, Service::Dictionary | Service::SavedResult)
+                && derived.is_some_and(|value| has_multiple_segments(&m.bubble.source, &value.raw));
+            if can_bilingual {
+                let run_id = card.run_id;
+                let bilingual_open = self.bilingual.is_active(run_id, svc);
+                secondary = secondary.child(
+                    command(format!("bilingual-toggle-{id}"), "双语对照")
+                        .ghost()
+                        .px_1()
+                        .text_xs()
+                        .selected(bilingual_open)
+                        .aria_expanded(bilingual_open)
+                        .tooltip("多段对齐双语视图")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.bilingual.toggle(run_id, svc);
+                            this.fields
+                                .retain(|name, _| !name.starts_with("bilingual-"));
+                            if !this.bilingual.is_active(run_id, svc) {
+                                this.focus.focus(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             if can_refine {
                 let run_id = card.run_id;
                 secondary = secondary.child(
@@ -2226,7 +2761,7 @@ impl Panel {
             if card.streaming || !card.finished {
                 secondary = secondary.child(
                     tool(format!("stop-{id}"), "square", "停止")
-                        .on_click(action(&model, move |app| app.stop_card(svc))),
+                        .on_click(panel_action(&model, UiAction::Stop { service: svc })),
                 );
             } else if svc != Service::SavedResult {
                 let tip = if merged.is_some() {
@@ -2238,34 +2773,39 @@ impl Panel {
                 };
                 secondary = secondary.child(
                     tool(format!("retry-{id}"), "rotate-cw", tip)
-                        .on_click(action(&model, move |app| app.retry_card(svc))),
+                        .on_click(panel_action(&model, UiAction::Retry { service: svc })),
                 );
             }
             let mut head = row()
                 .flex_wrap()
                 .gap_1()
-                .child(style::dot(style::service_color(fold_service)))
+                .child(
+                    style::dot(style::service_color(fold_service)).when(!focused, |dot| {
+                        dot.opacity(0.55)
+                            .group_hover("result-card", |dot| dot.opacity(1.))
+                    }),
+                )
                 .child(
                     command(format!("fold-{id}"), label.to_owned())
                         .ghost()
                         .px_1()
                         .max_w(rems(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if focused {
+                            cx.theme().foreground
+                        } else {
+                            cx.theme().muted_foreground
+                        })
                         .aria_expanded(!anchor.collapsed)
                         .when(anchor.collapsed, |button| {
                             button.icon(Icon::empty().path("icons/chevron-right.svg"))
                         })
                         .tooltip("展开或折叠")
-                        .on_click(action(&model, move |app| {
-                            if let Some(card) = app
-                                .bubble
-                                .cards
-                                .iter_mut()
-                                .find(|card| card.service == fold_service)
-                            {
-                                card.collapsed = !card.collapsed;
-                            }
-                        })),
+                        .on_click(panel_action(
+                            &model,
+                            UiAction::ToggleCard {
+                                service: fold_service,
+                            },
+                        )),
                 )
                 .when(can_choose && selected, |head| {
                     head.child(
@@ -2290,17 +2830,20 @@ impl Panel {
                     cx,
                 ));
             }
-            let mut body = style::surface(cx)
+            let mut body = style::paper(cx)
                 .id(format!("result-card-{id}"))
                 .group("result-card")
-                .when(keyboard_selected == Some(fold_service), |card| {
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.))
+                .when(focused, |card| {
                     card.border_color(cx.theme().accent_foreground)
                 })
                 .flex()
                 .flex_col()
-                .px(px(13.))
-                .gap_1()
-                .py_2()
+                .px(px(14.))
+                .gap(px(6.))
+                .pt(px(8.))
+                .pb(px(12.))
                 .child(head);
             if !anchor.collapsed {
                 if let Some(pair) = merged
@@ -2321,26 +2864,36 @@ impl Panel {
                     );
                 }
                 if let Some(err) = &card.error {
-                    body = body.child(div().text_color(cx.theme().danger).child(err.clone()));
-                    if err.starts_with("未配置") || err.contains("凭据") {
-                        body = body.child(command(format!("configure-{id}"), "去配置").on_click(
-                            action(&model, move |app| app.open_settings_for_service(svc)),
-                        ));
-                    } else if err != "已停止生成" {
-                        body = body.child(
-                            command(format!("retry-error-{id}"), "重试")
-                                .on_click(action(&model, move |app| app.retry_card(svc))),
-                        );
-                    }
+                    body = body.child(self.error_bar(
+                        &id,
+                        err,
+                        Some(svc),
+                        Some(UiAction::Retry { service: svc }),
+                        cx,
+                    ));
                 }
-                if !card.text.is_empty()
+                if can_bilingual
+                    && let Some(value) = derived
+                    && let Some(section) = self.bilingual_panel(card, value, m, cx)
+                {
+                    body = body.child(section);
+                } else if !card.text.is_empty()
                     && (svc != Service::Dictionary || dictionary.is_none())
                     && !merged.is_some_and(|pair| pair.covers_translation(&card.text))
                     && let Some(value) = self.result_text.get(svc)
                 {
                     body = body.child(div().w_full().min_w_0().text_size(rems(15. / 14.)).child(
-                        markdown::render_result(&format!("result-{id}"), value, card.streaming, cx),
+                        translation_body(
+                            &format!("result-{id}"),
+                            value,
+                            &value.raw,
+                            card.streaming,
+                            cx,
+                        ),
                     ));
+                }
+                if let Some(section) = thinking_section(&model, card, &id, m, cx) {
+                    body = body.child(section);
                 }
                 if let Some(entry) = dictionary {
                     body = body.child(self.dictionary(&id, entry, cx));
@@ -2355,19 +2908,10 @@ impl Panel {
                     if naming::is_identifier_like(&plain)
                         && !naming::same_words(&m.bubble.source, &plain)
                     {
-                        body = body.child(
-                            div()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .pt_1()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.naming_buttons(
-                                    &id,
-                                    &plain,
-                                    &m.settings.copy_formats,
-                                    cx,
-                                )),
-                        );
+                        body =
+                            body.child(div().pt_1().text_color(cx.theme().muted_foreground).child(
+                                self.naming_buttons(&id, &plain, &m.settings.copy_formats, cx),
+                            ));
                     }
                 }
                 if refine_open {
@@ -2377,6 +2921,574 @@ impl Panel {
             content = content.child(body);
         }
         content
+    }
+
+    fn bilingual_source_lang(m: &GlosynApp) -> &str {
+        let detected = m.bubble.detected.trim();
+        if !detected.is_empty() && detected != "unknown" && detected != "latin" {
+            return detected;
+        }
+        if !m.bubble.source_lang.is_empty() && m.bubble.source_lang != "auto" {
+            return m.bubble.source_lang.as_str();
+        }
+        ""
+    }
+
+    fn bilingual_panel(
+        &self,
+        card: &CardState,
+        value: &markdown::ResultText,
+        m: &GlosynApp,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let service = card.service;
+        if !self.bilingual.is_active(card.run_id, service) {
+            return None;
+        }
+        self.bilingual.ensure_doc(
+            card.run_id,
+            service,
+            Self::bilingual_source_lang(m),
+            &m.bubble.target_lang,
+            &m.bubble.source,
+            &value.raw,
+        );
+        let stamp = self.bilingual.stamp.get();
+        let doc_ref = self.bilingual.doc.borrow();
+        let doc = doc_ref.as_ref()?;
+        let segment_count = doc.segments.len();
+        let page = segment_page(segment_count, self.bilingual.page.get());
+        self.bilingual.page.set(page.page);
+        let can_refine_service = service.supports_polish();
+        let mut header = row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child("双语对照"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{segment_count} 段 · 仅本地修改，不改原结果")),
+            )
+            .child(div().flex_1());
+        if page.page_count > 1 {
+            let prev_page = page.page.saturating_sub(1);
+            let next_page = page.page + 1;
+            header = header
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("第 {}/{} 页", page.page + 1, page.page_count)),
+                )
+                .child(
+                    command(format!("bilingual-prev-{stamp}"), "上一页")
+                        .ghost()
+                        .text_xs()
+                        .h(rems(1.65))
+                        .px_1()
+                        .disabled(page.page == 0)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_bilingual_page(stamp, prev_page, window, cx);
+                        })),
+                )
+                .child(
+                    command(format!("bilingual-next-{stamp}"), "下一页")
+                        .ghost()
+                        .text_xs()
+                        .h(rems(1.65))
+                        .px_1()
+                        .disabled(page.page + 1 >= page.page_count)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_bilingual_page(stamp, next_page, window, cx);
+                        })),
+                );
+        }
+        let copy_id = "bilingual-copy-markdown";
+        let copy_button_id = copy_id.to_owned();
+        let copy_panel = cx.weak_entity();
+        header = header.child(
+            command(copy_id, "复制 Markdown")
+                .ghost()
+                .text_xs()
+                .h(rems(1.65))
+                .px_1()
+                .tooltip("复制整篇双语 Markdown")
+                .when(self.copy_feedback_active(copy_id), |button| {
+                    button.icon(copy_check(cx)).accessibility_label("已复制")
+                })
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        copy_panel.update(cx, |panel, cx| {
+                            let Some(markdown) = panel.bilingual.markdown() else {
+                                return;
+                            };
+                            let previous = panel
+                                .model
+                                .read(cx)
+                                .notice
+                                .as_ref()
+                                .map(|notice| notice.expires);
+                            panel.model.update(cx, |app, _| {
+                                app.copy_text(&markdown, "已复制双语 Markdown");
+                            });
+                            if panel.model.read(cx).notice.as_ref().is_some_and(|notice| {
+                                !notice.error && previous != Some(notice.expires)
+                            }) {
+                                panel.mark_copy_feedback(copy_button_id.clone(), cx);
+                            } else if panel.copy_feedback_until.remove(&copy_button_id).is_some() {
+                                cx.notify();
+                            }
+                        });
+                }),
+        );
+        let mut list = v_flex().gap_2();
+        for (offset, segment) in doc.segments[page.start..page.end].iter().enumerate() {
+            let index = page.start + offset;
+            let seg_id = segment.id;
+            let pending = self.bilingual.jobs.borrow().is_pending(seg_id);
+            let error = self.bilingual.errors.borrow().get(&seg_id).cloned();
+            let editing = self.bilingual.editing.get();
+            let refine_active = editing == Some((seg_id, true));
+            let edit_active = editing == Some((seg_id, false));
+            let can_refine_seg = can_refine_service && !segment.source.trim().is_empty();
+            let refine_tip = if !can_refine_service {
+                "当前服务不支持微调，请切换支持润色的服务"
+            } else if segment.source.trim().is_empty() {
+                "该段没有原文，无法微调"
+            } else {
+                "微调该段译文"
+            };
+            let mut actions = row().gap_1().items_center().child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{:02}", index + 1)),
+            );
+            if pending {
+                actions = actions.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("处理中…"),
+                );
+            }
+            actions = actions.child(div().flex_1());
+            actions = actions.child(
+                command(format!("bilingual-retranslate-{stamp}-{seg_id}"), "重译")
+                    .ghost()
+                    .text_xs()
+                    .h(rems(1.65))
+                    .px_1()
+                    .disabled(pending || segment.source.trim().is_empty())
+                    .tooltip(if segment.source.trim().is_empty() {
+                        "该段没有原文，无法重译"
+                    } else {
+                        "用当前服务重译该段"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_bilingual_request_by_id(
+                            stamp,
+                            seg_id,
+                            SegmentOperation::Retranslate,
+                            cx,
+                        );
+                    })),
+            );
+            actions = actions.child(
+                command(format!("bilingual-refine-{stamp}-{seg_id}"), "微调")
+                    .ghost()
+                    .text_xs()
+                    .h(rems(1.65))
+                    .px_1()
+                    .selected(refine_active)
+                    .aria_expanded(refine_active)
+                    .disabled(pending || !can_refine_seg)
+                    .tooltip(refine_tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_bilingual_input_by_id(stamp, seg_id, true, window, cx);
+                    })),
+            );
+            actions = actions.child(
+                command(format!("bilingual-edit-{stamp}-{seg_id}"), "编辑")
+                    .ghost()
+                    .text_xs()
+                    .h(rems(1.65))
+                    .px_1()
+                    .selected(edit_active)
+                    .aria_expanded(edit_active)
+                    .disabled(pending)
+                    .tooltip("仅修改该段本地译文")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_bilingual_input_by_id(stamp, seg_id, false, window, cx);
+                    })),
+            );
+            let mut item = v_flex()
+                .gap_1()
+                .p_2()
+                .rounded(px(8.))
+                .bg(cx.theme().muted)
+                .child(actions)
+                .child(
+                    div()
+                        .text_sm()
+                        .line_height(relative(1.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if segment.source.is_empty() {
+                            "（无原文）".to_owned()
+                        } else {
+                            segment.source.clone()
+                        }),
+                )
+                .child(div().text_sm().line_height(relative(1.6)).child(
+                    if segment.translation.is_empty() {
+                        "（尚未翻译）".to_owned()
+                    } else {
+                        segment.translation.clone()
+                    },
+                ));
+            if refine_active || edit_active {
+                let mode = if refine_active { "refine" } else { "edit" };
+                let field_key = format!("bilingual-{mode}-{stamp}-{seg_id}-{}", service.name());
+                if let Some((input, _, _)) = self.fields.get(&field_key) {
+                    item = item.child(Input::new(input).small().w_full());
+                }
+            }
+            if let Some(error) = error {
+                item = item.child(div().text_xs().text_color(cx.theme().danger).child(error));
+            }
+            list = list.child(item);
+        }
+        let section = v_flex()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(header);
+        Some(if segment_count == 0 {
+            section.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("暂无可对照的段落。"),
+            )
+        } else {
+            section.child(list)
+        })
+    }
+
+    fn set_bilingual_page(
+        &mut self,
+        stamp: u64,
+        requested: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bilingual.stamp.get() != stamp || !self.bilingual.open.get() {
+            return;
+        }
+        let count = self
+            .bilingual
+            .doc
+            .borrow()
+            .as_ref()
+            .map_or(0, |doc| doc.segments.len());
+        let page = segment_page(count, requested).page;
+        if self.bilingual.page.get() == page {
+            return;
+        }
+        self.bilingual.page.set(page);
+        let had_editing = self.bilingual.editing.get().is_some();
+        self.bilingual.editing.set(None);
+        self.fields
+            .retain(|name, _| !name.starts_with("bilingual-"));
+        if had_editing {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_bilingual_request_by_id(
+        &mut self,
+        stamp: u64,
+        segment_id: usize,
+        operation: SegmentOperation,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, segment)) = self.bilingual.current_segment(stamp, segment_id) else {
+            return;
+        };
+        self.start_bilingual_request(&key, &segment, operation, cx);
+    }
+
+    fn toggle_bilingual_input_by_id(
+        &mut self,
+        stamp: u64,
+        segment_id: usize,
+        refine: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, segment)) = self.bilingual.current_segment(stamp, segment_id) else {
+            return;
+        };
+        self.toggle_bilingual_input(&key, &segment, refine, window, cx);
+    }
+
+    fn start_bilingual_request(
+        &mut self,
+        key: &DocKey,
+        segment: &BilingualSegment,
+        operation: SegmentOperation,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bilingual.open.get() || self.bilingual.jobs.borrow().is_pending(segment.id) {
+            return;
+        }
+        let valid = {
+            let doc = self.bilingual.doc.borrow();
+            doc.as_ref().is_some_and(|doc| {
+                doc.key == *key
+                    && doc.segment(segment.id).is_some_and(|current| {
+                        current.source == segment.source
+                            && current.translation == segment.translation
+                    })
+            })
+        };
+        if !valid {
+            return;
+        }
+        let Some(request) = self.bilingual.jobs.borrow_mut().begin(key, segment) else {
+            return;
+        };
+        self.bilingual.errors.borrow_mut().remove(&segment.id);
+        self.bilingual.editing.set(None);
+        self.fields
+            .retain(|name, _| !name.starts_with("bilingual-"));
+        let request_segment = segment.clone();
+        let key_for_app = key.clone();
+        let Some(rx) = self.model.update(cx, |app, _| {
+            app.request_bilingual_segment(&key_for_app, &request_segment, operation)
+        }) else {
+            self.bilingual.jobs.borrow_mut().cancel(request.segment_id);
+            self.bilingual
+                .errors
+                .borrow_mut()
+                .insert(segment.id, "异步运行时未初始化，无法处理该段。".into());
+            return;
+        };
+        let request_for_finish = request.clone();
+        cx.spawn(async move |panel, cx| {
+            let result = match rx.await {
+                Ok(result) => result,
+                Err(_) => Err("该段请求已取消。".into()),
+            };
+            let _ = panel.update(cx, |panel, cx| {
+                let live = {
+                    let app = panel.model.read(cx);
+                    !app.bubble.dirty
+                        && !app.replacing()
+                        && app.bubble.source == request_for_finish.key.source
+                        && app.bubble.target_lang == request_for_finish.key.target_lang
+                        && Self::bilingual_source_lang(app) == request_for_finish.key.source_lang
+                        && app.bubble.cards.iter().any(|card| {
+                            card.run_id == request_for_finish.key.run_id
+                                && card.service == request_for_finish.key.service
+                                && card.complete()
+                                && card.text == request_for_finish.key.base_translation
+                        })
+                };
+                panel.finish_bilingual_request(&request_for_finish, result, live);
+                panel.model.update(cx, |app, _| app.request_ui_refresh());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_bilingual_request(
+        &mut self,
+        request: &SegmentRequest,
+        result: Result<String, String>,
+        live: bool,
+    ) {
+        if !self.bilingual.open.get()
+            || self.bilingual.active.get() != Some((request.key.run_id, request.key.service))
+        {
+            return;
+        }
+        if !self.bilingual.jobs.borrow_mut().finish(request) {
+            return;
+        }
+        if !live {
+            return;
+        }
+        let mut doc_ref = self.bilingual.doc.borrow_mut();
+        let Some(doc) = doc_ref.as_mut() else {
+            return;
+        };
+        if !doc.matches_request(request) {
+            return;
+        }
+        match result {
+            Ok(text) if !text.trim().is_empty() => {
+                doc.apply_result(request, text.trim());
+                self.bilingual
+                    .errors
+                    .borrow_mut()
+                    .remove(&request.segment_id);
+            }
+            Ok(_) => {
+                self.bilingual
+                    .errors
+                    .borrow_mut()
+                    .insert(request.segment_id, "服务未返回该段的调整结果。".into());
+            }
+            Err(error) => {
+                self.bilingual.errors.borrow_mut().insert(
+                    request.segment_id,
+                    if error.trim().is_empty() {
+                        "该段处理失败，请重试。".into()
+                    } else {
+                        error
+                    },
+                );
+            }
+        }
+    }
+
+    fn apply_bilingual_edit(
+        &mut self,
+        key: &DocKey,
+        segment_id: usize,
+        source: &str,
+        old_translation: &str,
+        text: String,
+    ) {
+        let Some(text) = (!text.trim().is_empty()).then(|| text.trim().to_owned()) else {
+            return;
+        };
+        let mut doc_ref = self.bilingual.doc.borrow_mut();
+        let Some(doc) = doc_ref.as_mut() else {
+            return;
+        };
+        if doc.key != *key {
+            return;
+        }
+        let Some(current) = doc.segment(segment_id) else {
+            return;
+        };
+        if current.source != source || current.translation != old_translation {
+            return;
+        }
+        doc.update_translation(segment_id, text);
+        drop(doc_ref);
+        self.bilingual.jobs.borrow_mut().cancel(segment_id);
+        self.bilingual.errors.borrow_mut().remove(&segment_id);
+    }
+
+    fn toggle_bilingual_input(
+        &mut self,
+        key: &DocKey,
+        segment: &BilingualSegment,
+        refine: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let valid = {
+            let doc = self.bilingual.doc.borrow();
+            self.bilingual.open.get()
+                && self.bilingual.active.get() == Some((key.run_id, key.service))
+                && doc.as_ref().is_some_and(|doc| {
+                    doc.key == *key
+                        && doc.segment(segment.id).is_some_and(|current| {
+                            current.source == segment.source
+                                && current.translation == segment.translation
+                        })
+                })
+        };
+        if !valid {
+            return;
+        }
+        if refine && !key.service.supports_polish() {
+            return;
+        }
+        let stamp = self.bilingual.stamp.get();
+        let mode = if refine { "refine" } else { "edit" };
+        let field_key = format!(
+            "bilingual-{mode}-{stamp}-{}-{}",
+            segment.id,
+            key.service.name()
+        );
+        if self.fields.remove(&field_key).is_some() {
+            self.bilingual.editing.set(None);
+            self.focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        self.fields
+            .retain(|name, _| !name.starts_with("bilingual-"));
+        let initial = if refine {
+            String::new()
+        } else {
+            segment.translation.clone()
+        };
+        let hint = if refine {
+            "输入微调指令，回车提交"
+        } else {
+            "修改该段译文，回车保存"
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(hint)
+                .default_value(initial)
+        });
+        let key_for_sub = key.clone();
+        let segment_for_sub = segment.clone();
+        let field_key_for_sub = field_key.clone();
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) || composing(input, window, cx) {
+                    return;
+                }
+                let value = input.read(cx).value().to_string();
+                if value.trim().is_empty() {
+                    return;
+                }
+                this.fields.remove(&field_key_for_sub);
+                this.bilingual.editing.set(None);
+                if refine {
+                    this.start_bilingual_request(
+                        &key_for_sub,
+                        &segment_for_sub,
+                        SegmentOperation::Refine { instruction: value },
+                        cx,
+                    );
+                } else {
+                    this.apply_bilingual_edit(
+                        &key_for_sub,
+                        segment_for_sub.id,
+                        &segment_for_sub.source,
+                        &segment_for_sub.translation,
+                        value,
+                    );
+                }
+                this.focus.focus(window, cx);
+                cx.notify();
+            },
+        );
+        input.focus_handle(cx).focus(window, cx);
+        self.fields.insert(field_key, (input, subscription, false));
+        self.bilingual.editing.set(Some((segment.id, refine)));
+        cx.notify();
     }
 
     fn dictionary(&self, prefix: &str, d: &DictionaryEntry, cx: &Context<Self>) -> Div {
@@ -2421,6 +3533,22 @@ impl Panel {
             );
         }
         out = out.child(head);
+        let tags = d.metadata.display_tags();
+        if !tags.is_empty() {
+            let mut tag_row = row().flex_wrap().gap_1();
+            for tag in tags.iter().take(8) {
+                tag_row = tag_row.child(
+                    div()
+                        .px_1()
+                        .rounded(px(4.))
+                        .text_xs()
+                        .bg(cx.theme().secondary)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tag.clone()),
+                );
+            }
+            out = out.child(tag_row);
+        }
         let compact = self.mode == Mode::Minimal;
         for (i, p) in d
             .resolved_pos_items()
@@ -2551,7 +3679,7 @@ impl Panel {
             );
         }
         if !d.word_forms.is_empty() {
-            out = out.child(forms.border_t_1().border_color(cx.theme().border).pt_1());
+            out = out.child(forms.pt_1());
         }
         if !d.derivatives.is_empty() {
             out = out.child(
@@ -2940,11 +4068,10 @@ fn follow_button(model: &Entity<GlosynApp>, enabled: bool, paused: bool, cx: &Ap
 
 fn slash_commands_bar(
     model: &Entity<GlosynApp>,
-    source: &str,
-    cfg: &config::Settings,
+    matches: Vec<crate::slash::SlashSuggestion>,
+    selected: usize,
     cx: &App,
 ) -> Option<Div> {
-    let matches = crate::slash::suggestions(source, cfg, 5);
     if matches.is_empty() {
         return None;
     }
@@ -2952,7 +4079,7 @@ fn slash_commands_bar(
         div()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child("快捷指令"),
+            .child("↑ ↓ 选择 · Tab 补全"),
     );
     for (idx, item) in matches.into_iter().enumerate() {
         let trigger = item.trigger;
@@ -2961,6 +4088,7 @@ fn slash_commands_bar(
         bar = bar.child(
             command(format!("slash-{idx}"), format!("{trigger} {}", item.label))
                 .ghost()
+                .selected(selected == idx)
                 .tooltip(if takes_text {
                     format!("填入 {trigger} 并继续输入文本")
                 } else {
@@ -3186,8 +4314,9 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::{
-        AltFlags, FlashcardSession, HistoryList, alternative_card_included, compact_style_query,
-        dictionary_pair, frequent_key, show_compare_trigger, source_app_label,
+        AltFlags, BilingualView, FlashcardSession, HistoryList, alternative_card_included,
+        compact_style_query, dictionary_pair, frequent_key, minimal_body, show_compare_trigger,
+        source_app_label, thinking_expanded, thinking_text,
     };
     use crate::{
         app::CardState,
@@ -3198,6 +4327,161 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn bilingual_view_rejects_stale_click_stamps_and_exports_markdown_on_demand() {
+        let mut view = BilingualView::default();
+        view.toggle(7, Service::Google);
+        assert!(view.ensure_doc(
+            7,
+            Service::Google,
+            "en",
+            "zh-Hans",
+            "One.\n\nTwo.",
+            "一。\n\n二。"
+        ));
+        assert!(!view.ensure_doc(
+            7,
+            Service::Google,
+            "en",
+            "zh-Hans",
+            "One.\n\nTwo.",
+            "一。\n\n二。"
+        ));
+        let stamp = view.stamp.get();
+        let markdown = view.markdown().expect("bilingual markdown");
+        assert_eq!(markdown.matches("**原文**").count(), 2);
+        assert_eq!(markdown.matches("**译文**").count(), 2);
+        let (key, segment) = view.current_segment(stamp, 1).expect("clicked segment");
+        assert_eq!(key.run_id, 7);
+        assert_eq!(segment.source, "Two.");
+        assert!(view.current_segment(stamp.wrapping_add(1), 1).is_none());
+
+        view.toggle(8, Service::Google);
+        assert!(view.current_segment(stamp, 1).is_none());
+        assert!(view.ensure_doc(
+            8,
+            Service::Google,
+            "en",
+            "zh-Hans",
+            "One.\n\nTwo.",
+            "一。\n\n二。"
+        ));
+        let new_stamp = view.stamp.get();
+        assert_ne!(new_stamp, stamp);
+        assert!(view.current_segment(new_stamp, 1).is_some());
+
+        view.toggle(8, Service::Google);
+        assert!(!view.open.get());
+        assert!(view.current_segment(view.stamp.get(), 1).is_none());
+    }
+
+    #[test]
+    fn repairs_follow_the_failure_and_only_offer_other_usable_engines() {
+        use super::{GlosynApp, Repair, repair_for};
+        use crate::translate::TranslateError;
+
+        let mut model = GlosynApp::for_test();
+        let failed = Some(Service::OpenAI);
+        let timeout = TranslateError::GenerationTimeout.user_message();
+        assert_eq!(
+            repair_for("未安装 OCR 语言包 en-US。", None, &model),
+            Some(Repair::LanguagePack)
+        );
+        assert_eq!(
+            repair_for("目标窗口以管理员身份运行", None, &model),
+            Some(Repair::Screenshot)
+        );
+        assert_eq!(repair_for("安装目录需要管理员权限", None, &model), None);
+        assert_eq!(
+            repair_for(&TranslateError::Auth.user_message(), failed, &model),
+            Some(Repair::Configure(Service::OpenAI))
+        );
+        model.bubble.cards.push(CardState::new(Service::Google));
+        assert_eq!(repair_for(&timeout, failed, &model), None);
+        model.bubble.cards[0].error = Some(timeout.clone());
+        assert_eq!(
+            repair_for(&timeout, failed, &model),
+            Some(Repair::RetryAlternate(Service::Google))
+        );
+        model.bubble.cards[0].error = None;
+        model.bubble.cards[0].text = "ready".into();
+        model.bubble.cards[0].finished = true;
+        assert_eq!(
+            repair_for(&timeout, failed, &model),
+            Some(Repair::Switch(Service::Google))
+        );
+        model.bubble.dirty = true;
+        assert_eq!(repair_for(&timeout, failed, &model), None);
+    }
+
+    #[test]
+    fn dictionary_memo_refreshes_on_either_service_retry() {
+        use super::{CardViewMemo, cached_dictionary_pair};
+
+        let mut cards = [
+            CardState::new(Service::Dictionary),
+            CardState::new(Service::YoudaoWeb),
+        ];
+        for card in &mut cards {
+            card.dictionary = Some(DictionaryEntry {
+                headword: "run".into(),
+                ..Default::default()
+            });
+        }
+        let mut memo = CardViewMemo::default();
+        for (index, expected) in [(0, "跑"), (0, "跑步"), (1, "经营")] {
+            cards[index].run_id += 1;
+            cards[index].dictionary.as_mut().unwrap().meanings = expected.into();
+            let pair = cached_dictionary_pair(&cards, true, Some(&mut memo)).unwrap();
+            assert_eq!(pair.entry.meanings, expected);
+        }
+    }
+
+    #[test]
+    fn minimal_body_deduplicates_only_the_dictionary_heading() {
+        let entry = DictionaryEntry {
+            headword: "ephemeral".into(),
+            meanings: "短暂的".into(),
+            ..Default::default()
+        };
+        for text in [
+            "ephemeral",
+            " EPHEMERAL ",
+            "**ephemeral**",
+            "## Ephemeral\r\n短暂的",
+        ] {
+            assert_eq!(minimal_body(text, Some(&entry)), "");
+        }
+        assert_eq!(
+            minimal_body("ephemeral\n\n稍纵即逝的", Some(&entry)),
+            "稍纵即逝的"
+        );
+        for text in ["ephemeral effects", "ephemerally", "短暂的\nephemeral"] {
+            assert_eq!(minimal_body(text, Some(&entry)), text);
+        }
+        assert_eq!(minimal_body("ephemeral", None), "ephemeral");
+    }
+
+    #[test]
+    fn thinking_visibility_requires_returned_text_and_follows_collapse_setting() {
+        let mut card = CardState::new(Service::OpenAI);
+        assert!(thinking_text(&card).is_none());
+        card.thinking = Some(" \n\t ".into());
+        assert!(thinking_text(&card).is_none());
+        card.thinking = Some("  先分析语境  ".into());
+        assert_eq!(thinking_text(&card), Some("先分析语境"));
+
+        card.thinking_expanded = None;
+        assert!(!thinking_expanded(&card, true));
+        assert!(thinking_expanded(&card, false));
+        card.thinking_expanded = Some(true);
+        assert!(thinking_expanded(&card, true));
+        assert!(thinking_expanded(&card, false));
+        card.thinking_expanded = Some(false);
+        assert!(!thinking_expanded(&card, true));
+        assert!(!thinking_expanded(&card, false));
+    }
 
     #[test]
     fn dictionary_pair_requires_both_services_an_entry_and_opt_in() {
@@ -3377,8 +4661,10 @@ mod tests {
     #[test]
     fn history_filter_rebuild_resets_selection_and_unchanged_filter_keeps_it() {
         let mut store = history::HistoryStore::default();
-        store.entries.push(entry("alpha", "阿尔法", false));
-        store.entries.push(entry("beta", "贝塔", true));
+        store
+            .entries
+            .push(Arc::new(entry("alpha", "阿尔法", false)));
+        store.entries.push(Arc::new(entry("beta", "贝塔", true)));
         let store = Arc::new(store);
         let mut list = HistoryList::default();
         list.filter(&store, "", false);
@@ -3408,8 +4694,8 @@ mod tests {
         chrome.source_app = "C:\\Program Files\\Chrome\\chrome.exe".into();
         let mut code = entry("beta", "贝塔", true);
         code.source_app = "Code.exe".into();
-        store.entries.push(chrome);
-        store.entries.push(code);
+        store.entries.push(Arc::new(chrome));
+        store.entries.push(Arc::new(code));
         let store = Arc::new(store);
         let mut list = HistoryList::default();
         list.filter(&store, "chrome", false);

@@ -10,6 +10,20 @@ fn offline_app() -> GlosynApp {
     app
 }
 
+fn test_cache_key(text: &str, service: Service, settings: &Settings) -> QueryKey {
+    QueryKey::new(
+        &Request {
+            text: text.into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        },
+        service,
+        settings,
+    )
+}
+
 #[test]
 fn follow_selection_updates_minimal_source_without_unpinning_or_repositioning() {
     let mut app = offline_app();
@@ -2113,6 +2127,7 @@ fn stale_anki_connection_response_is_ignored_after_endpoint_changes() {
     let requested_endpoint = format!("http://{}", listener.local_addr().unwrap());
     let changed_endpoint = "http://127.0.0.1:8766";
     app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.anki.enabled = true;
     app.settings_ui.as_mut().unwrap().draft.anki.endpoint = requested_endpoint;
     let (request_received_tx, request_received_rx) = tokio::sync::oneshot::channel();
     let (release_response_tx, release_response_rx) = tokio::sync::oneshot::channel();
@@ -2149,8 +2164,7 @@ fn stale_anki_connection_response_is_ignored_after_endpoint_changes() {
         app.settings_ui.as_ref().unwrap().draft.anki.endpoint,
         changed_endpoint
     );
-    assert!(app.anki_decks.is_empty());
-    assert!(app.anki_models.is_empty());
+    assert!(app.anki_connection.is_none());
     assert!(app.anki_status.is_none());
     assert!(!app.anki_testing);
     app.runtime.as_ref().unwrap().block_on(server).unwrap();
@@ -2174,6 +2188,7 @@ fn anki_sync_status_distinguishes_added_duplicate_and_unconfirmed_notes() {
             starred: true,
             ..Default::default()
         })
+        .map(Arc::new)
         .into();
 
     let server = app.runtime.as_ref().unwrap().spawn(async move {
@@ -3501,7 +3516,7 @@ fn flashcard_reviews_persist_fsrs_schedule_and_context_through_history_writer() 
         .as_secs()
         + 30 * 86_400;
     let mut store = HistoryStore::default();
-    store.entries = vec![
+    store.entries = [
         HistoryEntry {
             source: "alpha".into(),
             translation: "甲".into(),
@@ -3532,7 +3547,9 @@ fn flashcard_reviews_persist_fsrs_schedule_and_context_through_history_writer() 
             context_sentence: "Gamma appears in this sentence.".into(),
             ..Default::default()
         },
-    ];
+    ]
+    .map(Arc::new)
+    .into();
     store.save_to(&path).unwrap();
     let mut app = offline_app();
     app.settings.history_enabled = true;
@@ -3798,4 +3815,774 @@ fn legacy_v051_settings_and_history_upgrade_with_wave2_roundtrip() {
             .get(index)
             .is_some_and(|entry| entry.source == "翻译")
     }));
+}
+
+fn start_dictionary_cache_query(app: &mut GlosynApp, text: &str) {
+    app.open_with_text(text.into(), false);
+    // Keep the history writer out of cache tests; history_enabled still gates the cache.
+    app.bubble.dirty = true;
+}
+
+#[test]
+fn disk_translation_cache_loads_on_first_query_and_reuses_across_instances() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    assert!(!first.translation_cache_loaded);
+    assert!(first.translation_cache.is_empty());
+    assert!(!path.exists());
+
+    start_dictionary_cache_query(&mut first, "hello");
+    assert!(first.translation_cache_loaded);
+    finish_dictionary(&mut first);
+    let expected = first.primary_text().expect("dictionary result").to_owned();
+    assert!(first.translation_cache.is_dirty());
+    assert!(
+        !path.exists(),
+        "the cache is written when exiting, not on Done"
+    );
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+    assert!(!first.translation_cache.is_dirty());
+
+    let mut second = offline_app();
+    second.settings.history_enabled = true;
+    second.settings.disk_cache_enabled = true;
+    assert!(!second.translation_cache_loaded);
+    assert!(second.translation_cache.is_empty());
+    assert!(
+        path.exists(),
+        "constructing the app must not touch the cache file"
+    );
+
+    second.open_with_text("hello".into(), false);
+    assert!(second.translation_cache_loaded);
+    assert_eq!(second.primary_text(), Some(expected.as_str()));
+    assert!(
+        second.translation_handles.is_empty(),
+        "the disk entry must satisfy the first query without launching a provider"
+    );
+    second.flush_history().unwrap();
+    assert!(second.finish_history_on_exit());
+}
+
+#[test]
+fn clearing_translation_cache_deletes_disk_and_blocks_in_flight_refill() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut first, "hello");
+    finish_dictionary(&mut first);
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+
+    let mut second = offline_app();
+    second.settings.history_enabled = true;
+    second.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut second, "world");
+    assert!(second.translation_cache_loaded);
+    assert!(
+        !second.translation_cache.is_empty(),
+        "the first query loads the persisted entries"
+    );
+    assert!(
+        second
+            .bubble
+            .cards
+            .iter()
+            .any(|card| card.query.is_some() && card.service == Service::Dictionary),
+        "the new query is still in flight"
+    );
+
+    second.clear_translation_cache().unwrap();
+    assert!(second.translation_cache.is_empty());
+    assert!(!path.exists());
+    assert!(second.bubble.cards.iter().all(|card| card.query.is_none()));
+    assert!(
+        second
+            .translation_handles
+            .contains_key(&Service::Dictionary)
+    );
+
+    finish_dictionary(&mut second);
+    assert!(
+        second.translation_cache.is_empty(),
+        "a request started before the clear must not refill the cache"
+    );
+    assert!(second.finish_history_on_exit());
+    assert!(!path.exists(), "exit must not write the cleared cache back");
+}
+
+#[test]
+fn disabling_disk_cache_removes_saved_cache_and_stops_exit_writes() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut first, "hello");
+    finish_dictionary(&mut first);
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.apply_instant_setting(|settings| settings.disk_cache_enabled = false);
+    assert!(!app.settings.disk_cache_enabled);
+    assert!(
+        !path.exists(),
+        "turning disk cache off removes persisted entries"
+    );
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+    assert!(app.notice.as_ref().is_none_or(|notice| !notice.error));
+
+    start_dictionary_cache_query(&mut app, "hello");
+    finish_dictionary(&mut app);
+    assert!(
+        !app.translation_cache.is_empty(),
+        "history still enables the in-memory cache"
+    );
+    assert!(!path.exists());
+    assert!(app.finish_history_on_exit());
+    assert!(
+        !path.exists(),
+        "a disabled disk cache must not save on exit"
+    );
+
+    app.apply_instant_setting(|settings| settings.disk_cache_enabled = true);
+    assert!(app.settings.disk_cache_enabled);
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+    assert!(!path.exists());
+    start_dictionary_cache_query(&mut app, "hello");
+    assert!(
+        app.translation_handles.contains_key(&Service::Dictionary),
+        "re-enabling disk cache must not restore entries deleted earlier in the session"
+    );
+    finish_dictionary(&mut app);
+    assert!(app.finish_history_on_exit());
+    assert!(
+        path.exists(),
+        "re-enabled disk cache saves on the next exit"
+    );
+}
+
+#[test]
+fn disabling_history_clears_cache_and_prevents_restoration() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut first, "hello");
+    finish_dictionary(&mut first);
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.apply_instant_setting(|settings| settings.history_enabled = false);
+    assert!(!app.settings.history_enabled);
+    assert!(!path.exists());
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+
+    start_dictionary_cache_query(&mut app, "hello");
+    finish_dictionary(&mut app);
+    assert!(app.translation_cache.is_empty());
+    assert!(app.finish_history_on_exit());
+    assert!(!path.exists());
+
+    app.apply_instant_setting(|settings| settings.history_enabled = true);
+    assert!(app.settings.history_enabled);
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+    start_dictionary_cache_query(&mut app, "hello");
+    assert!(
+        app.translation_handles.contains_key(&Service::Dictionary),
+        "re-enabling history must not reload old disk entries"
+    );
+    finish_dictionary(&mut app);
+    assert!(!app.translation_cache.is_empty());
+}
+
+#[test]
+fn exit_cache_save_failure_is_visible_and_does_not_block_exit() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut app, "hello");
+    finish_dictionary(&mut app);
+    assert!(app.translation_cache.is_dirty());
+    let path = config::translation_cache_path();
+    assert!(!path.exists());
+    std::fs::create_dir_all(&path).unwrap();
+
+    assert!(
+        app.finish_history_on_exit(),
+        "a failed cache write must not block exit"
+    );
+    let notice = app.notice.as_ref().expect("cache failure must be visible");
+    assert!(notice.error);
+    assert!(notice.text.contains("保存翻译缓存失败"), "{}", notice.text);
+    assert!(!app.translation_cache.is_dirty());
+    assert!(path.is_dir(), "the cache destination was left untouched");
+}
+
+#[test]
+fn clearing_history_removes_translation_cache_and_prevents_restore() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut first, "hello");
+    finish_dictionary(&mut first);
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.translation_cache.insert(
+        test_cache_key("memory-entry", Service::Google, &app.settings),
+        &translate::ProviderResult {
+            text: "内存译文".into(),
+            ..Default::default()
+        },
+    );
+    app.clear_unstarred_history();
+    assert!(!path.exists());
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        &event,
+        AppEvent::HistoryFinished {
+            result: Ok(HistoryTaskOutcome::Edited),
+            ..
+        }
+    ));
+    app.handle_app_event(event);
+
+    start_dictionary_cache_query(&mut app, "hello");
+    assert!(
+        app.translation_handles.contains_key(&Service::Dictionary),
+        "clearing history must prevent the old disk cache from being restored"
+    );
+    finish_dictionary(&mut app);
+    assert!(app.finish_history_on_exit());
+}
+
+#[test]
+fn cache_clear_removes_previous_directory_file_and_surfaces_disk_errors() {
+    config::isolate_data_dir();
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    let current = config::translation_cache_path();
+    let old_dir = tempfile::tempdir().unwrap();
+    let old_path = old_dir.path().join(config::TRANSLATION_CACHE_FILE);
+    app.translation_cache.insert(
+        test_cache_key("secret-entry", Service::Google, &app.settings),
+        &translate::ProviderResult {
+            text: "秘密译文".into(),
+            ..Default::default()
+        },
+    );
+    app.translation_cache.save_to(&current).unwrap();
+    app.translation_cache.save_to(&old_path).unwrap();
+
+    app.clear_translation_cache_files(std::slice::from_ref(&old_path))
+        .unwrap();
+    assert!(!current.exists());
+    assert!(!old_path.exists());
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
+
+    app.translation_cache.insert(
+        test_cache_key("second-entry", Service::Google, &app.settings),
+        &translate::ProviderResult {
+            text: "另一条".into(),
+            ..Default::default()
+        },
+    );
+    app.translation_cache.save_to(&current).unwrap();
+    let blocked = tempfile::tempdir().unwrap();
+    let blocked_dir = blocked.path().join("cache-dir");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    app.reset_translation_cache(std::slice::from_ref(&blocked_dir));
+    assert!(!current.exists());
+    assert!(app.translation_cache.is_empty());
+    assert!(blocked_dir.is_dir());
+    let notice = app.notice.as_ref().expect("disk errors must be visible");
+    assert!(notice.error);
+    assert!(notice.text.contains("清空翻译缓存失败"), "{}", notice.text);
+}
+
+#[test]
+fn credential_changes_are_detected_for_cache_invalidation() {
+    let empty = Credentials::default();
+    let edits = HashMap::from([(crate::keys::DEEPL_KEY.to_owned(), "one".to_owned())]);
+    let one = empty.with_edits(&edits, &HashSet::new());
+    assert!(!credentials_changed(&empty, &empty));
+    assert!(credentials_changed(&empty, &one));
+    assert!(!credentials_changed(&one, &one.clone()));
+
+    let changed = HashMap::from([(crate::keys::DEEPL_KEY.to_owned(), "two".to_owned())]);
+    let two = empty.with_edits(&changed, &HashSet::new());
+    assert!(credentials_changed(&one, &two));
+    let cleared = HashSet::from([crate::keys::DEEPL_KEY.to_owned()]);
+    let removed = one.with_edits(&HashMap::new(), &cleared);
+    assert!(credentials_changed(&one, &removed));
+    assert!(!credentials_changed(&removed, &empty));
+}
+
+#[test]
+fn disabling_minimal_hedge_keeps_normal_fallback_and_minimal_transitions() {
+    let mut app = minimal_hedge_app(
+        &[Service::Google, Service::DeepL, Service::IndexTranslate],
+        false,
+    );
+    app.settings.hedged_minimal_enabled = false;
+    app.start_translation("hello".into(), "auto".into(), String::new());
+
+    let run = app.active_run.as_ref().unwrap();
+    assert_eq!(run.hedge_backup, None);
+    assert!(run.hedge_control.is_none());
+    assert_eq!(
+        run.deferred_services,
+        vec![Service::DeepL, Service::IndexTranslate]
+    );
+    assert!(app.translation_handles.contains_key(&Service::Google));
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    assert_eq!(app.mode, Mode::Minimal);
+
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+    app.handle_run_event(RunEvent::Failed {
+        run_id,
+        service: Service::Google,
+        message: "offline".into(),
+        partial: String::new(),
+    });
+    assert!(app.translation_handles.contains_key(&Service::DeepL));
+    assert!(
+        !app.translation_handles
+            .contains_key(&Service::IndexTranslate)
+    );
+    assert_eq!(
+        app.active_run.as_ref().unwrap().deferred_services,
+        vec![Service::IndexTranslate]
+    );
+    assert!(app.minimal.loading);
+
+    app.expand_minimal_to_bubble();
+    assert_eq!(app.mode, Mode::Bubble);
+    assert!(
+        app.translation_handles
+            .contains_key(&Service::IndexTranslate)
+    );
+    assert!(
+        app.active_run
+            .as_ref()
+            .unwrap()
+            .deferred_services
+            .is_empty()
+    );
+    app.collapse_bubble_to_minimal();
+    assert_eq!(app.mode, Mode::Minimal);
+}
+
+#[test]
+fn thinking_is_shown_but_isolated_from_translation_copy_history_and_cache() {
+    let mut app = GlosynApp::for_test();
+    app.settings.history_enabled = true;
+    app.bubble.source = "hello".into();
+    app.bubble.source_lang = "en".into();
+    app.bubble.target_lang = "zh-HANS".into();
+    app.bubble.dirty = true;
+    let service = Service::OpenAI;
+    let run = TranslationRun::fixture(1, "hello", "en", "zh-HANS");
+    let key = QueryKey::new(&run.request, service, &run.settings);
+    app.active_run = Some(run);
+    let mut card = CardState::new(service);
+    card.run_id = 1;
+    card.query = Some(key);
+    card.streaming = true;
+    app.bubble.cards.push(card);
+
+    app.handle_run_event(RunEvent::Done {
+        run_id: 1,
+        service,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            detected_lang: "en".into(),
+            dictionary: None,
+            thinking: Some("先确认语气，再翻译。".into()),
+        }),
+    });
+    let card = app
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == service)
+        .unwrap();
+    assert_eq!(card.text, "你好");
+    assert_eq!(card.thinking.as_deref(), Some("先确认语气，再翻译。"));
+    assert_eq!(card.thinking_expanded, None);
+    assert_eq!(app.primary_text(), Some("你好"));
+    assert_eq!(app.minimal_text(), "你好");
+    let entry = app.current_entry("hello", "en", "zh-HANS").unwrap();
+    assert_eq!(entry.translation, "你好");
+    assert!(!entry.translation.contains("语气"));
+    let cached = app.translation_cache.get(key).unwrap();
+    assert_eq!(cached.text, "你好");
+    assert!(cached.thinking.is_none());
+
+    app.settings.collapse_llm_thinking = true;
+    app.toggle_thinking(service);
+    assert_eq!(app.bubble.cards[0].thinking_expanded, Some(true));
+    app.toggle_thinking(service);
+    assert_eq!(app.bubble.cards[0].thinking_expanded, Some(false));
+    app.bubble.cards[0].thinking_expanded = None;
+    app.settings.collapse_llm_thinking = false;
+    app.toggle_thinking(service);
+    assert_eq!(app.bubble.cards[0].thinking_expanded, Some(false));
+    app.toggle_thinking(service);
+    assert_eq!(app.bubble.cards[0].thinking_expanded, Some(true));
+
+    app.toggle_thinking(Service::Google);
+    assert!(app.bubble.cards[0].thinking_expanded.is_some());
+}
+
+#[test]
+fn failed_retry_and_switch_do_not_reuse_previous_thinking() {
+    let mut app = offline_app();
+    let mut failed = CardState::new(Service::Google);
+    failed.run_id = 1;
+    failed.streaming = true;
+    failed.thinking = Some("上一轮思考".into());
+    failed.thinking_expanded = Some(true);
+    app.active_run = Some(TranslationRun::fixture(1, "hello", "en", "zh-HANS"));
+    app.bubble.cards.push(failed);
+    app.handle_run_event(RunEvent::Failed {
+        run_id: 1,
+        service: Service::Google,
+        message: "失败".into(),
+        partial: "半句".into(),
+    });
+    let failed = app
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == Service::Google)
+        .unwrap();
+    assert_eq!(failed.text, "半句");
+    assert!(failed.thinking.is_none());
+    assert!(failed.thinking_expanded.is_none());
+
+    let mut retry = offline_app();
+    start_dictionary_cache_query(&mut retry, "hello");
+    finish_dictionary(&mut retry);
+    let old = retry
+        .bubble
+        .cards
+        .iter_mut()
+        .find(|card| card.service == Service::Dictionary)
+        .unwrap();
+    old.thinking = Some("旧词典思考".into());
+    old.thinking_expanded = Some(true);
+    retry.retry_card(Service::Dictionary);
+    let reset = retry
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == Service::Dictionary)
+        .unwrap();
+    assert!(reset.thinking.is_none());
+    assert!(reset.thinking_expanded.is_none());
+    finish_dictionary(&mut retry);
+    let finished = retry
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == Service::Dictionary)
+        .unwrap();
+    assert!(finished.thinking.is_none());
+
+    let mut switched = offline_app();
+    let mut openai = CardState::new(Service::OpenAI);
+    openai.text = "模型译文".into();
+    openai.finished = true;
+    openai.thinking = Some("模型思考".into());
+    openai.thinking_expanded = Some(true);
+    let mut google = CardState::new(Service::Google);
+    google.text = "谷歌译文".into();
+    google.finished = true;
+    switched.bubble.cards = vec![openai, google];
+    switched.minimal.service = Some(Service::OpenAI);
+    switched.choose_primary(Service::Google);
+    let selected = switched.primary_card().unwrap();
+    assert_eq!(selected.service, Service::Google);
+    assert!(selected.thinking.is_none());
+    assert_eq!(switched.primary_text(), Some("谷歌译文"));
+    assert_eq!(switched.minimal_text(), "谷歌译文");
+    switched.choose_primary(Service::OpenAI);
+    let selected = switched.primary_card().unwrap();
+    assert_eq!(selected.service, Service::OpenAI);
+    assert_eq!(selected.thinking.as_deref(), Some("模型思考"));
+    assert_eq!(switched.primary_text(), Some("模型译文"));
+}
+
+#[test]
+fn refinement_thinking_is_isolated_from_cache_and_resets_expansion() {
+    let mut app = offline_app();
+    app.settings.history_enabled = true;
+    let service = Service::OpenAI;
+    let mut card = CardState::new(service);
+    card.run_id = 7;
+    card.streaming = true;
+    card.thinking = Some("旧思考".into());
+    card.thinking_expanded = Some(true);
+    card.refinement = Some(translate::RefineRequest {
+        source: "hello".into(),
+        current_translation: "旧译文".into(),
+        source_lang: "en".into(),
+        target_lang: "zh-HANS".into(),
+        instruction: "更自然".into(),
+    });
+    app.bubble.cards.push(card);
+    let handle = app.runtime.as_ref().unwrap().spawn(async {});
+    app.translation_handles.insert(service, handle);
+    app.handle_run_event(RunEvent::Done {
+        run_id: 7,
+        service,
+        result: Box::new(translate::ProviderResult {
+            text: "新译文".into(),
+            thinking: Some("新思考".into()),
+            ..Default::default()
+        }),
+    });
+    let card = app
+        .bubble
+        .cards
+        .iter()
+        .find(|card| card.service == service)
+        .unwrap();
+    assert_eq!(card.text, "新译文");
+    assert_eq!(card.thinking.as_deref(), Some("新思考"));
+    assert_eq!(card.thinking_expanded, None);
+    assert!(app.translation_cache.is_empty());
+}
+
+#[test]
+fn retry_query_loads_disk_cache_before_invalidating_its_key() {
+    config::isolate_data_dir();
+    let path = config::translation_cache_path();
+    let mut first = offline_app();
+    first.settings.history_enabled = true;
+    first.settings.disk_cache_enabled = true;
+    start_dictionary_cache_query(&mut first, "hello");
+    finish_dictionary(&mut first);
+    let expected = first.primary_text().unwrap().to_owned();
+    assert!(first.finish_history_on_exit());
+    assert!(path.exists());
+
+    let mut second = offline_app();
+    second.settings.history_enabled = true;
+    second.settings.disk_cache_enabled = true;
+    assert!(!second.translation_cache_loaded);
+    second.load_history_entry(HistoryEntry {
+        source: "hello".into(),
+        translation: "旧结果".into(),
+        source_lang: "auto".into(),
+        target_lang: "zh-HANS".into(),
+        service: "dictionary".into(),
+        ..Default::default()
+    });
+    second.retry_card(Service::Dictionary);
+    assert!(second.translation_cache_loaded);
+    second.bubble.dirty = true;
+    finish_dictionary(&mut second);
+    assert_eq!(second.bubble.cards[0].text, expected);
+}
+
+#[test]
+fn bilingual_segment_operations_send_only_the_target_segment_to_the_selected_provider() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let mut settings = Settings::default();
+    settings.services.enabled.clear();
+    settings.services.add_custom();
+    let custom = settings.services.custom.last_mut().unwrap();
+    custom.api.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    custom.api.model = "local".into();
+    let service = Service::Custom(custom.id);
+    let credentials = Credentials::default();
+    let server = runtime.spawn(async move {
+        let (mut socket, _, body) = receive_request(&listener).await;
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("First paragraph."), "{messages}");
+        assert!(!messages.contains("Second paragraph."), "{messages}");
+        let content = serde_json::json!({"choices":[{"delta":{"content":"重译后的第一段。"}}]});
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {content}\n\ndata: [DONE]\n\n"
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+
+        let (mut socket, _, body) = receive_request(&listener).await;
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("Second paragraph."), "{messages}");
+        assert!(messages.contains("第二段。"), "{messages}");
+        assert!(messages.contains("更简洁"), "{messages}");
+        assert!(!messages.contains("First paragraph."), "{messages}");
+        let content = serde_json::json!({"choices":[{"delta":{"content":"更简洁的第二段。"}}]});
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {content}\n\ndata: [DONE]\n\n"
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    runtime.block_on(async {
+        let key = translate::bilingual::DocKey {
+            run_id: 7,
+            service,
+            source_lang: "en".into(),
+            target_lang: "zh-Hans".into(),
+            source: "First paragraph.\n\nSecond paragraph.".into(),
+            base_translation: "第一段。\n\n第二段。".into(),
+        };
+        let retranslated = translate::bilingual::run_segment_operation(
+            &settings,
+            &credentials,
+            &key,
+            &translate::bilingual::BilingualSegment {
+                id: 0,
+                source: "First paragraph.".into(),
+                translation: "第一段。".into(),
+            },
+            translate::bilingual::SegmentOperation::Retranslate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retranslated, "重译后的第一段。");
+        let refined = translate::bilingual::run_segment_operation(
+            &settings,
+            &credentials,
+            &key,
+            &translate::bilingual::BilingualSegment {
+                id: 1,
+                source: "Second paragraph.".into(),
+                translation: "第二段。".into(),
+            },
+            translate::bilingual::SegmentOperation::Refine {
+                instruction: "更简洁".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(refined, "更简洁的第二段。");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
+fn anki_disabled_starts_no_requests_and_unconfirmed_writes_are_not_successes() {
+    let mut app = GlosynApp::for_test();
+    assert!(!app.settings.anki.enabled);
+    let entry = HistoryEntry {
+        source: "alpha".into(),
+        translation: "阿尔法".into(),
+        starred: true,
+        ..Default::default()
+    };
+    app.settings.anki.endpoint = "http://127.0.0.1:0".into();
+    app.send_entry_to_anki(entry.clone());
+    app.update_entry_in_anki(entry);
+    app.sync_vocabulary_anki();
+    app.test_anki_connection();
+    assert!(!app.anki_syncing && !app.anki_testing);
+    app.handle_app_event(AppEvent::AnkiSynced(Ok(crate::anki::AnkiSyncSummary {
+        total: 2,
+        added: 1,
+        skipped: 0,
+        updated: 0,
+        unconfirmed: 1,
+    })));
+    let (success, message) = app.anki_status.as_ref().unwrap();
+    assert!(!success && app.notice.as_ref().unwrap().error);
+    assert!(message.contains("未确认 1 张") && !message.contains("已同步"));
+}
+
+#[test]
+fn anki_explicit_entry_update_reaches_confirmed_status_without_touching_other_cards() {
+    let mut app = offline_app();
+    let listener = app
+        .runtime
+        .as_ref()
+        .unwrap()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    app.settings.anki.enabled = true;
+    app.settings.anki.endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = app.runtime.as_ref().unwrap().spawn(async move {
+        let mut fields = serde_json::json!({
+            "Front": {"value": "alpha", "order": 0},
+            "Back": {"value": "旧释义", "order": 1},
+            "Example": {"value": "保留已有例句", "order": 2},
+            "Personal": {"value": "保留我的笔记", "order": 3},
+            "IPA": {"value": "保留音标", "order": 4}
+        });
+        for _ in 0..5 {
+            let (mut socket, _, request) = receive_request(&listener).await;
+            let result = match request["action"].as_str().unwrap() {
+                "findNotes" => serde_json::json!([42]),
+                "notesInfo" => serde_json::json!([{
+                    "noteId": 42,
+                    "modelName": "Basic",
+                    "fields": fields,
+                    "cards": [7],
+                    "tags": ["glosyn"]
+                }]),
+                "cardsInfo" => serde_json::json!([{"cardId": 7, "note": 42, "deckName": "Glosyn"}]),
+                "updateNoteFields" => {
+                    let planned = request.pointer("/params/note/fields").unwrap();
+                    assert_eq!(planned, &serde_json::json!({"Back": "阿尔法"}));
+                    fields["Back"]["value"] = planned["Back"].clone();
+                    serde_json::Value::Null
+                }
+                other => panic!("unexpected Anki action {other}"),
+            };
+            write_json_response(&mut socket, result).await;
+        }
+    });
+    let entry = HistoryEntry {
+        source: "alpha".into(),
+        translation: "阿尔法".into(),
+        context_sentence: "不要同步此句".into(),
+        starred: true,
+        ..Default::default()
+    };
+    app.update_entry_in_anki(entry);
+    assert!(app.anki_syncing);
+    let event = app.event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.handle_app_event(event);
+    assert!(!app.anki_syncing);
+    let (ok, message) = app.anki_status.as_ref().unwrap();
+    assert!(*ok, "unexpected error: {message}");
+    assert!(message.contains("更新 1 张"), "{message}");
+    assert!(message.contains("未确认 0 张"), "{message}");
+    assert_eq!(app.notice.as_ref().unwrap().text, *message);
+    app.runtime.as_ref().unwrap().block_on(server).unwrap();
 }

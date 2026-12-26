@@ -1402,12 +1402,7 @@ pub fn capture_selected_text_detailed(
             );
             return Err(failure.unwrap_or_else(|| "未等到目标窗口完成复制。".into()));
         }
-        let ownerless_but_focused = stamp.sequence != before_sequence
-            && stamp.owner_pid == 0
-            && crate::platform::foreground_window() == target;
-        if !ownerless_but_focused
-            && !stamp.matches_capture_source(before_sequence, target_pid, focus_pid)
-        {
+        if !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
             diagnostics::warn(
                 diagnostics::Category::Clipboard,
                 "clipboard_source_mismatch",
@@ -1426,21 +1421,7 @@ pub fn capture_selected_text_detailed(
                 "无法确认复制来源，已保留最新内容。",
             )));
         }
-        if last_stamp.is_some_and(|first| first != stamp) {
-            if stamp.belongs_to_capture(before_sequence, target_pid)
-                || stamp.belongs_to_capture(before_sequence, focus_pid)
-                || ownerless_but_focused
-            {
-                last_stamp = Some(stamp);
-                last_stamp_at = Some(Instant::now());
-            } else {
-                return Err(CaptureError::RecoveryRequired(keep_backup(
-                    backup,
-                    "复制完成后剪贴板再次变化，已保留最新内容。",
-                )));
-            }
-        }
-        if last_stamp.is_none() {
+        if last_stamp != Some(stamp) {
             last_stamp = Some(stamp);
             last_stamp_at = Some(Instant::now());
         }

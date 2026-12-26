@@ -18,6 +18,50 @@ fn onboarding_suggested_pair(settings: &config::Settings) -> Option<languages::L
     ))
 }
 
+/// Apply one language dropdown change to the current pair, rejecting only an
+/// invalid pair (for example, identical native and foreign languages).
+fn updated_pair(
+    current: &languages::LanguagePair,
+    native: bool,
+    value: &str,
+) -> Result<languages::LanguagePair, String> {
+    let mut next = current.clone();
+    if native {
+        next.native = value.into();
+    } else {
+        next.foreign = value.into();
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+fn update_pair_language(m: &mut GlosynApp, native: bool, value: &str) {
+    let current = m
+        .settings
+        .language_pair
+        .clone()
+        .unwrap_or_else(|| languages::LanguagePair::suggested(&m.settings.target_language));
+    match updated_pair(&current, native, value) {
+        Ok(next) => m.apply_instant_setting(|s| s.language_pair = Some(next.clone())),
+        Err(error) => m.notify(error, true),
+    }
+}
+
+fn step_badge(step: &str, cx: &App) -> Div {
+    div()
+        .size(px(18.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(cx.theme().accent)
+        .text_color(cx.theme().accent_foreground)
+        .text_xs()
+        .font_family("Consolas")
+        .child(step.to_owned())
+}
+
 fn ocr_hint(hotkeys: &config::HotkeySettings) -> String {
     match hotkeys.active_combo(config::HK_OCR) {
         Some(combo) => format!("按 {combo} 或点击开始截图，框选时按住 Ctrl 仅提字"),
@@ -51,103 +95,214 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
         return None;
     }
     let hotkeys = &m.settings.hotkeys;
-    let mut guide = style::surface(cx)
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("快速体验"),
-                )
-                .child(div().flex_1())
-                .child(
-                    command("onboarding-dismiss", "不再提示")
-                        .ghost()
-                        .text_xs()
-                        .h(rems(1.6))
-                        .px_1()
-                        .on_click(action(model, |m| {
-                            m.apply_instant_setting(|s| s.onboarding_dismissed = true);
-                        })),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .items_center()
+    let configured_pair = m.settings.language_pair.clone();
+    let pair = match &configured_pair {
+        Some(pair) => pair.clone(),
+        None => onboarding_suggested_pair(&m.settings)
+            .unwrap_or_else(|| languages::LanguagePair::suggested(&m.settings.target_language)),
+    };
+    let language_select =
+        |id: &'static str, caption: &'static str, code: &str, native: bool| -> Div {
+            v_flex()
                 .gap_1()
                 .child(
-                    command("onboarding-example", format!("示例查词 · {EXAMPLE_QUERY}"))
-                        .secondary()
-                        .tooltip("点一下翻译示例词，对照离线词典与在线译文")
-                        .on_click(action(model, run_example_translation)),
-                )
-                .child(
-                    command("onboarding-ocr", "截图 OCR")
-                        .secondary()
-                        .tooltip(ocr_hint(hotkeys))
-                        .on_click(action(model, |m| m.begin_snip())),
-                )
-                .child(
-                    command("onboarding-naming", "命名转换")
-                        .secondary()
-                        .tooltip(naming_hint(hotkeys))
-                        .on_click(action(model, run_naming_demo)),
-                ),
-        );
-    if let Some(pair) = onboarding_suggested_pair(&m.settings) {
-        let enable = pair.clone();
-        guide = guide.child(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .pt_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "推荐方向：{} ↔ {}",
-                            languages::name(&pair.native),
-                            languages::name(&pair.foreign)
+                        .child(caption),
+                )
+                .child(
+                    div()
+                        .w(px(118.))
+                        .bg(cx.theme().secondary)
+                        .rounded(px(6.))
+                        .child(choice(
+                            command(id, languages::name(code)),
+                            languages::list()
+                                .into_iter()
+                                .map(|code| (code.clone(), languages::name(&code).into()))
+                                .collect(),
+                            code.to_owned(),
+                            model,
+                            move |m, value| update_pair_language(m, native, value),
                         )),
                 )
-                .child(div().flex_1())
-                .child(
-                    command("onboarding-pair-enable", "启用")
-                        .secondary()
-                        .on_click(action(model, move |m| {
-                            m.apply_instant_setting(|s| s.language_pair = Some(enable.clone()));
-                        })),
-                )
-                .child(
-                    command("onboarding-pair-custom", "自定义…")
-                        .ghost()
-                        .on_click(action(model, |m| {
-                            m.open_settings();
-                            if let Some(ui) = &mut m.settings_ui {
-                                ui.tab = crate::app::SettingsTab::General;
-                            }
-                        })),
-                ),
-        );
-    }
-    Some(guide)
+        };
+    let enable_pair = pair.clone();
+    let configured = configured_pair.is_some();
+    Some(
+        style::surface(cx)
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("15 秒上手"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("先核对语言方向，再试三个小功能"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        command("onboarding-dismiss", "不再提示")
+                            .ghost()
+                            .text_xs()
+                            .h(rems(1.6))
+                            .px_1()
+                            .on_click(action(model, |m| {
+                                m.apply_instant_setting(|s| s.onboarding_dismissed = true);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(step_badge("1", cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("核对你的母语与常用外语"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if configured {
+                                        "母语译为常用外语，其他语言译为母语"
+                                    } else {
+                                        "已按系统语言推荐，可随时修改"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .child(language_select(
+                                "onboarding-native",
+                                "母语",
+                                &pair.native,
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .pb_2()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("↔"),
+                            )
+                            .child(language_select(
+                                "onboarding-foreign",
+                                "常用外语",
+                                &pair.foreign,
+                                false,
+                            ))
+                            .when(!configured, |r| {
+                                r.child(
+                                    row().pb(px(2.)).child(
+                                        command("onboarding-pair-enable", "确认并使用")
+                                            .secondary()
+                                            .on_click(action(model, move |m| {
+                                                m.apply_instant_setting(|s| {
+                                                    s.language_pair = Some(enable_pair.clone());
+                                                });
+                                            })),
+                                    ),
+                                )
+                            })
+                            .child(
+                                row().pb(px(2.)).child(
+                                    command("onboarding-pair-custom", "更多设置…")
+                                        .ghost()
+                                        .on_click(action(model, |m| {
+                                            m.open_settings();
+                                            if let Some(ui) = &mut m.settings_ui {
+                                                ui.tab = crate::app::SettingsTab::General;
+                                            }
+                                        })),
+                                ),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(step_badge("2", cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("点一下试试"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("三个常用入口，点一下就能看到效果"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                command("onboarding-example", format!("查词 · {EXAMPLE_QUERY}"))
+                                    .secondary()
+                                    .tooltip("点一下翻译示例词，对照离线词典与在线译文")
+                                    .on_click(action(model, run_example_translation)),
+                            )
+                            .child(
+                                command("onboarding-ocr", "截图 OCR")
+                                    .secondary()
+                                    .tooltip(ocr_hint(hotkeys))
+                                    .on_click(action(model, |m| m.begin_snip())),
+                            )
+                            .child(
+                                command("onboarding-naming", "命名转换")
+                                    .secondary()
+                                    .tooltip(naming_hint(hotkeys))
+                                    .on_click(action(model, run_naming_demo)),
+                            ),
+                    ),
+            ),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,7 +610,7 @@ mod tests {
     // macro and shadow the built-in test attribute.
     use super::{
         NAMING_QUERY, ShortcutEntry, ShortcutGroup, alt_style_range, cheatsheet_groups,
-        naming_hint, ocr_hint, onboarding_suggested_pair, onboarding_visible,
+        naming_hint, ocr_hint, onboarding_suggested_pair, onboarding_visible, updated_pair,
     };
     use crate::{config, languages};
 
@@ -505,6 +660,23 @@ mod tests {
         assert!(!ocr_hint(&hotkeys).contains("Ctrl+Alt+S"));
         assert!(ocr_hint(&hotkeys).contains("Ctrl"));
         assert!(naming_hint(&hotkeys).contains("横排命名转换"));
+    }
+
+    #[test]
+    fn onboarding_pair_update_keeps_both_directions_editable() {
+        let current = languages::LanguagePair {
+            native: "en".into(),
+            foreign: "zh-HANS".into(),
+        };
+        let native_changed = updated_pair(&current, true, "ja").expect("native update");
+        assert_eq!(native_changed.native, "ja");
+        assert_eq!(native_changed.foreign, "zh-HANS");
+        let foreign_changed = updated_pair(&current, false, "ko").expect("foreign update");
+        assert_eq!(foreign_changed.native, "en");
+        assert_eq!(foreign_changed.foreign, "ko");
+        assert!(updated_pair(&current, true, "zh-HANS").is_err());
+        assert!(updated_pair(&current, false, "en").is_err());
+        assert!(updated_pair(&current, true, "not-a-language").is_err());
     }
 
     #[test]

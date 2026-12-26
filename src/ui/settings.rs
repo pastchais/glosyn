@@ -7,6 +7,9 @@ use crate::{
     updater::{self, UpdateState},
 };
 use gpui_kit::component::{scroll::ScrollableElement, switch::Switch, tooltip::Tooltip};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 fn edit(
     model: &Entity<GlosynApp>,
@@ -57,48 +60,433 @@ fn connection_status(test: &TestState, cx: &App) -> (&'static str, Hsla) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GeneralGroup {
+/// Scenario navigation shown in the settings sidebar. The six scenario groups
+/// are mapped onto the four existing `SettingsTab` variants so persisted UI
+/// state and external callers stay compatible; Hotkeys and About remain bottom
+/// entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Scenario {
     Appearance,
-    Popup,
-    Storage,
-    Selection,
-    Preprocess,
-    Style,
-    Scene,
-    Naming,
+    SelectionReplace,
+    Engines,
+    CaptureOcr,
+    Developer,
+    Data,
+    Hotkeys,
+    About,
 }
 
-impl GeneralGroup {
-    fn search_haystack(self) -> &'static str {
+impl Scenario {
+    /// The six scenario groups in sidebar order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    const SCENARIOS: [Scenario; 6] = [
+        Scenario::Appearance,
+        Scenario::SelectionReplace,
+        Scenario::Engines,
+        Scenario::CaptureOcr,
+        Scenario::Developer,
+        Scenario::Data,
+    ];
+
+    /// Full sidebar: scenarios first, then the persistent bottom shortcuts and about.
+    const SIDEBAR: [Scenario; 8] = [
+        Scenario::Appearance,
+        Scenario::SelectionReplace,
+        Scenario::Engines,
+        Scenario::CaptureOcr,
+        Scenario::Developer,
+        Scenario::Data,
+        Scenario::Hotkeys,
+        Scenario::About,
+    ];
+
+    fn label(self) -> &'static str {
         match self {
-            Self::Appearance => {
-                "界面外观 外观 主题 深色 浅色 跟随系统 字号 缩放 窗口材质 纯净 云母 mica 亚克力 acrylic 材质 背景 theme appearance scale backdrop material 新手引导 onboarding 重新显示"
+            Self::Appearance => "外观与浮窗",
+            Self::SelectionReplace => "划词与替换",
+            Self::Engines => "翻译引擎",
+            Self::CaptureOcr => "截图与 OCR",
+            Self::Developer => "开发者与进阶",
+            Self::Data => "学习与数据",
+            Self::Hotkeys => "快捷键",
+            Self::About => "关于与诊断",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Appearance => "sliders-horizontal",
+            Self::SelectionReplace => "clipboard",
+            Self::Engines => "layout-grid",
+            Self::CaptureOcr => "crop",
+            Self::Developer => "book-open",
+            Self::Data => "star",
+            Self::Hotkeys => "keyboard",
+            Self::About => "info",
+        }
+    }
+
+    fn tab(self) -> SettingsTab {
+        match self {
+            Self::Engines => SettingsTab::Services,
+            Self::Hotkeys => SettingsTab::Hotkeys,
+            Self::About => SettingsTab::About,
+            _ => SettingsTab::General,
+        }
+    }
+
+    fn is_general_scenario(self) -> bool {
+        self.tab() == SettingsTab::General
+    }
+
+    fn from_tab(tab: SettingsTab, general: Scenario) -> Self {
+        match tab {
+            SettingsTab::General => {
+                if general.is_general_scenario() {
+                    general
+                } else {
+                    Scenario::Appearance
+                }
             }
-            Self::Popup => {
-                "翻译与浮窗 翻译 浮窗 母语 常用外语 目标语言 语言方向 义项 词典默认显示义项数 自动翻译 停止输入 延迟 合并离线与在线词典为精编卡 合并词典 精编卡 merge dictionary 有道在线发音 发音 划词翻译默认使用极简浮窗 极简 截图翻译使用极简浮窗 截图 ocr 仅取字 截图识别语言 固定窗口 自动跟随划词 固定 跟随 失焦 自动收起 全屏勿扰 开机自动启动 启动 autostart"
-            }
-            Self::Storage => {
-                "本地存储与词库 本地存储 词库 历史 保存本地查询历史 清空未收藏 生词本 语境生词本 语境 anki ankiconnect 同步 牌组 deck 闪卡 导出 配置目录 词库目录 存储 目录 路径 storage history vocabulary context folder path"
-            }
-            Self::Selection => {
-                "划词与替换 划词 替换 直接替换 原地替换 写回 selection replace replacement direct"
-            }
-            Self::Preprocess => {
-                "原文预处理 预处理 标识符 拆分 自动拆分代码标识符 markdown 标记 代码注释 注释 断行 合并多余断行 preprocess identifier markdown comments newline"
-            }
-            Self::Style => {
-                "翻译风格与术语表 翻译风格 风格 大模型 llm 模型 润色 提示词 prompt 自定义快捷风格 自定义风格 术语表 术语 glossary style llm polish"
-            }
-            Self::Scene => {
-                "应用场景与偏好 场景 应用场景 规则 前景应用 自动切换 翻译场景 应用进程 ide 终端 pdf 浏览器 聊天 软件 scene rule app preset"
-            }
-            Self::Naming => {
-                "开发者标识符转换 开发者 标识符 命名 命名转换 驼峰 小驼峰 大驼峰 下划线 常量 短横线 camel snake kebab constant naming format 复制格式"
-            }
+            SettingsTab::Services => Scenario::Engines,
+            SettingsTab::Hotkeys => Scenario::Hotkeys,
+            SettingsTab::About => Scenario::About,
         }
     }
 }
+
+/// One searchable setting row. Every row rendered on a scenario page registers
+/// its keywords here so cross-page search and catalog tests stay in sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingEntry {
+    id: &'static str,
+    scenario: Scenario,
+    label: &'static str,
+    haystack: &'static str,
+}
+
+const SETTING_CATALOG: &[SettingEntry] = &[
+    // 外观与浮窗
+    SettingEntry {
+        id: "appearance.theme",
+        scenario: Scenario::Appearance,
+        label: "外观主题",
+        haystack: "外观主题 外观 主题 深色 浅色 跟随系统 theme dark light appearance",
+    },
+    SettingEntry {
+        id: "appearance.scale",
+        scenario: Scenario::Appearance,
+        label: "界面字号缩放",
+        haystack: "界面字号缩放 界面 字号 缩放 大小 字体大小 125 110 100 90 scale zoom dpi",
+    },
+    SettingEntry {
+        id: "appearance.backdrop",
+        scenario: Scenario::Appearance,
+        label: "窗口材质",
+        haystack: "窗口材质 外观 主题 深色 浅色 材质 纯净 云母 mica 亚克力 acrylic 毛玻璃 透明 背景 backdrop material",
+    },
+    SettingEntry {
+        id: "appearance.onboarding",
+        scenario: Scenario::Appearance,
+        label: "新手引导",
+        haystack: "新手引导 新手 引导 onboarding 快速体验 重新显示 隐藏 收起",
+    },
+    SettingEntry {
+        id: "appearance.language",
+        scenario: Scenario::Appearance,
+        label: "母语与常用外语",
+        haystack: "母语 常用外语 目标语言 默认目标语言 语言方向 语言对 智能双向翻译 language native foreign pair direction",
+    },
+    SettingEntry {
+        id: "appearance.senses",
+        scenario: Scenario::Appearance,
+        label: "词典默认显示义项数",
+        haystack: "词典默认显示义项数 词典 义项 释义 显示 dictionary senses",
+    },
+    SettingEntry {
+        id: "appearance.auto_translate",
+        scenario: Scenario::Appearance,
+        label: "停止输入后自动翻译",
+        haystack: "停止输入后自动翻译 自动翻译 延迟 输入 auto translate delay",
+    },
+    SettingEntry {
+        id: "appearance.merge_dictionary",
+        scenario: Scenario::Appearance,
+        label: "合并离线与在线词典为精编卡",
+        haystack: "合并离线与在线词典为精编卡 合并词典 精编卡 离线 在线 词典 merge dictionary card",
+    },
+    SettingEntry {
+        id: "appearance.online_pronunciation",
+        scenario: Scenario::Appearance,
+        label: "有道在线发音",
+        haystack: "有道在线发音 在线发音 发音 朗读 语音 pronunciation tts audio",
+    },
+    SettingEntry {
+        id: "appearance.minimal",
+        scenario: Scenario::Appearance,
+        label: "划词翻译默认使用极简浮窗",
+        haystack: "划词翻译默认使用极简浮窗 极简浮窗 极简 浮窗 minimal",
+    },
+    SettingEntry {
+        id: "appearance.pin_follow",
+        scenario: Scenario::Appearance,
+        label: "固定窗口时自动跟随划词",
+        haystack: "固定窗口时自动跟随划词 固定 跟随 划词 pin follow",
+    },
+    SettingEntry {
+        id: "appearance.auto_hide",
+        scenario: Scenario::Appearance,
+        label: "失焦后自动收起浮窗",
+        haystack: "失焦后自动收起浮窗 失焦 自动收起 浮窗 auto hide",
+    },
+    SettingEntry {
+        id: "appearance.fullscreen_dnd",
+        scenario: Scenario::Appearance,
+        label: "全屏勿扰模式",
+        haystack: "全屏勿扰模式 全屏 勿扰 免打扰 fullscreen dnd",
+    },
+    SettingEntry {
+        id: "appearance.collapse_thinking",
+        scenario: Scenario::Appearance,
+        label: "折叠大模型思考过程",
+        haystack: "折叠大模型思考过程 折叠 大模型 思考 推理 过程 隐藏 think thinking collapse llm",
+    },
+    SettingEntry {
+        id: "appearance.open_at_login",
+        scenario: Scenario::Appearance,
+        label: "开机自动启动",
+        haystack: "开机自动启动 开机 启动 自启 autostart startup login",
+    },
+    // 划词与替换
+    SettingEntry {
+        id: "selection.direct_replacement",
+        scenario: Scenario::SelectionReplace,
+        label: "方向明确且可验证选区时直接替换",
+        haystack: "方向明确且可验证选区时直接替换 划词 替换 直接替换 原地替换 写回 selection replace replacement direct",
+    },
+    SettingEntry {
+        id: "selection.preprocess_identifier",
+        scenario: Scenario::SelectionReplace,
+        label: "自动拆分代码标识符",
+        haystack: "原文预处理 预处理 自动拆分代码标识符 标识符 拆分 preprocess identifier split",
+    },
+    SettingEntry {
+        id: "selection.preprocess_markdown",
+        scenario: Scenario::SelectionReplace,
+        label: "清理原文 Markdown 标记",
+        haystack: "原文预处理 预处理 清理原文 Markdown 标记 markdown 标记 preprocess",
+    },
+    SettingEntry {
+        id: "selection.preprocess_comments",
+        scenario: Scenario::SelectionReplace,
+        label: "剥离代码注释符号",
+        haystack: "原文预处理 预处理 剥离代码注释符号 代码注释 注释 comments preprocess",
+    },
+    SettingEntry {
+        id: "selection.preprocess_newlines",
+        scenario: Scenario::SelectionReplace,
+        label: "合并多余断行",
+        haystack: "原文预处理 预处理 合并多余断行 断行 换行 newline preprocess",
+    },
+    // 截图与 OCR
+    SettingEntry {
+        id: "capture.minimal",
+        scenario: Scenario::CaptureOcr,
+        label: "截图翻译使用极简浮窗",
+        haystack: "截图翻译使用极简浮窗 截图 翻译 极简 浮窗 仅取字 ocr screenshot minimal",
+    },
+    SettingEntry {
+        id: "capture.overlay",
+        scenario: Scenario::CaptureOcr,
+        label: "截图翻译后自动显示原位叠字",
+        haystack: "截图 翻译 译文 原位 叠字 叠加 覆盖 原图 对照 ocr overlay alt+o",
+    },
+    SettingEntry {
+        id: "capture.language",
+        scenario: Scenario::CaptureOcr,
+        label: "截图识别语言",
+        haystack: "截图识别语言 截图 ocr 识别 语言 screenshot language",
+    },
+    // 翻译引擎
+    SettingEntry {
+        id: "engines.network",
+        scenario: Scenario::Engines,
+        label: "网络代理",
+        haystack: "网络 代理 系统代理 环境变量 直连 proxy network",
+    },
+    SettingEntry {
+        id: "engines.hedged",
+        scenario: Scenario::Engines,
+        label: "极简模式对冲竞速",
+        haystack: "极简模式对冲竞速 极简模式 极简 对冲 竞速 备选引擎 并行 900 ms 900ms 首字 hedge hedged race fallback minimal",
+    },
+    SettingEntry {
+        id: "engines.enabled",
+        scenario: Scenario::Engines,
+        label: "已启用引擎",
+        haystack: "已启用引擎 翻译服务 引擎 服务 优先级 排序 拖拽 健康状态 延迟 并发 enabled order drag health latency",
+    },
+    SettingEntry {
+        id: "engines.available",
+        scenario: Scenario::Engines,
+        label: "可用引擎库",
+        haystack: "可用引擎库 引擎库 一键接入 添加服务 available library",
+    },
+    SettingEntry {
+        id: "engines.deepseek",
+        scenario: Scenario::Engines,
+        label: "DeepSeek",
+        haystack: "deepseek 深度求索 大模型 llm openai 兼容 引擎库 一键接入 api 密钥",
+    },
+    SettingEntry {
+        id: "engines.ollama",
+        scenario: Scenario::Engines,
+        label: "Ollama（本机）",
+        haystack: "ollama 本机 本地 大模型 llm openai 兼容 引擎库 一键接入",
+    },
+    SettingEntry {
+        id: "engines.lm_studio",
+        scenario: Scenario::Engines,
+        label: "LM Studio（本机）",
+        haystack: "lm studio 本机 本地 大模型 llm openai 兼容 引擎库 一键接入",
+    },
+    SettingEntry {
+        id: "engines.openrouter",
+        scenario: Scenario::Engines,
+        label: "OpenRouter",
+        haystack: "openrouter 大模型 llm openai 兼容 引擎库 一键接入 api 密钥",
+    },
+    SettingEntry {
+        id: "engines.siliconflow",
+        scenario: Scenario::Engines,
+        label: "硅基流动",
+        haystack: "硅基流动 siliconflow 大模型 llm 引擎库 一键接入 api 密钥",
+    },
+    SettingEntry {
+        id: "engines.deepl",
+        scenario: Scenario::Engines,
+        label: "DeepL",
+        haystack: "deepl 深度翻译 高精度 引擎库 一键接入 api 密钥",
+    },
+    SettingEntry {
+        id: "engines.openai",
+        scenario: Scenario::Engines,
+        label: "OpenAI",
+        haystack: "openai 兼容 大模型 llm gpt 接口地址 api 密钥 引擎库 一键接入",
+    },
+    SettingEntry {
+        id: "engines.custom",
+        scenario: Scenario::Engines,
+        label: "自定义 OpenAI 兼容服务",
+        haystack: "自定义服务 自定义接口 自定义 openai 兼容 添加自定义服务 接口地址 密钥 模型 custom",
+    },
+    // 开发者与进阶
+    SettingEntry {
+        id: "developer.naming",
+        scenario: Scenario::Developer,
+        label: "开发者标识符转换",
+        haystack: "开发者标识符转换 开发者 标识符 命名 命名转换 驼峰 小驼峰 大驼峰 下划线 常量 短横线 camel snake kebab constant naming copy format 复制格式",
+    },
+    SettingEntry {
+        id: "developer.style",
+        scenario: Scenario::Developer,
+        label: "默认翻译风格",
+        haystack: "翻译风格 翻译风格与术语表 默认翻译风格 风格 大模型 llm 模型 润色 提示词 prompt polish style profile",
+    },
+    SettingEntry {
+        id: "developer.custom_styles",
+        scenario: Scenario::Developer,
+        label: "自定义快捷风格",
+        haystack: "自定义快捷风格 自定义风格 添加风格 快捷风格 custom style llm prompt",
+    },
+    SettingEntry {
+        id: "developer.glossary",
+        scenario: Scenario::Developer,
+        label: "自定义术语表",
+        haystack: "自定义术语表 术语表 术语 glossary",
+    },
+    SettingEntry {
+        id: "developer.scene",
+        scenario: Scenario::Developer,
+        label: "应用场景与偏好",
+        haystack: "应用场景与偏好 场景 应用场景 规则 前景应用 自定义场景规则 自动切换 翻译场景 应用进程 scene rule app preset",
+    },
+    // 学习与数据
+    SettingEntry {
+        id: "data.history",
+        scenario: Scenario::Data,
+        label: "保存本地查询历史",
+        haystack: "保存本地查询历史 本地查询历史 历史 清空未收藏 history record",
+    },
+    SettingEntry {
+        id: "data.disk_cache",
+        scenario: Scenario::Data,
+        label: "本地持久化翻译缓存（译文落盘）",
+        haystack: "本地持久化翻译缓存 本地持久化 持久化 翻译缓存 缓存 译文落盘 落盘 磁盘 清空 本地 历史 cache disk persist clear",
+    },
+    SettingEntry {
+        id: "data.context_vocab",
+        scenario: Scenario::Data,
+        label: "启用语境生词本（可选）",
+        haystack: "启用语境生词本 语境生词本 生词本 语境 fsrs 闪卡 可选 context vocabulary",
+    },
+    SettingEntry {
+        id: "data.anki",
+        scenario: Scenario::Data,
+        label: "接入本地 Anki（AnkiConnect）",
+        haystack: "接入本地 anki ankiconnect 本地 制卡 牌组 deck 模板 model 标签 tags 同步 存储",
+    },
+    SettingEntry {
+        id: "data.storage_data",
+        scenario: Scenario::Data,
+        label: "本地配置目录",
+        haystack: "本地配置目录 配置目录 数据目录 存储 目录 路径 迁移 storage data folder path",
+    },
+    SettingEntry {
+        id: "data.storage_dictionary",
+        scenario: Scenario::Data,
+        label: "本地词库目录",
+        haystack: "本地词库目录 词库目录 词典目录 词库 词典 存储 目录 路径 storage dictionary folder path",
+    },
+    // 快捷键
+    SettingEntry {
+        id: "hotkeys.global",
+        scenario: Scenario::Hotkeys,
+        label: "全局快捷键",
+        haystack: "全局快捷键 全局 触发 快捷键 按键 键位 组合键 绑定 恢复默认 打开翻译面板 划词翻译 翻译并替换选区 截图翻译 切换极简模式 hotkey shortcut",
+    },
+    SettingEntry {
+        id: "hotkeys.panel",
+        scenario: Scenario::Hotkeys,
+        label: "浮窗快捷键",
+        haystack: "浮窗快捷键 浮窗 复制首选译文 按序号复制译文 固定浮窗 打开历史与生词本 hotkey shortcut",
+    },
+    SettingEntry {
+        id: "hotkeys.input",
+        scenario: Scenario::Hotkeys,
+        label: "输入与划词",
+        haystack: "输入与划词 输入 划词 提交 ctrl+enter ctrl enter 双击 ctrl 微图标 徽章 光标 i-beam ibeam 免打扰 排除应用 应用名单 快捷键 按键 组合键",
+    },
+    // 关于与诊断
+    SettingEntry {
+        id: "about.brand",
+        scenario: Scenario::About,
+        label: "关于 Glosyn",
+        haystack: "关于 关于本应用 应用信息 应用 glosyn github 项目 发布页 releases 许可证 license mit gpui rustc 版本信息 whats new changelog",
+    },
+    SettingEntry {
+        id: "about.update",
+        scenario: Scenario::About,
+        label: "版本更新",
+        haystack: "版本更新 版本 更新 升级 检查更新 自动更新 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动 release",
+    },
+    SettingEntry {
+        id: "about.diagnostics",
+        scenario: Scenario::About,
+        label: "故障排查与诊断",
+        haystack: "故障排查与诊断 故障 排查 诊断 日志 diagnostics logging 探针 兼容性 应用 采样 导出诊断报告 复制摘要 探测窗口",
+    },
+];
 
 /// Interchangeable keywords: Chinese labels, English abbreviations and common synonyms.
 const SEARCH_SYNONYMS: &[&[&str]] = &[
@@ -146,10 +534,8 @@ const SEARCH_SYNONYMS: &[&[&str]] = &[
         "acrylic",
         "backdrop",
     ],
+    &["anki", "ankiconnect", "制卡"],
     &[
-        "anki",
-        "ankiconnect",
-        "制卡",
         "语境",
         "fsrs",
         "生词本",
@@ -240,128 +626,90 @@ const SEARCH_SYNONYMS: &[&[&str]] = &[
         "direction",
         "pair",
     ],
+    &["health", "latency", "健康", "状态灯", "延迟"],
+    &[
+        "cache",
+        "disk",
+        "缓存",
+        "磁盘",
+        "持久化",
+        "落盘",
+        "译文落盘",
+    ],
+    &[
+        "hedge",
+        "hedged",
+        "对冲",
+        "竞速",
+        "备选引擎",
+        "race",
+        "fallback",
+    ],
+    &["think", "thinking", "思考", "推理", "折叠", "collapse"],
 ];
-
-fn query_terms(token: &str) -> Vec<String> {
-    let mut terms = vec![token.to_owned()];
-    for group in SEARCH_SYNONYMS {
-        if group.contains(&token) {
-            for alias in *group {
-                if !terms.iter().any(|term| term == alias) {
-                    terms.push((*alias).to_owned());
-                }
-            }
-        }
-    }
-    terms
-}
 
 /// Case-insensitive keyword filter: every whitespace-separated query token must
 /// match one of its synonyms inside `haystack`. An empty query matches everything.
 fn matches_setting_query(query: &str, haystack: &str) -> bool {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|token| !token.is_empty())
-        .collect();
-    if tokens.is_empty() {
+    if query.trim().is_empty() {
         return true;
     }
     let haystack = haystack.to_lowercase();
-    tokens.iter().all(|token| {
-        query_terms(token)
-            .iter()
-            .any(|term| haystack.contains(term.as_str()))
+    query.to_lowercase().split_whitespace().all(|token| {
+        haystack.contains(token)
+            || SEARCH_SYNONYMS.iter().any(|group| {
+                group.contains(&token) && group.iter().any(|alias| haystack.contains(alias))
+            })
     })
 }
 
-fn general_group_visible(group: GeneralGroup, query: &str) -> bool {
-    matches_setting_query(query, group.search_haystack())
+fn catalog_entry(id: &str) -> Option<&'static SettingEntry> {
+    SETTING_CATALOG.iter().find(|entry| entry.id == id)
+}
+
+fn search_hit(query: &str, id: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    match catalog_entry(id) {
+        Some(entry) => matches_setting_query(query, entry.haystack),
+        None => {
+            debug_assert!(false, "missing setting catalog entry: {id}");
+            matches_setting_query(query, id)
+        }
+    }
+}
+
+/// Cross-page search over the setting catalog. An empty query returns every entry.
+#[cfg_attr(not(test), allow(dead_code))]
+fn search_catalog(query: &str) -> Vec<&'static SettingEntry> {
+    SETTING_CATALOG
+        .iter()
+        .filter(|entry| matches_setting_query(query, entry.haystack))
+        .collect()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn catalog_scenarios(query: &str) -> Vec<Scenario> {
+    let mut scenarios = Vec::new();
+    for entry in search_catalog(query) {
+        if !scenarios.contains(&entry.scenario) {
+            scenarios.push(entry.scenario);
+        }
+    }
+    scenarios
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn scenario_entry_matches(query: &str, scenario: Scenario) -> bool {
+    SETTING_CATALOG
+        .iter()
+        .any(|entry| entry.scenario == scenario && matches_setting_query(query, entry.haystack))
 }
 
 const ABOUT_BRAND_SEARCH: &str = "关于 关于本应用 应用信息 应用 glosyn github 项目 发布页 releases 许可证 license mit gpui rustc 版本信息 whats new changelog";
 const ABOUT_UPDATE_SEARCH: &str = "版本更新 版本 更新 升级 检查更新 自动更新 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动";
 const ABOUT_DIAG_SEARCH: &str = "故障排查与诊断 故障 排查 诊断 日志 diagnostics logging 探针 兼容性 应用 采样 导出诊断报告 复制摘要 探测窗口";
-
-fn tab_label(tab: SettingsTab) -> &'static str {
-    match tab {
-        SettingsTab::General => "通用",
-        SettingsTab::Services => "翻译服务",
-        SettingsTab::Hotkeys => "快捷键",
-        SettingsTab::About => "关于",
-    }
-}
-
-fn tab_haystack(tab: SettingsTab) -> String {
-    match tab {
-        SettingsTab::General => [
-            GeneralGroup::Appearance,
-            GeneralGroup::Popup,
-            GeneralGroup::Storage,
-            GeneralGroup::Selection,
-            GeneralGroup::Preprocess,
-            GeneralGroup::Style,
-            GeneralGroup::Scene,
-            GeneralGroup::Naming,
-        ]
-        .into_iter()
-        .map(GeneralGroup::search_haystack)
-        .collect::<Vec<_>>()
-        .join(" "),
-        SettingsTab::Services => "翻译服务 服务 引擎 接口 api 密钥 key 凭据 令牌 token 模型 llm 大模型 openai 兼容 自定义服务 代理 网络 系统代理 直连 测试连接 状态 离线 本地 词典 词库 有道 百度 谷歌 腾讯 火山引擎 智谱 硅基流动 deepseek ollama lm studio openrouter azure deepl google bilibili".into(),
-        SettingsTab::Hotkeys => "快捷键 按键 键位 组合键 绑定 触发 hotkey shortcut ctrl alt shift 全局快捷键 打开翻译面板 划词翻译 翻译并替换选区 截图翻译 切换极简模式 浮窗快捷键 复制首选译文 按序号复制译文 固定浮窗 打开历史与生词本 输入与划词 划词 微图标 徽章 双击 ctrl 免打扰 排除应用 应用名单 提交 录音 恢复默认".into(),
-        SettingsTab::About => format!("{ABOUT_BRAND_SEARCH} {ABOUT_UPDATE_SEARCH} {ABOUT_DIAG_SEARCH}"),
-    }
-}
-
-fn other_tab_matches(current: SettingsTab, query: &str) -> Vec<SettingsTab> {
-    if query.trim().is_empty() {
-        return Vec::new();
-    }
-    [
-        SettingsTab::General,
-        SettingsTab::Services,
-        SettingsTab::Hotkeys,
-        SettingsTab::About,
-    ]
-    .into_iter()
-    .filter(|&tab| tab != current && matches_setting_query(query, &tab_haystack(tab)))
-    .collect()
-}
-
-fn search_jump_strip(
-    current: SettingsTab,
-    query: &str,
-    model: &Entity<GlosynApp>,
-    cx: &App,
-) -> Option<Div> {
-    let tabs = other_tab_matches(current, query);
-    if tabs.is_empty() {
-        return None;
-    }
-    let mut strip = row().flex_wrap().gap_1().child(
-        div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("其他页面匹配："),
-    );
-    for tab in tabs {
-        strip = strip.child(
-            command(
-                ("search-jump", tab as usize),
-                format!("前往「{}」", tab_label(tab)),
-            )
-            .ghost()
-            .on_click(action(model, move |m| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.tab = tab;
-                    s.recording = None;
-                }
-            })),
-        );
-    }
-    Some(strip)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServiceTone {
@@ -387,7 +735,7 @@ fn service_tone_color(tone: ServiceTone, cx: &App) -> Hsla {
     match tone {
         ServiceTone::Ready => cx.theme().success,
         ServiceTone::NeedsConfig => rgb(0xc98719).into(),
-        ServiceTone::Local => rgb(0x0ea5e9).into(),
+        ServiceTone::Local => cx.theme().accent_foreground,
         ServiceTone::Disabled => cx.theme().muted_foreground,
     }
 }
@@ -477,7 +825,7 @@ fn segments<T: Copy + PartialEq + 'static>(
     options: &[(&'static str, T)],
     current: T,
     model: &Entity<GlosynApp>,
-    set: fn(&mut GlosynApp, T),
+    set: impl Fn(&mut Settings, T) + Clone + 'static,
     cx: &App,
 ) -> Div {
     let mut strip = row()
@@ -509,7 +857,10 @@ fn segments<T: Copy + PartialEq + 'static>(
                         .border_1()
                         .border_color(cx.theme().input)
                 })
-                .on_click(action(model, move |m| set(m, value))),
+                .on_click(action(model, {
+                    let set = set.clone();
+                    move |m| with_undo(m, |s| set(s, value))
+                })),
         );
     }
     strip
@@ -531,7 +882,7 @@ fn switch(
                 if let Some(s) = &mut m.settings_ui {
                     set(&mut s.draft, *v);
                 }
-                m.wake.send();
+                m.request_ui_refresh();
             })
         })
 }
@@ -558,7 +909,7 @@ fn instant_switch(
         .on_click(move |v, _, cx| {
             let value = *v;
             model.update(cx, |m, _| {
-                m.apply_instant_setting(|s| set(s, value));
+                with_undo(m, |s| set(s, value));
             });
         })
 }
@@ -604,10 +955,123 @@ const CUSTOM_SERVICE_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
     ("自定义 OpenAI 兼容", "自定义服务", "", "", false),
 ];
 
+fn preset_catalog_id(name: &str) -> &'static str {
+    match name {
+        "DeepSeek" => "engines.deepseek",
+        "Ollama" => "engines.ollama",
+        "LM Studio" => "engines.lm_studio",
+        "OpenRouter" => "engines.openrouter",
+        _ => "engines.custom",
+    }
+}
+
+fn zone_heading(title: &'static str, hint: &'static str, count: usize, cx: &App) -> Div {
+    row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+        .child(
+            div()
+                .px_1()
+                .rounded(px(4.))
+                .bg(cx.theme().secondary)
+                .text_xs()
+                .font_family("Consolas")
+                .text_color(cx.theme().muted_foreground)
+                .child(count.to_string()),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(hint),
+        )
+}
+
+thread_local! {
+    static LAST_INSTANT_CHANGE: RefCell<Option<(Settings, Settings)>> = const { RefCell::new(None) };
+    static TEST_STARTED_AT: RefCell<HashMap<Service, Instant>> = RefCell::new(HashMap::new());
+    static TEST_LAST_LATENCY: RefCell<HashMap<Service, Duration>> = RefCell::new(HashMap::new());
+}
+
+/// Scroll state is kept per view slot so search results never borrow the
+/// engines page handle and general sub-scenarios don't inherit each other's offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ScrollSlot {
+    Scenario(Scenario),
+    Search,
+}
+
+fn view_scroll_slot(scenario: Scenario, searching: bool) -> ScrollSlot {
+    if searching {
+        ScrollSlot::Search
+    } else {
+        ScrollSlot::Scenario(scenario)
+    }
+}
+
+/// Apply an instantly-persisted setting and remember the exact delta so the
+/// footer can offer a single-step undo without touching unsaved draft edits.
+fn with_undo(model: &mut GlosynApp, change: impl Fn(&mut Settings)) {
+    let before = model.settings.clone();
+    model.apply_instant_setting(|s| change(s));
+    if model.settings != before {
+        let after = model.settings.clone();
+        LAST_INSTANT_CHANGE.with(|slot| *slot.borrow_mut() = Some((before, after)));
+    }
+}
+
+fn undo_last_instant_available(settings: &Settings) -> bool {
+    LAST_INSTANT_CHANGE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|(before, after)| before != after && after == settings)
+    })
+}
+
+fn undo_last_instant(model: &mut GlosynApp) {
+    let pending = LAST_INSTANT_CHANGE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some((before, after)) if *after == model.settings => {
+                Some((before.clone(), after.clone()))
+            }
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    });
+    let Some((before, after)) = pending else {
+        return;
+    };
+    let previous = model.settings.clone();
+    model.apply_instant_setting(|s| s.restore_instant_delta(&before, &after));
+    if model.settings != previous {
+        LAST_INSTANT_CHANGE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn clear_translation_cache(model: &mut GlosynApp) {
+    match model.clear_translation_cache() {
+        Ok(()) => model.notify("已清空本地翻译缓存".into(), false),
+        Err(err) => model.notify(err, true),
+    }
+}
+
+fn latency_for(service: Service) -> Option<Duration> {
+    TEST_LAST_LATENCY.with(|latency| latency.borrow().get(&service).copied())
+}
+
 #[derive(Clone)]
 struct ServiceDrag {
     service: String,
     label: String,
+    enabled: bool,
 }
 impl Render for ServiceDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -620,12 +1084,28 @@ impl Render for ServiceDrag {
     }
 }
 
-fn service_drop_targets(model: &Entity<GlosynApp>, index: usize) -> Div {
+fn reorder_service(model: &mut GlosynApp, service: &str, insertion: usize) {
+    if service_reorder_stays_on_draft(model, Some(service)) {
+        if let Some(ui) = &mut model.settings_ui {
+            ui.draft.services.move_service(service, insertion);
+            model.request_ui_refresh();
+        }
+    } else {
+        with_undo(model, |settings| {
+            settings.services.move_service(service, insertion)
+        });
+    }
+}
+
+fn service_drop_targets(model: &Entity<GlosynApp>, index: usize, enabled: bool) -> Div {
     let half = |after: bool| {
         let model = model.clone();
         div()
             .flex_1()
-            .drag_over::<ServiceDrag>(move |s, _, _, cx| {
+            .drag_over::<ServiceDrag>(move |s, drag, _, cx| {
+                if drag.enabled != enabled {
+                    return s;
+                }
                 (if after {
                     s.border_b_2()
                 } else {
@@ -634,21 +1114,11 @@ fn service_drop_targets(model: &Entity<GlosynApp>, index: usize) -> Div {
                 .border_color(cx.theme().primary)
             })
             .on_drop(move |drag: &ServiceDrag, _, cx| {
-                model.update(cx, |m, _| {
-                    if service_reorder_stays_on_draft(m, Some(&drag.service)) {
-                        if let Some(s) = &mut m.settings_ui {
-                            s.draft
-                                .services
-                                .move_service(&drag.service, index + usize::from(after));
-                            m.wake.send();
-                        }
-                    } else {
-                        m.apply_instant_setting(|s| {
-                            s.services
-                                .move_service(&drag.service, index + usize::from(after));
-                        });
-                    }
-                });
+                if drag.enabled == enabled {
+                    model.update(cx, |state, _| {
+                        reorder_service(state, &drag.service, index + usize::from(after))
+                    });
+                }
             })
     };
     v_flex()
@@ -718,17 +1188,40 @@ impl Panel {
         });
     }
 
+    fn current_general_scenario(&self) -> Scenario {
+        if self.settings_scenario.is_general_scenario() {
+            self.settings_scenario
+        } else {
+            Scenario::Appearance
+        }
+    }
+
+    fn set_general_scenario(&mut self, scenario: Scenario) {
+        if scenario.is_general_scenario() {
+            self.settings_scenario = scenario;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn glossary_controls(&self) -> (Entity<TextareaState>, ScrollHandle) {
         (
             self.textareas["glossary"].0.clone(),
-            self.settings_scroll_handle(SettingsTab::General),
+            self.settings_scroll
+                .get(&ScrollSlot::Scenario(Scenario::Developer))
+                .cloned()
+                .unwrap_or_default(),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn settings_scroll_handle(&self, tab: SettingsTab) -> ScrollHandle {
-        self.settings_scroll[&tab].clone()
+        let scenario = Scenario::from_tab(tab, self.current_general_scenario());
+        let slot = ScrollSlot::Scenario(scenario);
+        self.settings_scroll.get(&slot).cloned().unwrap_or_default()
+    }
+
+    fn scroll_handle_for(&mut self, slot: ScrollSlot) -> ScrollHandle {
+        self.settings_scroll.entry(slot).or_default().clone()
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -740,61 +1233,180 @@ impl Panel {
         if let Some(editor) = editor {
             editor.update(cx, |state, cx| state.set_value("", window, cx));
         }
-        self.model.update(cx, |m, _| m.wake.send());
+        let search = self.scroll_handle_for(ScrollSlot::Search);
+        search.set_offset(point(px(0.), px(0.)));
+        self.model.update(cx, |m, _| m.request_ui_refresh());
         cx.notify();
     }
 
-    fn search_empty_state(&self, tab: SettingsTab, query: &str, cx: &mut Context<Self>) -> Div {
-        let other_tabs = other_tab_matches(tab, query);
-        let mut empty = v_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .py(px(42.))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(format!("没有找到与「{}」匹配的设置项", query.trim())),
+    pub(super) fn focus_settings_search_from_shortcut(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (in_settings, recording) = {
+            let model = self.model.read(cx);
+            (
+                self.mode == Mode::Settings && model.mode == Mode::Settings,
+                model
+                    .settings_ui
+                    .as_ref()
+                    .is_some_and(|s| s.recording.is_some()),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("试试「外观」「OCR」「代理」「术语」「快捷键」等关键词"),
-            )
-            .child(
-                row().gap_2().pt_1().child(
-                    command("search-empty-clear", "清除搜索")
-                        .primary()
-                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
-                ),
-            );
-        if !other_tabs.is_empty() {
-            let mut jumps = row().flex_wrap().justify_center().gap_1().pt_2().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("在其他页面找到相关设置："),
-            );
-            for target in other_tabs {
-                jumps = jumps.child(
-                    command(
-                        ("search-empty-jump", target as usize),
-                        format!("前往「{}」", tab_label(target)),
-                    )
-                    .ghost()
-                    .on_click(action(&self.model, move |m| {
-                        if let Some(s) = &mut m.settings_ui {
-                            s.tab = target;
-                            s.recording = None;
-                        }
-                    })),
-                );
-            }
-            empty = empty.child(jumps);
+        };
+        let key = &event.keystroke;
+        let menu_open = event
+            .context_stack
+            .iter()
+            .any(|context| context.contains("PopupMenu"));
+        let blocked = !in_settings
+            || self.show_cheatsheet
+            || recording
+            || menu_open
+            || window.has_active_dialog(cx);
+        if !settings_search_shortcut(key, false, blocked) {
+            return false;
         }
-        page().child(empty)
+        let composing_ime = self.fields.values().any(|(editor, _, _)| {
+            editor.focus_handle(cx).is_focused(window) && composing(editor, window, cx)
+        }) || self.textareas.values().any(|(editor, _)| {
+            editor.focus_handle(cx).is_focused(window) && composing(editor, window, cx)
+        }) || self.composer.as_ref().is_some_and(|editor| {
+            editor.focus_handle(cx).is_focused(window) && composing(editor, window, cx)
+        }) || self.replacement_editor.as_ref().is_some_and(|editor| {
+            editor.input.focus_handle(cx).is_focused(window) && composing(&editor.input, window, cx)
+        });
+        if composing_ime {
+            return false;
+        }
+        let typing = self
+            .fields
+            .values()
+            .any(|(editor, _, _)| editor.focus_handle(cx).is_focused(window))
+            || self
+                .textareas
+                .values()
+                .any(|(editor, _)| editor.focus_handle(cx).is_focused(window))
+            || self
+                .composer
+                .as_ref()
+                .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+            || self
+                .replacement_editor
+                .as_ref()
+                .is_some_and(|editor| editor.input.focus_handle(cx).is_focused(window))
+            || event
+                .context_stack
+                .iter()
+                .any(|context| context.contains("Input"));
+        if !settings_search_shortcut(key, typing, blocked) {
+            return false;
+        }
+        let Some((editor, _, _)) = self.fields.get("settings-search") else {
+            return false;
+        };
+        editor.focus_handle(cx).focus(window, cx);
+        true
+    }
+
+    fn search_empty_state(&self, query: &str, cx: &mut Context<Self>) -> Div {
+        page().child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .py(px(42.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("没有找到与「{}」匹配的设置项", query.trim())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("试试「外观」「母语」「OCR」「代理」「DeepSeek」「Anki」「快捷键」「诊断」等关键词"),
+                )
+                .child(
+                    row().gap_2().pt_1().child(
+                        command("search-empty-clear", "清除搜索")
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_search(window, cx)
+                            })),
+                    ),
+                ),
+        )
+    }
+
+    fn search_results(
+        &mut self,
+        s: &SettingsUi,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+        scroll: &ScrollHandle,
+    ) -> Div {
+        let mut body = v_flex().py(px(4.)).gap(px(2.));
+        let mut total = 0usize;
+        for scenario in Scenario::SIDEBAR {
+            let (content, shown) = self.scenario_content(scenario, s, window, cx, query, scroll);
+            if shown == 0 {
+                continue;
+            }
+            total += shown;
+            body = body.child(
+                v_flex()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_2()
+                            .px(px(24.))
+                            .pt(px(10.))
+                            .pb(px(2.))
+                            .child(
+                                Icon::empty()
+                                    .path(format!("icons/{}.svg", scenario.icon()))
+                                    .small(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(scenario.label()),
+                            ),
+                    )
+                    .child(content),
+            );
+        }
+        if total == 0 {
+            return self.search_empty_state(query, cx);
+        }
+        body
+    }
+
+    fn scenario_content(
+        &mut self,
+        scenario: Scenario,
+        s: &SettingsUi,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+        scroll: &ScrollHandle,
+    ) -> (Div, usize) {
+        match scenario {
+            Scenario::Appearance => self.appearance_scenario(s, window, cx, query),
+            Scenario::SelectionReplace => self.selection_scenario(s, window, cx, query),
+            Scenario::Engines => self.services(s, window, cx, query, scroll),
+            Scenario::CaptureOcr => self.capture_scenario(s, window, cx, query),
+            Scenario::Developer => self.developer_scenario(s, window, cx, query),
+            Scenario::Data => self.data_scenario(s, window, cx, query),
+            Scenario::Hotkeys => self.hotkeys(s, window, cx, query),
+            Scenario::About => self.about(s, window, cx, query),
+        }
     }
 
     pub(super) fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -804,7 +1416,17 @@ impl Panel {
         };
         let scale = model.read(cx).active_ui_scale();
         let narrow = window.viewport_size().width < px(610. * scale);
-        let scroll = self.settings_scroll.entry(s.tab).or_default().clone();
+        let general_scenario = self.current_general_scenario();
+        let active_scenario = Scenario::from_tab(s.tab, general_scenario);
+        let search_value = self
+            .fields
+            .get("settings-search")
+            .map(|(editor, _, _)| editor.read(cx).value().to_string())
+            .unwrap_or_default();
+        let query = search_value.trim().to_owned();
+        let searching = !query.is_empty();
+        let scroll_slot = view_scroll_slot(active_scenario, searching);
+        let scroll = self.scroll_handle_for(scroll_slot);
         let mut tabs = v_flex()
             .w(px(if narrow { 52. } else { 192. } * scale))
             .h_full()
@@ -826,18 +1448,12 @@ impl Panel {
                     })
                     .window_control_area(WindowControlArea::Drag),
             );
-        let mut heading = "";
-        // General groups appearance, popups, offline storage, and text preprocessing.
-        for (label, icon, tab) in [
-            ("通用", "sliders-horizontal", SettingsTab::General),
-            ("翻译服务", "layout-grid", SettingsTab::Services),
-            ("快捷键", "keyboard", SettingsTab::Hotkeys),
-            ("关于", "info", SettingsTab::About),
-        ] {
-            let active = s.tab == tab;
-            if active {
-                heading = label;
+        for scenario in Scenario::SIDEBAR {
+            if scenario == Scenario::Hotkeys {
+                tabs = tabs.child(div().flex_1().window_control_area(WindowControlArea::Drag));
             }
+            let active = scenario == active_scenario;
+            let label = scenario.label();
             tabs = tabs.child(
                 row()
                     .id(label)
@@ -861,14 +1477,18 @@ impl Panel {
                             .rounded_full()
                             .when(active, |d| d.bg(cx.theme().primary)),
                     )
-                    .child(Icon::empty().path(format!("icons/{icon}.svg")).small())
+                    .child(
+                        Icon::empty()
+                            .path(format!("icons/{}.svg", scenario.icon()))
+                            .small(),
+                    )
                     .when(!narrow, |r| r.child(label).child(div().flex_1()))
                     .when(narrow, |r| {
                         r.justify_center()
                             .gap_1()
                             .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                     })
-                    .when(!narrow && tab == SettingsTab::Services, |r| {
+                    .when(!narrow && scenario == Scenario::Engines, |r| {
                         r.child(
                             div()
                                 .mr_1()
@@ -884,53 +1504,57 @@ impl Panel {
                                 )),
                         )
                     })
-                    .on_click(edit(&model, move |s| {
-                        s.tab = tab;
-                        s.recording = None;
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_general_scenario(scenario);
+                        this.model.update(cx, |m, _| {
+                            if let Some(s) = &mut m.settings_ui {
+                                s.tab = scenario.tab();
+                                s.recording = None;
+                            }
+                        });
+                        this.clear_search(window, cx);
                     })),
             );
         }
-        tabs = tabs
-            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
-            .when(!narrow, |tabs| {
-                tabs.child(
-                    row()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .font_family("Consolas")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "v{} ({})",
-                            env!("CARGO_PKG_VERSION"),
-                            env!("GLOSYN_GIT_HASH")
-                        ))
-                        .child(div().flex_1())
-                        .child("MIT"),
-                )
-            });
-        let search_value = self
-            .fields
-            .get("settings-search")
-            .map(|(editor, _, _)| editor.read(cx).value().to_string())
-            .unwrap_or_default();
+        tabs = tabs.when(!narrow, |tabs| {
+            tabs.child(
+                row()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .font_family("Consolas")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "v{} ({})",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("GLOSYN_GIT_HASH")
+                    ))
+                    .child(div().flex_1())
+                    .child("MIT"),
+            )
+        });
         let search_input = self.field(
             "settings-search".into(),
             search_value.clone(),
-            FieldKind::Text("搜索设置（外观、代理、OCR、快捷键）"),
+            FieldKind::Text("搜索所有设置（Ctrl+K 或 / 聚焦）"),
             window,
             cx,
             |_, _| {},
         );
-        let query = search_value.trim().to_owned();
-        let body = match s.tab {
-            SettingsTab::General => self.general(&s, window, cx, &query),
-            SettingsTab::Services => self.services(&s, window, cx, &query),
-            SettingsTab::Hotkeys => self.hotkeys(&s, window, cx, &query),
-            SettingsTab::About => self.about(&s, window, cx, &query),
+        let heading = if searching {
+            "搜索设置"
+        } else {
+            active_scenario.label()
+        };
+        let body = if searching {
+            self.search_results(&s, window, cx, &query, &scroll)
+        } else {
+            self.scenario_content(active_scenario, &s, window, cx, "", &scroll)
+                .0
         };
         let changed = s.has_unsaved_changes();
+        let undo_ready = undo_last_instant_available(&model.read(cx).settings);
         let latest_test = s.tests.iter().max_by_key(|(_, test)| test.request_id);
         let status = if let Some(error) = &s.error {
             div().text_color(cx.theme().danger).child(error.clone())
@@ -976,6 +1600,12 @@ impl Panel {
             .justify_end()
             .gap_2()
             .max_w_full()
+            .when(undo_ready, |r| {
+                r.child(
+                    footer_button("undo-last-change", "撤销上次改动")
+                        .on_click(action(&model, undo_last_instant)),
+                )
+            })
             .child(footer_button("cancel", "关闭").on_click(action(&model, GlosynApp::close_panel)))
             .when(changed, |r| {
                 r.child(
@@ -1059,7 +1689,7 @@ impl Panel {
                         .flex_1()
                         .child(
                             div()
-                                .id(format!("settings-scroll-{:?}", s.tab))
+                                .id(format!("settings-scroll-{scroll_slot:?}"))
                                 .size_full()
                                 .overflow_y_scroll()
                                 .track_scroll(&scroll)
@@ -1075,15 +1705,17 @@ impl Panel {
         )
     }
 
-    fn general(
+    fn appearance_scenario(
         &mut self,
         s: &SettingsUi,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
-    ) -> Div {
+    ) -> (Div, usize) {
         let m = self.model.clone();
         let d = &s.draft;
+        let mut body = page();
+        let mut shown = 0usize;
         let theme = segments(
             "theme",
             &[
@@ -1093,7 +1725,7 @@ impl Panel {
             ],
             d.dark_mode,
             &m,
-            |m, v| m.apply_instant_setting(|s| s.dark_mode = v),
+            |s, v| s.dark_mode = v,
             cx,
         );
         let scale = segments(
@@ -1101,7 +1733,7 @@ impl Panel {
             &[("125%", 1.22), ("110%", 1.10), ("100%", 1.), ("90%", 0.92)],
             d.ui_scale,
             &m,
-            |m, v| m.apply_instant_setting(|s| s.ui_scale = v),
+            |s, v| s.ui_scale = v,
             cx,
         );
         let material = segments(
@@ -1113,7 +1745,7 @@ impl Panel {
             ],
             d.backdrop_style,
             &m,
-            |m, v| m.apply_instant_setting(|s| s.backdrop_style = v),
+            |s, v| s.backdrop_style = v,
             cx,
         );
         let mut material_row = v_flex().child(setting("窗口材质", material));
@@ -1148,32 +1780,47 @@ impl Panel {
                 );
             }
         }
-        let mut appearance_rows = vec![
-            setting("外观主题", theme),
-            setting("界面字号缩放", scale),
-            material_row,
-        ];
-        if d.onboarding_dismissed {
-            appearance_rows.push(setting(
-                "新手引导",
-                row()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("已隐藏"),
-                    )
-                    .child(
+        let onboarding_row = setting(
+            "新手引导",
+            row()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if d.onboarding_dismissed {
+                            "已隐藏"
+                        } else {
+                            "显示中"
+                        }),
+                )
+                .when(d.onboarding_dismissed, |r| {
+                    r.child(
                         command("show-onboarding", "重新显示新手引导")
                             .ghost()
                             .on_click(action(&m, |m| {
-                                m.apply_instant_setting(|s| s.onboarding_dismissed = false)
+                                with_undo(m, |s| s.onboarding_dismissed = false)
                             })),
-                    ),
-            ));
+                    )
+                }),
+        );
+        let mut appearance_rows = Vec::new();
+        if search_hit(query, "appearance.theme") {
+            appearance_rows.push(setting("外观主题", theme));
         }
-        let appearance = group("界面外观", appearance_rows, cx);
+        if search_hit(query, "appearance.scale") {
+            appearance_rows.push(setting("界面字号缩放", scale));
+        }
+        if search_hit(query, "appearance.backdrop") {
+            appearance_rows.push(material_row);
+        }
+        if search_hit(query, "appearance.onboarding") {
+            appearance_rows.push(onboarding_row);
+        }
+        if !appearance_rows.is_empty() {
+            shown += appearance_rows.len();
+            body = body.child(group("界面与外观", appearance_rows, cx));
+        }
         let language_control = |id: &'static str, value: &str, set: fn(&mut Settings, &str)| {
             div()
                 .w(px(156.))
@@ -1187,51 +1834,56 @@ impl Panel {
                         .collect(),
                     value.into(),
                     &m,
-                    move |m, value| m.apply_instant_setting(|s| set(s, value)),
+                    move |m, value| with_undo(m, |s| set(s, value)),
                 ))
         };
-        let direction = if let Some(pair) = &d.language_pair {
-            v_flex()
-                .child(setting(
-                    "母语",
-                    language_control("native", &pair.native, |d, v| {
-                        if let Some(pair) = &mut d.language_pair {
-                            pair.native = v.into();
-                        }
-                    }),
-                ))
-                .child(setting(
-                    "常用外语",
-                    language_control("foreign", &pair.foreign, |d, v| {
-                        if let Some(pair) = &mut d.language_pair {
-                            pair.foreign = v.into();
-                        }
-                    }),
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("母语译为常用外语，其他语言译为母语。"),
-                )
-        } else {
-            v_flex()
-                .child(setting(
-                    "默认目标语言",
-                    language_control("target", &d.target_language, |d, v| {
-                        d.target_language = v.into()
-                    }),
-                ))
-                .child(setting(
-                    "智能双向翻译",
-                    command("set-languages", "设置母语与常用外语").on_click(action(&m, |m| {
-                        m.apply_instant_setting(|s| {
-                            s.language_pair =
-                                Some(languages::LanguagePair::suggested(&s.target_language));
-                        });
-                    })),
-                ))
-        };
+        let mut popup_rows = Vec::new();
+        if search_hit(query, "appearance.language") {
+            let direction = if let Some(pair) = &d.language_pair {
+                v_flex()
+                    .child(setting(
+                        "母语",
+                        language_control("native", &pair.native, |d, v| {
+                            if let Some(pair) = &mut d.language_pair {
+                                pair.native = v.into();
+                            }
+                        }),
+                    ))
+                    .child(setting(
+                        "常用外语",
+                        language_control("foreign", &pair.foreign, |d, v| {
+                            if let Some(pair) = &mut d.language_pair {
+                                pair.foreign = v.into();
+                            }
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("母语译为常用外语，其他语言译为母语。"),
+                    )
+            } else {
+                v_flex()
+                    .child(setting(
+                        "默认目标语言",
+                        language_control("target", &d.target_language, |d, v| {
+                            d.target_language = v.into()
+                        }),
+                    ))
+                    .child(setting(
+                        "智能双向翻译",
+                        command("set-languages", "设置母语与常用外语").on_click(action(&m, |m| {
+                            with_undo(m, |s| {
+                                s.language_pair =
+                                    Some(languages::LanguagePair::suggested(&s.target_language));
+                            });
+                        })),
+                    ))
+            };
+            popup_rows.push(direction);
+        }
         let senses = segments(
             "senses",
             &[
@@ -1244,7 +1896,7 @@ impl Panel {
             ],
             d.dict_sense_limit,
             &m,
-            |m, v| m.apply_instant_setting(|s| s.dict_sense_limit = v),
+            |s, v| s.dict_sense_limit = v,
             cx,
         );
         let delay = segments(
@@ -1258,89 +1910,237 @@ impl Panel {
             ],
             d.auto_translate_ms,
             &m,
-            |m, v| m.apply_instant_setting(|s| s.auto_translate_ms = v),
+            |s, v| s.auto_translate_ms = v,
             cx,
         );
-        let translation = group(
-            "翻译与浮窗",
-            [
-                direction,
-                setting("词典默认显示义项数", senses),
-                setting("停止输入后自动翻译", delay),
-                instant_toggle(
-                    &m,
-                    "合并离线与在线词典为精编卡",
-                    d.merge_dictionary_cards,
-                    |s, v| s.merge_dictionary_cards = v,
-                ),
-                instant_toggle(&m, "有道在线发音", d.online_pronunciation, |s, v| {
-                    s.online_pronunciation = v
-                }),
-                instant_toggle(
-                    &m,
-                    "划词翻译默认使用极简浮窗",
-                    d.minimal_translation,
-                    |s, v| s.minimal_translation = v,
-                ),
-                instant_toggle(
-                    &m,
-                    "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
-                    d.screenshot_minimal(),
-                    |s, v| s.ocr_minimal = Some(v),
-                ),
-                setting(
-                    "截图识别语言",
-                    div()
-                        .w(px(176.))
-                        .bg(cx.theme().secondary)
-                        .rounded(px(6.))
-                        .child(choice(
-                            command("ocr-lang", m.read(cx).ocr_language_display()),
-                            s.ocr_languages.clone(),
-                            d.ocr_language.clone(),
-                            &m,
-                            |m, value| m.apply_instant_setting(|s| s.ocr_language = value.into()),
-                        )),
-                ),
-                instant_toggle(
-                    &m,
-                    "固定窗口时自动跟随划词",
-                    d.pin_follow_selection,
-                    |s, v| s.pin_follow_selection = v,
-                ),
-                instant_toggle(
-                    &m,
-                    "失焦后自动收起浮窗",
-                    d.bubble.auto_hide,
-                    |s, v| s.bubble.auto_hide = v,
-                ),
-                instant_toggle(&m, "全屏勿扰模式", d.fullscreen_dnd, |s, v| {
-                    s.fullscreen_dnd = v
-                }),
-                toggle(&m, "开机自动启动", d.open_at_login, |d, v| {
-                    d.open_at_login = v
-                }),
-            ],
-            cx,
-        );
-        let replacement = group(
-            "划词与替换",
-            [v_flex()
-                .child(instant_toggle(
-                    &m,
-                    "方向明确且可验证选区时直接替换",
-                    d.direct_replacement,
-                    |s, v| s.direct_replacement = v,
-                ))
-                .child(
-                    div()
-                        .pb_2()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("仅在语言方向明确且目标选区可验证写回时直接替换原文；不确定时仍会先展示预览。"),
-                )],
-            cx,
-        );
+        if search_hit(query, "appearance.senses") {
+            popup_rows.push(setting("词典默认显示义项数", senses));
+        }
+        if search_hit(query, "appearance.auto_translate") {
+            popup_rows.push(setting("停止输入后自动翻译", delay));
+        }
+        if search_hit(query, "appearance.merge_dictionary") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "合并离线与在线词典为精编卡",
+                d.merge_dictionary_cards,
+                |s, v| s.merge_dictionary_cards = v,
+            ));
+        }
+        if search_hit(query, "appearance.online_pronunciation") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "有道在线发音",
+                d.online_pronunciation,
+                |s, v| s.online_pronunciation = v,
+            ));
+        }
+        if search_hit(query, "appearance.minimal") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "划词翻译默认使用极简浮窗",
+                d.minimal_translation,
+                |s, v| s.minimal_translation = v,
+            ));
+        }
+        if search_hit(query, "appearance.pin_follow") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "固定窗口时自动跟随划词",
+                d.pin_follow_selection,
+                |s, v| s.pin_follow_selection = v,
+            ));
+        }
+        if search_hit(query, "appearance.auto_hide") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "失焦后自动收起浮窗",
+                d.bubble.auto_hide,
+                |s, v| s.bubble.auto_hide = v,
+            ));
+        }
+        if search_hit(query, "appearance.fullscreen_dnd") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "全屏勿扰模式",
+                d.fullscreen_dnd,
+                |s, v| s.fullscreen_dnd = v,
+            ));
+        }
+        if search_hit(query, "appearance.collapse_thinking") {
+            popup_rows.push(instant_toggle(
+                &m,
+                "折叠大模型思考过程",
+                d.collapse_llm_thinking,
+                |s, v| s.collapse_llm_thinking = v,
+            ));
+        }
+        if search_hit(query, "appearance.open_at_login") {
+            popup_rows.push(toggle(&m, "开机自动启动", d.open_at_login, |d, v| {
+                d.open_at_login = v
+            }));
+        }
+        if !popup_rows.is_empty() {
+            shown += popup_rows.len();
+            body = body.child(group("浮窗与交互", popup_rows, cx));
+        }
+        (body, shown)
+    }
+
+    fn selection_scenario(
+        &mut self,
+        s: &SettingsUi,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> (Div, usize) {
+        let m = self.model.clone();
+        let d = &s.draft;
+        let mut body = page();
+        let mut shown = 0usize;
+        if search_hit(query, "selection.direct_replacement") {
+            shown += 1;
+            body = body.child(group(
+                "划词与替换",
+                [v_flex()
+                    .child(instant_toggle(
+                        &m,
+                        "方向明确且可验证选区时直接替换",
+                        d.direct_replacement,
+                        |s, v| s.direct_replacement = v,
+                    ))
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("仅在语言方向明确且目标选区可验证写回时直接替换原文；不确定时仍会先展示预览。"),
+                    )],
+                cx,
+            ));
+        }
+        // Source-text preprocessors applied before sending requests to translators
+        // (translation results automatically render Markdown in the UI):
+        // - auto_split: splits camelCase / snake_case / kebab-case identifiers into natural words.
+        // - strip_markdown: removes source Markdown syntax markers while preserving prose and code.
+        // - strip_code_comments: strips `//`, `/* */`, and leading `#` comment delimiters while keeping text & URLs.
+        // - flatten_newlines: merges intra-paragraph hard line wraps while keeping blank-line paragraphs.
+        let mut preprocess_rows = Vec::new();
+        if search_hit(query, "selection.preprocess_identifier") {
+            preprocess_rows.push(instant_toggle(
+                &m,
+                "自动拆分代码标识符",
+                d.identifier.auto_split,
+                |s, v| s.identifier.auto_split = v,
+            ));
+        }
+        if search_hit(query, "selection.preprocess_markdown") {
+            preprocess_rows.push(instant_toggle(
+                &m,
+                "清理原文 Markdown 标记",
+                d.identifier.strip_markdown,
+                |s, v| s.identifier.strip_markdown = v,
+            ));
+        }
+        if search_hit(query, "selection.preprocess_comments") {
+            preprocess_rows.push(instant_toggle(
+                &m,
+                "剥离代码注释符号",
+                d.identifier.strip_code_comments,
+                |s, v| s.identifier.strip_code_comments = v,
+            ));
+        }
+        if search_hit(query, "selection.preprocess_newlines") {
+            preprocess_rows.push(instant_toggle(
+                &m,
+                "合并多余断行",
+                d.identifier.flatten_newlines,
+                |s, v| s.identifier.flatten_newlines = v,
+            ));
+        }
+        if !preprocess_rows.is_empty() {
+            shown += preprocess_rows.len();
+            body = body.child(group("原文预处理", preprocess_rows, cx));
+        }
+        (body, shown)
+    }
+
+    fn capture_scenario(
+        &mut self,
+        s: &SettingsUi,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> (Div, usize) {
+        let m = self.model.clone();
+        let d = &s.draft;
+        let mut rows = Vec::new();
+        if search_hit(query, "capture.minimal") {
+            rows.push(instant_toggle(
+                &m,
+                "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
+                d.screenshot_minimal(),
+                |s, v| s.ocr_minimal = Some(v),
+            ));
+        }
+        if search_hit(query, "capture.overlay") {
+            rows.push(instant_toggle(
+                &m,
+                "截图翻译后自动显示原位叠字（Alt+O 切换）",
+                d.snip_overlay_default,
+                |settings, enabled| settings.snip_overlay_default = enabled,
+            ));
+        }
+        if search_hit(query, "capture.language") {
+            rows.push(setting(
+                "截图识别语言",
+                div()
+                    .w(px(176.))
+                    .bg(cx.theme().secondary)
+                    .rounded(px(6.))
+                    .child(choice(
+                        command("ocr-lang", m.read(cx).ocr_language_display()),
+                        s.ocr_languages.clone(),
+                        d.ocr_language.clone(),
+                        &m,
+                        |m, value| with_undo(m, |s| s.ocr_language = value.into()),
+                    )),
+            ));
+        }
+        let shown = rows.len();
+        let body = if rows.is_empty() {
+            page()
+        } else {
+            page().child(group("截图与 OCR", rows, cx))
+        };
+        (body, shown)
+    }
+
+    fn developer_scenario(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> (Div, usize) {
+        let m = self.model.clone();
+        let d = &s.draft;
+        let mut body = page();
+        let mut shown = 0usize;
+        if search_hit(query, "developer.naming") {
+            let mut styles = row().flex_wrap();
+            for style in naming::styles() {
+                styles = styles.child(
+                    command(style, naming::label(style))
+                        .selected(d.copy_formats.iter().any(|s| s == style))
+                        .on_click(action(&m, move |m| {
+                            with_undo(m, |s| toggle_name(&mut s.copy_formats, style));
+                        })),
+                );
+            }
+            shown += 1;
+            body = body.child(group("开发者标识符转换", [styles.py_2()], cx));
+        }
         let style_choices: Vec<(String, String)> = translate::all_style_codes(d)
             .into_iter()
             .map(|code| {
@@ -1367,74 +2167,31 @@ impl Panel {
                         ui.draft.llm_profile = v.into();
                     }
                 } else {
-                    m.apply_instant_setting(|s| s.llm_profile = v.into());
+                    with_undo(m, |s| s.llm_profile = v.into());
                 }
             },
         );
-        // Source-text preprocessors applied before sending requests to translators
-        // (translation results automatically render Markdown in the UI):
-        // - auto_split: splits camelCase / snake_case / kebab-case identifiers into natural words.
-        // - strip_markdown: removes source Markdown syntax markers while preserving prose and code.
-        // - strip_code_comments: strips `//`, `/* */`, and leading `#` comment delimiters while keeping text & URLs.
-        // - flatten_newlines: merges intra-paragraph hard line wraps while keeping blank-line paragraphs.
-        let preprocess = group(
-            "原文预处理",
-            [
-                instant_toggle(
-                    &m,
-                    "自动拆分代码标识符",
-                    d.identifier.auto_split,
-                    |s, v| s.identifier.auto_split = v,
-                ),
-                instant_toggle(
-                    &m,
-                    "清理原文 Markdown 标记",
-                    d.identifier.strip_markdown,
-                    |s, v| s.identifier.strip_markdown = v,
-                ),
-                instant_toggle(
-                    &m,
-                    "剥离代码注释符号",
-                    d.identifier.strip_code_comments,
-                    |s, v| s.identifier.strip_code_comments = v,
-                ),
-                instant_toggle(
-                    &m,
-                    "合并多余断行",
-                    d.identifier.flatten_newlines,
-                    |s, v| s.identifier.flatten_newlines = v,
-                ),
-            ],
-            cx,
-        );
-        let mut styles = row().flex_wrap();
-        for style in naming::styles() {
-            styles = styles.child(
-                command(style, naming::label(style))
-                    .selected(d.copy_formats.iter().any(|s| s == style))
-                    .on_click(action(&m, move |m| {
-                        m.apply_instant_setting(|s| toggle_name(&mut s.copy_formats, style));
-                    })),
-            );
+        let mut term_rows = Vec::new();
+        if search_hit(query, "developer.style") {
+            term_rows.push(setting("默认翻译风格", profile));
         }
-        let glossary = self.field(
-            "glossary".into(),
-            d.glossary.clone(),
-            FieldKind::Multiline("swapchain = 交换链\nViewport = 视口\nWebGPU"),
-            w,
-            cx,
-            |m, v| {
-                if let Some(s) = &mut m.settings_ui {
-                    s.draft.glossary = v;
-                }
-            },
-        );
-        let custom_styles_section = self.custom_styles_editor(d, w, cx);
-        let terms = group(
-            "翻译风格与术语表",
-            [
-                setting("默认翻译风格", profile),
-                custom_styles_section,
+        if search_hit(query, "developer.custom_styles") {
+            term_rows.push(self.custom_styles_editor(d, w, cx));
+        }
+        if search_hit(query, "developer.glossary") {
+            let glossary = self.field(
+                "glossary".into(),
+                d.glossary.clone(),
+                FieldKind::Multiline("swapchain = 交换链\nViewport = 视口\nWebGPU"),
+                w,
+                cx,
+                |m, v| {
+                    if let Some(s) = &mut m.settings_ui {
+                        s.draft.glossary = v;
+                    }
+                },
+            );
+            term_rows.push(
                 v_flex()
                     .py_2()
                     .gap_1()
@@ -1446,265 +2203,391 @@ impl Panel {
                             .child("每行一条：source = target，或仅填原文保留不译"),
                     )
                     .child(glossary),
-            ],
-            cx,
-        );
-        let scene_rules_section = self.scene_rules_group(d, &style_choices, w, cx);
-        let history = &m.read(cx).history;
-        let history_row = row()
-            .min_h(px(48.))
-            .child("保存本地查询历史")
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "记录 {} / 生词 {}",
-                        history.entries.len(),
-                        history.starred_count()
-                    )),
-            )
-            .child(div().flex_1())
-            .when(!history.entries.is_empty(), |r| {
-                r.child(
-                    command("clear-unstarred", "清空未收藏")
-                        .disabled(history.unstarred_count() == 0)
-                        .on_click(action(&m, |m| {
-                            m.clear_unstarred_history();
-                        })),
+            );
+        }
+        if !term_rows.is_empty() {
+            shown += term_rows.len();
+            body = body.child(group("翻译风格与术语表", term_rows, cx));
+        }
+        if search_hit(query, "developer.scene") {
+            shown += 1;
+            let scene_rules_section = self.scene_rules_group(d, &style_choices, w, cx);
+            body = body.child(scene_rules_section);
+        }
+        (body, shown)
+    }
+
+    fn data_scenario(
+        &mut self,
+        s: &SettingsUi,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        query: &str,
+    ) -> (Div, usize) {
+        let m = self.model.clone();
+        let d = &s.draft;
+        let mut body = page();
+        let mut shown = 0usize;
+        let mut learning_rows = Vec::new();
+        if search_hit(query, "data.history") {
+            let history = &m.read(cx).history;
+            let history_row = row()
+                .min_h(px(48.))
+                .child("保存本地查询历史")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "记录 {} / 生词 {}",
+                            history.entries.len(),
+                            history.starred_count()
+                        )),
                 )
-            })
-            .child(switch(
+                .child(div().flex_1())
+                .when(!history.entries.is_empty(), |r| {
+                    r.child(
+                        command("clear-unstarred", "清空未收藏")
+                            .disabled(history.unstarred_count() == 0)
+                            .on_click(action(&m, |m| {
+                                m.clear_unstarred_history();
+                            })),
+                    )
+                })
+                .child(switch(
+                    &m,
+                    "history-enabled",
+                    "保存本地查询历史",
+                    d.history_enabled,
+                    |d, v| d.history_enabled = v,
+                ));
+            learning_rows.push(history_row);
+        }
+        if search_hit(query, "data.disk_cache") {
+            let cache_switch = instant_switch(
                 &m,
-                "history-enabled",
-                "保存本地查询历史",
-                d.history_enabled,
-                |d, v| d.history_enabled = v,
-            ));
-        let (anki_testing, anki_status, anki_decks, anki_models) = {
-            let app = m.read(cx);
-            (
-                app.anki_testing,
-                app.anki_status.clone(),
-                app.anki_decks.clone(),
-                app.anki_models.clone(),
+                "disk-cache-enabled",
+                "本地持久化翻译缓存（译文落盘）",
+                d.disk_cache_active(),
+                |s, v| s.disk_cache_enabled = v,
             )
-        };
-        let context_vocab_row = v_flex()
-            .child(instant_toggle(
-                &m,
-                "启用语境生词本（可选）",
-                d.context_vocab_enabled,
-                |s, v| s.context_vocab_enabled = v,
-            ))
-            .child(
-                div()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("开启后在生词本中启用 FSRS 闪卡抽查、高频查词提醒与语境原句展示；关闭时保持简洁词表。"),
-            );
-        let mut anki_section = v_flex()
-            .child(instant_toggle(
-                &m,
-                "接入本地 Anki（AnkiConnect）",
-                d.anki.enabled,
-                |s, v| s.anki.enabled = v,
-            ))
-            .child(
-                div()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("通过本机 AnkiConnect 插件（默认 127.0.0.1:8765）一键制卡同步，不经任何云端。"),
-            );
-        if d.anki.enabled {
-            let endpoint_input = self.field(
-                "anki-endpoint".into(),
-                d.anki.endpoint.clone(),
-                FieldKind::Text(config::DEFAULT_ANKI_ENDPOINT),
-                w,
-                cx,
-                |m, v| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft.anki.endpoint = v;
-                    }
-                },
-            );
-            let deck_input = self.field(
-                "anki-deck".into(),
-                d.anki.deck.clone(),
-                FieldKind::Text(config::DEFAULT_ANKI_DECK),
-                w,
-                cx,
-                |m, v| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft.anki.deck = v;
-                    }
-                },
-            );
-            let model_input = self.field(
-                "anki-model".into(),
-                d.anki.model.clone(),
-                FieldKind::Text(config::DEFAULT_ANKI_MODEL),
-                w,
-                cx,
-                |m, v| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft.anki.model = v;
-                    }
-                },
-            );
-            let tags_input = self.field(
-                "anki-tags".into(),
-                d.anki.tags.clone(),
-                FieldKind::Text(config::DEFAULT_ANKI_TAGS),
-                w,
-                cx,
-                |m, v| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft.anki.tags = v;
-                    }
-                },
-            );
-            anki_section = anki_section.child(
+            .disabled(!d.history_enabled);
+            learning_rows.push(
                 v_flex()
-                    .gap_2()
+                    .child(setting(
+                        "本地持久化翻译缓存（译文落盘）",
+                        row()
+                            .gap_2()
+                            .child(
+                                command("clear-disk-cache", "清空")
+                                    .ghost()
+                                    .tooltip("删除已落盘的翻译缓存文件")
+                                    .on_click(action(&m, clear_translation_cache)),
+                            )
+                            .child(cache_switch),
+                    ))
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if d.history_enabled {
+                                "开启后译文会写入本地磁盘缓存文件（translate-cache.bin），命中时可跳过重复请求；关闭后不再读写磁盘缓存。"
+                            } else {
+                                "需先开启「保存本地查询历史」。历史关闭时不会写入磁盘缓存，此选项已禁用。"
+                            }),
+                    ),
+            );
+        }
+        if search_hit(query, "data.context_vocab") {
+            learning_rows.push(
+                v_flex()
+                    .child(instant_toggle(
+                        &m,
+                        "启用语境生词本（可选）",
+                        d.context_vocab_enabled,
+                        |s, v| s.context_vocab_enabled = v,
+                    ))
+                    .child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("开启后在生词本中启用 FSRS 闪卡抽查、高频查词提醒与语境原句展示；关闭时保持简洁词表。"),
+                    ),
+            );
+        }
+        if search_hit(query, "data.anki") {
+            let mut anki_section = v_flex()
+                .child(instant_toggle(
+                    &m,
+                    "接入本地 Anki（AnkiConnect）",
+                    d.anki.enabled,
+                    |s, v| s.anki.enabled = v,
+                ))
+                .child(
+                    div()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("通过本机 AnkiConnect 插件（默认 127.0.0.1:8765）一键制卡同步，不经任何云端。"),
+                );
+            if d.anki.enabled {
+                let endpoint_input = self.field(
+                    "anki-endpoint".into(),
+                    d.anki.endpoint.clone(),
+                    FieldKind::Text(config::DEFAULT_ANKI_ENDPOINT),
+                    w,
+                    cx,
+                    |m, v| {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.draft.anki.endpoint = v;
+                        }
+                    },
+                );
+                let deck_input = self.field(
+                    "anki-deck".into(),
+                    d.anki.deck.clone(),
+                    FieldKind::Text(config::DEFAULT_ANKI_DECK),
+                    w,
+                    cx,
+                    |m, v| {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.draft.anki.deck = v;
+                        }
+                    },
+                );
+                let model_input = self.field(
+                    "anki-model".into(),
+                    d.anki.model.clone(),
+                    FieldKind::Text(config::DEFAULT_ANKI_MODEL),
+                    w,
+                    cx,
+                    |m, v| {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.draft.anki.model = v;
+                        }
+                    },
+                );
+                let tags_input = self.field(
+                    "anki-tags".into(),
+                    d.anki.tags.clone(),
+                    FieldKind::Text(config::DEFAULT_ANKI_TAGS),
+                    w,
+                    cx,
+                    |m, v| {
+                        if let Some(s) = &mut m.settings_ui {
+                            s.draft.anki.tags = v;
+                        }
+                    },
+                );
+                let app = m.read(cx);
+                let anki_testing = app.anki_testing;
+                let connection = app
+                    .anki_connection
+                    .as_ref()
+                    .filter(|info| info.endpoint == d.anki.effective_endpoint());
+                let anki_status = if app.anki_connection.is_none() || connection.is_some() {
+                    app.anki_status.clone()
+                } else {
+                    None
+                };
+                let anki_decks = connection.map_or(&[][..], |info| info.decks.as_slice());
+                let anki_models = connection.map_or(&[][..], |info| info.models.as_slice());
+                let verified_fields = connection
+                    .filter(|info| {
+                        info.model == d.anki.effective_model() && !info.field_names.is_empty()
+                    })
+                    .map(|info| info.field_names.as_slice());
+                anki_section = anki_section.child(
+                    v_flex()
+                        .gap_2()
+                        .p_2()
+                        .mb_2()
+                        .rounded(px(8.))
+                        .bg(cx.theme().muted)
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(div().w(px(76.)).text_xs().child("接口地址"))
+                                .child(div().flex_1().child(endpoint_input)),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(div().w(px(76.)).text_xs().child("牌组 / 模板"))
+                                .child(div().flex_1().child(deck_input))
+                                .child(div().flex_1().child(model_input)),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(div().w(px(76.)).text_xs().child("卡片标签"))
+                                .child(div().flex_1().child(tags_input))
+                                .child(
+                                    command(
+                                        "test-anki",
+                                        if anki_testing {
+                                            "测试中…"
+                                        } else {
+                                            "测试连接"
+                                        },
+                                    )
+                                    .disabled(anki_testing)
+                                    .on_click(action(&m, GlosynApp::test_anki_connection)),
+                                ),
+                        )
+                        .when_some(anki_status, |box_div, (ok, msg)| {
+                            box_div.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if ok {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().danger
+                                    })
+                                    .child(msg),
+                            )
+                        })
+                        .when(!anki_decks.is_empty(), |box_div| {
+                            let current_deck = d.anki.effective_deck().to_owned();
+                            let mut picks = row().flex_wrap().gap_1().child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("可用牌组"),
+                            );
+                            for (idx, deck) in anki_decks.iter().take(6).enumerate() {
+                                let active = current_deck == *deck;
+                                let pick = deck.clone();
+                                picks = picks.child(
+                                    command(format!("anki-deck-pick-{idx}"), deck.clone())
+                                        .ghost()
+                                        .selected(active)
+                                        .on_click(action(&m, move |app| {
+                                            if let Some(ui) = &mut app.settings_ui {
+                                                ui.draft.anki.deck = pick.clone();
+                                            }
+                                        })),
+                                );
+                            }
+                            box_div.child(picks)
+                        })
+                        .when(!anki_models.is_empty(), |box_div| {
+                            let current_model = d.anki.effective_model().to_owned();
+                            let mut picks = row().flex_wrap().gap_1().child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("可用模板"),
+                            );
+                            for (idx, card_model) in anki_models.iter().take(6).enumerate() {
+                                let active = current_model == *card_model;
+                                let pick = card_model.clone();
+                                picks = picks.child(
+                                    command(format!("anki-model-pick-{idx}"), card_model.clone())
+                                        .ghost()
+                                        .selected(active)
+                                        .on_click(action(&m, move |app| {
+                                            if let Some(ui) = &mut app.settings_ui {
+                                                ui.draft.anki.model = pick.clone();
+                                            }
+                                        })),
+                                );
+                            }
+                            box_div.child(picks)
+                        }),
+                );
+                let sample = crate::history::HistoryEntry {
+                    source: "example".into(),
+                    translation: "示例".into(),
+                    phonetic: "ɪɡˈzɑːmpəl".into(),
+                    context_sentence: "This is an example sentence.".into(),
+                    ..Default::default()
+                };
+                let preview_fields = crate::anki::preview_field_mapping(
+                    d.anki.effective_model(),
+                    verified_fields,
+                    &sample,
+                    d.context_vocab_enabled,
+                );
+                let tags_label = crate::anki::effective_tags(&d.anki.tags).join(", ");
+                let mut preview = v_flex()
+                    .gap_1()
                     .p_2()
                     .mb_2()
                     .rounded(px(8.))
-                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
                     .child(
                         row()
                             .gap_2()
-                            .child(div().w(px(76.)).text_xs().child("接口地址"))
-                            .child(div().flex_1().child(endpoint_input)),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(div().w(px(76.)).text_xs().child("牌组 / 模板"))
-                            .child(div().flex_1().child(deck_input))
-                            .child(div().flex_1().child(model_input)),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(div().w(px(76.)).text_xs().child("卡片标签"))
-                            .child(div().flex_1().child(tags_input))
+                            .text_xs()
+                            .child(div().text_color(cx.theme().muted_foreground).child(
+                                if verified_fields.is_some() {
+                                    "字段预览 · 已读取模板"
+                                } else {
+                                    "示例字段 · 测试连接后读取模板"
+                                },
+                            ))
                             .child(
-                                command(
-                                    "test-anki",
-                                    if anki_testing {
-                                        "测试中…"
-                                    } else {
-                                        "测试连接"
-                                    },
-                                )
-                                .disabled(anki_testing)
-                                .on_click(action(&m, GlosynApp::test_anki_connection)),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(sample.source.clone()),
                             ),
                     )
-                    .when_some(anki_status, |box_div, (ok, msg)| {
-                        box_div.child(
-                            div()
-                                .text_xs()
-                                .text_color(if ok {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().danger
-                                })
-                                .child(msg),
-                        )
-                    })
-                    .when(!anki_decks.is_empty(), |box_div| {
-                        let current_deck = d.anki.effective_deck().to_owned();
-                        let mut picks = row().flex_wrap().gap_1().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("可用牌组"),
-                        );
-                        for (idx, deck) in anki_decks.iter().take(6).enumerate() {
-                            let active = current_deck == *deck;
-                            let pick = deck.clone();
-                            picks = picks.child(
-                                command(format!("anki-deck-pick-{idx}"), deck.clone())
-                                    .ghost()
-                                    .selected(active)
-                                    .on_click(action(&m, move |app| {
-                                        if let Some(ui) = &mut app.settings_ui {
-                                            ui.draft.anki.deck = pick.clone();
-                                        }
-                                    })),
-                            );
-                        }
-                        box_div.child(picks)
-                    })
-                    .when(!anki_models.is_empty(), |box_div| {
-                        let current_model = d.anki.effective_model().to_owned();
-                        let mut picks = row().flex_wrap().gap_1().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("可用模板"),
-                        );
-                        for (idx, card_model) in anki_models.iter().take(6).enumerate() {
-                            let active = current_model == *card_model;
-                            let pick = card_model.clone();
-                            picks = picks.child(
-                                command(format!("anki-model-pick-{idx}"), card_model.clone())
-                                    .ghost()
-                                    .selected(active)
-                                    .on_click(action(&m, move |app| {
-                                        if let Some(ui) = &mut app.settings_ui {
-                                            ui.draft.anki.model = pick.clone();
-                                        }
-                                    })),
-                            );
-                        }
-                        box_div.child(picks)
-                    }),
-            );
-        }
-        let storage = group(
-            "本地存储与词库",
-            [
-                history_row,
-                context_vocab_row,
-                anki_section,
-                self.storage_row(s, false, cx),
-                self.storage_row(s, true, cx),
-            ],
-            cx,
-        );
-        let naming_group = group("开发者标识符转换", [styles.py_2()], cx);
-        let searching = !query.trim().is_empty();
-        let mut body = page();
-        if searching && let Some(strip) = search_jump_strip(SettingsTab::General, query, &m, cx) {
-            body = body.child(strip);
-        }
-        let groups = [
-            (GeneralGroup::Appearance, appearance),
-            (GeneralGroup::Popup, translation),
-            (GeneralGroup::Storage, storage),
-            (GeneralGroup::Selection, replacement),
-            (GeneralGroup::Preprocess, preprocess),
-            (GeneralGroup::Style, terms),
-            (GeneralGroup::Scene, scene_rules_section),
-            (GeneralGroup::Naming, naming_group),
-        ];
-        let mut shown = 0usize;
-        for (id, content) in groups {
-            if general_group_visible(id, query) {
-                shown += 1;
-                body = body.child(content);
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("牌组 {}", d.anki.effective_deck()))
+                            .child(format!("模板 {}", d.anki.effective_model()))
+                            .child(format!("标签 {tags_label}")),
+                    );
+                for (name, value) in preview_fields {
+                    preview = preview.child(
+                        row()
+                            .items_start()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(name),
+                            )
+                            .child(div().flex_1().min_w_0().child(if value.trim().is_empty() {
+                                "（空）".to_owned()
+                            } else {
+                                value
+                            })),
+                    );
+                }
+                anki_section = anki_section.child(preview);
             }
+            learning_rows.push(anki_section);
         }
-        if shown == 0 {
-            return page().child(self.search_empty_state(SettingsTab::General, query, cx));
+        if !learning_rows.is_empty() {
+            shown += learning_rows.len();
+            body = body.child(group("学习与数据", learning_rows, cx));
         }
-        body
+        let mut data_rows = Vec::new();
+        if search_hit(query, "data.storage_data") {
+            data_rows.push(self.storage_row(s, false, cx));
+        }
+        if search_hit(query, "data.storage_dictionary") {
+            data_rows.push(self.storage_row(s, true, cx));
+        }
+        if !data_rows.is_empty() {
+            shown += data_rows.len();
+            body = body.child(group("存储路径", data_rows, cx));
+        }
+        (body, shown)
     }
 
     fn custom_styles_editor(
@@ -1743,7 +2626,7 @@ impl Panel {
                                         short_label: format!("风格{idx}"),
                                         prompt: String::new(),
                                     });
-                                    m.wake.send();
+                                    m.request_ui_refresh();
                                 }
                             });
                             cx.notify();
@@ -1815,7 +2698,7 @@ impl Panel {
                                                     rule.llm_profile.clear();
                                                 }
                                             }
-                                            m.wake.send();
+                                            m.request_ui_refresh();
                                         }
                                     });
                                     cx.notify();
@@ -1942,7 +2825,7 @@ impl Panel {
                                             replacement_policy: ReplacementPolicy::Auto,
                                             enabled: true,
                                         });
-                                        m.wake.send();
+                                        m.request_ui_refresh();
                                     }
                                 });
                                 cx.notify();
@@ -2063,7 +2946,7 @@ impl Panel {
                                                 s.draft
                                                     .app_scene_rules
                                                     .retain(|item| item.id != id);
-                                                m.wake.send();
+                                                m.request_ui_refresh();
                                             }
                                         });
                                         cx.notify();
@@ -2393,10 +3276,10 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
-    ) -> Div {
+        scroll: &ScrollHandle,
+    ) -> (Div, usize) {
         let model = self.model.clone();
         let list = &s.draft.services;
-        let scroll = &self.settings_scroll[&SettingsTab::Services];
         let dragging = cx.has_active_drag();
         let mouse = w.mouse_position();
         if dragging
@@ -2414,19 +3297,32 @@ impl Panel {
         let network = s.proxy_status.clone();
         let menu_model = model.clone();
         let searching = !query.trim().is_empty();
-        let network_matches =
-            !searching || matches_setting_query(query, "网络 代理 proxy 系统代理 环境变量 直连");
         let mut body = page().gap_2();
-        if let Some(strip) = search_jump_strip(SettingsTab::Services, query, &model, cx) {
-            body = body.child(strip);
-        }
+        let mut shown = 0usize;
+        let network_matches = !searching || search_hit(query, "engines.network");
         if network_matches {
+            if searching {
+                shown += 1;
+            }
             body = body.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(network),
             );
+        }
+        if search_hit(query, "engines.hedged") {
+            shown += 1;
+            body = body.child(group(
+                "翻译策略",
+                [instant_toggle(
+                    &model,
+                    "极简模式对冲竞速（900 ms 无首字时并行备选引擎）",
+                    s.draft.hedged_minimal_enabled,
+                    |s, v| s.hedged_minimal_enabled = v,
+                )],
+                cx,
+            ));
         }
         if !searching {
             body = body.child(
@@ -2479,7 +3375,7 @@ impl Panel {
                                         s.draft.normalize();
                                     }
                                 } else {
-                                    m.apply_instant_setting(|s| {
+                                    with_undo(m, |s| {
                                         s.services.order = config::DEFAULT_ORDER
                                             .iter()
                                             .map(|s| s.to_string())
@@ -2491,8 +3387,12 @@ impl Panel {
                     ),
             );
         }
-        let mut matched = 0usize;
-        for (index, name) in list.order.iter().enumerate() {
+        let generic_enabled = searching && search_hit(query, "engines.enabled");
+        let generic_available = searching && search_hit(query, "engines.available");
+        let mut enabled_cards: Vec<AnyElement> = Vec::new();
+        let mut available_cards: Vec<AnyElement> = Vec::new();
+        let mut group_positions = [0usize; 2];
+        for name in &list.order {
             let Some(svc) = list.resolve(name) else {
                 continue;
             };
@@ -2519,21 +3419,35 @@ impl Panel {
                 _ => "需配置",
             };
             let label = svc.label(list);
-            if searching && !service_matches_query(query, svc, label, status) {
+            let on = list.enabled.contains(name);
+            let index = group_positions[usize::from(on)];
+            group_positions[usize::from(on)] += 1;
+            let group_len = if on {
+                list.enabled.len()
+            } else {
+                list.order.len().saturating_sub(list.enabled.len())
+            };
+            let provider_match = service_matches_query(query, svc, label, status);
+            let zone_match = if on {
+                generic_enabled
+            } else {
+                generic_available
+            };
+            if searching && !provider_match && !zone_match {
                 continue;
             }
-            matched += 1;
+            shown += 1;
             let id = svc.name();
-            let on = list.enabled.contains(name);
             let key_up = id.clone();
             let key_down = id.clone();
             let drag = ServiceDrag {
                 service: id.clone(),
                 label: label.to_owned(),
+                enabled: on,
             };
             let drop_target = |card: Stateful<Div>| {
                 card.when(dragging, |card| {
-                    card.child(service_drop_targets(&model, index))
+                    card.child(service_drop_targets(&model, index, on))
                 })
             };
             let local_offline = svc == Service::Dictionary;
@@ -2543,6 +3457,29 @@ impl Panel {
             };
             let tone = service_tone(on, local_offline, needs_config);
             let tone_color = service_tone_color(tone, cx);
+            let test = s.tests.get(&svc);
+            if let Some(test) = test {
+                if !test.running && test.ok {
+                    let started = TEST_STARTED_AT.with(|starts| starts.borrow_mut().remove(&svc));
+                    if let Some(started) = started {
+                        TEST_LAST_LATENCY.with(|latency| {
+                            latency.borrow_mut().insert(svc, started.elapsed());
+                        });
+                    }
+                } else if !test.running {
+                    TEST_STARTED_AT.with(|starts| {
+                        starts.borrow_mut().remove(&svc);
+                    });
+                }
+            }
+            let health_color = match test {
+                Some(t) if !t.running && t.ok => cx.theme().success,
+                Some(t) if !t.running => cx.theme().danger,
+                _ => tone_color,
+            };
+            let latency_text = latency_for(svc)
+                .map(|d| format!("上次延迟 {} ms", d.as_millis().max(1)))
+                .unwrap_or_else(|| "上次延迟 —".into());
             let mut card = style::surface(cx)
                 .id(format!("service-{id}"))
                 .relative()
@@ -2600,12 +3537,12 @@ impl Panel {
                             move |_, _, cx| {
                                 model.update(cx, |m, _| {
                                     if m.settings.services.resolve(&key).is_some() {
-                                        m.apply_instant_setting(|s| {
+                                        with_undo(m, |s| {
                                             toggle_name(&mut s.services.enabled, &key)
                                         });
                                     } else if let Some(s) = &mut m.settings_ui {
                                         toggle_name(&mut s.draft.services.enabled, &key);
-                                        m.wake.send();
+                                        m.request_ui_refresh();
                                     }
                                 });
                             }
@@ -2626,20 +3563,23 @@ impl Panel {
                     row()
                         .flex_shrink_0()
                         .gap_1()
-                        .child(style::dot(tone_color))
+                        .child(style::dot(health_color))
                         .child(
                             div()
                                 .text_xs()
                                 .px_1()
                                 .rounded(px(4.))
                                 .bg(cx.theme().secondary)
-                                .text_color(if tone == ServiceTone::Disabled {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    tone_color
-                                })
+                                .text_color(cx.theme().muted_foreground)
                                 .child(status),
                         ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(latency_text),
                 )
                 .when_some(bilibili_badge, |line, badge| {
                     line.child(
@@ -2655,7 +3595,7 @@ impl Panel {
                     )
                 })
                 .child(div().flex_1())
-                .when_some(s.tests.get(&svc), |line, test| {
+                .when_some(test, |line, test| {
                     let (label, color) = connection_status(test, cx);
                     let detail = test.message.clone();
                     line.child(
@@ -2680,32 +3620,14 @@ impl Panel {
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
                         .on_click(action(&model, move |m| {
-                            if service_reorder_stays_on_draft(m, Some(&key_up)) {
-                                if let Some(s) = &mut m.settings_ui {
-                                    s.draft
-                                        .services
-                                        .move_service(&key_up, index.saturating_sub(1));
-                                }
-                            } else {
-                                m.apply_instant_setting(|s| {
-                                    s.services.move_service(&key_up, index.saturating_sub(1))
-                                });
-                            }
+                            reorder_service(m, &key_up, index.saturating_sub(1));
                         })),
                 )
                 .child(
                     tool(format!("down-{id}"), "arrow-down", "下移")
-                        .disabled(index + 1 == list.order.len())
+                        .disabled(index + 1 >= group_len)
                         .on_click(action(&model, move |m| {
-                            if service_reorder_stays_on_draft(m, Some(&key_down)) {
-                                if let Some(s) = &mut m.settings_ui {
-                                    s.draft.services.move_service(&key_down, index + 2);
-                                }
-                            } else {
-                                m.apply_instant_setting(|s| {
-                                    s.services.move_service(&key_down, index + 2)
-                                });
-                            }
+                            reorder_service(m, &key_down, index + 2);
                         })),
                 )
                 .child(
@@ -2728,7 +3650,12 @@ impl Panel {
                 );
             card = card.child(line);
             if s.expanded != Some(svc) {
-                body = body.child(drop_target(card));
+                let target = drop_target(card).into_any_element();
+                if on {
+                    enabled_cards.push(target);
+                } else {
+                    available_cards.push(target);
+                }
                 continue;
             }
             if let Service::Custom(uuid) = svc
@@ -2787,7 +3714,7 @@ impl Panel {
                             .px_2()
                             .selected(active)
                             .on_click(action(&model, move |m| {
-                                m.apply_instant_setting(|s| {
+                                with_undo(m, |s| {
                                     s.services.index_translate.model = model_id.into();
                                 });
                                 if let Some(ui) = &mut m.settings_ui {
@@ -2946,8 +3873,8 @@ impl Panel {
                             )),
                     );
             }
-            let test = s.tests.get(&svc);
             let running = test.is_some_and(|t| t.running);
+            let test_model = model.clone();
             let mut actions = row().flex_wrap().child(
                 command(
                     format!("test-{id}"),
@@ -2958,7 +3885,12 @@ impl Panel {
                     },
                 )
                 .disabled(running)
-                .on_click(action(&model, move |m| m.test_service(svc))),
+                .on_click(move |_, _, cx| {
+                    TEST_STARTED_AT.with(|starts| {
+                        starts.borrow_mut().insert(svc, Instant::now());
+                    });
+                    test_model.update(cx, |m, _| m.test_service(svc));
+                }),
             );
             if let Service::Custom(uuid) = svc {
                 actions = actions.child(command(format!("remove-{id}"), "删除服务").on_click(
@@ -2986,12 +3918,119 @@ impl Panel {
                             .child(test.message.clone()),
                     )
                 });
-            body = body.child(drop_target(card.pb_2()));
+            let target = drop_target(card.pb_2()).into_any_element();
+            if on {
+                enabled_cards.push(target);
+            } else {
+                available_cards.push(target);
+            }
         }
-        if searching && matched == 0 && !network_matches {
-            return page().child(self.search_empty_state(SettingsTab::Services, query, cx));
+        let mut preset_cards: Vec<AnyElement> = Vec::new();
+        for &(menu_label, name, base_url, preset_model, fetch) in CUSTOM_SERVICE_PRESETS {
+            let already = list
+                .custom
+                .iter()
+                .any(|custom| custom.name.trim().eq_ignore_ascii_case(name));
+            if already {
+                continue;
+            }
+            let catalog_id = preset_catalog_id(name);
+            if searching && !search_hit(query, catalog_id) && !generic_available {
+                continue;
+            }
+            shown += 1;
+            let badge = if name == "自定义服务" {
+                "添加"
+            } else {
+                "一键接入"
+            };
+            let endpoint = if base_url.is_empty() {
+                "接口地址待填写".to_owned()
+            } else {
+                base_url.to_owned()
+            };
+            let model_text = if preset_model.is_empty() {
+                "模型待填写".to_owned()
+            } else {
+                preset_model.to_owned()
+            };
+            let card = style::surface(cx)
+                .id(format!("preset-{catalog_id}"))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px(px(15.))
+                .py(px(10.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(menu_label))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{endpoint} · {model_text}")),
+                        ),
+                )
+                .child(
+                    command(format!("preset-add-{catalog_id}"), badge).on_click(action(
+                        &model,
+                        move |m| {
+                            let Some(s) = &mut m.settings_ui else { return };
+                            let svc =
+                                s.draft
+                                    .services
+                                    .add_custom_preset(name, base_url, preset_model);
+                            s.expanded = Some(svc);
+                            s.scroll_to_service = Some(svc);
+                            if fetch {
+                                m.fetch_models(svc);
+                            }
+                            m.request_ui_refresh();
+                        },
+                    )),
+                );
+            preset_cards.push(card.into_any_element());
         }
-        body
+        if !enabled_cards.is_empty() || !searching {
+            let count = enabled_cards.len();
+            body = body.child(zone_heading(
+                "已启用",
+                "开关即时生效 · 拖动调整优先级 · 密钥与接口修改点击「保存设置」生效",
+                count,
+                cx,
+            ));
+            if enabled_cards.is_empty() {
+                body = body.child(
+                    div()
+                        .py_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("尚未启用任何引擎，从下方可用引擎库接入。"),
+                );
+            }
+            for card in enabled_cards {
+                body = body.child(card);
+            }
+        }
+        if !available_cards.is_empty() || !preset_cards.is_empty() {
+            let count = available_cards.len() + preset_cards.len();
+            body = body.child(zone_heading(
+                "可用引擎库",
+                "一键接入预设或启用内置引擎；密钥、自定义接口与目录修改需保存确认",
+                count,
+                cx,
+            ));
+            for card in available_cards.into_iter().chain(preset_cards) {
+                body = body.child(card);
+            }
+        }
+        if searching && shown == 0 {
+            return (page(), 0);
+        }
+        (body, shown)
     }
 
     fn service_field(
@@ -3026,7 +4065,7 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
-    ) -> Div {
+    ) -> (Div, usize) {
         let m = self.model.clone();
         let hk = &s.draft.hotkeys;
         let searching = !query.trim().is_empty();
@@ -3107,9 +4146,6 @@ impl Panel {
             .collect();
         let input_matches = !searching || matches_setting_query(query, INPUT_HOTKEY_SEARCH);
         let mut body = page();
-        if let Some(strip) = search_jump_strip(SettingsTab::Hotkeys, query, &m, cx) {
-            body = body.child(strip);
-        }
         let mut shown = 0usize;
         if !global.is_empty() {
             shown += 1;
@@ -3201,9 +4237,9 @@ impl Panel {
             ));
         }
         if searching && shown == 0 {
-            return page().child(self.search_empty_state(SettingsTab::Hotkeys, query, cx));
+            return (page(), 0);
         }
-        body
+        (body, shown)
     }
 
     fn about(
@@ -3212,7 +4248,7 @@ impl Panel {
         w: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
-    ) -> Div {
+    ) -> (Div, usize) {
         let m = self.model.clone();
         let u = &s.draft.update;
         let version = format!(
@@ -3260,7 +4296,7 @@ impl Panel {
                     .iter()
                     .any(|(preset, _)| preset.eq_ignore_ascii_case(v))
                 {
-                    m.apply_instant_setting(|s| s.update.mirror = v.into());
+                    with_undo(m, |s| s.update.mirror = v.into());
                 } else if let Some(s) = &mut m.settings_ui {
                     s.draft.update.mirror = v.into();
                 }
@@ -3639,9 +4675,6 @@ impl Panel {
         let show_update = matches_setting_query(query, ABOUT_UPDATE_SEARCH);
         let show_diag = matches_setting_query(query, ABOUT_DIAG_SEARCH);
         let mut body = page();
-        if let Some(strip) = search_jump_strip(SettingsTab::About, query, &m, cx) {
-            body = body.child(strip);
-        }
         let mut shown = 0usize;
         if show_brand {
             shown += 1;
@@ -3681,9 +4714,9 @@ impl Panel {
             );
         }
         if searching && shown == 0 {
-            return page().child(self.search_empty_state(SettingsTab::About, query, cx));
+            return (page(), 0);
         }
-        body
+        (body, shown)
     }
 }
 
@@ -3743,69 +4776,231 @@ mod tests {
     // Explicit imports: `use super::*` would also pull in gpui's `#[test]` attribute
     // macro and shadow the built-in test attribute.
     use super::{
-        GLOBAL_HOTKEY_SEARCH, GeneralGroup, ServiceTone, general_group_visible,
-        hotkey_binding_matches, matches_setting_query, other_tab_matches, service_matches_query,
-        service_tone, tab_haystack,
+        GLOBAL_HOTKEY_SEARCH, SETTING_CATALOG, Scenario, ScrollSlot, ServiceTone, catalog_entry,
+        catalog_scenarios, hotkey_binding_matches, matches_setting_query, scenario_entry_matches,
+        search_catalog, search_hit, service_matches_query, service_tone, view_scroll_slot,
     };
     use crate::{app::SettingsTab, config, translate::Service};
+    use gpui_kit::{ScrollHandle, point, px};
+    use std::collections::{HashMap, HashSet};
 
-    const GROUPS: [GeneralGroup; 8] = [
-        GeneralGroup::Appearance,
-        GeneralGroup::Popup,
-        GeneralGroup::Storage,
-        GeneralGroup::Selection,
-        GeneralGroup::Preprocess,
-        GeneralGroup::Style,
-        GeneralGroup::Scene,
-        GeneralGroup::Naming,
-    ];
-
-    fn visible(query: &str) -> Vec<GeneralGroup> {
-        GROUPS
-            .into_iter()
-            .filter(|&group| general_group_visible(group, query))
-            .collect()
+    #[test]
+    fn settings_sidebar_groups_six_scenarios_and_bottom_entries() {
+        let labels: Vec<_> = Scenario::SCENARIOS.iter().map(|s| s.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "外观与浮窗",
+                "划词与替换",
+                "翻译引擎",
+                "截图与 OCR",
+                "开发者与进阶",
+                "学习与数据",
+            ]
+        );
+        assert_eq!(Scenario::SIDEBAR.len(), 8);
+        assert_eq!(Scenario::SIDEBAR[6], Scenario::Hotkeys);
+        assert_eq!(Scenario::SIDEBAR[7], Scenario::About);
+        assert_eq!(Scenario::Hotkeys.label(), "快捷键");
+        assert_eq!(Scenario::About.label(), "关于与诊断");
     }
 
     #[test]
-    fn general_search_matches_groups_across_languages_and_synonyms() {
-        assert_eq!(visible(""), GROUPS);
-        assert_eq!(visible("OCR"), [GeneralGroup::Popup]);
-        assert_eq!(visible("Mica"), [GeneralGroup::Appearance]);
-        assert_eq!(visible("亚克力"), [GeneralGroup::Appearance]);
-        assert_eq!(visible("LLM"), [GeneralGroup::Style]);
-        assert_eq!(visible("Anki"), [GeneralGroup::Storage]);
-        assert_eq!(visible("生词本"), [GeneralGroup::Storage]);
-        assert_eq!(visible("camel"), [GeneralGroup::Naming]);
-        assert_eq!(visible("原地替换"), [GeneralGroup::Selection]);
-        assert_eq!(visible("markdown"), [GeneralGroup::Preprocess]);
-        assert_eq!(visible("截图"), [GeneralGroup::Popup]);
-        assert_eq!(visible("术语表"), [GeneralGroup::Style]);
-        assert!(visible("不存在关键词").is_empty());
-        assert_eq!(visible("深色 mica"), [GeneralGroup::Appearance]);
+    fn scenario_tab_mapping_keeps_general_subscenario() {
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::General, Scenario::Developer),
+            Scenario::Developer
+        );
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::General, Scenario::Engines),
+            Scenario::Appearance
+        );
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::Services, Scenario::Developer),
+            Scenario::Engines
+        );
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::Hotkeys, Scenario::Appearance),
+            Scenario::Hotkeys
+        );
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::About, Scenario::Appearance),
+            Scenario::About
+        );
+        assert_eq!(Scenario::Engines.tab(), SettingsTab::Services);
+        assert!(Scenario::Data.is_general_scenario());
+        assert!(!Scenario::Engines.is_general_scenario());
     }
 
     #[test]
-    fn tab_search_catalog_finds_cross_page_matches() {
-        assert!(matches_setting_query(
-            "代理",
-            &tab_haystack(SettingsTab::Services)
-        ));
-        assert!(!matches_setting_query(
-            "代理",
-            &tab_haystack(SettingsTab::General)
-        ));
-        assert!(other_tab_matches(SettingsTab::General, "代理").contains(&SettingsTab::Services));
-        assert!(matches_setting_query(
-            "快捷键",
-            &tab_haystack(SettingsTab::Hotkeys)
-        ));
-        assert!(matches_setting_query(
-            "诊断",
-            &tab_haystack(SettingsTab::About)
-        ));
-        assert!(tab_haystack(SettingsTab::General).contains("ocr"));
-        assert!(other_tab_matches(SettingsTab::General, "   ").is_empty());
+    fn cross_page_search_uses_its_own_scroll_slot_not_the_services_handle() {
+        // Regression: searching from a General sub-scenario renders Engines results too;
+        // the search view must use its own scroll slot instead of another scenario's handle.
+        let search = view_scroll_slot(Scenario::Appearance, true);
+        assert_eq!(search, ScrollSlot::Search);
+        for scenario in Scenario::SIDEBAR {
+            let scenario_slot = view_scroll_slot(scenario, false);
+            assert_eq!(scenario_slot, ScrollSlot::Scenario(scenario));
+            assert_ne!(scenario_slot, search);
+            assert_ne!(view_scroll_slot(scenario, true), scenario_slot);
+        }
+        let mut scrolls: HashMap<ScrollSlot, ScrollHandle> = HashMap::new();
+        let search_handle = scrolls.entry(search).or_default().clone();
+        search_handle.set_offset(point(px(0.), px(-96.)));
+        assert_eq!(scrolls.entry(search).or_default().offset().y, px(-96.));
+        for scenario in Scenario::SIDEBAR {
+            let handle = scrolls.entry(ScrollSlot::Scenario(scenario)).or_default();
+            assert_eq!(
+                handle.offset().y,
+                px(0.),
+                "{scenario:?} must not share the search scroll offset"
+            );
+        }
+    }
+
+    #[test]
+    fn setting_catalog_is_unique_and_covers_all_scenarios() {
+        let mut ids = HashSet::new();
+        for entry in SETTING_CATALOG {
+            assert!(
+                ids.insert(entry.id),
+                "duplicate setting catalog id: {}",
+                entry.id
+            );
+            assert!(!entry.label.is_empty());
+            assert!(!entry.haystack.is_empty());
+            assert!(search_hit("", entry.id));
+        }
+        for scenario in Scenario::SIDEBAR {
+            assert!(
+                SETTING_CATALOG
+                    .iter()
+                    .any(|entry| entry.scenario == scenario),
+                "scenario {} has no searchable entries",
+                scenario.label()
+            );
+        }
+        assert!(catalog_entry("data.storage_data").is_some());
+        for id in [
+            "appearance.collapse_thinking",
+            "engines.hedged",
+            "data.disk_cache",
+        ] {
+            assert!(
+                catalog_entry(id).is_some(),
+                "working setting {id} must be searchable in the catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_b1_switches_are_searchable_and_toggleable() {
+        for (query, id) in [
+            ("缓存", "data.disk_cache"),
+            ("磁盘", "data.disk_cache"),
+            ("落盘", "data.disk_cache"),
+            ("译文落盘", "data.disk_cache"),
+            ("持久化", "data.disk_cache"),
+            ("cache", "data.disk_cache"),
+            ("disk", "data.disk_cache"),
+            ("清空", "data.disk_cache"),
+            ("对冲", "engines.hedged"),
+            ("竞速", "engines.hedged"),
+            ("hedge", "engines.hedged"),
+            ("hedged", "engines.hedged"),
+            ("思考", "appearance.collapse_thinking"),
+            ("折叠", "appearance.collapse_thinking"),
+            ("thinking", "appearance.collapse_thinking"),
+            ("collapse", "appearance.collapse_thinking"),
+        ] {
+            assert!(search_hit(query, id), "{query:?} should match {id}");
+            let entry = catalog_entry(id).unwrap();
+            assert!(
+                catalog_scenarios(query).contains(&entry.scenario),
+                "{query:?} should surface {:?}",
+                entry.scenario
+            );
+        }
+        for id in [
+            "appearance.collapse_thinking",
+            "engines.hedged",
+            "data.disk_cache",
+        ] {
+            assert!(!search_hit("不存在关键词", id));
+        }
+
+        let mut settings = config::Settings::default();
+        assert!(settings.disk_cache_active());
+        settings.disk_cache_enabled = false;
+        settings.hedged_minimal_enabled = false;
+        settings.collapse_llm_thinking = false;
+        assert!(!settings.disk_cache_active());
+        settings.disk_cache_enabled = true;
+        assert!(settings.disk_cache_active());
+        settings.history_enabled = false;
+        assert!(!settings.disk_cache_active());
+        settings.history_enabled = true;
+        assert!(settings.disk_cache_active());
+    }
+
+    #[test]
+    fn cross_page_search_matches_scenarios_across_languages_and_synonyms() {
+        assert_eq!(search_catalog("").len(), SETTING_CATALOG.len());
+        assert!(catalog_scenarios("OCR").contains(&Scenario::CaptureOcr));
+        assert!(catalog_scenarios("截图").contains(&Scenario::CaptureOcr));
+        assert_eq!(catalog_scenarios("Mica"), vec![Scenario::Appearance]);
+        assert_eq!(catalog_scenarios("亚克力"), vec![Scenario::Appearance]);
+        let llm = catalog_scenarios("LLM");
+        assert!(llm.contains(&Scenario::Developer));
+        assert!(llm.contains(&Scenario::Engines));
+        assert!(catalog_scenarios("Anki").contains(&Scenario::Data));
+        for query in ["Anki", "AnkiConnect", "制卡"] {
+            assert_eq!(
+                search_catalog(query)
+                    .iter()
+                    .map(|item| item.id)
+                    .collect::<Vec<_>>(),
+                ["data.anki"]
+            );
+            assert!(!service_matches_query(
+                query,
+                Service::Dictionary,
+                "离线词典",
+                "本地离线"
+            ));
+        }
+        assert!(catalog_scenarios("生词本").contains(&Scenario::Data));
+        assert_eq!(catalog_scenarios("camel"), vec![Scenario::Developer]);
+        assert!(catalog_scenarios("原地替换").contains(&Scenario::SelectionReplace));
+        assert!(catalog_scenarios("markdown").contains(&Scenario::SelectionReplace));
+        let capture = catalog_scenarios("截图");
+        assert!(capture.contains(&Scenario::CaptureOcr));
+        assert!(search_hit("原位 叠字", "capture.overlay"));
+        assert!(search_hit("overlay", "capture.overlay"));
+        assert!(catalog_scenarios("术语表").contains(&Scenario::Developer));
+        assert!(catalog_scenarios("代理").contains(&Scenario::Engines));
+        assert!(catalog_scenarios("诊断").contains(&Scenario::About));
+        assert!(catalog_scenarios("快捷键").contains(&Scenario::Hotkeys));
+        assert!(catalog_scenarios("不存在关键词").is_empty());
+        assert_eq!(catalog_scenarios("深色 mica"), vec![Scenario::Appearance]);
+        assert!(search_hit("深色 mica", "appearance.backdrop"));
+        assert!(catalog_scenarios("母语").contains(&Scenario::Appearance));
+        assert!(scenario_entry_matches("Anki", Scenario::Data));
+        assert!(!scenario_entry_matches("Anki", Scenario::Appearance));
+        assert!(matches_setting_query("代理", "网络 系统代理"));
+    }
+
+    #[test]
+    fn engines_health_latency_and_library_are_searchable() {
+        for (query, id) in [
+            ("健康", "engines.enabled"),
+            ("延迟", "engines.enabled"),
+            ("一键接入", "engines.available"),
+            ("引擎库", "engines.available"),
+        ] {
+            assert!(search_hit(query, id), "{query:?} should match {id}");
+        }
+        assert!(!search_hit("不存在关键词", "engines.available"));
     }
 
     #[test]

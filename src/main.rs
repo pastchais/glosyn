@@ -39,6 +39,23 @@ fn parse_wait_pid() -> Option<u32> {
     None
 }
 
+fn fallback_arguments(arguments: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut fallback = vec![
+        "--single-process".into(),
+        "--wait-pid".into(),
+        std::process::id().to_string().into(),
+    ];
+    let mut remaining = arguments.iter();
+    while let Some(argument) = remaining.next() {
+        if argument == "--wait-pid" {
+            remaining.next();
+        } else {
+            fallback.push(argument.clone());
+        }
+    }
+    fallback
+}
+
 fn main() {
     diagnostics::install_panic_hook();
     let mut args = std::env::args_os().skip(1);
@@ -138,8 +155,33 @@ fn main() {
     } else {
         let hidden = arguments.iter().any(|arg| arg == "--hidden");
         let open_settings = arguments.iter().any(|arg| arg == "--settings");
-        if resident::run(settings.clone(), open_settings, hidden).is_err() {
-            desktop::run(settings, settings_existed);
+        if let Err(error) = resident::run(settings, open_settings, hidden) {
+            diagnostics::warn(
+                diagnostics::Category::System,
+                "resident_fallback",
+                serde_json::json!({ "reason": error }),
+            );
+            let restart = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe)
+                    .args(fallback_arguments(&arguments))
+                    .spawn()
+            });
+            if let Err(restart_error) = restart {
+                platform::show_error(&format!(
+                    "常驻进程不可用：{error}\n无法启动单进程模式：{restart_error}"
+                ));
+            }
         }
     }
+}
+
+#[test]
+fn resident_fallback_preserves_launch_intent_and_waits_for_the_right_process() {
+    let input = ["--wait-pid", "11", "--settings", "--updated-from", "0.7.1"];
+    let arguments = fallback_arguments(&input.map(std::ffi::OsString::from));
+    assert_eq!(arguments[0], "--single-process");
+    assert_eq!(arguments[1], "--wait-pid");
+    assert_eq!(arguments[2], std::process::id().to_string().as_str());
+    assert_eq!(arguments[3..], ["--settings", "--updated-from", "0.7.1"]);
+    assert_eq!(fallback_arguments(&["--hidden".into()])[3], "--hidden");
 }

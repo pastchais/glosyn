@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder as GzDecoder};
 
-use super::{DictionaryEntry, PosItem, Request, TranslateError, parse_pos_items};
+use super::{
+    DictionaryEntry, DictionaryMeta, PosItem, Request, TranslateError, parse_exchange_forms,
+    parse_pos_items,
+};
 
 const EMBEDDED_MAGIC: &[u8; 8] = b"GLOSDICT";
 const EMBEDDED_VERSION: u32 = 2;
@@ -28,10 +31,12 @@ const OVERLAY_FILES: [(&str, u8); 3] = [
     ("custom_dict.tsv", b'\t'),
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RawEntry {
     phonetic: String,
     meanings: String,
+    metadata: DictionaryMeta,
+    exchange_forms: Vec<(String, String)>,
 }
 
 type DictMap = HashMap<String, RawEntry>;
@@ -39,6 +44,8 @@ type DictMap = HashMap<String, RawEntry>;
 struct EntryView<'a> {
     phonetic: Cow<'a, str>,
     meanings: Cow<'a, str>,
+    metadata: Option<&'a DictionaryMeta>,
+    exchange_forms: &'a [(String, String)],
 }
 
 trait WordSource {
@@ -456,6 +463,8 @@ impl EmbeddedDict {
         Some(EntryView {
             phonetic: Cow::Owned(phonetic.to_owned()),
             meanings: Cow::Owned(meanings.to_owned()),
+            metadata: None,
+            exchange_forms: &[],
         })
     }
 
@@ -614,6 +623,8 @@ impl Dictionary {
             return Some(EntryView {
                 phonetic: Cow::Borrowed(&raw.phonetic),
                 meanings: Cow::Borrowed(&raw.meanings),
+                metadata: Some(&raw.metadata),
+                exchange_forms: &raw.exchange_forms,
             });
         }
         match &self.base {
@@ -621,6 +632,8 @@ impl Dictionary {
             BaseDictionary::External(external) => external.words.get(key).map(|raw| EntryView {
                 phonetic: Cow::Borrowed(&raw.phonetic),
                 meanings: Cow::Borrowed(&raw.meanings),
+                metadata: Some(&raw.metadata),
+                exchange_forms: &raw.exchange_forms,
             }),
         }
     }
@@ -1077,6 +1090,108 @@ fn prefix_completions_in(words: &DictMap, prefix: &str, limit: usize) -> Vec<(St
     matches.into_iter().take(limit).collect()
 }
 
+#[derive(Clone, Copy)]
+struct CsvLayout {
+    phonetic: Option<usize>,
+    translation: Option<usize>,
+    collins: Option<usize>,
+    oxford: Option<usize>,
+    tag: Option<usize>,
+    bnc: Option<usize>,
+    frq: Option<usize>,
+    exchange: Option<usize>,
+}
+
+impl CsvLayout {
+    fn for_len(len: usize) -> Self {
+        if len >= 11 {
+            // Standard ECDICT 13 columns: word,phonetic,definition,translation,
+            // pos,collins,oxford,tag,bnc,frq,exchange,detail,audio.
+            Self {
+                phonetic: Some(1),
+                translation: Some(3),
+                collins: Some(5),
+                oxford: Some(6),
+                tag: Some(7),
+                bnc: Some(8),
+                frq: Some(9),
+                exchange: Some(10),
+            }
+        } else if len >= 3 {
+            Self {
+                phonetic: Some(1),
+                translation: Some(2),
+                collins: None,
+                oxford: None,
+                tag: None,
+                bnc: None,
+                frq: None,
+                exchange: None,
+            }
+        } else {
+            Self {
+                phonetic: None,
+                translation: Some(1),
+                collins: None,
+                oxford: None,
+                tag: None,
+                bnc: None,
+                frq: None,
+                exchange: None,
+            }
+        }
+    }
+
+    fn from_header(record: &csv::StringRecord) -> Option<Self> {
+        let col = |names: &[&str]| {
+            record.iter().position(|cell| {
+                let cell = cell.trim();
+                names.iter().any(|name| cell.eq_ignore_ascii_case(name))
+            })
+        };
+        let translation = col(&["translation"])?;
+        Some(Self {
+            phonetic: col(&["phonetic"]),
+            translation: Some(translation),
+            collins: col(&["collins"]),
+            oxford: col(&["oxford"]),
+            tag: col(&["tag", "tags"]),
+            bnc: col(&["bnc"]),
+            frq: col(&["frq"]),
+            exchange: col(&["exchange"]),
+        })
+    }
+
+    fn cell(record: &csv::StringRecord, column: Option<usize>) -> &str {
+        column
+            .and_then(|index| record.get(index))
+            .map(str::trim)
+            .unwrap_or("")
+    }
+}
+
+fn parse_ecdict_rank(raw: &str) -> Option<u32> {
+    raw.trim()
+        .trim_matches('"')
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+}
+
+fn parse_ecdict_flag(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "1" | "true" | "yes" | "y")
+        || lower.parse::<u32>().is_ok_and(|value| value > 0)
+}
+
+fn parse_ecdict_collins(raw: &str) -> u8 {
+    raw.trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|value| (1..=5).contains(value))
+        .unwrap_or(0)
+}
+
 fn parse_csv_into<R: Read>(
     reader: R,
     delimiter: u8,
@@ -1089,21 +1204,21 @@ fn parse_csv_into<R: Read>(
         .comment(Some(b'#'))
         .flexible(true)
         .from_reader(reader);
-    let mut translation_column = None;
+    let mut layout = None;
     let mut first_record = true;
     for record in csv_reader.records() {
         let record = record.map_err(|error| format!("词典 CSV 读取失败：{error}"))?;
         let word = record.get(0).unwrap_or("").trim();
         let line = record.position().map_or(0, |position| position.line());
-        let Some(second) = record.get(1) else {
-            return Err(format!("词典第 {line} 行缺少释义字段。"));
-        };
         if word.is_empty() {
             return Err(format!("词典第 {line} 行缺少单词。"));
         }
-        if std::mem::take(&mut first_record)
-            && word.eq_ignore_ascii_case("word")
-            && [
+        if record.len() < 2 {
+            return Err(format!("词典第 {line} 行缺少释义字段。"));
+        }
+        if std::mem::take(&mut first_record) && word.eq_ignore_ascii_case("word") {
+            let second = record.get(1).unwrap_or("").trim();
+            let second_is_header = [
                 "phonetic",
                 "definition",
                 "translation",
@@ -1111,33 +1226,45 @@ fn parse_csv_into<R: Read>(
                 "meanings",
             ]
             .iter()
-            .any(|name| second.trim().eq_ignore_ascii_case(name))
-        {
-            translation_column = record
-                .iter()
-                .position(|s| s.trim().eq_ignore_ascii_case("translation"));
-            continue;
+            .any(|name| second.eq_ignore_ascii_case(name));
+            if let Some(from_header) = CsvLayout::from_header(&record) {
+                layout = Some(from_header);
+                continue;
+            }
+            if second_is_header {
+                layout = Some(CsvLayout::for_len(record.len()));
+                continue;
+            }
         }
-        if translation_column.is_some_and(|column| record.len() <= column) {
-            return Err(format!("词典第 {line} 行缺少 translation 字段。"));
-        }
-        let (raw_phonetic, raw_meanings) = if record.len() >= 3 {
-            (
-                second.trim(),
-                record
-                    .get(translation_column.unwrap_or(2))
-                    .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?
-                    .trim(),
-            )
-        } else {
-            ("", second.trim())
-        };
+        let row_layout = layout.unwrap_or_else(|| CsvLayout::for_len(record.len()));
+        let translation_col = row_layout.translation.unwrap_or(1);
+        let raw_meanings = record
+            .get(translation_col)
+            .map(str::trim)
+            .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?;
         if raw_meanings.is_empty() {
             continue;
         }
+        let raw_phonetic = CsvLayout::cell(&record, row_layout.phonetic);
+        let mut metadata = DictionaryMeta {
+            collins: parse_ecdict_collins(CsvLayout::cell(&record, row_layout.collins)),
+            oxford: parse_ecdict_flag(CsvLayout::cell(&record, row_layout.oxford)),
+            bnc: parse_ecdict_rank(CsvLayout::cell(&record, row_layout.bnc)),
+            frq: parse_ecdict_rank(CsvLayout::cell(&record, row_layout.frq)),
+            ..Default::default()
+        };
+        for tag in CsvLayout::cell(&record, row_layout.tag)
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '，' | '；' | '|'))
+        {
+            metadata.add_exam_tag(tag);
+        }
+        let (_, exchange_forms) =
+            parse_exchange_forms(CsvLayout::cell(&record, row_layout.exchange));
         let entry = RawEntry {
             phonetic: raw_phonetic.to_string(),
             meanings: raw_meanings.replace("\\n", "\n").replace("\\r", ""),
+            metadata,
+            exchange_forms,
         };
         let key = word.to_ascii_lowercase();
         if overwrite {
@@ -1680,6 +1807,25 @@ fn discover_offline_word_forms<W: WordSource + ?Sized>(
     forms
 }
 
+fn push_unique_forms(
+    target: &mut Vec<(String, String)>,
+    forms: impl IntoIterator<Item = (String, String)>,
+) {
+    for (label, word) in forms {
+        if word.trim().is_empty()
+            || target
+                .iter()
+                .any(|(_, existing)| existing.eq_ignore_ascii_case(&word))
+        {
+            continue;
+        }
+        target.push((label, word));
+        if target.len() >= 12 {
+            break;
+        }
+    }
+}
+
 pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     let cleaned = clean_lookup_word(word).replace('’', "'");
     if cleaned.is_empty() {
@@ -1689,6 +1835,8 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
     let dictionary = entries()?;
 
     if let Some(exact) = dictionary.entry(&key) {
+        let metadata = exact.metadata.cloned().unwrap_or_default();
+        let mut word_forms = exact.exchange_forms.to_vec();
         let mut meanings = exact.meanings.into_owned();
         let mut phonetic = exact.phonetic.into_owned();
         let mut base_lemma = None;
@@ -1701,15 +1849,47 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
             && let Some(base) = dictionary.entry(&lemma)
         {
             base_lemma = Some(lemma);
+            let EntryView {
+                phonetic: base_phonetic,
+                meanings: base_meanings,
+                metadata: base_metadata,
+                exchange_forms: base_forms,
+            } = base;
             if phonetic.is_empty() {
-                phonetic = base.phonetic.into_owned();
+                phonetic = base_phonetic.into_owned();
             }
-            meanings = format!("{meanings}\n{}", base.meanings);
+            let mut metadata = metadata;
+            if let Some(base_metadata) = base_metadata {
+                metadata.merge_from(base_metadata);
+            }
+            push_unique_forms(&mut word_forms, base_forms.iter().cloned());
+            meanings = format!("{meanings}\n{base_meanings}");
             pos_items = parse_pos_items(&meanings);
+            let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
+            push_unique_forms(
+                &mut word_forms,
+                discover_offline_word_forms(target_for_rel, dictionary.as_ref()),
+            );
+            let derivatives = discover_offline_derivatives(target_for_rel, dictionary.as_ref());
+            return Ok(DictionaryEntry {
+                headword: cleaned,
+                base_lemma,
+                meanings,
+                pos_items,
+                phonetic,
+                uk_phonetic: String::new(),
+                us_phonetic: String::new(),
+                word_forms,
+                derivatives,
+                metadata,
+            });
         }
 
         let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
-        let word_forms = discover_offline_word_forms(target_for_rel, dictionary.as_ref());
+        push_unique_forms(
+            &mut word_forms,
+            discover_offline_word_forms(target_for_rel, dictionary.as_ref()),
+        );
         let derivatives = discover_offline_derivatives(target_for_rel, dictionary.as_ref());
         return Ok(DictionaryEntry {
             headword: cleaned,
@@ -1721,31 +1901,38 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
             us_phonetic: String::new(),
             word_forms,
             derivatives,
+            metadata,
         });
     }
 
     // Fallback to morphological lemmatization (`configured` -> `configure`, `runs` -> `run`).
     for (lemma, relation) in lemma_candidates(&key) {
         if let Some(base) = dictionary.entry(&lemma) {
-            let base_meanings = base.meanings.into_owned();
+            let EntryView {
+                phonetic: base_phonetic,
+                meanings: base_meanings,
+                metadata: base_metadata,
+                exchange_forms: base_forms,
+            } = base;
             let pos_items = parse_pos_items(&base_meanings);
             let mut word_forms = vec![(relation.to_owned(), cleaned.clone())];
-            for (lbl, wf) in discover_offline_word_forms(&lemma, dictionary.as_ref()) {
-                if !word_forms.iter().any(|(_, existing)| existing == &wf) {
-                    word_forms.push((lbl, wf));
-                }
-            }
+            push_unique_forms(&mut word_forms, base_forms.iter().cloned());
+            push_unique_forms(
+                &mut word_forms,
+                discover_offline_word_forms(&lemma, dictionary.as_ref()),
+            );
             let derivatives = discover_offline_derivatives(&lemma, dictionary.as_ref());
             return Ok(DictionaryEntry {
                 headword: cleaned,
                 base_lemma: Some(lemma),
-                meanings: base_meanings,
+                meanings: base_meanings.into_owned(),
                 pos_items,
-                phonetic: base.phonetic.into_owned(),
+                phonetic: base_phonetic.into_owned(),
                 uk_phonetic: String::new(),
                 us_phonetic: String::new(),
                 word_forms,
                 derivatives,
+                metadata: base_metadata.cloned().unwrap_or_default(),
             });
         }
     }
@@ -1967,6 +2154,7 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
             text: entry.display_text(),
             detected_lang: "en".into(),
             dictionary: Some(entry),
+            thinking: None,
         });
     }
     if is_short_cjk_word_query(&req.text)
@@ -1979,6 +2167,7 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
             text: entry.display_text(),
             detected_lang: "zh-HANS".into(),
             dictionary: Some(entry),
+            thinking: None,
         });
     }
     Err(TranslateError::Skip)
@@ -1996,6 +2185,7 @@ mod tests {
             RawEntry {
                 phonetic: String::new(),
                 meanings: "adj. 短暂的\nsecond meaning".into(),
+                ..Default::default()
             },
         );
         words.insert(
@@ -2003,6 +2193,7 @@ mod tests {
             RawEntry {
                 phonetic: String::new(),
                 meanings: "n. 星历表".into(),
+                ..Default::default()
             },
         );
         words.insert(
@@ -2010,6 +2201,7 @@ mod tests {
             RawEntry {
                 phonetic: String::new(),
                 meanings: "v. 收到".into(),
+                ..Default::default()
             },
         );
         assert!(suggest_corrections_in(&words, "ephemerl", 5).contains(&"ephemeral".into()));
@@ -2607,6 +2799,138 @@ mod tests {
                 .any(|(w, _)| w == "configure")
         );
         assert!(suggest_corrections("ephemerl", 4).contains(&"ephemeral".to_owned()));
+    }
+
+    #[test]
+    fn ecdict_13_columns_parse_metadata_while_3_columns_stay_minimal() {
+        let mut standard = DictMap::new();
+        parse_csv_into(
+            "abandon,əˈbændən,,v. 放弃,4,5,1,cet4 cet6 ky,1234,567,p:abandoned/d:abandoned/i:abandoning/3:abandons,detail,audio\n".as_bytes(),
+            b',',
+            false,
+            &mut standard,
+        )
+        .unwrap();
+        let raw = standard.get("abandon").unwrap();
+        assert_eq!(raw.phonetic, "əˈbændən");
+        assert_eq!(raw.meanings, "v. 放弃");
+        assert_eq!(raw.metadata.collins, 5);
+        assert!(raw.metadata.oxford);
+        assert_eq!(raw.metadata.exam_tags, ["CET4", "CET6", "考研"]);
+        assert_eq!(raw.metadata.bnc, Some(1234));
+        assert_eq!(raw.metadata.frq, Some(567));
+        assert_eq!(
+            raw.exchange_forms,
+            vec![
+                ("过去式".into(), "abandoned".into()),
+                ("现在分词".into(), "abandoning".into()),
+                ("第三人称单数".into(), "abandons".into()),
+            ]
+        );
+
+        let mut headered = DictMap::new();
+        parse_csv_into(
+            "Word,Translation,Phonetic,Definition,Collins,Oxford,Tags,BNC,FRQ,Exchange\nabandon,v. 放弃,əˈbændən,,4,true,ielts gre,1234,567,p:abandoned\n".as_bytes(),
+            b',',
+            false,
+            &mut headered,
+        )
+        .unwrap();
+        let raw = headered.get("abandon").unwrap();
+        assert_eq!(raw.meanings, "v. 放弃");
+        assert_eq!(raw.phonetic, "əˈbændən");
+        assert_eq!(raw.metadata.collins, 4);
+        assert!(raw.metadata.oxford);
+        assert_eq!(raw.metadata.exam_tags, ["IELTS", "GRE"]);
+        assert_eq!(
+            raw.exchange_forms,
+            vec![("过去式".into(), "abandoned".into())]
+        );
+
+        let mut compact = DictMap::new();
+        parse_csv_into("hello,həˈləʊ,你好\n".as_bytes(), b',', false, &mut compact).unwrap();
+        let raw = compact.get("hello").unwrap();
+        assert!(raw.metadata.is_empty());
+        assert!(raw.exchange_forms.is_empty());
+        let embedded = Dictionary::embedded_default().unwrap();
+        let built_in = embedded.entry("word").expect("embedded entry");
+        assert!(built_in.metadata.is_none());
+        assert!(built_in.exchange_forms.is_empty());
+    }
+
+    #[test]
+    fn metadata_tags_merge_and_legacy_entries_omit_empty_metadata() {
+        let mut meta = DictionaryMeta {
+            collins: 4,
+            oxford: true,
+            bnc: Some(1000),
+            frq: Some(200),
+            ..Default::default()
+        };
+        meta.add_exam_tag("cet6");
+        meta.add_exam_tag("CET6");
+        meta.add_exam_tag("ky");
+        assert_eq!(
+            meta.display_tags(),
+            [
+                "牛津3000",
+                "CET6",
+                "考研",
+                "柯林斯 ★★★★",
+                "BNC 1000",
+                "词频 200"
+            ]
+        );
+        let mut other = DictionaryMeta {
+            collins: 5,
+            oxford: false,
+            exam_tags: vec!["IELTS".into(), "CET6".into()],
+            bnc: Some(9999),
+            frq: None,
+        };
+        meta.merge_from(&other);
+        assert_eq!(meta.collins, 4);
+        assert_eq!(meta.bnc, Some(1000));
+        assert_eq!(meta.frq, Some(200));
+        assert_eq!(meta.exam_tags, ["CET6", "考研", "IELTS"]);
+        other.collins = 0;
+        meta.merge_from(&other);
+
+        let mut forms = vec![("过去式".into(), "Abandoned".into())];
+        push_unique_forms(
+            &mut forms,
+            vec![
+                ("过去式".into(), "abandoned".into()),
+                ("过去分词".into(), "abandoned".into()),
+                ("现在分词".into(), "abandoning".into()),
+            ],
+        );
+        assert_eq!(
+            forms,
+            vec![
+                ("过去式".into(), "Abandoned".into()),
+                ("现在分词".into(), "abandoning".into()),
+            ]
+        );
+
+        let legacy = serde_json::json!({
+            "headword": "legacy",
+            "meanings": "n. 旧义项",
+            "phonetic": "ˈleɡəsi"
+        });
+        let entry: DictionaryEntry = serde_json::from_value(legacy).unwrap();
+        assert!(entry.metadata.is_empty());
+        let serialized = serde_json::to_value(&entry).unwrap();
+        assert!(serialized.get("metadata").is_none());
+
+        let tagged = DictionaryEntry {
+            headword: "legacy".into(),
+            metadata: meta,
+            ..Default::default()
+        };
+        let roundtrip: DictionaryEntry =
+            serde_json::from_value(serde_json::to_value(&tagged).unwrap()).unwrap();
+        assert_eq!(roundtrip.metadata, tagged.metadata);
     }
 
     #[test]

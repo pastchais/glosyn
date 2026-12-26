@@ -45,6 +45,52 @@ fn warm_window_expired(hidden_since: Instant, now: Instant, grace: Duration) -> 
     now.saturating_duration_since(hidden_since) >= grace
 }
 
+fn host_idle_deadline(
+    since: &mut Option<Instant>,
+    hidden_host: bool,
+    has_pins: bool,
+    now: Instant,
+    grace: Duration,
+) -> Option<Instant> {
+    if !hidden_host || has_pins {
+        *since = None;
+        return None;
+    }
+    Some(*since.get_or_insert(now) + grace)
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::{Duration, Instant, host_idle_deadline};
+
+    #[test]
+    fn last_pin_restarts_a_full_hidden_host_grace_period() {
+        let grace = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut since = Some(start);
+        let later = start + grace * 3;
+        assert_eq!(
+            host_idle_deadline(&mut since, true, true, later, grace),
+            None
+        );
+        assert_eq!(since, None);
+        let closed = later + grace;
+        assert_eq!(
+            host_idle_deadline(&mut since, true, false, closed, grace),
+            Some(closed + grace)
+        );
+        assert_eq!(
+            host_idle_deadline(&mut since, true, false, closed + grace, grace),
+            Some(closed + grace)
+        );
+        assert_eq!(
+            host_idle_deadline(&mut since, false, false, closed + grace, grace),
+            None
+        );
+        assert_eq!(since, None);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn set_warm_window_grace_for_tests(grace: Duration) {
     TEST_WARM_WINDOW_GRACE_MS.store(
@@ -143,6 +189,8 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
             let mut revision = None;
             let mut theme = None;
             let mut hidden_since = initial_hidden.then(Instant::now);
+            let mut idle_since = hidden_since;
+            let mut overlay_image: Option<Arc<RenderImage>> = None;
             let mut idle_exit = false;
             loop {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
@@ -158,7 +206,9 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     let changed_since_last_iteration =
                         revision.is_some_and(|previous| previous != m.window_revision)
                             || theme != Some(appearance);
-                    if !matches!(m.mode, Mode::Hidden | Mode::Badge)
+                    let leaving_snip = m.mode != Mode::Snip
+                        && active.is_some_and(|(previous, _)| previous == Mode::Snip);
+                    if leaving_snip || !matches!(m.mode, Mode::Hidden | Mode::Badge)
                         && (dirty.ui
                             || dirty.geometry
                             || dirty.theme
@@ -174,19 +224,25 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         appearance,
                     )
                 });
-                if !quit
-                    && is_ui_host
-                    && mode == Mode::Hidden
-                    && hidden_since.is_some_and(|since| {
-                        warm_window_expired(since, Instant::now(), warm_window_grace())
-                    })
-                {
+                let (has_pins, preview) = model.read_with(cx, |m, _| {
+                    (!m.snip.pins.is_empty(), m.snip_overlay_image().cloned())
+                });
+                if (preview != overlay_image || quit) && let Some(old) = overlay_image.take() {
+                    cx.update(|cx| cx.drop_image(old, None));
+                }
+                overlay_image = preview;
+                let now = Instant::now();
+                let idle_deadline = host_idle_deadline(
+                    &mut idle_since, is_ui_host && mode == Mode::Hidden, has_pins, now, warm_window_grace()
+                );
+                if !quit && idle_deadline.is_some_and(|due| now >= due) {
                     idle_exit = true;
                     model.update(cx, |m, _| m.quitting = true);
                     continue;
                 }
                 if quit {
                     if !model.update(cx, |m, _| m.finish_history_on_exit()) { continue; }
+                    cx.update(|cx| crate::ui::pin_image::close_all(&model, cx));
                     model.update(cx, |m, _| m.notify_ui_host_exit(idle_exit));
                     cx.update(|cx| cx.quit());
                     break;
@@ -208,7 +264,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                     }
                     platform::set_main_window(0);
                     hidden_since = None;
-                    if cx.update(|cx| cx.graphical_environment().is_some()) {
+                    if !has_pins && cx.update(|cx| cx.graphical_environment().is_some()) {
                         let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
                         if let Err(error) = switch.await {
                             platform::show_error(&format!("无法释放图形设备：{error}"));
@@ -268,7 +324,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         }
                         hidden_since = None;
                     }
-                    if !warm_hidden && cx.update(|cx| cx.graphical_environment().is_some()) {
+                    if !has_pins && !warm_hidden && cx.update(|cx| cx.graphical_environment().is_some()) {
                         let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
                         if let Err(error) = switch.await {
                             platform::show_error(&format!("无法释放图形设备：{error}"));
@@ -300,7 +356,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         platform::set_main_window(0);
                         hidden_since = None;
                     }
-                    if active.is_none() && cx.update(|cx| cx.graphical_environment().is_some()) {
+                    if !has_pins && active.is_none() && cx.update(|cx| cx.graphical_environment().is_some()) {
                         let switch = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
                         if let Err(error) = switch.await { platform::show_error(&format!("无法释放图形设备：{error}")); }
                         platform::trim_working_set();
@@ -341,7 +397,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                 }
                 revision = Some(serial);
                 let warm_deadline = hidden_since.map(|since| since + warm_window_grace());
-                let due = deadline.into_iter().chain(warm_deadline).min();
+                let due = deadline.into_iter().chain(warm_deadline).chain(idle_deadline).min();
                 if let Some(due) = due {
                     let timer = cx.background_executor().timer(due.saturating_duration_since(Instant::now()));
                     futures_util::select_biased! { signal = rx.recv().fuse() => if signal.is_err() { break }, _ = timer.fuse() => {} }
@@ -351,6 +407,23 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
 }
 
 fn dimensions(m: &GlosynApp) -> (f32, f32) {
+    if let Some(image) = m.snip_overlay_image() {
+        let (left, top) = m.snip_origin();
+        if let Some(monitor) = screen::monitor_at_point(left, top) {
+            let size = image.size(0);
+            let width = size.width.0 as f32 / monitor.scale;
+            let height = size.height.0 as f32 / monitor.scale;
+            let work_width = monitor.logical_work_width();
+            let work_height = monitor.logical_work_height();
+            let factor = (work_width / width)
+                .min((work_height - 40.) / height)
+                .min(1.);
+            return (
+                (width * factor).max(336.).min(work_width),
+                height * factor + 40.,
+            );
+        }
+    }
     let scale = m.active_ui_scale();
     match m.mode {
         Mode::Settings => {
@@ -414,7 +487,7 @@ pub(crate) fn fit_translation_height(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if model.read(cx).bubble_resizing {
+    if model.read(cx).bubble_resizing || model.read(cx).snip_overlay_image().is_some() {
         return;
     }
     let hwnd = platform::main_window();
@@ -513,6 +586,7 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
     let m = model.read(cx);
     let (w, h) = dimensions(m);
     let pos = match m.mode {
+        Mode::Bubble | Mode::Minimal if m.snip_overlay_image().is_some() => Some(m.snip_origin()),
         Mode::Snip => m
             .snip
             .screenshot
@@ -533,7 +607,12 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
         };
         let mut width = (w * probe.scale).round() as i32;
         let mut height = (h * probe.scale).round() as i32;
-        let mon = screen::monitor_at_point(x + width / 2, y + height / 2).unwrap_or(probe);
+        let mon = if let Some(image) = m.snip_overlay_image() {
+            x -= (width - image.size(0).width.0).max(0) / 2;
+            probe
+        } else {
+            screen::monitor_at_point(x + width / 2, y + height / 2).unwrap_or(probe)
+        };
         width = (w * mon.scale).round() as i32;
         height = (h * mon.scale).round() as i32;
         if matches!(
@@ -551,6 +630,7 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
         }
         let hwnd = platform::main_window();
         let mode = m.mode;
+        let activate = mode != Mode::Badge && m.snip_overlay_image().is_none();
         let dark = m.dark;
         let backdrop = panel_backdrop(mode, m.settings.backdrop_style);
         update_native_window(model, m.window_revision, hwnd, cx, move || {
@@ -566,7 +646,7 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
             {
                 platform::place_window(hwnd, x, y, width, height);
             }
-            if mode != Mode::Badge {
+            if activate {
                 platform::focus_window(hwnd);
             }
         });
@@ -622,7 +702,7 @@ pub(crate) fn open_panel(
         window.on_window_should_close(cx, move |_, cx| {
             close_model.update(cx, |m, _| {
                 m.close_panel();
-                m.wake.send();
+                m.request_ui_refresh();
             });
             false
         });

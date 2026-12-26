@@ -162,15 +162,24 @@ impl Default for HistoryEntry {
 /// Append-only JSONL record for `<history>.wal`. Each record carries the final
 /// entry snapshot so replay is deterministic (including timestamps and FSRS state).
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum WalRecord {
-    Put { entry: HistoryEntry },
-    Review { entry: HistoryEntry },
+struct WalRecord {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    base_revision: u64,
+    op: WalOperation,
+    entry: HistoryEntry,
 }
 
-struct RecordedLookup {
-    entry: HistoryEntry,
-    evicted: bool,
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WalOperation {
+    Put,
+    Review,
+}
+
+fn next_wal_revision(revision: u64) -> Result<u64, String> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| "历史增量日志版本溢出。".to_owned())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -186,7 +195,7 @@ struct HistoryIndex {
 }
 
 impl HistoryIndex {
-    fn build(entries: &[HistoryEntry]) -> Self {
+    fn build(entries: &[Arc<HistoryEntry>]) -> Self {
         let mut index = Self {
             len: entries.len(),
             targets: HashMap::new(),
@@ -260,7 +269,9 @@ impl HistoryIndex {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HistoryStore {
-    pub entries: Vec<HistoryEntry>,
+    pub entries: Vec<Arc<HistoryEntry>>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    wal_revision: u64,
     #[serde(skip)]
     load_error: Option<String>,
     #[serde(skip)]
@@ -278,6 +289,7 @@ impl Clone for HistoryStore {
             .cloned();
         Self {
             entries: self.entries.clone(),
+            wal_revision: self.wal_revision,
             load_error: self.load_error.clone(),
             index: RwLock::new(cached),
         }
@@ -315,16 +327,7 @@ impl PendingHistory {
     fn bytes(&self) -> usize {
         self.entries
             .iter()
-            .map(|pending| {
-                let entry = &pending.entry;
-                entry.source.len()
-                    + entry.translation.len()
-                    + entry.phonetic.len()
-                    + entry.source_app.len()
-                    + entry.source_lang.len()
-                    + entry.target_lang.len()
-                    + entry.service.len()
-            })
+            .map(|pending| history_entry_bytes(&pending.entry))
             .sum::<usize>()
             + self
                 .reviews
@@ -616,24 +619,32 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                 };
                 let base = shared.committed.lock().expect("committed history").clone();
                 let result = base.snapshot(&shared.path).and_then(|mut next| {
-                    let mut records = Vec::new();
-                    let mut incremental = true;
+                    let base_revision = next.wal_revision;
+                    let mut records = Vec::with_capacity(batch.len() + reviews.len());
                     for (entry, lookup_increment) in &batch {
                         if let Some(recorded) =
                             next.record_with_lookup_increment(entry.clone(), *lookup_increment)
                         {
-                            incremental &= !recorded.evicted;
-                            records.push(WalRecord::Put {
-                                entry: recorded.entry,
+                            records.push(WalRecord {
+                                base_revision,
+                                op: WalOperation::Put,
+                                entry: recorded.clone(),
                             });
                         }
                     }
                     for (source, target, grade) in reviews {
                         if let Some(entry) = next.record_review_tracked(&source, &target, grade) {
-                            records.push(WalRecord::Review { entry });
+                            records.push(WalRecord {
+                                base_revision,
+                                op: WalOperation::Review,
+                                entry,
+                            });
                         }
                     }
-                    commit_snapshot(&next, &shared.path, &records, incremental, &shared.wal)?;
+                    if !records.is_empty() {
+                        next.wal_revision = next_wal_revision(base_revision)?;
+                    }
+                    commit_snapshot(&next, &shared.path, &records, &shared.wal)?;
                     Ok(Arc::new(next))
                 });
                 match result {
@@ -986,20 +997,14 @@ fn sync_wal_state(state: &mut WalState, wal: &Path) -> Result<(), String> {
     }
 }
 
-fn encode_wal_records(
-    records: &[WalRecord],
-    prefix_newline: bool,
-) -> Result<(Vec<u8>, usize), String> {
-    let mut buffer = Vec::with_capacity(records.len() * 256 + 1);
-    if prefix_newline {
-        buffer.push(b'\n');
-    }
+fn encode_wal_records(records: &[WalRecord]) -> Result<Vec<u8>, String> {
+    let mut buffer = Vec::with_capacity(records.len() * 256);
     for record in records {
         serde_json::to_writer(&mut buffer, record)
             .map_err(|e| format!("序列化历史增量失败: {e}"))?;
         buffer.push(b'\n');
     }
-    Ok((buffer, records.len()))
+    Ok(buffer)
 }
 
 /// Append records to `<path>.wal` when incremental persistence is eligible.
@@ -1018,10 +1023,12 @@ fn try_append_wal(
     let wal = wal_path_for(path);
     let mut state = wal_state.lock().unwrap_or_else(|error| error.into_inner());
     sync_wal_state(&mut state, &wal)?;
-    let (buffer, new_lines) =
-        encode_wal_records(records, state.bytes > 0 && !state.ends_with_newline)?;
+    if !state.ends_with_newline {
+        return Ok(false);
+    }
+    let buffer = encode_wal_records(records)?;
     let next_bytes = state.bytes + buffer.len() as u64;
-    let next_lines = state.lines + new_lines;
+    let next_lines = state.lines + records.len();
     if next_lines >= WAL_MAX_LINES || next_bytes >= WAL_MAX_BYTES {
         return Ok(false);
     }
@@ -1056,7 +1063,6 @@ fn commit_snapshot(
     next: &HistoryStore,
     path: &Path,
     records: &[WalRecord],
-    allow_incremental: bool,
     wal_state: &Mutex<WalState>,
 ) -> Result<(), String> {
     if records.is_empty() {
@@ -1067,7 +1073,7 @@ fn commit_snapshot(
         }
         return Ok(());
     }
-    if allow_incremental && try_append_wal(path, records, wal_state)? {
+    if try_append_wal(path, records, wal_state)? {
         return Ok(());
     }
     // Windows cannot delete a file while another handle is open, so release
@@ -1136,9 +1142,8 @@ impl HistoryStore {
 
     pub fn load_from(path: &Path) -> Self {
         Self::try_load_from(path).unwrap_or_else(|err| Self {
-            entries: Vec::new(),
             load_error: Some(err),
-            index: RwLock::new(None),
+            ..Self::default()
         })
     }
 
@@ -1194,21 +1199,30 @@ impl HistoryStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("读取历史增量日志失败: {e}")),
         };
-        for line in bytes.split(|&byte| byte == b'\n') {
-            if line.is_empty() {
+        let checkpoint = self.wal_revision;
+        for (index, line) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
+            if line == b"\n" || line == b"\r\n" {
                 continue;
             }
-            // Power loss can truncate the final line; skip unreadable lines while
-            // keeping every complete record written before them.
-            let Ok(text) = std::str::from_utf8(line) else {
-                continue;
+            let record = match serde_json::from_slice::<WalRecord>(line) {
+                Ok(record) => record,
+                Err(_) if !line.ends_with(b"\n") => break,
+                Err(error) => {
+                    return Err(format!("解析历史增量日志第 {} 行失败: {error}", index + 1));
+                }
             };
-            let Ok(record) = serde_json::from_str::<WalRecord>(text) else {
+            if record.base_revision < checkpoint {
                 continue;
-            };
-            match record {
-                WalRecord::Put { entry } => self.apply_wal_put(entry),
-                WalRecord::Review { entry } => self.apply_wal_review(entry),
+            }
+            if record.base_revision > self.wal_revision {
+                return Err("历史增量日志与快照不连续，请检查备份文件。".into());
+            }
+            self.wal_revision = self
+                .wal_revision
+                .max(next_wal_revision(record.base_revision)?);
+            match record.op {
+                WalOperation::Put => self.apply_wal_put(record.entry),
+                WalOperation::Review => self.apply_wal_review(record.entry),
             }
         }
         Ok(())
@@ -1220,7 +1234,6 @@ impl HistoryStore {
         if entry.source.is_empty() || entry.translation.is_empty() {
             return;
         }
-        let old_len = self.entries.len();
         let mut removed_positions = Vec::new();
         for (position, existing) in self.entries.iter().enumerate() {
             if same_lookup_key(
@@ -1232,21 +1245,19 @@ impl HistoryStore {
                 removed_positions.push(position);
             }
         }
-        if !removed_positions.is_empty() {
-            self.entries.retain(|existing| {
-                !same_lookup_key(
-                    &existing.source,
-                    &existing.target_lang,
-                    &entry.source,
-                    &entry.target_lang,
-                )
-            });
+        self.insert_record(entry, &removed_positions);
+    }
+
+    fn insert_record(&mut self, entry: HistoryEntry, removed_positions: &[usize]) {
+        let old_len = self.entries.len();
+        for &position in removed_positions.iter().rev() {
+            self.entries.remove(position);
         }
-        self.entries.insert(0, entry);
+        self.entries.insert(0, Arc::new(entry));
         if self.trim_unstarred() {
             self.invalidate_index();
         } else {
-            self.update_index_after_record(old_len, &removed_positions);
+            self.update_index_after_record(old_len, removed_positions);
         }
     }
 
@@ -1259,7 +1270,7 @@ impl HistoryStore {
                 &entry.target_lang,
             )
         }) {
-            *existing = entry;
+            *existing = Arc::new(entry);
         }
     }
 
@@ -1329,7 +1340,7 @@ impl HistoryStore {
             .index
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(rebuilt);
-        self.entries.get(position)
+        self.entries.get(position).map(Arc::as_ref)
     }
 
     /// Merge missing entries, keeping starred status and the latest review
@@ -1339,6 +1350,7 @@ impl HistoryStore {
             if let Some(existing) = self.entries.iter_mut().find(|e| {
                 same_lookup_key(&e.source, &e.target_lang, &item.source, &item.target_lang)
             }) {
+                let existing = Arc::make_mut(existing);
                 existing.starred |= item.starred;
                 existing.lookup_count = existing.lookup_count.max(item.lookup_count);
                 if item.last_reviewed_at > existing.last_reviewed_at {
@@ -1377,7 +1389,7 @@ impl HistoryStore {
         &mut self,
         mut incoming: HistoryEntry,
         lookup_increment: u32,
-    ) -> Option<RecordedLookup> {
+    ) -> Option<&HistoryEntry> {
         incoming.source = incoming.source.trim().to_string();
         incoming.translation = incoming.translation.trim().to_string();
         if incoming.source.is_empty() || incoming.translation.is_empty() {
@@ -1385,7 +1397,6 @@ impl HistoryStore {
         }
         incoming.timestamp = now_secs();
 
-        let old_len = self.entries.len();
         let mut removed_positions = Vec::new();
         let mut was_starred = incoming.starred;
         let mut lookup_count = incoming.lookup_count.max(1);
@@ -1431,16 +1442,6 @@ impl HistoryStore {
                 }
             }
         }
-        if !removed_positions.is_empty() {
-            self.entries.retain(|existing| {
-                !same_lookup_key(
-                    &existing.source,
-                    &existing.target_lang,
-                    &incoming.source,
-                    &incoming.target_lang,
-                )
-            });
-        }
         incoming.starred = was_starred;
         incoming.lookup_count = lookup_count;
         incoming.review_count = review_count;
@@ -1458,17 +1459,8 @@ impl HistoryStore {
         if incoming.context_sentence.is_empty() {
             incoming.context_sentence = prev_context;
         }
-        self.entries.insert(0, incoming);
-        let evicted = self.trim_unstarred();
-        if evicted {
-            self.invalidate_index();
-        } else {
-            self.update_index_after_record(old_len, &removed_positions);
-        }
-        Some(RecordedLookup {
-            entry: self.entries[0].clone(),
-            evicted,
-        })
+        self.insert_record(incoming, &removed_positions);
+        Some(&self.entries[0])
     }
 
     #[cfg(test)]
@@ -1499,6 +1491,7 @@ impl HistoryStore {
         let entry = self.entries.iter_mut().find(|entry| {
             same_lookup_key(&entry.source, &entry.target_lang, source, target_lang)
         })?;
+        let entry = Arc::make_mut(entry);
         apply_fsrs_review(entry, grade, now_secs());
         Some(entry.clone())
     }
@@ -1512,7 +1505,7 @@ impl HistoryStore {
             .entries
             .iter()
             .filter(|entry| entry.starred)
-            .cloned()
+            .map(Arc::as_ref)
             .collect();
         deck.sort_by(|left, right| {
             let left_due = left.next_review_at == 0 || left.next_review_at <= now;
@@ -1524,8 +1517,7 @@ impl HistoryStore {
                 .then_with(|| left.last_reviewed_at.cmp(&right.last_reviewed_at))
                 .then_with(|| right.lookup_count.cmp(&left.lookup_count))
         });
-        deck.truncate(limit);
-        deck
+        deck.into_iter().take(limit).cloned().collect()
     }
 
     pub fn lookup(&self, source: &str, target_lang: &str) -> Option<&HistoryEntry> {
@@ -1577,6 +1569,7 @@ impl HistoryStore {
             .iter_mut()
             .find(|e| same_lookup_key(&e.source, &e.target_lang, s, target_lang))
         {
+            let entry = Arc::make_mut(entry);
             entry.starred = !entry.starred;
             if entry.starred
                 && let Some(current) = fallback
@@ -1596,7 +1589,7 @@ impl HistoryStore {
             entry.source = s.to_string();
             entry.starred = true;
             entry.timestamp = now_secs();
-            self.entries.insert(0, entry);
+            self.entries.insert(0, Arc::new(entry));
             self.enforce_capacity();
             return true;
         }
@@ -1641,7 +1634,7 @@ impl HistoryStore {
 
     pub fn render_starred_markdown_with_context(&self, include_context: bool) -> String {
         let mut out = String::from("# Glosyn 生词本\n\n");
-        let starred: Vec<&HistoryEntry> = self.entries.iter().filter(|e| e.starred).collect();
+        let starred: Vec<_> = self.entries.iter().filter(|e| e.starred).collect();
         if starred.is_empty() {
             out.push_str("_暂无收藏词条_\n");
             return out;
@@ -2033,14 +2026,14 @@ mod tests {
         assert_eq!(entry.last_reviewed_at, 50);
 
         let mut other = HistoryStore::default();
-        other.entries.push(HistoryEntry {
+        other.entries.push(Arc::new(HistoryEntry {
             source: "hello".into(),
             translation: "嗨".into(),
             review_count: 8,
             mastery: 3,
             last_reviewed_at: 90,
             ..Default::default()
-        });
+        }));
         history.merge_missing_from(&other);
         let entry = history.lookup("hello", "zh-HANS").unwrap();
         assert_eq!(entry.review_count, 8);
@@ -2050,7 +2043,7 @@ mod tests {
 
     fn overlapping_review_histories() -> (HistoryStore, HistoryStore) {
         let mut destination = HistoryStore::default();
-        destination.entries.push(HistoryEntry {
+        destination.entries.push(Arc::new(HistoryEntry {
             source: "reviewed".into(),
             translation: "destination translation".into(),
             lookup_count: 10,
@@ -2061,9 +2054,9 @@ mod tests {
             difficulty: 3.0,
             next_review_at: 100_000,
             ..Default::default()
-        });
+        }));
         let mut source = HistoryStore::default();
-        source.entries.push(HistoryEntry {
+        source.entries.push(Arc::new(HistoryEntry {
             source: "reviewed".into(),
             translation: "source translation".into(),
             lookup_count: 5,
@@ -2075,7 +2068,7 @@ mod tests {
             difficulty: 7.0,
             next_review_at: 2_000,
             ..Default::default()
-        });
+        }));
         (source, destination)
     }
 
@@ -2144,9 +2137,9 @@ mod tests {
             source: "source only".into(),
             translation: "source-only translation".into(),
             lookup_count: 3,
-            ..source.entries[0].clone()
+            ..source.entries[0].as_ref().clone()
         };
-        source.entries.push(source_only);
+        source.entries.push(Arc::new(source_only));
         source.save_to(&old_path).unwrap();
         destination.save_to(&new_path).unwrap();
         fs::write(old_dir.join("vocabulary.md"), "# Vocabulary\n").unwrap();
@@ -2181,6 +2174,7 @@ mod tests {
             .record(HistoryEntry {
                 source: "hello".into(),
                 translation: "你好".into(),
+                context_sentence: "Hello, how are you?".into(),
                 review_count: 5,
                 mastery: 1,
                 last_reviewed_at: 80,
@@ -2195,9 +2189,30 @@ mod tests {
             })
             .unwrap();
         let entry = &pending.entries[0].entry;
+        assert_eq!(entry.context_sentence, "Hello, how are you?");
         assert_eq!(entry.review_count, 5);
         assert_eq!(entry.mastery, 1);
         assert_eq!(entry.last_reviewed_at, 80);
+    }
+
+    #[test]
+    fn pending_history_budget_counts_context_before_accepting_another_lookup() {
+        let mut pending = PendingHistory::default();
+        let mut entry = HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            ..Default::default()
+        };
+        entry.context_sentence = "a".repeat(MAX_PENDING_BYTES - history_entry_bytes(&entry));
+        pending.record(entry).unwrap();
+        let extra = HistoryEntry {
+            source: "bye".into(),
+            translation: "再见".into(),
+            ..Default::default()
+        };
+        assert!(pending.record(extra).is_err());
+        assert_eq!(pending.entries.len(), 1);
+        assert_eq!(pending.entries[0].entry.source, "hello");
     }
 
     #[test]
@@ -2226,7 +2241,7 @@ mod tests {
     #[test]
     fn flashcard_deck_orders_stars_by_mastery_review_age_and_lookup_count() {
         let history = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "mastered".into(),
                     translation: "a".into(),
@@ -2266,7 +2281,9 @@ mod tests {
                     translation: "e".into(),
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         let deck = history.flashcard_deck(3);
@@ -2685,13 +2702,13 @@ mod tests {
             ..Default::default()
         });
         assert!(store.lookup("alpha", "zh-HANS").is_some());
-        store.entries.push(HistoryEntry {
+        store.entries.push(Arc::new(HistoryEntry {
             source: "Beta".into(),
             translation: "乙".into(),
             target_lang: "zh-HANS".into(),
             starred: true,
             ..Default::default()
-        });
+        }));
         assert!(store.is_starred("beta", "zh-HANS"));
         assert_eq!(store.lookup("alpha", "zh-HANS").unwrap().translation, "甲");
 
@@ -2964,7 +2981,7 @@ mod tests {
     fn flashcard_deck_at_schedules_due_cards_before_future_reviews() {
         let now = 1_700_000_000;
         let history = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "future-later".into(),
                     translation: "a".into(),
@@ -3011,7 +3028,9 @@ mod tests {
                     next_review_at: 0,
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         let deck = history.flashcard_deck_at(10, now);
@@ -3066,17 +3085,17 @@ mod tests {
         );
 
         let mut other = HistoryStore::default();
-        other.entries.push(HistoryEntry {
+        other.entries.push(Arc::new(HistoryEntry {
             source: "ephemeral".into(),
             translation: "短暂的".into(),
             ..Default::default()
-        });
-        other.entries.push(HistoryEntry {
+        }));
+        other.entries.push(Arc::new(HistoryEntry {
             source: "hello".into(),
             translation: "你好".into(),
             context_sentence: "Say hello to everyone.".into(),
             ..Default::default()
-        });
+        }));
         store.merge_missing_from(&other);
         assert_eq!(
             store
@@ -3105,7 +3124,7 @@ mod tests {
     #[test]
     fn search_matches_english_chinese_substrings_and_starred_filter() {
         let store = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "configuration".into(),
                     translation: "配置项".into(),
@@ -3126,7 +3145,9 @@ mod tests {
                     starred: true,
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         assert_eq!(store.search_indices("", false), vec![0, 1, 2]);
@@ -3179,6 +3200,7 @@ mod tests {
                 translation: "x".into(),
                 ..Default::default()
             })
+            .map(Arc::new)
             .collect();
         let store = HistoryStore {
             entries,
@@ -3229,7 +3251,7 @@ mod tests {
     #[test]
     fn search_supports_ascii_subsequence_and_short_word_edits() {
         let store = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "ephemeral".into(),
                     translation: "短暂的".into(),
@@ -3255,7 +3277,9 @@ mod tests {
                     translation: "服务".into(),
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         assert_eq!(store.search_indices("ephml", false), vec![0]);
@@ -3271,7 +3295,7 @@ mod tests {
     #[test]
     fn search_combines_multiple_tokens_across_fields() {
         let store = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "翻译".into(),
                     translation: "配置".into(),
@@ -3292,7 +3316,9 @@ mod tests {
                     source_app: "settings.exe".into(),
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         assert_eq!(store.search_indices("fy pz", false), vec![0]);
@@ -3305,7 +3331,7 @@ mod tests {
     #[test]
     fn search_ranks_prefix_substring_pinyin_then_fuzzy_and_keeps_ties_stable() {
         let store = HistoryStore {
-            entries: vec![
+            entries: [
                 HistoryEntry {
                     source: "ct".into(),
                     translation: "a".into(),
@@ -3331,7 +3357,9 @@ mod tests {
                     translation: "e".into(),
                     ..Default::default()
                 },
-            ],
+            ]
+            .map(Arc::new)
+            .into(),
             ..Default::default()
         };
         assert_eq!(store.search_indices("cs", false), vec![3, 4, 2, 1, 0]);
@@ -3461,6 +3489,105 @@ mod tests {
     }
 
     #[test]
+    fn full_history_uses_incremental_records_and_replays_capacity_evictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut store = seeded_store();
+        for index in 0..MAX_UNSTARRED {
+            store.record(HistoryEntry {
+                source: format!("seed-{index}"),
+                translation: "待测".into(),
+                ..Default::default()
+            });
+        }
+        store.save_to(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut live = Arc::new(store);
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        for word in ["new", "newer", "seed-0"] {
+            writer
+                .record(HistoryEntry {
+                    source: word.into(),
+                    translation: "新增".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            writer.flush(&mut live).unwrap();
+            assert_eq!(live.unstarred_count(), MAX_UNSTARRED);
+            assert!(live.is_starred("seed", "zh-HANS"));
+            assert_eq!(
+                entries_json(&live),
+                entries_json(&HistoryStore::try_load_from(&path).unwrap())
+            );
+        }
+        writer.stop().unwrap();
+        assert!(live.lookup("seed-1", "zh-HANS").is_none());
+        assert!(live.lookup("seed-2", "zh-HANS").is_none());
+        assert_eq!(live.lookup("seed-0", "zh-HANS").unwrap().lookup_count, 1);
+        assert!(
+            fs::read(&path).unwrap() == original,
+            "ring overflow rewrote the entire history"
+        );
+        let mut edited = (*live).clone();
+        edited.edit(&path, HistoryStore::clear_unstarred).unwrap();
+        assert!(!wal_path_for(&path).exists());
+        let reopened = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(entries_json(&reopened), entries_json(&edited));
+        assert_eq!(reopened.entries.len(), 1);
+        assert!(reopened.is_starred("seed", "zh-HANS"));
+    }
+
+    #[test]
+    fn interrupted_wal_cleanup_does_not_restore_cleared_lookups_or_old_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        let mut live = Arc::new(seeded_store());
+        live.save_to(&path).unwrap();
+        let writer =
+            HistoryWriter::with_timings(path.clone(), live.clone(), || {}, wal_test_timings())
+                .unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "cleared".into(),
+                translation: "已清除".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer
+            .save_review_grade("seed", "zh-HANS", ReviewGrade::Good)
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+        let stale = fs::read(&wal).unwrap();
+        Arc::make_mut(&mut live)
+            .edit(&path, |store| {
+                store.clear_unstarred();
+                assert!(store.record_review("seed", "zh-HANS", false));
+            })
+            .unwrap();
+        fs::write(&wal, stale).unwrap();
+        let mut reopened = Arc::new(HistoryStore::try_load_from(&path).unwrap());
+        assert!(reopened.lookup("cleared", "zh-HANS").is_none());
+        assert_eq!(entries_json(&reopened), entries_json(&live));
+        let writer = HistoryWriter::new(path.clone(), reopened.clone(), || {}).unwrap();
+        writer
+            .record(HistoryEntry {
+                source: "fresh".into(),
+                translation: "新增".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        writer.flush(&mut reopened).unwrap();
+        writer.stop().unwrap();
+        let final_store = HistoryStore::try_load_from(&path).unwrap();
+        assert!(final_store.lookup("fresh", "zh-HANS").is_some());
+        assert_eq!(entries_json(&final_store), entries_json(&reopened));
+    }
+
+    #[test]
     fn writer_appends_wal_incrementally_and_replays_full_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
@@ -3536,6 +3663,30 @@ mod tests {
             reloaded.lookup("walrus", "zh-HANS").unwrap().translation,
             "海象"
         );
+    }
+
+    #[test]
+    fn corrupt_complete_wal_records_block_edits_without_overwriting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        seeded_store().save_to(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        for damaged in [
+            b"{invalid}\n".as_slice(),
+            b"{\"op\":\"put\",\"base_revision\":2,\"entry\":{}}\n",
+        ] {
+            fs::write(&wal, damaged).unwrap();
+            let mut recovered = HistoryStore::load_from(&path);
+            assert!(recovered.load_error().is_some());
+            assert!(
+                recovered
+                    .edit(&path, HistoryStore::clear_unstarred)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&wal).unwrap(), damaged);
+        }
     }
 
     #[test]
@@ -3744,10 +3895,12 @@ mod tests {
             translation: "陈旧".into(),
             ..Default::default()
         });
-        let records = vec![WalRecord::Put {
-            entry: stale.entries[0].clone(),
+        let records = vec![WalRecord {
+            base_revision: 0,
+            op: WalOperation::Put,
+            entry: stale.entries[0].as_ref().clone(),
         }];
-        let (buffer, _) = encode_wal_records(&records, false).unwrap();
+        let buffer = encode_wal_records(&records).unwrap();
         let wal = wal_path_for(&path);
         fs::write(&wal, &buffer).unwrap();
 
@@ -3768,15 +3921,37 @@ mod tests {
             translation: "直接".into(),
             ..Default::default()
         });
-        let records = vec![WalRecord::Put {
-            entry: store.entries[0].clone(),
+        let records = vec![WalRecord {
+            base_revision: store.wal_revision,
+            op: WalOperation::Put,
+            entry: store.entries[0].as_ref().clone(),
         }];
-        let (buffer, _) = encode_wal_records(&records, false).unwrap();
+        let buffer = encode_wal_records(&records).unwrap();
         fs::write(&wal, &buffer).unwrap();
         store.compact_to(&path).unwrap();
         assert!(!wal.exists());
         let after = HistoryStore::try_load_from(&path).unwrap();
         assert_eq!(entries_json(&after), entries_json(&store));
+    }
+
+    #[test]
+    fn history_snapshots_share_unchanged_entries_and_isolate_edits() {
+        let mut original = seeded_store();
+        original.record(HistoryEntry {
+            source: "other".into(),
+            translation: "另一个".into(),
+            ..Default::default()
+        });
+        let mut edited = original.clone();
+        assert!(Arc::ptr_eq(&edited.entries[0], &original.entries[0]));
+        assert!(Arc::ptr_eq(&edited.entries[1], &original.entries[1]));
+        assert!(edited.toggle_star("other", "zh-HANS", None));
+        assert!(!original.entries[0].starred);
+        assert!(!Arc::ptr_eq(&edited.entries[0], &original.entries[0]));
+        assert!(Arc::ptr_eq(&edited.entries[1], &original.entries[1]));
+        assert!(edited.record_review("seed", "zh-HANS", true));
+        assert_eq!(original.entries[1].review_count, 0);
+        assert_eq!(edited.entries[1].review_count, 1);
     }
 
     #[test]

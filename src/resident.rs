@@ -1,23 +1,28 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
-use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use futures_util::Stream;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::app::{self, HotkeyAction};
+use crate::app::{self, HotkeyAction, Hotkeys};
 use crate::config::{self, Settings};
-use crate::ipc::{self, PipeConnection, ResidentToUi, UiToResident};
-use crate::platform::{self, TrayMenuAction, TrayMenuState};
+use crate::ipc::{self, BadgeSelection, PipeConnection, ResidentToUi, UiToResident};
+use crate::platform::{self, BadgeAction, TrayMenuAction, TrayMenuState, WakeupAction};
 use crate::trigger::{self, TriggerEvent, TriggerHandle};
+use crate::{audio, desktop::Wake, screen, selection, translate::dictionary};
 
 const MAX_PENDING_COMMANDS: usize = 128;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const BADGE_LIFETIME: Duration = Duration::from_millis(3600);
+const BADGE_CHECK_INTERVAL: Duration = Duration::from_millis(90);
 
 enum Event {
     Wakeup(WakeupAction),
@@ -26,14 +31,73 @@ enum Event {
     UiMessage(UiToResident),
     Disconnected,
     BadgeHover,
-    BadgeClick,
+    BadgeClick { menu: bool },
 }
 
-#[derive(Clone, Copy)]
-enum WakeupAction {
-    Bubble,
-    Settings,
-    Restart,
+#[derive(Clone)]
+struct EventSender {
+    sender: Sender<Event>,
+    wake: Arc<platform::ResidentWake>,
+}
+
+impl EventSender {
+    fn send(&self, event: Event) -> bool {
+        if self.sender.send(event).is_err() {
+            return false;
+        }
+        self.wake.notify();
+        true
+    }
+}
+
+struct ResidentBadge {
+    selection: BadgeSelection,
+    expires: Instant,
+    anchor: (i32, i32),
+    rect: (i32, i32, i32, i32),
+    scale: f32,
+}
+
+impl ResidentBadge {
+    fn should_dismiss(&self, now: Instant, cursor: Option<(i32, i32)>, menu_active: bool) -> bool {
+        if menu_active {
+            return false;
+        }
+        if now >= self.expires {
+            return true;
+        }
+        let Some((cx, cy)) = cursor else {
+            return false;
+        };
+        let (left, top, right, bottom) = self.rect;
+        let dx = cx.abs_diff(cx.clamp(left.min(self.anchor.0), right.max(self.anchor.0)));
+        let dy = cy.abs_diff(cy.clamp(top.min(self.anchor.1), bottom.max(self.anchor.1)));
+        (dx as f32).hypot(dy as f32) > 110.0 * self.scale.max(0.5)
+    }
+}
+
+fn wait_timeout(
+    now: Instant,
+    handshake_deadline: Option<Instant>,
+    badge_deadline: Option<Instant>,
+) -> Result<Option<Duration>, String> {
+    if handshake_deadline.is_some_and(|deadline| deadline <= now) {
+        return Err("UI 子进程 IPC 握手超时。".into());
+    }
+    let handshake = handshake_deadline.map(|deadline| deadline.duration_since(now));
+    let badge = badge_deadline.map(|deadline| {
+        deadline
+            .saturating_duration_since(now)
+            .min(BADGE_CHECK_INTERVAL)
+    });
+    Ok(handshake.into_iter().chain(badge).min())
+}
+
+fn dismiss_badge(badge: &mut Option<ResidentBadge>, trigger: &TriggerHandle) {
+    if !platform::badge_menu_active() && badge.take().is_some() {
+        platform::hide_native_badge();
+        trigger.set_badge_visible(false);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -42,117 +106,154 @@ enum TrayAction {
     Command(TrayMenuAction),
 }
 
-struct Hotkeys {
-    manager: GlobalHotKeyManager,
-    actions: HashMap<u32, HotkeyAction>,
-    errors: Vec<String>,
-    registered: Vec<HotKey>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationChange {
+    Suspend,
+    Resume,
+    Configure,
 }
 
-impl Hotkeys {
-    fn new(settings: &Settings) -> Result<Self, String> {
-        let mut hotkeys = Self {
-            manager: GlobalHotKeyManager::new().map_err(|error| error.to_string())?,
-            actions: HashMap::new(),
-            errors: Vec::new(),
-            registered: Vec::new(),
-        };
-        hotkeys.configure(settings);
-        Ok(hotkeys)
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ResidentInput {
+    selection_paused: bool,
+    pinned: bool,
+    recording: bool,
+    pending_config: bool,
+}
+
+impl ResidentInput {
+    fn record(&mut self, recording: bool) -> Option<RegistrationChange> {
+        if self.recording == recording {
+            return None;
+        }
+        self.recording = recording;
+        if recording {
+            Some(RegistrationChange::Suspend)
+        } else if std::mem::take(&mut self.pending_config) {
+            Some(RegistrationChange::Configure)
+        } else {
+            Some(RegistrationChange::Resume)
+        }
     }
 
-    fn configure(&mut self, settings: &Settings) {
-        for registered in self.registered.drain(..) {
-            let _ = self.manager.unregister(registered);
+    fn reload(&mut self) -> Option<RegistrationChange> {
+        self.pending_config = self.recording;
+        (!self.recording).then_some(RegistrationChange::Configure)
+    }
+
+    fn host_hidden(&mut self) -> Option<RegistrationChange> {
+        self.pinned = false;
+        self.record(false)
+    }
+
+    fn following(&self, settings: &Settings) -> bool {
+        self.pinned && settings.pin_follow_selection && !self.selection_paused && !self.recording
+    }
+
+    fn trigger_config(&self, settings: &Settings) -> trigger::TriggerConfig {
+        let mut config = app::build_trigger_config(settings);
+        config.paused = self.selection_paused;
+        config.follow_selection = self.following(settings);
+        config
+    }
+
+    fn accepts(&self, event: &TriggerEvent, settings: &Settings) -> bool {
+        if self.selection_paused || self.recording {
+            return false;
         }
-        self.actions.clear();
-        self.errors.clear();
-        for &(id, label, action) in app::GLOBAL_SHORTCUTS {
-            let Some(combo) = settings.hotkeys.active_combo(id) else {
-                continue;
-            };
-            let Some((modifiers, code)) = app::parse_hotkey(combo) else {
-                self.errors
-                    .push(format!("「{label}」快捷键 {combo} 格式无效"));
-                continue;
-            };
-            if modifiers.is_empty() {
-                self.errors
-                    .push(format!("「{label}」快捷键 {combo} 格式无效"));
-                continue;
+        match event {
+            TriggerEvent::FollowSelection { .. } | TriggerEvent::FollowSelectionCapture { .. } => {
+                self.following(settings)
             }
-            let hotkey = HotKey::new(Some(modifiers), code);
-            match self.manager.register(hotkey) {
-                Ok(()) => {
-                    self.actions.insert(hotkey.id(), action);
-                    self.registered.push(hotkey);
-                }
-                Err(_) => self.errors.push(format!(
-                    "「{label}」快捷键 {combo} 被占用，可在设置中修改或关闭"
-                )),
+            TriggerEvent::HoverSelection { .. } => {
+                settings.hotkeys.selection_badge && !self.following(settings)
             }
+            _ => true,
         }
     }
+}
+
+fn hotkey_command(action: HotkeyAction, host_running: bool) -> ResidentToUi {
+    match action {
+        HotkeyAction::Panel if host_running => ResidentToUi::TogglePanel,
+        HotkeyAction::Panel => ResidentToUi::OpenPanel,
+        HotkeyAction::Selection => ResidentToUi::CaptureSelection(Some(BadgeSelection::new(
+            platform::foreground_window(),
+            None,
+        ))),
+        HotkeyAction::Replace => {
+            ResidentToUi::ReplaceSelection(BadgeSelection::new(platform::foreground_window(), None))
+        }
+        HotkeyAction::Ocr => ResidentToUi::StartSnip,
+        HotkeyAction::Minimal => ResidentToUi::ToggleMinimal,
+    }
+}
+
+fn hotkey_report(reported: &mut Option<Vec<String>>, errors: &[String]) -> Option<ResidentToUi> {
+    if reported.as_deref() == Some(errors) {
+        return None;
+    }
+    *reported = Some(errors.to_vec());
+    Some(ResidentToUi::HotkeyErrors(errors.to_vec()))
 }
 
 struct UiHost {
     child: Child,
     connection: Option<Arc<PipeConnection>>,
     ready: bool,
+    reported_errors: Option<Vec<String>>,
     expected_exit: bool,
     started_at: Instant,
-    accept_thread: Option<JoinHandle<()>>,
+    accept_thread: Option<(ipc::PipeServer, JoinHandle<()>)>,
     pending: VecDeque<ResidentToUi>,
 }
 
 pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), String> {
     let job = Job::new()?;
-    let (event_tx, event_rx) = unbounded();
-    let pump_rx = crossbeam_channel::tick(Duration::from_millis(20));
-    let hotkeys = Hotkeys::new(&settings)?;
-    let mut errors = hotkeys.errors.clone();
-    let mut tray_dark = platform::is_system_dark_mode();
-    let mut tray_icon = build_tray(&errors, tray_dark);
-    if tray_icon.is_none() {
-        errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
-    }
+    let wakeups = platform::WakeupEvents::new()?;
+    let wake = platform::ResidentWake::new()?;
+    let (sender, event_rx) = unbounded();
+    let event_tx = EventSender {
+        sender,
+        wake: wake.clone(),
+    };
+    let mut hotkeys = app::build_hotkeys(&settings).ok_or("无法初始化全局快捷键。")?;
+    let mut autostart_error = platform::set_autostart(settings.open_at_login)
+        .err()
+        .map(|error| format!("开机启动尚未生效，请在设置中重试保存：{error}"));
+    let mut tray_dark = platform::system_dark_snapshot();
+    let mut tray_icon = build_tray(&hotkeys.errors, tray_dark);
+    let mut input = ResidentInput::default();
+    let mut update_label = None;
     let tray_state = Arc::new(Mutex::new(build_tray_state(
-        &settings, &errors, None, false,
+        &settings, &hotkeys, None, input,
     )));
     let tray_popup = platform::create_tray_popup_host();
-    let (tray_tx, tray_rx) = unbounded();
-    install_tray_events(tray_tx, tray_state.clone(), tray_popup);
+    install_tray_events(event_tx.clone(), tray_state.clone(), tray_popup);
 
-    let trigger_config = resident_trigger_config(&settings, false);
-    let (trigger_handle, trigger_rx) = trigger::spawn(trigger_config, Arc::new(|| {}));
+    let trigger_config = input.trigger_config(&settings);
+    let (trigger_handle, trigger_rx, mut keyboard) =
+        trigger::spawn_resident(trigger_config, wake.clone());
     let hotkey_rx = GlobalHotKeyEvent::receiver();
-    let wake_tx = event_tx.clone();
-    platform::spawn_wakeup_listener(move |restart, open_settings| {
-        let action = if restart {
-            WakeupAction::Restart
-        } else if open_settings {
-            WakeupAction::Settings
-        } else {
-            WakeupAction::Bubble
-        };
-        let _ = wake_tx.send(Event::Wakeup(action));
-    });
     let hover_tx = event_tx.clone();
     platform::set_badge_hover_handler(move || {
-        let _ = hover_tx.send(Event::BadgeHover);
+        hover_tx.send(Event::BadgeHover);
     });
     let click_tx = event_tx.clone();
     platform::set_badge_click_handler(move || {
-        let _ = click_tx.send(Event::BadgeClick);
+        click_tx.send(Event::BadgeClick { menu: false });
     });
+    let menu_tx = event_tx.clone();
+    platform::set_badge_menu_handler(move || {
+        menu_tx.send(Event::BadgeClick { menu: true });
+    });
+    let mut badge: Option<ResidentBadge> = None;
+    let (audio_wake, audio_rx) = Wake::channel();
+    let mut audio_rx = std::pin::pin!(audio_rx);
+    let waker = Waker::from(wake.clone());
+    let mut audio_context = Context::from_waker(&waker);
 
     let mut settings = settings;
-    let mut hotkeys = hotkeys;
-    let mut selection_paused = false;
-    let mut tray_state_value = build_tray_state(&settings, &errors, None, selection_paused);
-    if let Ok(mut shared) = tray_state.lock() {
-        *shared = tray_state_value.clone();
-    }
     let mut ui_host = None;
 
     if let Some(command) = initial_ui_command(hidden, open_settings) {
@@ -160,50 +261,88 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
     }
 
     loop {
-        crossbeam_channel::select! {
+        if !platform::pump_thread_messages() {
+            break;
+        }
+        keyboard.drain();
+        while let Poll::Ready(Some(())) = audio_rx.as_mut().poll_next(&mut audio_context) {
+            if let Some(error) = audio::take_error() {
+                platform::show_error(&error);
+            }
+        }
+        if let Some(active) = &badge
+            && (active.should_dismiss(
+                Instant::now(),
+                screen::cursor_position(),
+                platform::badge_menu_active(),
+            ) || !active.selection.is_current())
+        {
+            dismiss_badge(&mut badge, &trigger_handle);
+        }
+        let previous_input = input;
+        let previous_follow = settings.pin_follow_selection;
+        let mut registration = None;
+        let mut reloaded = false;
+        let mut tray_sync = false;
+        crossbeam_channel::select_biased! {
             recv(event_rx) -> event => match event {
                 Ok(Event::Wakeup(WakeupAction::Restart)) => break,
                 Ok(Event::Wakeup(WakeupAction::Settings)) => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
                 Ok(Event::Wakeup(WakeupAction::Bubble)) => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenPanel)?,
-                Ok(Event::Tray(TrayAction::TogglePanel)) => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenPanel)?,
+                Ok(Event::Tray(TrayAction::TogglePanel)) => {
+                    let command = hotkey_command(HotkeyAction::Panel, ui_host.is_some());
+                    enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
+                }
                 Ok(Event::Tray(TrayAction::Command(action))) => match action {
                     TrayMenuAction::Open => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenPanel)?,
-                    TrayMenuAction::Selection => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::CaptureSelection)?,
+                    TrayMenuAction::Selection => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::CaptureSelection(None))?,
                     TrayMenuAction::Ocr => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::StartSnip)?,
                     TrayMenuAction::TranslateClipboard => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TranslateClipboard)?,
                     TrayMenuAction::Settings => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
                     TrayMenuAction::CheckUpdate => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettingsAbout)?,
                     TrayMenuAction::ToggleMinimal => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::ToggleMinimal)?,
                     TrayMenuAction::TogglePauseSelection => {
-                        selection_paused = !selection_paused;
-                        trigger_handle.update_config(resident_trigger_config(&settings, selection_paused));
-                        send_ui(&ui_host, ResidentToUi::SelectionPaused(selection_paused))?;
-                        tray_state_value.selection_paused = selection_paused;
-                        if let Ok(mut shared) = tray_state.lock() { *shared = tray_state_value.clone(); }
+                        input.selection_paused = !input.selection_paused;
+                        send_ui(&ui_host, ResidentToUi::SelectionPaused(input.selection_paused))?;
                     }
                     TrayMenuAction::TogglePinFollow => {
                         settings.pin_follow_selection = !settings.pin_follow_selection;
                         config::save(&settings)?;
-                        trigger_handle.update_config(resident_trigger_config(&settings, selection_paused));
                         send_ui(&ui_host, ResidentToUi::ReloadSettings)?;
-                        tray_state_value.pin_follow_selection = settings.pin_follow_selection;
-                        if let Ok(mut shared) = tray_state.lock() { *shared = tray_state_value.clone(); }
                     }
                     TrayMenuAction::Quit => {
-                        if ui_host.is_some() {
+                        if ui_host.as_ref().is_some_and(|host| !host.expected_exit) {
                             enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::Shutdown)?;
                         } else {
                             break;
                         }
                     }
                 },
-                Ok(Event::BadgeClick) => {
-                    platform::hide_native_badge();
+                Ok(Event::BadgeClick { menu }) => {
+                    let Some(active) = badge.take() else { continue };
                     trigger_handle.set_badge_visible(false);
-                    enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::CaptureSelection)?;
+                    let selected = if menu {
+                        platform::show_badge_menu()
+                    } else {
+                        Ok(Some(BadgeAction::Translate))
+                    };
+                    platform::hide_native_badge();
+                    let action = match selected {
+                        Ok(Some(action)) => action,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            platform::show_error(&error);
+                            continue;
+                        }
+                    };
+                    if let Some(command) = dispatch_badge_action(
+                        action, active.selection, tray_popup, settings.online_pronunciation, &audio_wake,
+                    ) {
+                        enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
+                    }
                 }
                 Ok(Event::BadgeHover) => {
-                    if ui_host.is_none() {
+                    if badge.is_some() && platform::badge_hover_active() && ui_host.is_none() {
                         let (command, prewarm) = badge_hover_start();
                         start_ui_host(&mut ui_host, &job, &event_tx, command, prewarm)?;
                     }
@@ -214,38 +353,38 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                     let reader_tx = event_tx.clone();
                     std::thread::spawn(move || {
                         while let Ok((_, Some(message))) = connection.receive() {
-                            if reader_tx.send(Event::UiMessage(message)).is_err() {
+                            if !reader_tx.send(Event::UiMessage(message)) {
                                 break;
                             }
                         }
-                        let _ = reader_tx.send(Event::Disconnected);
+                        reader_tx.send(Event::Disconnected);
                     });
                 }
                 Ok(Event::UiMessage(message)) => match message {
-                    UiToResident::Ready => if let Some(host) = &mut ui_host { host.ready = true; flush_pending(host)?; },
-                    UiToResident::HideToResident => {},
-                    UiToResident::IdleExit => if let Some(host) = &mut ui_host { host.expected_exit = true; },
-                    UiToResident::QuitAll | UiToResident::RequestRestart { .. } => break,
-                    UiToResident::HotkeySuspend(suspended) => trigger_handle.set_suspended(suspended || selection_paused),
-                    UiToResident::SelectionPaused(paused) => {
-                        selection_paused = paused;
-                        trigger_handle.update_config(resident_trigger_config(&settings, paused));
-                        tray_state_value.selection_paused = paused;
-                        if let Ok(mut shared) = tray_state.lock() { *shared = tray_state_value.clone(); }
-                    }
-                    UiToResident::TraySync { paused, pin_follow, minimal, hotkey_errors, update_label, dark, .. } => {
-                        if !hotkey_errors.is_empty() {
-                            errors = hotkey_errors;
+                    UiToResident::Ready => if let Some(host) = &mut ui_host && !host.ready {
+                        host.ready = true;
+                        if input.selection_paused {
+                            host.pending.push_front(ResidentToUi::SelectionPaused(true));
                         }
-                        let follow_changed = settings.pin_follow_selection != pin_follow;
+                        if let Some(error) = autostart_error.take() {
+                            host.pending.push_back(ResidentToUi::AutostartError(error));
+                        }
+                        flush_pending(host)?;
+                    },
+                    UiToResident::HideToResident => registration = input.host_hidden(),
+                    UiToResident::IdleExit => {
+                        if let Some(host) = &mut ui_host { host.expected_exit = true; }
+                        registration = input.host_hidden();
+                    }
+                    UiToResident::QuitAll | UiToResident::RequestRestart { .. } => break,
+                    UiToResident::HotkeySuspend(recording) => registration = input.record(recording),
+                    UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
+                    UiToResident::TraySync { pinned, pin_follow, minimal, update_label: label, dark, .. } => {
+                        input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
                         settings.pin_follow_selection = pin_follow;
-                        if follow_changed { trigger_handle.update_config(resident_trigger_config(&settings, selection_paused)); }
-                        tray_state_value.minimal_default = minimal;
-                        tray_state_value.selection_paused = paused || selection_paused;
-                        tray_state_value.pin_follow_selection = pin_follow;
-                        tray_state_value.update_label = update_label;
-                        tray_state_value.warning = errors.first().cloned();
-                        if let Ok(mut shared) = tray_state.lock() { *shared = tray_state_value.clone(); }
+                        settings.minimal_translation = minimal;
+                        update_label = label;
+                        tray_sync = true;
                         if tray_dark != dark {
                             tray_dark = dark;
                             if let (Some(icon), Some(image)) = (&tray_icon, load_tray_icon(dark)) { let _ = icon.set_icon(Some(image)); }
@@ -253,45 +392,82 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
                     }
                     UiToResident::ConfigChanged => {
                         settings = config::load()?;
-                        hotkeys.configure(&settings);
-                        errors = hotkeys.errors.clone();
-                        trigger_handle.update_config(resident_trigger_config(&settings, selection_paused));
-                        tray_state_value = build_tray_state(&settings, &errors, tray_state_value.update_label.clone(), selection_paused);
-                        if let Ok(mut shared) = tray_state.lock() { *shared = tray_state_value.clone(); }
+                        reloaded = true;
+                        registration = input.reload();
                     }
                 },
                 Ok(Event::Disconnected) => {
-                    let failed_during_startup = ui_host.as_ref().is_some_and(|host| !host.ready);
+                    registration = input.host_hidden();
                     if let Some(mut host) = ui_host.take() {
-                        if host.expected_exit {
-                            let _ = host.child.wait();
-                        } else {
+                        if !host.expected_exit {
                             let _ = host.child.kill();
-                            let _ = host.child.wait();
+                        }
+                        if !host.ready { return Err("UI 子进程在握手完成前退出。".into()); }
+                        if host.expected_exit {
+                            for command in host.pending.drain(..) {
+                                enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
+                            }
+                            if ui_host.is_none() && badge.is_none() {
+                                platform::trim_working_set();
+                            }
                         }
                     }
-                    if failed_during_startup { return Err("UI 子进程在握手完成前退出。".into()); }
                 }
                 Err(_) => return Err("常驻事件通道已关闭。".into()),
             },
-            recv(tray_rx) -> event => if let Ok(action) = event { let _ = event_tx.send(Event::Tray(action)); },
-            recv(trigger_rx) -> event => if let Ok(event) = event { handle_trigger(event, settings.pin_follow_selection, &mut ui_host, &job, &event_tx, &trigger_handle)?; },
-            recv(hotkey_rx) -> event => if let Ok(event) = event && event.state == HotKeyState::Pressed && let Some(action) = hotkeys.actions.get(&event.id).copied() {
-                let command = match action {
-                    HotkeyAction::Panel => ResidentToUi::OpenPanel,
-                    HotkeyAction::Selection => ResidentToUi::CaptureSelection,
-                    HotkeyAction::Replace => ResidentToUi::ReplaceSelection,
-                    HotkeyAction::Ocr => ResidentToUi::StartSnip,
-                    HotkeyAction::Minimal => ResidentToUi::ToggleMinimal,
-                };
-                enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
-            },
-            recv(pump_rx) -> _ => {
-                platform::pump_thread_messages();
-                if ui_host.as_ref().is_some_and(|host| !host.ready && host.started_at.elapsed() >= Duration::from_secs(5)) {
-                    return Err("UI 子进程 IPC 握手超时。".into());
+            recv(trigger_rx) -> event => {
+                let event = event.map_err(|_| "触发器事件通道已关闭。")?;
+                if input.accepts(&event, &settings) && !platform::badge_menu_active() {
+                    handle_trigger(event, &mut ui_host, &job, &event_tx, &trigger_handle, &mut badge)?;
                 }
             },
+            recv(hotkey_rx) -> event => if let Ok(event) = event && !input.recording && event.state == HotKeyState::Pressed && let Some(action) = hotkeys.action(event.id) {
+                if action != HotkeyAction::Ocr && settings.fullscreen_dnd && platform::fullscreen_reason().is_busy() {
+                    continue;
+                }
+                let command = hotkey_command(action, ui_host.as_ref().is_some_and(|host| !host.expected_exit));
+                enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
+            },
+            default => {
+                let handshake = ui_host.as_ref().filter(|host| !host.ready)
+                    .map(|host| host.started_at + HANDSHAKE_TIMEOUT);
+                let expires = badge.as_ref().filter(|_| !platform::badge_menu_active())
+                    .map(|active| active.expires);
+                let timeout = wait_timeout(Instant::now(), handshake, expires)?;
+                if let Some(action) = wakeups.wait_for_input(&wake, timeout)? {
+                    event_tx.send(Event::Wakeup(action));
+                }
+            },
+        }
+        if let Some(change) = registration {
+            match change {
+                RegistrationChange::Suspend => hotkeys.suspend(),
+                RegistrationChange::Resume => hotkeys.resume(),
+                RegistrationChange::Configure => hotkeys.configure(&settings, true),
+            }
+            if let Some(icon) = &tray_icon {
+                let _ = icon.set_tooltip(Some(tray_tooltip(&hotkeys.errors)));
+            }
+        }
+        if input.recording != previous_input.recording {
+            trigger_handle.set_suspended(input.recording);
+        }
+        if reloaded || previous_input != input || previous_follow != settings.pin_follow_selection {
+            if input.recording || input.selection_paused || input.following(&settings) {
+                dismiss_badge(&mut badge, &trigger_handle);
+            }
+            trigger_handle.update_config(input.trigger_config(&settings));
+            tray_sync = true;
+        }
+        if tray_sync && let Ok(mut shared) = tray_state.lock() {
+            *shared = build_tray_state(&settings, &hotkeys, update_label.clone(), input);
+        }
+        if let Some(host) = &mut ui_host
+            && host.ready
+            && !host.expected_exit
+            && let Some(report) = hotkey_report(&mut host.reported_errors, &hotkeys.errors)
+        {
+            send_ui(&ui_host, report)?;
         }
     }
 
@@ -304,57 +480,167 @@ pub fn run(settings: Settings, open_settings: bool, hidden: bool) -> Result<(), 
     Ok(())
 }
 
+fn badge_ui_command(action: BadgeAction, selection: &BadgeSelection) -> Option<ResidentToUi> {
+    match action {
+        BadgeAction::Translate => Some(ResidentToUi::TranslateBadge(selection.clone())),
+        BadgeAction::Replace => Some(ResidentToUi::ReplaceBadge(selection.clone())),
+        BadgeAction::Speak | BadgeAction::Lookup | BadgeAction::Copy => None,
+    }
+}
+
+pub(crate) fn dispatch_badge_action(
+    action: BadgeAction,
+    selection: BadgeSelection,
+    owner: isize,
+    online: bool,
+    wake: &Wake,
+) -> Option<ResidentToUi> {
+    if !selection.is_current() {
+        return None;
+    }
+    if let Some(command) = badge_ui_command(action, &selection) {
+        return Some(command);
+    }
+    let wake = wake.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = local_badge_action(action, selection, owner, online, wake) {
+            platform::show_error(&error);
+        }
+    });
+    None
+}
+
+fn lookup_message(text: &str) -> String {
+    let word = dictionary::clean_lookup_word(text);
+    let result = if dictionary::is_short_cjk_word_query(word) {
+        dictionary::lookup_cjk_pos(word)
+    } else if dictionary::is_english_word_query(word) {
+        dictionary::lookup(word).map(Some)
+    } else {
+        return "请选择一个单词或短语。".into();
+    };
+    match result {
+        Ok(Some(entry)) => format!("{}\n{}", entry.headword, entry.display_text()),
+        Err(error) if !error.is_skip() => error.user_message(),
+        _ => format!("离线词典中未找到「{word}」。"),
+    }
+}
+
+fn badge_capture_text(
+    action: BadgeAction,
+    result: Result<selection::CaptureResult, selection::CaptureError>,
+    resolve: impl FnOnce(&str) -> Result<platform::BadgeClipboardResolution, String>,
+) -> Result<Option<String>, String> {
+    match result {
+        Ok(captured) => {
+            if let Some(warning) = captured.warning {
+                resolve(&warning)?;
+                if action == BadgeAction::Copy {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(captured.text))
+        }
+        Err(selection::CaptureError::Cancelled) => Ok(None),
+        Err(selection::CaptureError::Failed(error)) => Err(error),
+        Err(selection::CaptureError::RecoveryRequired(error)) => {
+            resolve(&error)?;
+            Ok(None)
+        }
+    }
+}
+
+fn local_badge_action(
+    action: BadgeAction,
+    mut selection: BadgeSelection,
+    owner: isize,
+    online: bool,
+    wake: Wake,
+) -> Result<(), String> {
+    if !selection.is_current() {
+        return Ok(());
+    }
+    let captured = match selection.text.take() {
+        Some(text) => Ok(text.into()),
+        None => selection::capture_selected_text_detailed(
+            selection.source_hwnd,
+            owner,
+            &selection::CaptureCancellation::default(),
+        ),
+    };
+    let Some(text) = badge_capture_text(action, captured, |warning| {
+        platform::resolve_badge_clipboard(owner, warning)
+    })?
+    else {
+        return Ok(());
+    };
+    if !selection.is_current() {
+        return Ok(());
+    }
+    match action {
+        BadgeAction::Copy => {
+            selection::write_clipboard_text(owner, &text)?;
+        }
+        BadgeAction::Lookup => platform::show_dictionary_entry(&lookup_message(&text)),
+        BadgeAction::Speak => {
+            audio::toggle_speak("badge", text, audio::VoiceAccent::Auto, online, wake);
+        }
+        BadgeAction::Translate | BadgeAction::Replace => unreachable!(),
+    }
+    Ok(())
+}
+
 fn handle_trigger(
     event: TriggerEvent,
-    pin_follow: bool,
     ui_host: &mut Option<UiHost>,
     job: &Job,
-    event_tx: &Sender<Event>,
+    event_tx: &EventSender,
     trigger: &TriggerHandle,
+    badge: &mut Option<ResidentBadge>,
 ) -> Result<(), String> {
     match event {
-        TriggerEvent::DoubleCtrl { .. } => {
-            enqueue_ui_command(ui_host, job, event_tx, ResidentToUi::CaptureSelection)?
+        TriggerEvent::DoubleCtrl { source_hwnd } => {
+            if platform::foreground_window() == source_hwnd {
+                let selection = BadgeSelection::new(source_hwnd, None);
+                enqueue_ui_command(
+                    ui_host,
+                    job,
+                    event_tx,
+                    ResidentToUi::TranslateBadge(selection),
+                )?;
+            }
         }
         TriggerEvent::HoverSelection {
             text,
             cursor_phys,
             source_hwnd,
         } => {
-            if pin_follow && let Some(text) = text {
-                enqueue_ui_command(
-                    ui_host,
-                    job,
-                    event_tx,
-                    ResidentToUi::FollowSelection { text, source_hwnd },
-                )?;
-            } else {
-                platform::show_native_badge(
-                    cursor_phys.0 + 10,
-                    cursor_phys.1 + 12,
-                    30,
-                    platform::is_system_dark_mode(),
-                )?;
-                trigger.set_badge_visible(true);
+            let selection = BadgeSelection::new(source_hwnd, text);
+            if !selection.is_current() {
+                return Ok(());
             }
+            let scale = screen::monitor_at_point(cursor_phys.0, cursor_phys.1)
+                .map_or(1.0, |monitor| monitor.scale);
+            let left = cursor_phys.0 + 10;
+            let top = cursor_phys.1 + 12;
+            let size = app::BADGE_SIZE as i32;
+            platform::show_native_badge(left, top, size as u32, platform::system_dark_snapshot())?;
+            *badge = Some(ResidentBadge {
+                selection,
+                expires: Instant::now() + BADGE_LIFETIME,
+                anchor: cursor_phys,
+                rect: (left, top, left + size, top + size),
+                scale,
+            });
+            trigger.set_badge_visible(true);
         }
-        TriggerEvent::FollowSelection { text, source_hwnd } => enqueue_ui_command(
-            ui_host,
-            job,
-            event_tx,
-            ResidentToUi::FollowSelection { text, source_hwnd },
-        )?,
-        TriggerEvent::FollowSelectionCapture { source_hwnd } => enqueue_ui_command(
-            ui_host,
-            job,
-            event_tx,
-            ResidentToUi::FollowCapture { source_hwnd },
-        )?,
-        TriggerEvent::DismissBadge => {
-            platform::hide_native_badge();
-            trigger.set_badge_visible(false);
-            enqueue_ui_command(ui_host, job, event_tx, ResidentToUi::DismissBadge)?;
+        TriggerEvent::FollowSelection { text, source_hwnd } => {
+            send_ui(ui_host, ResidentToUi::FollowSelection { text, source_hwnd })?;
         }
+        TriggerEvent::FollowSelectionCapture { source_hwnd } => {
+            send_ui(ui_host, ResidentToUi::FollowCapture { source_hwnd })?;
+        }
+        TriggerEvent::DismissBadge => dismiss_badge(badge, trigger),
     }
     Ok(())
 }
@@ -362,16 +648,11 @@ fn handle_trigger(
 fn enqueue_ui_command(
     ui_host: &mut Option<UiHost>,
     job: &Job,
-    event_tx: &Sender<Event>,
+    event_tx: &EventSender,
     command: ResidentToUi,
 ) -> Result<(), String> {
     if ui_host.is_none() {
-        let hidden = !matches!(
-            command,
-            ResidentToUi::OpenPanel | ResidentToUi::OpenSettings | ResidentToUi::OpenSettingsAbout
-        );
-        start_ui_host(ui_host, job, event_tx, command, hidden)?;
-        return Ok(());
+        return start_ui_host(ui_host, job, event_tx, command, false);
     }
     let host = ui_host.as_mut().expect("UI host was checked above");
     if host.pending.len() >= MAX_PENDING_COMMANDS {
@@ -384,6 +665,7 @@ fn enqueue_ui_command(
 fn send_ui(ui_host: &Option<UiHost>, command: ResidentToUi) -> Result<(), String> {
     if let Some(host) = ui_host
         && host.ready
+        && !host.expected_exit
         && let Some(connection) = &host.connection
     {
         return connection.send_resident(command);
@@ -392,23 +674,36 @@ fn send_ui(ui_host: &Option<UiHost>, command: ResidentToUi) -> Result<(), String
 }
 
 fn flush_pending(host: &mut UiHost) -> Result<(), String> {
-    if !host.ready {
+    if !host.ready || host.expected_exit {
         return Ok(());
     }
     let Some(connection) = &host.connection else {
         return Ok(());
     };
-    while let Some(command) = host.pending.front().cloned() {
-        connection.send_resident(command)?;
-        host.pending.pop_front();
+    while let Some(mut command) = host.pending.pop_front() {
+        if command
+            .selection_mut()
+            .is_none_or(|selection| selection.is_current())
+        {
+            connection.send_resident(command)?;
+        }
     }
     Ok(())
+}
+
+fn host_start_flag(command: &ResidentToUi, prewarm: bool) -> Option<&'static str> {
+    match command {
+        ResidentToUi::OpenPanel => None,
+        ResidentToUi::OpenSettings | ResidentToUi::OpenSettingsAbout => Some("--settings"),
+        ResidentToUi::DismissBadge if prewarm => Some("--hidden-prewarm"),
+        _ => Some("--hidden"),
+    }
 }
 
 fn start_ui_host(
     ui_host: &mut Option<UiHost>,
     job: &Job,
-    event_tx: &Sender<Event>,
+    event_tx: &EventSender,
     command: ResidentToUi,
     prewarm: bool,
 ) -> Result<(), String> {
@@ -422,7 +717,7 @@ fn start_ui_host(
         .arg("--ui-host")
         .arg("--pipe")
         .arg(&pipe_name)
-        .args(prewarm.then_some("--hidden-prewarm"))
+        .args(host_start_flag(&command, prewarm))
         .spawn()
         .map_err(|error| format!("无法启动 UI 子进程：{error}"))?;
     if let Err(error) = job.assign(child.id()) {
@@ -431,31 +726,26 @@ fn start_ui_host(
         return Err(error);
     }
     let accept_tx = event_tx.clone();
-    let accept_thread = std::thread::spawn(move || match server.accept() {
+    let listener = server.clone();
+    let accept_thread = std::thread::spawn(move || match listener.accept() {
         Ok(connection) => {
-            let _ = accept_tx.send(Event::Connected(connection));
+            accept_tx.send(Event::Connected(connection));
         }
         Err(_) => {
-            let _ = accept_tx.send(Event::Disconnected);
+            accept_tx.send(Event::Disconnected);
         }
     });
     *ui_host = Some(UiHost {
         child,
         connection: None,
         ready: false,
+        reported_errors: None,
         expected_exit: false,
         started_at: Instant::now(),
-        accept_thread: Some(accept_thread),
+        accept_thread: Some((server, accept_thread)),
         pending: VecDeque::from([command]),
     });
     Ok(())
-}
-
-fn resident_trigger_config(settings: &Settings, paused: bool) -> trigger::TriggerConfig {
-    let mut config = app::build_trigger_config(settings);
-    config.paused = paused;
-    config.follow_selection = settings.pin_follow_selection && !paused;
-    config
 }
 
 /// A badge hover starts the hidden UI host only to prewarm the preferred
@@ -476,34 +766,30 @@ fn initial_ui_command(hidden: bool, open_settings: bool) -> Option<ResidentToUi>
 
 fn build_tray_state(
     settings: &Settings,
-    errors: &[String],
+    hotkeys: &Hotkeys,
     update_label: Option<String>,
-    paused: bool,
+    input: ResidentInput,
 ) -> TrayMenuState {
-    let effective = |id: &str| {
-        settings
-            .hotkeys
-            .active_combo(id)
-            .map_or_else(String::new, str::to_owned)
+    let effective = |action| {
+        if input.recording {
+            return String::new();
+        }
+        hotkeys.effective.get(&action).cloned().unwrap_or_default()
     };
     TrayMenuState {
-        panel_hotkey: effective(config::HK_PANEL),
-        selection_hotkey: effective(config::HK_SELECTION),
-        ocr_hotkey: effective(config::HK_OCR),
-        minimal_hotkey: effective(config::HK_MINIMAL),
+        panel_hotkey: effective(HotkeyAction::Panel),
+        selection_hotkey: effective(HotkeyAction::Selection),
+        ocr_hotkey: effective(HotkeyAction::Ocr),
+        minimal_hotkey: effective(HotkeyAction::Minimal),
         update_label,
-        warning: errors.first().cloned(),
+        warning: hotkeys.errors.first().cloned(),
         minimal_default: settings.minimal_translation,
-        selection_paused: paused,
+        selection_paused: input.selection_paused,
         pin_follow_selection: settings.pin_follow_selection,
     }
 }
 
-fn install_tray_events(
-    tray_tx: Sender<TrayAction>,
-    state: Arc<Mutex<TrayMenuState>>,
-    popup_hwnd: isize,
-) {
+fn install_tray_events(tray_tx: EventSender, state: Arc<Mutex<TrayMenuState>>, popup_hwnd: isize) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let menu_open = Arc::new(AtomicBool::new(false));
     tray_icon::TrayIconEvent::set_event_handler(Some(move |event| match event {
@@ -512,7 +798,7 @@ fn install_tray_events(
             button_state: tray_icon::MouseButtonState::Up,
             ..
         } => {
-            let _ = tray_tx.send(TrayAction::TogglePanel);
+            tray_tx.send(Event::Tray(TrayAction::TogglePanel));
         }
         tray_icon::TrayIconEvent::Click {
             button: tray_icon::MouseButton::Right,
@@ -524,7 +810,7 @@ fn install_tray_events(
         {
             let current = state.lock().map(|value| value.clone()).unwrap_or_default();
             if let Some(action) = platform::show_tray_menu(popup_hwnd, &current) {
-                let _ = tray_tx.send(TrayAction::Command(action));
+                tray_tx.send(Event::Tray(TrayAction::Command(action)));
             }
             menu_open.store(false, Ordering::SeqCst);
         }
@@ -546,13 +832,17 @@ fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
     tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
+fn tray_tooltip(errors: &[String]) -> String {
+    if let Some(error) = errors.first() {
+        format!("Glosyn v{} — 桌面翻译\n{error}", env!("CARGO_PKG_VERSION"))
+    } else {
+        format!("Glosyn v{} — 桌面翻译", env!("CARGO_PKG_VERSION"))
+    }
+}
+
 fn build_tray(errors: &[String], dark: bool) -> Option<TrayIcon> {
     TrayIconBuilder::new()
-        .with_tooltip(if let Some(error) = errors.first() {
-            format!("Glosyn v{} — 桌面翻译\n{error}", env!("CARGO_PKG_VERSION"))
-        } else {
-            format!("Glosyn v{} — 桌面翻译", env!("CARGO_PKG_VERSION"))
-        })
+        .with_tooltip(tray_tooltip(errors))
         .with_icon(load_tray_icon(dark)?)
         .with_menu_on_left_click(false)
         .build()
@@ -563,9 +853,9 @@ struct Job(OwnedHandle);
 
 impl Drop for UiHost {
     fn drop(&mut self) {
-        if let Some(thread) = self.accept_thread.take() {
-            unsafe {
-                let _ = CancelSynchronousIo(thread.as_raw_handle().cast());
+        if let Some((server, thread)) = self.accept_thread.take() {
+            if self.connection.is_none() {
+                server.cancel_accept();
             }
             let _ = thread.join();
         }
@@ -661,7 +951,6 @@ unsafe extern "system" {
     ) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-    fn CancelSynchronousIo(thread: *mut c_void) -> i32;
 }
 
 #[cfg(test)]
@@ -669,11 +958,280 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_releases_once_and_recovers_on_resume_or_host_loss() {
+        let mut input = ResidentInput {
+            selection_paused: true,
+            ..Default::default()
+        };
+        assert_eq!(input.record(true), Some(RegistrationChange::Suspend));
+        assert_eq!(input.record(true), None);
+        assert_eq!(input.record(false), Some(RegistrationChange::Resume));
+        assert!(!input.recording);
+        assert!(input.selection_paused);
+        assert_eq!(input.record(false), None);
+        input.selection_paused = false;
+        assert_eq!(input.record(true), Some(RegistrationChange::Suspend));
+        assert_eq!(input.host_hidden(), Some(RegistrationChange::Resume));
+        assert_eq!(input.host_hidden(), None);
+        assert!(!input.recording);
+        assert!(!input.selection_paused);
+    }
+
+    #[test]
+    fn reload_does_not_reregister_while_recording() {
+        let mut input = ResidentInput::default();
+        assert_eq!(input.reload(), Some(RegistrationChange::Configure));
+        input.record(true);
+        assert_eq!(input.reload(), None);
+        assert_eq!(input.reload(), None);
+        assert_eq!(input.host_hidden(), Some(RegistrationChange::Configure));
+        assert_eq!(input.record(false), None);
+        input.record(true);
+        assert_eq!(input.record(false), Some(RegistrationChange::Resume));
+    }
+
+    #[test]
+    fn resident_reports_initial_errors_changes_and_clear_only_once_per_host() {
+        let mut reported = None;
+        let empty = ResidentToUi::HotkeyErrors(Vec::new());
+        let errors = vec!["快捷键被占用".to_owned()];
+        assert_eq!(hotkey_report(&mut reported, &[]), Some(empty.clone()));
+        assert_eq!(hotkey_report(&mut reported, &[]), None);
+        assert_eq!(
+            hotkey_report(&mut reported, &errors),
+            Some(ResidentToUi::HotkeyErrors(errors.clone()))
+        );
+        assert_eq!(hotkey_report(&mut reported, &errors), None);
+        assert_eq!(hotkey_report(&mut reported, &[]), Some(empty));
+        assert_eq!(hotkey_report(&mut reported, &[]), None);
+        assert!(hotkey_report(&mut None, &errors).is_some());
+    }
+
+    #[test]
+    fn panel_toggle_opens_only_on_cold_start_and_minimal_keeps_its_own_action() {
+        assert_eq!(
+            hotkey_command(HotkeyAction::Panel, false),
+            ResidentToUi::OpenPanel
+        );
+        assert_eq!(
+            hotkey_command(HotkeyAction::Panel, true),
+            ResidentToUi::TogglePanel
+        );
+        for running in [true, false] {
+            assert_eq!(
+                hotkey_command(HotkeyAction::Minimal, running),
+                ResidentToUi::ToggleMinimal
+            );
+        }
+    }
+
+    #[test]
+    fn follow_requires_a_pinned_host_and_drops_late_capture_after_hide() {
+        let mut settings = Settings {
+            pin_follow_selection: true,
+            ..Default::default()
+        };
+        let mut input = ResidentInput::default();
+        let follow = TriggerEvent::FollowSelection {
+            text: "选区".into(),
+            source_hwnd: 42,
+        };
+        let capture = TriggerEvent::FollowSelectionCapture { source_hwnd: 42 };
+        assert!(!input.trigger_config(&settings).follow_selection);
+        assert!(!input.accepts(&capture, &settings));
+        input.pinned = true;
+        assert!(input.trigger_config(&settings).follow_selection);
+        assert!(input.accepts(&follow, &settings));
+        assert!(input.accepts(&capture, &settings));
+        settings.pin_follow_selection = false;
+        assert!(!input.trigger_config(&settings).follow_selection);
+        assert!(!input.accepts(&follow, &settings));
+        settings.pin_follow_selection = true;
+        input.selection_paused = true;
+        assert!(!input.trigger_config(&settings).follow_selection);
+        input.selection_paused = false;
+        input.record(true);
+        assert!(!input.accepts(&capture, &settings));
+        input.record(false);
+        assert!(input.accepts(&capture, &settings));
+        input.host_hidden();
+        assert!(!input.trigger_config(&settings).follow_selection);
+        assert!(!input.accepts(&follow, &settings));
+        assert!(!input.accepts(&capture, &settings));
+    }
+
+    #[test]
+    fn idle_wait_has_no_tick_and_uses_the_earliest_live_deadline() {
+        let now = Instant::now();
+        let handshake = Some(now + HANDSHAKE_TIMEOUT);
+        let badge = Some(now + BADGE_LIFETIME);
+        assert_eq!(wait_timeout(now, None, None).unwrap(), None);
+        assert_eq!(
+            wait_timeout(now, handshake, None).unwrap(),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            wait_timeout(now, handshake, badge).unwrap(),
+            Some(Duration::from_millis(90))
+        );
+        let soon = Duration::from_millis(7);
+        assert_eq!(
+            wait_timeout(now, Some(now + soon), badge).unwrap(),
+            Some(soon)
+        );
+        assert_eq!(
+            wait_timeout(now, handshake, Some(now + soon)).unwrap(),
+            Some(soon)
+        );
+        assert!(wait_timeout(now + HANDSHAKE_TIMEOUT, handshake, None).is_err());
+    }
+
+    #[test]
+    fn badge_expires_without_cursor_and_respects_scaled_drift_except_in_menu() {
+        let now = Instant::now();
+        let badge = ResidentBadge {
+            selection: BadgeSelection {
+                source_hwnd: 42,
+                source_pid: 71,
+                local_foreground_epoch: Some(3),
+                text: Some("原选区".into()),
+            },
+            expires: now + BADGE_LIFETIME,
+            anchor: (1000, 1000),
+            rect: (1010, 1012, 1040, 1042),
+            scale: 2.5,
+        };
+        let end = now + Duration::from_millis(3600);
+        assert!(!badge.should_dismiss(end - Duration::from_millis(1), None, false));
+        assert!(badge.should_dismiss(end, None, false));
+        assert!(!badge.should_dismiss(now, Some((725, 1000)), false));
+        assert!(!badge.should_dismiss(now, Some((1315, 1042)), false));
+        assert!(badge.should_dismiss(now, Some((1316, 1042)), false));
+        assert!(badge.should_dismiss(now, Some((1240, 1242)), false));
+        assert!(!badge.should_dismiss(end, Some((1500, 1500)), true));
+    }
+
+    #[test]
+    fn ipc_and_audio_signal_the_waiter_without_polling_or_a_bridge_thread() {
+        let wake = platform::ResidentWake::new().unwrap();
+        let (sender, receiver) = unbounded();
+        let events = EventSender {
+            sender,
+            wake: wake.clone(),
+        };
+        assert!(events.send(Event::UiMessage(UiToResident::Ready)));
+        assert!(events.send(Event::Disconnected));
+        assert!(wake.take_notification());
+        assert!(!wake.take_notification());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::UiMessage(UiToResident::Ready))
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(Event::Disconnected)));
+
+        let (audio, receiver) = Wake::channel();
+        let mut receiver = std::pin::pin!(receiver);
+        let waker = Waker::from(wake.clone());
+        let mut context = Context::from_waker(&waker);
+        for _ in 0..2 {
+            assert!(receiver.as_mut().poll_next(&mut context).is_pending());
+            audio.send();
+            assert!(wake.take_notification());
+            assert!(matches!(
+                receiver.as_mut().poll_next(&mut context),
+                Poll::Ready(Some(()))
+            ));
+        }
+    }
+
+    #[test]
+    fn badge_commands_keep_the_original_window_and_selection_across_ipc() {
+        let mut selection = BadgeSelection {
+            source_hwnd: 42,
+            source_pid: 71,
+            local_foreground_epoch: Some(3),
+            text: Some("原选区".into()),
+        };
+        for text in [Some("原选区".to_owned()), None] {
+            selection.text = text;
+            let mut expected = selection.clone();
+            expected.local_foreground_epoch = None;
+            for (action, received) in [
+                (
+                    BadgeAction::Translate,
+                    ResidentToUi::TranslateBadge(expected.clone()),
+                ),
+                (
+                    BadgeAction::Replace,
+                    ResidentToUi::ReplaceBadge(expected.clone()),
+                ),
+            ] {
+                let command = badge_ui_command(action, &selection).unwrap();
+                let payload = serde_json::to_vec(&command).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<ResidentToUi>(&payload).unwrap(),
+                    received
+                );
+            }
+        }
+        for action in [BadgeAction::Copy, BadgeAction::Speak, BadgeAction::Lookup] {
+            assert_eq!(badge_ui_command(action, &selection), None);
+        }
+    }
+
+    #[test]
+    fn badge_copy_never_writes_after_clipboard_resolution() {
+        use platform::BadgeClipboardResolution::{KeptCurrent, Restored};
+
+        for resolution in [KeptCurrent, Restored] {
+            let captured = selection::CaptureResult {
+                text: "选区".into(),
+                warning: Some("剪贴板冲突".into()),
+            };
+            let pending_write = badge_capture_text(BadgeAction::Copy, Ok(captured), |warning| {
+                assert_eq!(warning, "剪贴板冲突");
+                Ok(resolution)
+            })
+            .unwrap();
+            assert_eq!(pending_write, None, "{resolution:?} must stop Copy");
+        }
+        let copy = badge_capture_text(BadgeAction::Copy, Ok("正常选区".into()), |_| {
+            panic!("no conflict")
+        });
+        assert_eq!(copy.unwrap().as_deref(), Some("正常选区"));
+        let failure = badge_capture_text(
+            BadgeAction::Copy,
+            Err(selection::CaptureError::RecoveryRequired("冲突".into())),
+            |_| Err("恢复失败".into()),
+        );
+        assert_eq!(failure.unwrap_err(), "恢复失败");
+    }
+
+    #[test]
     fn badge_hover_starts_hidden_prewarm_host_with_dismiss_badge() {
         assert_eq!(
             badge_hover_start(),
             (ResidentToUi::DismissBadge, true),
             "hover must dismiss the badge and run the hidden prewarm host"
+        );
+    }
+
+    #[test]
+    fn hidden_capture_does_not_start_a_network_prewarm() {
+        for command in [
+            ResidentToUi::StartSnip,
+            ResidentToUi::TranslateClipboard,
+            ResidentToUi::CaptureSelection(None),
+            ResidentToUi::ReplaceSelection(BadgeSelection::new(0, None)),
+        ] {
+            assert_eq!(host_start_flag(&command, false), Some("--hidden"));
+        }
+        let (command, prewarm) = badge_hover_start();
+        assert_eq!(host_start_flag(&command, prewarm), Some("--hidden-prewarm"));
+        assert_eq!(host_start_flag(&ResidentToUi::OpenPanel, false), None);
+        assert_eq!(
+            host_start_flag(&ResidentToUi::OpenSettings, false),
+            Some("--settings")
         );
     }
 

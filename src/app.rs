@@ -16,7 +16,7 @@ use crate::audio;
 use crate::config::{self, Settings};
 use crate::diagnostics;
 use crate::history::{HistoryEntry, HistoryStore, HistoryWriter, ReviewGrade};
-use crate::ipc::{PipeConnection, ResidentToUi, UiToResident};
+use crate::ipc::{BadgeSelection, PipeConnection, ResidentToUi, UiToResident};
 use crate::keys::Credentials;
 use crate::langdetect;
 use crate::languages;
@@ -29,6 +29,7 @@ use crate::translate::{self, Request, RunEvent, Service, TranslateError, provide
 use crate::trigger::{self, TriggerConfig, TriggerEvent, TriggerHandle};
 
 mod replacement;
+mod snip;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -161,6 +162,10 @@ pub struct CardState {
     pub error: Option<String>,
     pub detected_lang: String,
     pub dictionary: Option<translate::DictionaryEntry>,
+    /// Reasoning text returned alongside this result; never part of `text`.
+    pub thinking: Option<String>,
+    /// Manual user override; `None` follows `collapse_llm_thinking`.
+    pub thinking_expanded: Option<bool>,
     pub collapsed: bool,
     pub finished: bool,
     pub started_at: Option<Instant>,
@@ -180,6 +185,8 @@ impl CardState {
             detected_lang: String::new(),
             reverse_lookup_pending: false,
             dictionary: None,
+            thinking: None,
+            thinking_expanded: None,
             collapsed: false,
             finished: false,
             started_at: None,
@@ -258,6 +265,8 @@ pub struct BadgeState {
     pub badge_phys_rect: (i32, i32, i32, i32),
     pub monitor_scale: f32,
     pub source_hwnd: isize,
+    source_pid: u32,
+    foreground_epoch: Option<u64>,
     pub shown_at: Instant,
 }
 
@@ -270,6 +279,8 @@ impl Default for BadgeState {
             badge_phys_rect: (0, 0, 0, 0),
             monitor_scale: 1.0,
             source_hwnd: 0,
+            source_pid: 0,
+            foreground_epoch: None,
             shown_at: Instant::now(),
         }
     }
@@ -302,6 +313,9 @@ enum MinimalRetry {
 
 #[derive(Default)]
 pub struct SnipState {
+    pub(crate) pins: Vec<(gpui_kit::AnyWindowHandle, usize)>,
+    overlay: Option<snip::Overlay>,
+    origin: (i32, i32),
     pending_capture: Option<(u64, bool)>,
     pending_repeat: Option<(u64, LastSnipRegion, bool)>,
     repeat_pending_result: bool,
@@ -440,7 +454,7 @@ pub struct Hotkeys {
 }
 
 impl Hotkeys {
-    fn suspend(&mut self) {
+    pub(crate) fn suspend(&mut self) {
         if self.suspended {
             return;
         }
@@ -453,7 +467,7 @@ impl Hotkeys {
         self.suspended = true;
     }
 
-    fn resume(&mut self) {
+    pub(crate) fn resume(&mut self) {
         if !self.suspended {
             return;
         }
@@ -474,7 +488,7 @@ impl Hotkeys {
 }
 
 impl Hotkeys {
-    fn action(&self, id: u32) -> Option<HotkeyAction> {
+    pub(crate) fn action(&self, id: u32) -> Option<HotkeyAction> {
         self.map.get(&id).copied()
     }
 }
@@ -538,6 +552,17 @@ pub enum AppEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    SnipRecognized {
+        seq: u64,
+        frame: Arc<gpui_kit::RenderImage>,
+        recognized: crate::ocr::Recognition,
+    },
+    SnipComposed {
+        run_id: u64,
+        service: Service,
+        text: String,
+        result: Result<Arc<gpui_kit::RenderImage>, String>,
+    },
     SnipReady {
         seq: u64,
         result: Result<screen::Screenshot, String>,
@@ -580,7 +605,9 @@ pub enum AppEvent {
     Wakeup {
         open_settings: bool,
     },
-    BadgeClicked,
+    BadgeClicked {
+        menu: bool,
+    },
     ResidentCommand(ResidentToUi),
 }
 
@@ -656,6 +683,8 @@ pub struct GlosynApp {
     lazy_runtime: bool,
     pub wake: Wake,
     ui_host: Option<Arc<PipeConnection>>,
+    foreground_watch: Option<trigger::ForegroundWatch>,
+    last_tray_sync: Option<UiToResident>,
     pub window_revision: u64,
     pub window_position: Option<(i32, i32)>,
     pub restore_focus: bool,
@@ -677,11 +706,13 @@ pub struct GlosynApp {
     hotkey_rx: CrossbeamReceiver<GlobalHotKeyEvent>,
     next_run_id: u64,
     capture_seq: u64,
+    badge_capture: Option<BadgeSelection>,
     selection_cancel: Option<selection::CaptureCancellation>,
     replacement: Option<replacement::Replacement>,
     back_translation_handle: Option<tokio::task::JoinHandle<()>>,
     active_run: Option<TranslationRun>,
     translation_cache: TranslationCache,
+    translation_cache_loaded: bool,
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
@@ -694,8 +725,7 @@ pub struct GlosynApp {
     pub anki_testing: bool,
     pub anki_syncing: bool,
     pub anki_status: Option<(bool, String)>,
-    pub anki_decks: Vec<String>,
-    pub anki_models: Vec<String>,
+    pub anki_connection: Option<crate::anki::AnkiConnectionInfo>,
     pub bubble_height: f32,
     pub minimal_height: f32,
     pub bubble_resizing: bool,
@@ -903,7 +933,7 @@ impl GlosynApp {
             .is_none()
             .then(|| build_tray(&hotkey_errors, tray_dark))
             .flatten();
-        if tray.is_none() {
+        if ui_host.is_none() && tray.is_none() {
             hotkey_errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
         }
         let autostart_error = ui_host
@@ -958,6 +988,8 @@ impl GlosynApp {
             lazy_runtime: true,
             wake,
             ui_host: ui_host.map(|(connection, _)| connection),
+            foreground_watch: None,
+            last_tray_sync: None,
             window_revision: 0,
             window_position: None,
             restore_focus: false,
@@ -979,11 +1011,13 @@ impl GlosynApp {
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
+            badge_capture: None,
             selection_cancel: None,
             replacement: None,
             back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
+            translation_cache_loaded: false,
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
@@ -996,8 +1030,7 @@ impl GlosynApp {
             anki_testing: false,
             anki_syncing: false,
             anki_status: None,
-            anki_decks: Vec::new(),
-            anki_models: Vec::new(),
+            anki_connection: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
             bubble_resizing: false,
@@ -1033,17 +1066,35 @@ impl GlosynApp {
         if prewarm {
             app.prewarm_engines();
         }
-        if let Some(connection) = app.ui_host.clone() {
-            let event_tx = app.event_tx.clone();
-            std::thread::spawn(move || {
-                while let Ok((Some(command), _)) = connection.receive() {
-                    if event_tx.send(AppEvent::ResidentCommand(command)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
+        app.listen_to_resident();
         app
+    }
+
+    fn listen_to_resident(&mut self) {
+        let Some(connection) = self.ui_host.clone() else {
+            return;
+        };
+        self.foreground_watch = Some(trigger::watch_foreground());
+        self.tray_popup_hwnd = platform::create_tray_popup_host();
+        if self.tray_popup_hwnd == 0 {
+            self.notify(
+                "剪贴板辅助窗口创建失败，部分取词和替换操作不可用。".into(),
+                true,
+            );
+        }
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            while let Ok((Some(mut command), _)) = connection.receive() {
+                if let Some(selection) = command.selection_mut() {
+                    selection.local_foreground_epoch = trigger::foreground_epoch();
+                }
+                if event_tx.send(AppEvent::ResidentCommand(command)).is_err() {
+                    break;
+                }
+                wake.send();
+            }
+        });
     }
 
     pub(crate) fn ensure_runtime(&mut self) -> Option<tokio::runtime::Handle> {
@@ -1069,12 +1120,18 @@ impl GlosynApp {
         let badge_tx = self.event_tx.clone();
         let badge_wake = self.wake.clone();
         platform::set_badge_click_handler(move || {
-            let _ = badge_tx.send(AppEvent::BadgeClicked);
+            let _ = badge_tx.send(AppEvent::BadgeClicked { menu: false });
+            badge_wake.send();
+        });
+        let badge_tx = self.event_tx.clone();
+        let badge_wake = self.wake.clone();
+        platform::set_badge_menu_handler(move || {
+            let _ = badge_tx.send(AppEvent::BadgeClicked { menu: true });
             badge_wake.send();
         });
     }
 
-    fn prewarm_engines(&mut self) {
+    pub(crate) fn prewarm_engines(&mut self) {
         let Some(service) = providers::prewarm_target(&self.settings, &self.credentials) else {
             return;
         };
@@ -1113,10 +1170,15 @@ impl GlosynApp {
     }
 
     fn reload_settings_from_resident(&mut self) {
+        let old_cache_path = config::translation_cache_path();
         match config::load() {
             Ok(settings) => {
+                let directory_changed = old_cache_path != config::translation_cache_path();
+                let previous_credentials = self.credentials.clone();
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.credentials = Credentials::load(&self.settings.services);
+                let credentials_changed =
+                    credentials_changed(&previous_credentials, &self.credentials);
                 if let Some(ui) = &mut self.settings_ui {
                     ui.draft.pin_follow_selection = self.settings.pin_follow_selection;
                     ui.original_draft.pin_follow_selection = self.settings.pin_follow_selection;
@@ -1126,10 +1188,27 @@ impl GlosynApp {
                     .dark_mode
                     .unwrap_or_else(platform::is_dark_mode);
                 self.apply_instant_side_effects(&previous);
+                if directory_changed || credentials_changed {
+                    let mut extra_paths = Vec::new();
+                    if directory_changed {
+                        extra_paths.push(old_cache_path);
+                    }
+                    self.reset_translation_cache(&extra_paths);
+                }
                 self.wake.send();
             }
             Err(error) => self.notify(error, true),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_resident(&mut self) -> PipeConnection {
+        let name = crate::ipc::pipe_name_for_current_user(std::process::id() + 1_000_000).unwrap();
+        let server = crate::ipc::PipeServer::new(&name).unwrap();
+        self.ui_host = Some(Arc::new(crate::ipc::connect(&name).unwrap()));
+        let resident = server.accept().unwrap();
+        self.listen_to_resident();
+        resident
     }
 
     #[cfg(test)]
@@ -1174,6 +1253,8 @@ impl GlosynApp {
             lazy_runtime: false,
             wake: Wake::channel().0,
             ui_host: None,
+            foreground_watch: None,
+            last_tray_sync: None,
             window_revision: 0,
             window_position: None,
             restore_focus: false,
@@ -1195,11 +1276,13 @@ impl GlosynApp {
             hotkey_rx,
             next_run_id: 1,
             capture_seq: 0,
+            badge_capture: None,
             selection_cancel: None,
             replacement: None,
             back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
+            translation_cache_loaded: false,
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
@@ -1212,8 +1295,7 @@ impl GlosynApp {
             anki_testing: false,
             anki_syncing: false,
             anki_status: None,
-            anki_decks: Vec::new(),
-            anki_models: Vec::new(),
+            anki_connection: None,
             bubble_height: 156.0,
             minimal_height: 112.0,
             bubble_resizing: false,
@@ -1280,6 +1362,7 @@ impl GlosynApp {
     /// always restores automatic selection translation.
     pub fn toggle_pause_selection(&mut self) {
         self.selection_paused = !self.selection_paused;
+        self.send_resident(UiToResident::SelectionPaused(self.selection_paused));
         if self.mode == Mode::Badge {
             self.request_hide();
         }
@@ -1327,6 +1410,7 @@ impl GlosynApp {
     }
 
     pub fn apply_instant_setting(&mut self, change: impl Fn(&mut Settings)) {
+        self.request_ui_refresh();
         if self.instant_setting_blocked() {
             return;
         }
@@ -1362,7 +1446,6 @@ impl GlosynApp {
         }
         let previous = std::mem::replace(&mut self.settings, next);
         self.apply_instant_side_effects(&previous);
-        self.wake.send();
     }
 
     fn apply_instant_side_effects(&mut self, previous: &Settings) {
@@ -1383,8 +1466,11 @@ impl GlosynApp {
         if self.settings.ui_scale != previous.ui_scale {
             self.window_revision = self.window_revision.wrapping_add(1);
         }
-        if translation_settings_changed(previous, &self.settings) {
-            self.invalidate_cached_results();
+        if translation_settings_changed(previous, &self.settings)
+            || previous.history_enabled != self.settings.history_enabled
+            || previous.disk_cache_enabled != self.settings.disk_cache_enabled
+        {
+            self.reset_translation_cache(&[]);
         }
         self.refresh_active_run_settings();
         if self.settings.service_enabled("dictionary") {
@@ -1429,13 +1515,13 @@ impl GlosynApp {
         }
     }
 
+    fn pinned_for_follow(&self) -> bool {
+        (self.mode == Mode::Bubble && self.bubble.pinned)
+            || (self.mode == Mode::Minimal && self.minimal.pinned && self.replacement.is_none())
+    }
+
     fn pin_follow_active(&self) -> bool {
-        self.settings.pin_follow_selection
-            && !self.selection_paused
-            && ((self.mode == Mode::Bubble && self.bubble.pinned)
-                || (self.mode == Mode::Minimal
-                    && self.minimal.pinned
-                    && self.replacement.is_none()))
+        self.settings.pin_follow_selection && !self.selection_paused && self.pinned_for_follow()
     }
 
     fn trigger_config(&self) -> TriggerConfig {
@@ -1857,6 +1943,8 @@ impl GlosynApp {
             badge_phys_rect: (bx, by, bx + bpx, by + bpx),
             monitor_scale: scale,
             source_hwnd,
+            source_pid: platform::window_process_id(source_hwnd),
+            foreground_epoch: trigger::foreground_epoch(),
             shown_at: Instant::now(),
         };
         if self.mode == Mode::Badge && self.window_position == Some((bx, by)) {
@@ -1868,21 +1956,66 @@ impl GlosynApp {
     }
 
     pub fn activate_selection_badge(&mut self) {
+        self.handle_badge_click(false);
+    }
+
+    fn handle_badge_click(&mut self, menu: bool) {
+        if self.mode != Mode::Badge {
+            return;
+        }
         if let Some(trig) = &self.trigger_handle {
             trig.set_badge_visible(false);
         }
-        let text = std::mem::take(&mut self.badge.text);
-        let deferred = std::mem::take(&mut self.badge.deferred_capture);
-        let source_hwnd = self.badge.source_hwnd;
-        if source_hwnd != 0 {
-            self.previous_foreground = source_hwnd;
-        }
-        if !text.trim().is_empty() {
-            self.open_with_text(text, self.settings.minimal_translation);
-        } else if deferred && source_hwnd != 0 {
-            self.start_selection_capture(source_hwnd);
+        let action = if menu {
+            platform::show_badge_menu()
         } else {
-            self.request_hide();
+            Ok(Some(platform::BadgeAction::Translate))
+        };
+        let badge = std::mem::take(&mut self.badge);
+        self.set_mode(Mode::Hidden);
+        let action = match action {
+            Ok(Some(action)) => action,
+            Ok(None) => return,
+            Err(error) => {
+                platform::show_error(&error);
+                return;
+            }
+        };
+        let selection = BadgeSelection {
+            source_hwnd: badge.source_hwnd,
+            source_pid: badge.source_pid,
+            text: (!badge.deferred_capture).then_some(badge.text),
+            local_foreground_epoch: badge.foreground_epoch,
+        };
+        if let Some(command) = crate::resident::dispatch_badge_action(
+            action,
+            selection,
+            self.tray_popup_hwnd,
+            self.settings.online_pronunciation,
+            &self.wake,
+        ) {
+            self.handle_app_event(AppEvent::ResidentCommand(command));
+        }
+    }
+
+    fn handle_badge_selection(&mut self, mut selection: BadgeSelection, replace: bool) {
+        if self.selection_paused
+            || self.replacement_writing()
+            || !selection.is_current()
+            || !trigger::window_allowed(&self.trigger_config(), selection.source_hwnd)
+        {
+            return;
+        }
+        if !replace && let Some(text) = selection.text.take() {
+            self.invalidate_capture();
+            self.previous_foreground = selection.source_hwnd;
+            self.open_with_text(text, self.settings.minimal_translation);
+            return;
+        }
+        if replace {
+            self.capture_replacement_from(selection.source_hwnd, Some(selection));
+        } else {
+            self.start_selection_capture(selection.source_hwnd, Some(selection));
         }
     }
 
@@ -2027,6 +2160,8 @@ impl GlosynApp {
     }
 
     fn next_capture_seq(&mut self) -> u64 {
+        self.clear_snip_overlay();
+        self.badge_capture = None;
         self.take_preview();
         if let Some(cancel) = self.selection_cancel.take() {
             cancel.cancel();
@@ -2084,35 +2219,27 @@ impl GlosynApp {
         }
     }
 
+    #[cfg(test)]
     pub fn start_ocr_from_snip(
         &mut self,
         crop: image::RgbaImage,
         anchor_logical: Point<f32>,
         monitor: &screen::MonitorInfo,
     ) {
-        self.start_ocr_with(anchor_logical, monitor, move |ocr_lang| {
-            crate::ocr::recognize_with_language(&crop, Some(&ocr_lang))
-        });
+        self.start_ocr_frame(
+            crate::ocr::rgba_frame(crop),
+            (monitor.x, monitor.y),
+            anchor_logical,
+            monitor,
+        );
     }
 
-    pub(crate) fn start_ocr_bgra_from_snip(
+    pub(crate) fn start_ocr_frame(
         &mut self,
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
+        frame: Arc<gpui_kit::RenderImage>,
+        origin: (i32, i32),
         anchor_logical: Point<f32>,
         monitor: &screen::MonitorInfo,
-    ) {
-        self.start_ocr_with(anchor_logical, monitor, move |ocr_lang| {
-            crate::ocr::recognize_bgra_with_language(width, height, &pixels, Some(&ocr_lang))
-        });
-    }
-
-    fn start_ocr_with(
-        &mut self,
-        anchor_logical: Point<f32>,
-        monitor: &screen::MonitorInfo,
-        recognize: impl FnOnce(String) -> Result<String, String> + Send + 'static,
     ) {
         let use_minimal = self.snip.text_only || self.settings.screenshot_minimal();
         self.ocr_from_clipboard = false;
@@ -2125,6 +2252,7 @@ impl GlosynApp {
         let seq = self.capture_seq;
         self.snip.busy = true;
         self.snip.anchor_in_place = true;
+        self.snip.origin = origin;
         self.bubble.source_lang = "auto".into();
 
         if use_minimal {
@@ -2163,10 +2291,7 @@ impl GlosynApp {
         let wake_ctx = self.wake.clone();
         let ocr_lang = self.settings.ocr_language.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(AppEvent::Ocr {
-                seq,
-                result: recognize(ocr_lang),
-            });
+            let _ = tx.send(snip::recognize(seq, frame, &ocr_lang));
             wake_ctx.send();
         });
     }
@@ -2217,7 +2342,8 @@ impl GlosynApp {
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Ocr {
                 seq,
-                result: crate::ocr::recognize_with_language(&image, Some(&ocr_lang)),
+                result: crate::ocr::recognize(&crate::ocr::rgba_frame(image), &ocr_lang)
+                    .map(|recognized| recognized.text),
             });
             wake_ctx.send();
         });
@@ -2459,6 +2585,9 @@ impl GlosynApp {
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
+        if !matches!(mode, Mode::Bubble | Mode::Minimal) {
+            self.clear_snip_overlay();
+        }
         if matches!(
             mode,
             Mode::Bubble | Mode::Minimal | Mode::Settings | Mode::WhatsNew
@@ -2932,6 +3061,9 @@ impl GlosynApp {
             self.reject_translation("异步运行时初始化失败，无法翻译。".into());
             return;
         };
+        if self.settings.history_enabled {
+            self.ensure_translation_cache_loaded();
+        }
         let mut run_settings = self.settings.clone();
         run_settings.llm_profile = self.active_llm_profile().to_owned();
         let snapshot_settings = run_settings.clone();
@@ -3039,7 +3171,12 @@ impl GlosynApp {
                     .unwrap_or(cards.len());
                 cards.insert(insert_at, card);
                 run_settings.services.enabled.push(first.name());
-                if minimal && !preview && !req.translation_only && !req.polish && !self.replacing()
+                if minimal
+                    && !preview
+                    && !req.translation_only
+                    && !req.polish
+                    && !self.replacing()
+                    && self.settings.hedged_minimal_enabled
                 {
                     hedge_backup = rest.iter().copied().find(|service| {
                         providers::hedge_backup_ready(*service, &self.settings, &self.credentials)
@@ -3159,6 +3296,39 @@ impl GlosynApp {
         } else {
             self.lexical_handle = Some(handle);
         }
+    }
+
+    pub fn request_bilingual_segment(
+        &mut self,
+        key: &translate::bilingual::DocKey,
+        segment: &translate::bilingual::BilingualSegment,
+        operation: translate::bilingual::SegmentOperation,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<String, String>>> {
+        let runtime = match self.ensure_runtime() {
+            Some(runtime) => runtime,
+            None => {
+                self.notify("异步运行时未初始化，无法处理该段。".into(), true);
+                return None;
+            }
+        };
+        let mut settings = self.settings.clone();
+        settings.llm_profile = self.active_llm_profile().to_owned();
+        let credentials = self.credentials.clone();
+        let key = key.clone();
+        let segment = segment.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let result = translate::bilingual::run_segment_operation(
+                &settings,
+                &credentials,
+                &key,
+                &segment,
+                operation,
+            )
+            .await;
+            let _ = tx.send(result);
+        });
+        Some(rx)
     }
 
     pub fn refine_card(&mut self, service: Service, instruction: String) {
@@ -3348,6 +3518,9 @@ impl GlosynApp {
         let mut settings = snapshot;
         settings.services.order = vec![service.name()];
         settings.services.enabled = vec![service.name()];
+        if self.settings.history_enabled {
+            self.ensure_translation_cache_loaded();
+        }
         let key = QueryKey::new(&req, service, &settings);
         self.translation_cache.remove(key);
         if let Some(card) = self.bubble.cards.iter_mut().find(|c| c.service == service) {
@@ -3603,6 +3776,8 @@ impl GlosynApp {
                 card.streaming = false;
                 card.finished = true;
                 card.text.clear();
+                card.thinking = None;
+                card.thinking_expanded = None;
                 card.error = None;
                 card.reverse_lookup_pending = false;
             }
@@ -3709,11 +3884,16 @@ impl GlosynApp {
                         .eq_ignore_ascii_case(self.bubble.source.trim())
                 {
                     card.text.clear();
+                    card.thinking = None;
+                    card.thinking_expanded = None;
                     card.error = Some("翻译服务只返回了原文，请重试或切换目标语言。".into());
                     return;
                 }
                 if card.has_refinement() {
-                    card.text = result.text;
+                    let translate::ProviderResult { text, thinking, .. } = *result;
+                    card.text = text;
+                    card.thinking = thinking.filter(|text| !text.trim().is_empty());
+                    card.thinking_expanded = None;
                     return;
                 }
                 if self.settings.history_enabled
@@ -3721,12 +3901,18 @@ impl GlosynApp {
                 {
                     self.translation_cache.insert(key, &result);
                 }
-                let text = result.text;
-                let detected = languages::canonical(&result.detected_lang).to_string();
-                let res_dict = result.dictionary;
+                let translate::ProviderResult {
+                    text,
+                    detected_lang,
+                    dictionary: res_dict,
+                    thinking,
+                } = *result;
+                let detected = languages::canonical(&detected_lang).to_string();
                 card.text = text;
                 card.detected_lang = detected.clone();
                 card.dictionary = res_dict.clone();
+                card.thinking = thinking.filter(|text| !text.trim().is_empty());
+                card.thinking_expanded = None;
                 card.error = None;
                 if !self.bubble.source_mixed
                     && self.bubble.detected.is_empty()
@@ -3756,6 +3942,8 @@ impl GlosynApp {
                 if card.text.is_empty() {
                     card.text = partial;
                 }
+                card.thinking = None;
+                card.thinking_expanded = None;
                 card.streaming = false;
                 card.finished = true;
                 card.elapsed = card.started_at.map(|s| s.elapsed());
@@ -3870,6 +4058,9 @@ impl GlosynApp {
         } else {
             return;
         };
+        if self.settings.history_enabled {
+            self.ensure_translation_cache_loaded();
+        }
         let polish = req.polish;
         let services: Vec<_> = services
             .into_iter()
@@ -4203,6 +4394,7 @@ impl GlosynApp {
             return false;
         }
         self.invalidate_capture();
+        self.persist_translation_cache_on_exit();
         if self.history_writer.is_none() {
             return true;
         }
@@ -4240,55 +4432,60 @@ impl GlosynApp {
         });
     }
 
+    fn visible_anki_settings(&self) -> &crate::config::AnkiSettings {
+        self.visible_settings()
+            .map(|ui| &ui.draft.anki)
+            .unwrap_or(&self.settings.anki)
+    }
+
     pub fn test_anki_connection(&mut self) {
-        if self.anki_testing {
+        if self.anki_testing || !self.visible_anki_settings().enabled {
             return;
         }
         let Some(runtime) = self.ensure_runtime() else {
             self.anki_status = Some((false, "异步运行时未就绪，无法测试 AnkiConnect。".into()));
             return;
         };
-        let endpoint = self
-            .visible_settings()
-            .map(|ui| ui.draft.anki.effective_endpoint().to_owned())
-            .unwrap_or_else(|| self.settings.anki.effective_endpoint().to_owned());
+        let cfg = self.visible_anki_settings();
+        let endpoint = cfg.effective_endpoint().to_owned();
+        let model = cfg.effective_model().to_owned();
         self.anki_testing = true;
         self.anki_status = None;
-        self.anki_decks.clear();
-        self.anki_models.clear();
+        self.anki_connection = None;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         runtime.spawn(async move {
-            let result = crate::anki::test_connection(&endpoint).await;
+            let result = crate::anki::test_connection(&endpoint, &model).await;
             let _ = tx.send(AppEvent::AnkiTested { endpoint, result });
             wake.send();
         });
     }
 
     pub fn sync_vocabulary_anki(&mut self) {
-        self.ensure_history_loaded();
-        if self.anki_syncing {
+        if self.anki_syncing || !self.settings.anki.enabled {
             return;
         }
+        self.ensure_history_loaded();
         let Some(runtime) = self.ensure_runtime() else {
             self.notify("异步运行时未就绪，无法同步到 Anki。".into(), true);
             return;
         };
         let cfg = self.settings.anki.clone();
         let include_context = self.settings.context_vocab_enabled;
-        let entries = self.history.entries.clone();
+        let history = self.history.clone();
         self.anki_syncing = true;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         runtime.spawn(async move {
-            let result = crate::anki::sync_entries(&cfg, &entries, include_context).await;
+            let entries = history.entries.iter().map(Arc::as_ref);
+            let result = crate::anki::sync_entries(&cfg, entries, include_context).await;
             let _ = tx.send(AppEvent::AnkiSynced(result));
             wake.send();
         });
     }
 
     pub fn send_entry_to_anki(&mut self, entry: crate::history::HistoryEntry) {
-        if self.anki_syncing {
+        if self.anki_syncing || !self.settings.anki.enabled {
             return;
         }
         let Some(runtime) = self.ensure_runtime() else {
@@ -4307,16 +4504,96 @@ impl GlosynApp {
         });
     }
 
-    fn invalidate_cached_results(&mut self) {
+    pub fn update_entry_in_anki(&mut self, entry: crate::history::HistoryEntry) {
+        if self.anki_syncing || !self.settings.anki.enabled {
+            return;
+        }
+        let Some(runtime) = self.ensure_runtime() else {
+            self.notify("异步运行时未就绪，无法更新 Anki 卡片。".into(), true);
+            return;
+        };
+        let cfg = self.settings.anki.clone();
+        let include_context = self.settings.context_vocab_enabled;
+        self.anki_syncing = true;
+        let tx = self.event_tx.clone();
+        let wake = self.wake.clone();
+        runtime.spawn(async move {
+            let result = crate::anki::update_single_entry(&cfg, &entry, include_context).await;
+            let _ = tx.send(AppEvent::AnkiSynced(result));
+            wake.send();
+        });
+    }
+
+    fn ensure_translation_cache_loaded(&mut self) {
+        if self.translation_cache_loaded {
+            return;
+        }
+        self.translation_cache_loaded = true;
+        if !self.settings.disk_cache_active() || !self.translation_cache.is_empty() {
+            return;
+        }
+        self.translation_cache = TranslationCache::load_from(&config::translation_cache_path());
+    }
+
+    fn clear_translation_cache_memory(&mut self) {
         self.clear_replacement_back_translation();
         self.translation_cache = TranslationCache::default();
+        // Drop each query key so an in-flight request from before the clear
+        // cannot repopulate the cache when it finishes.
         for card in &mut self.bubble.cards {
             card.query = None;
         }
     }
 
+    fn clear_translation_cache_files(
+        &mut self,
+        extra_paths: &[std::path::PathBuf],
+    ) -> Result<(), String> {
+        self.clear_translation_cache_memory();
+        // Even if deleting a file fails, never reload it during this session.
+        self.translation_cache_loaded = true;
+        let mut paths = vec![config::translation_cache_path()];
+        paths.extend(extra_paths.iter().cloned());
+        let mut errors = Vec::new();
+        for path in paths {
+            if let Err(error) = TranslationCache::clear_disk(&path) {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+
+    fn reset_translation_cache(&mut self, extra_paths: &[std::path::PathBuf]) {
+        if let Err(error) = self.clear_translation_cache_files(extra_paths) {
+            self.notify(format!("清空翻译缓存失败：{error}"), true);
+        }
+    }
+
+    pub(crate) fn clear_translation_cache(&mut self) -> Result<(), String> {
+        self.clear_translation_cache_files(&[])
+    }
+
+    fn persist_translation_cache_on_exit(&mut self) {
+        if !self.settings.disk_cache_active() || !self.translation_cache.is_dirty() {
+            return;
+        }
+        let path = config::translation_cache_path();
+        match self.translation_cache.save_to(&path) {
+            Ok(()) => self.translation_cache.mark_clean(),
+            Err(error) => {
+                // Exit must not block on a cache write; surface the failure once.
+                self.translation_cache.mark_clean();
+                self.notify(format!("保存翻译缓存失败：{error}"), true);
+            }
+        }
+    }
+
     pub(crate) fn clear_unstarred_history(&mut self) {
-        self.invalidate_cached_results();
+        self.reset_translation_cache(&[]);
         self.edit_history(|h| h.clear_unstarred());
     }
 
@@ -4383,7 +4660,13 @@ impl GlosynApp {
                         != platform::IntegrityRelation::ElevatedTarget
             }
             AppEvent::FollowCaptured { .. } => false,
-            AppEvent::Ocr { seq, .. } => *seq == self.capture_seq,
+            AppEvent::Ocr { seq, .. } | AppEvent::SnipRecognized { seq, .. } => {
+                *seq == self.capture_seq
+            }
+            AppEvent::SnipComposed { run_id, .. } => self
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.id == *run_id),
             AppEvent::ReplacementCaptured { seq, result } => {
                 *seq == self.capture_seq
                     && !matches!(result, Err(selection::CaptureError::Cancelled))
@@ -4443,9 +4726,32 @@ impl GlosynApp {
             AppEvent::AnkiTested { .. } => self.anki_testing,
             AppEvent::AnkiSynced(_) => self.anki_syncing,
             AppEvent::Wakeup { .. } => true,
-            AppEvent::BadgeClicked => self.mode == Mode::Badge,
+            AppEvent::BadgeClicked { .. } => self.mode == Mode::Badge,
             AppEvent::ResidentCommand(_) => true,
         }
+    }
+
+    fn check_badge_capture<T>(
+        &mut self,
+        seq: u64,
+        result: Result<T, selection::CaptureError>,
+        details: impl FnOnce(&T) -> (&str, Option<&str>),
+    ) -> Result<T, selection::CaptureError> {
+        if seq != self.capture_seq {
+            return result;
+        }
+        let Some(badge) = self.badge_capture.take() else {
+            return result;
+        };
+        let captured = result?;
+        let (text, warning) = details(&captured);
+        if badge.is_current() && badge.matches_text(text) {
+            return Ok(captured);
+        }
+        Err(match warning {
+            Some(message) => selection::CaptureError::RecoveryRequired(message.to_owned()),
+            None => selection::CaptureError::Cancelled,
+        })
     }
 
     fn handle_app_event(&mut self, event: AppEvent) {
@@ -4459,20 +4765,24 @@ impl GlosynApp {
                     self.finish_back_translation(request_id, result);
                 }
             }
-            AppEvent::ReplacementCaptured { seq, result } => match result {
-                Ok(captured) if seq == self.capture_seq => self.preview_replacement(captured),
-                Err(selection::CaptureError::Failed(error)) if seq == self.capture_seq => {
-                    self.show_selection_error(
-                        format!("{error} 请重新选中后按翻译替换快捷键。"),
-                        MinimalRetry::Reselect,
-                    );
+            AppEvent::ReplacementCaptured { seq, result } => {
+                match self.check_badge_capture(seq, result, |capture| {
+                    (&capture.text, capture.warning.as_deref())
+                }) {
+                    Ok(captured) if seq == self.capture_seq => self.preview_replacement(captured),
+                    Err(selection::CaptureError::Failed(error)) if seq == self.capture_seq => {
+                        self.show_selection_error(
+                            format!("{error} 请重新选中后按翻译替换快捷键。"),
+                            MinimalRetry::Reselect,
+                        );
+                    }
+                    Err(error) => self.handle_app_event(AppEvent::Selection {
+                        seq,
+                        result: Err(error),
+                    }),
+                    _ => (),
                 }
-                Err(error) => self.handle_app_event(AppEvent::Selection {
-                    seq,
-                    result: Err(error),
-                }),
-                _ => (),
-            },
+            }
             AppEvent::ReplacementFinished { seq, result } => {
                 if seq == self.capture_seq {
                     self.finish_replacement(result);
@@ -4573,6 +4883,9 @@ impl GlosynApp {
                 }
             }
             AppEvent::Selection { seq, result } => {
+                let result = self.check_badge_capture(seq, result, |capture| {
+                    (&capture.text, capture.warning.as_deref())
+                });
                 match result {
                     // Recovery is a clipboard obligation, even when the translation
                     // request has been replaced. Never discard it with a stale result.
@@ -4846,19 +5159,15 @@ impl GlosynApp {
             }
             AppEvent::AnkiTested { endpoint, result } => {
                 self.anki_testing = false;
-                let current_endpoint = self
-                    .visible_settings()
-                    .map(|ui| ui.draft.anki.effective_endpoint())
-                    .unwrap_or_else(|| self.settings.anki.effective_endpoint());
-                if current_endpoint != endpoint {
+                let cfg = self.visible_anki_settings();
+                if !cfg.enabled || cfg.effective_endpoint() != endpoint {
                     return;
                 }
                 match result {
                     Ok(info) => {
-                        self.anki_decks = info.decks;
-                        self.anki_models = info.models;
                         self.anki_status = Some((true, info.summary.clone()));
-                        self.notify(info.summary, false);
+                        self.notify(info.summary.clone(), false);
+                        self.anki_connection = Some(info);
                     }
                     Err(err) => {
                         self.anki_status = Some((false, err.clone()));
@@ -4870,29 +5179,31 @@ impl GlosynApp {
                 self.anki_syncing = false;
                 match result {
                     Ok(summary) => {
-                        let msg = if summary.unconfirmed > 0 {
-                            format!(
-                                "Anki 同步结果：新增 {} 张，重复 {} 张，未确认 {} 张",
-                                summary.added, summary.skipped, summary.unconfirmed
-                            )
-                        } else if summary.added == 0 {
-                            format!("Anki 牌组已是最新（{} 张已存在）", summary.skipped)
-                        } else if summary.skipped == 0 {
-                            format!("已同步 {} 张卡片到 Anki", summary.added)
-                        } else {
-                            format!(
-                                "已同步 {} 张卡片到 Anki（跳过 {} 张重复）",
-                                summary.added, summary.skipped
-                            )
-                        };
-                        self.anki_status = Some((true, msg.clone()));
-                        self.notify(msg, false);
+                        let msg = summary.status_message();
+                        let confirmed = summary.unconfirmed == 0;
+                        self.anki_status = Some((confirmed, msg.clone()));
+                        self.notify(msg, !confirmed);
                     }
                     Err(err) => {
                         self.anki_status = Some((false, err.clone()));
                         self.notify(err, true);
                     }
                 }
+            }
+            AppEvent::SnipRecognized {
+                seq,
+                frame,
+                recognized,
+            } => {
+                self.finish_snip_ocr(seq, frame, recognized);
+            }
+            AppEvent::SnipComposed {
+                run_id,
+                service,
+                text,
+                result,
+            } => {
+                self.finish_snip_overlay(run_id, service, text, result);
             }
             AppEvent::Ocr { seq, result } => {
                 if seq != self.capture_seq {
@@ -5010,22 +5321,33 @@ impl GlosynApp {
                     self.show_bubble(None);
                 }
             }
-            AppEvent::BadgeClicked => {
-                if self.mode == Mode::Badge {
-                    self.activate_selection_badge();
-                }
-            }
+            AppEvent::BadgeClicked { menu } => self.handle_badge_click(menu),
             AppEvent::ResidentCommand(command) => match command {
                 ResidentToUi::OpenPanel => self.show_bubble(None),
+                ResidentToUi::TogglePanel => self.toggle_panel_from_tray(),
                 ResidentToUi::OpenSettings => self.open_settings(),
-                ResidentToUi::OpenSettingsAbout => {
-                    self.open_settings_about();
-                    self.check_updates(true);
+                ResidentToUi::OpenSettingsAbout => self.tray_update_action(),
+                ResidentToUi::CaptureSelection(None) => self.capture_selection(),
+                ResidentToUi::CaptureSelection(Some(selection)) => {
+                    if selection.is_current() {
+                        self.start_selection_capture(selection.source_hwnd, Some(selection));
+                    } else if selection.source_pid == std::process::id()
+                        && selection.source_hwnd == platform::foreground_window()
+                    {
+                        self.capture_selection();
+                    }
                 }
-                ResidentToUi::CaptureSelection | ResidentToUi::BadgeClicked => {
-                    self.capture_selection()
+                ResidentToUi::ReplaceSelection(selection) => {
+                    if selection.is_current() {
+                        self.capture_replacement_from(selection.source_hwnd, Some(selection));
+                    }
                 }
-                ResidentToUi::ReplaceSelection => self.capture_replacement(),
+                ResidentToUi::TranslateBadge(selection) => {
+                    self.handle_badge_selection(selection, false)
+                }
+                ResidentToUi::ReplaceBadge(selection) => {
+                    self.handle_badge_selection(selection, true)
+                }
                 ResidentToUi::StartSnip => self.begin_snip(),
                 ResidentToUi::TranslateClipboard => self.translate_clipboard(),
                 ResidentToUi::ToggleMinimal => self.toggle_minimal(),
@@ -5037,6 +5359,25 @@ impl GlosynApp {
                 }
                 ResidentToUi::DismissBadge => self.request_hide(),
                 ResidentToUi::ReloadSettings => self.reload_settings_from_resident(),
+                ResidentToUi::AutostartError(error) => {
+                    self.autostart_error = Some(error.clone());
+                    if let Some(ui) = &mut self.settings_ui {
+                        ui.error = Some(error.clone());
+                    }
+                    self.notify(error, true);
+                }
+                ResidentToUi::HotkeyErrors(errors) => {
+                    if self.hotkey_errors != errors {
+                        if let Some(warning) = errors.first() {
+                            self.notify(warning.clone(), true);
+                        } else if self.notice.as_ref().is_some_and(|notice| {
+                            notice.error && self.hotkey_errors.contains(&notice.text)
+                        }) {
+                            self.notice = None;
+                        }
+                        self.hotkey_errors = errors;
+                    }
+                }
                 ResidentToUi::SelectionPaused(paused) => {
                     self.selection_paused = paused;
                     if let Some(trigger) = &self.trigger_handle {
@@ -5170,6 +5511,10 @@ impl GlosynApp {
     pub(crate) fn capture_after_hide(&mut self) {
         if let Some((seq, region, was_visible)) = self.snip.pending_repeat.take() {
             self.snip.repeat_pending_result = true;
+            self.snip.origin = (
+                region.monitor_x.saturating_add(region.crop.0 as i32),
+                region.monitor_y.saturating_add(region.crop.1 as i32),
+            );
             let tx = self.event_sender();
             let wake_ctx = self.wake.clone();
             let ocr_lang = self.settings.ocr_language.clone();
@@ -5177,10 +5522,14 @@ impl GlosynApp {
                 if was_visible {
                     let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
                 }
-                let _ = tx.send(AppEvent::Ocr {
-                    seq,
-                    result: recapture_snip_region(&region, &ocr_lang),
-                });
+                let event = match recapture_snip_region(&region) {
+                    Ok(image) => snip::recognize(seq, crate::ocr::bgra_frame(image), &ocr_lang),
+                    Err(error) => AppEvent::Ocr {
+                        seq,
+                        result: Err(error),
+                    },
+                };
+                let _ = tx.send(event);
                 wake_ctx.send();
             });
             return;
@@ -5211,7 +5560,7 @@ impl GlosynApp {
         if target == 0 || platform::window_process_id(target) == std::process::id() {
             target = self.previous_foreground;
         }
-        self.start_selection_capture(target);
+        self.start_selection_capture(target, None);
     }
 
     fn capture_selection_from(&mut self, source_hwnd: isize) {
@@ -5223,7 +5572,7 @@ impl GlosynApp {
         {
             return;
         }
-        self.start_selection_capture(source_hwnd);
+        self.start_selection_capture(source_hwnd, None);
     }
 
     fn capture_follow_selection_from(&mut self, source_hwnd: isize) {
@@ -5257,9 +5606,10 @@ impl GlosynApp {
         });
     }
 
-    fn start_selection_capture(&mut self, target: isize) {
+    fn start_selection_capture(&mut self, target: isize, badge: Option<BadgeSelection>) {
         self.suspend_settings();
         let seq = self.next_capture_seq();
+        self.badge_capture = badge.clone();
         if target != 0 && platform::window_process_id(target) != std::process::id() {
             self.previous_foreground = target;
         }
@@ -5272,14 +5622,12 @@ impl GlosynApp {
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(AppEvent::Selection {
-                seq,
-                result: selection::capture_selected_text_detailed(
-                    target,
-                    clipboard_owner,
-                    &cancelled,
-                ),
-            });
+            let result = if badge.is_some_and(|selection| !selection.is_current()) {
+                Err(selection::CaptureError::Cancelled)
+            } else {
+                selection::capture_selected_text_detailed(target, clipboard_owner, &cancelled)
+            };
+            let _ = tx.send(AppEvent::Selection { seq, result });
             wake_ctx.send();
         });
     }
@@ -5625,6 +5973,27 @@ impl GlosynApp {
             service: card.service.name(),
             ..Default::default()
         })
+    }
+
+    pub fn toggle_thinking(&mut self, service: Service) {
+        let Some(card) = self
+            .bubble
+            .cards
+            .iter_mut()
+            .find(|card| card.service == service)
+        else {
+            return;
+        };
+        if card
+            .thinking
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+        {
+            return;
+        }
+        let default_expanded = !self.settings.collapse_llm_thinking;
+        let current = card.thinking_expanded.unwrap_or(default_expanded);
+        card.thinking_expanded = Some(!current);
     }
 
     pub fn choose_primary(&mut self, service: Service) {
@@ -6130,6 +6499,9 @@ impl GlosynApp {
         let next_storage = ui.storage_draft.normalized();
         let storage_changed = next_storage != ui.original_storage;
         let old_dict_dir = config::dictionary_dir();
+        let old_cache_path = config::translation_cache_path();
+        let previous_settings = self.settings.clone();
+        let credentials_edited = !ui.creds.is_empty() || !ui.cleared.is_empty();
         let mut migrated_history = None;
 
         let global_keys_changed = GLOBAL_SHORTCUTS.iter().any(|(id, _, _)| {
@@ -6189,7 +6561,9 @@ impl GlosynApp {
         ui.manual_save = true;
         ui.confirm_discard = false;
         ui.cleared.clear();
-        self.credentials = Credentials::load(&draft.services);
+        let next_credentials = Credentials::load(&draft.services);
+        let keys_changed = credentials_changed(&self.credentials, &next_credentials);
+        self.credentials = next_credentials;
         ui.creds.clear();
         ui.configured = self.credentials.configured();
         ui.saved_at = Some(Instant::now());
@@ -6203,7 +6577,19 @@ impl GlosynApp {
         self.settings = draft;
         self.refresh_active_run_settings();
         diagnostics::set_file_logging(self.settings.diagnostics_logging);
-        self.invalidate_cached_results();
+        let cache_changed = credentials_edited
+            || keys_changed
+            || storage_changed
+            || previous_settings.history_enabled != self.settings.history_enabled
+            || previous_settings.disk_cache_enabled != self.settings.disk_cache_enabled
+            || translation_settings_changed(&previous_settings, &self.settings);
+        if cache_changed {
+            let mut extra_paths = Vec::new();
+            if storage_changed {
+                extra_paths.push(old_cache_path);
+            }
+            self.reset_translation_cache(&extra_paths);
+        }
         if self.bubble.active_scene.is_none()
             && self.bubble.llm_profile_override.as_ref() == Some(&self.settings.llm_profile)
         {
@@ -6430,30 +6816,59 @@ impl GlosynApp {
         }
     }
 
+    fn toggle_panel_from_tray(&mut self) {
+        let recently_focused = self.last_focused
+            || self
+                .last_focused_at
+                .is_some_and(|time| time.elapsed() < Duration::from_millis(550));
+        let visible = matches!(self.mode, Mode::Bubble | Mode::Minimal);
+        if visible
+            && (recently_focused || self.pinned_for_follow() || !self.settings.bubble.auto_hide)
+        {
+            self.suppress_focus_restore_once = true;
+            self.request_hide();
+        } else {
+            self.show_bubble(None);
+        }
+    }
+
+    fn tray_update_action(&mut self) {
+        match self.update_state.clone() {
+            crate::updater::UpdateState::ReadyToRestart { .. } => {
+                self.apply_ready_update(false);
+            }
+            crate::updater::UpdateState::Failed {
+                staged: Some(_), ..
+            } => {
+                self.open_settings_about();
+                self.retry_install_update();
+            }
+            crate::updater::UpdateState::Available(info)
+            | crate::updater::UpdateState::Failed {
+                info: Some(info), ..
+            } if info.asset_url.is_some() => {
+                self.open_settings_about();
+                self.start_update_download(info, true);
+            }
+            crate::updater::UpdateState::Idle
+            | crate::updater::UpdateState::UpToDate { .. }
+            | crate::updater::UpdateState::Failed { .. } => {
+                self.open_settings_about();
+                self.check_updates(true);
+            }
+            _ => {
+                self.open_settings_about();
+            }
+        }
+    }
+
     fn poll_tray(&mut self) -> bool {
         let mut handled = false;
         while let Ok(event) = self.tray_rx.try_recv() {
             handled = true;
             let action = match event {
                 TrayEvent::TogglePanel => {
-                    let recently_focused = self.last_focused
-                        || self
-                            .last_focused_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(550));
-                    let should_hide = (self.mode == Mode::Bubble
-                        && (recently_focused
-                            || self.bubble.pinned
-                            || !self.settings.bubble.auto_hide))
-                        || (self.mode == Mode::Minimal
-                            && (recently_focused
-                                || self.minimal.pinned
-                                || !self.settings.bubble.auto_hide));
-                    if should_hide {
-                        self.suppress_focus_restore_once = true;
-                        self.request_hide();
-                    } else {
-                        self.show_bubble(None);
-                    }
+                    self.toggle_panel_from_tray();
                     self.wake.send();
                     continue;
                 }
@@ -6491,33 +6906,7 @@ impl GlosynApp {
                     self.wake.send();
                 }
                 platform::TrayMenuAction::CheckUpdate => {
-                    match self.update_state.clone() {
-                        crate::updater::UpdateState::ReadyToRestart { .. } => {
-                            self.apply_ready_update(false);
-                        }
-                        crate::updater::UpdateState::Failed {
-                            staged: Some(_), ..
-                        } => {
-                            self.open_settings_about();
-                            self.retry_install_update();
-                        }
-                        crate::updater::UpdateState::Available(info)
-                        | crate::updater::UpdateState::Failed {
-                            info: Some(info), ..
-                        } if info.asset_url.is_some() => {
-                            self.open_settings_about();
-                            self.start_update_download(info, true);
-                        }
-                        crate::updater::UpdateState::Idle
-                        | crate::updater::UpdateState::UpToDate { .. }
-                        | crate::updater::UpdateState::Failed { .. } => {
-                            self.open_settings_about();
-                            self.check_updates(true);
-                        }
-                        _ => {
-                            self.open_settings_about();
-                        }
-                    }
+                    self.tray_update_action();
                     self.wake.send();
                 }
                 platform::TrayMenuAction::Quit => {
@@ -6586,6 +6975,7 @@ impl GlosynApp {
         if recording != self.hotkey_recording {
             ui_dirty |= self.mode == Mode::Settings;
             self.hotkey_recording = recording;
+            self.send_resident(UiToResident::HotkeySuspend(recording));
             if let Some(hotkeys) = &mut self.hotkeys {
                 if recording {
                     hotkeys.suspend();
@@ -6679,6 +7069,7 @@ impl GlosynApp {
             self.handle_app_event(event);
         }
         self.poll_replacement();
+        self.poll_snip_overlay();
 
         if self.settings.update.auto_check && (self.runtime.is_some() || self.lazy_runtime) {
             match self.next_auto_update_check {
@@ -6734,23 +7125,20 @@ impl GlosynApp {
         let theme = previous_theme.0 != self.dark
             || previous_theme.1 != self.active_ui_scale()
             || previous_theme.2 != self.settings.backdrop_style;
-        if previous_selection_paused != self.selection_paused {
-            self.send_resident(UiToResident::SelectionPaused(self.selection_paused));
-        }
         if let Some(connection) = &self.ui_host {
-            let update_label = self
-                .update_state
-                .available_info()
-                .map(|info| format!("新版本 {}（点击更新）", info.tag));
-            let _ = connection.send_ui(UiToResident::TraySync {
-                paused: self.selection_paused,
+            let update_label = tray_update_label(&self.update_state);
+            let state = UiToResident::TraySync {
                 pin_follow: self.settings.pin_follow_selection,
                 minimal: self.settings.minimal_translation,
-                pinned: self.bubble.pinned || self.minimal.pinned,
-                hotkey_errors: self.hotkey_errors.clone(),
+                pinned: self.pinned_for_follow(),
                 update_label,
                 dark: self.dark,
-            });
+            };
+            if self.last_tray_sync.as_ref() != Some(&state)
+                && connection.send_ui(state.clone()).is_ok()
+            {
+                self.last_tray_sync = Some(state);
+            }
         }
         DrainDirty {
             ui: ui_dirty
@@ -6821,10 +7209,14 @@ impl GlosynApp {
         .min()
     }
 
+    pub(crate) fn request_ui_refresh(&mut self) {
+        self.ui_dirty_pending = true;
+        self.wake.send();
+    }
+
     pub fn activation_changed(&mut self, focused: bool) {
         if self.last_focused != focused {
-            self.ui_dirty_pending = true;
-            self.wake.send();
+            self.request_ui_refresh();
         }
         if !focused && self.mode == Mode::Snip {
             self.cancel_snip();
@@ -6892,7 +7284,7 @@ fn ocr_language_options() -> Vec<(String, String)> {
     out
 }
 
-fn recapture_snip_region(region: &LastSnipRegion, ocr_language: &str) -> Result<String, String> {
+fn recapture_snip_region(region: &LastSnipRegion) -> Result<screen::BgraImage, String> {
     let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
     let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
     let monitor = screen::monitor_at_point(center_x, center_y)
@@ -6906,21 +7298,11 @@ fn recapture_snip_region(region: &LastSnipRegion, ocr_language: &str) -> Result<
     {
         return Err("上次选区已超出当前屏幕范围。".into());
     }
-    let image = screen::capture_region(
+    screen::capture_region(
         monitor.x.saturating_add(x as i32),
         monitor.y.saturating_add(y as i32),
         width,
         height,
-    )?;
-    crate::ocr::recognize_bgra_crop_with_language(
-        width,
-        height,
-        image.as_raw(),
-        0,
-        0,
-        width,
-        height,
-        Some(ocr_language),
     )
 }
 
@@ -6953,7 +7335,7 @@ fn build_tray(hotkey_errors: &[String], dark: bool) -> Option<TrayIcon> {
         .ok()
 }
 
-fn build_hotkeys(settings: &Settings) -> Option<Hotkeys> {
+pub(crate) fn build_hotkeys(settings: &Settings) -> Option<Hotkeys> {
     let mut hotkeys = Hotkeys {
         manager: GlobalHotKeyManager::new().ok()?,
         registered: Vec::new(),
@@ -6975,7 +7357,7 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&str, &str, HotkeyAction)] = &[
     (config::HK_MINIMAL, "切换极简模式", HotkeyAction::Minimal),
 ];
 impl Hotkeys {
-    fn configure(&mut self, settings: &Settings, keep_previous_on_error: bool) {
+    pub(crate) fn configure(&mut self, settings: &Settings, keep_previous_on_error: bool) {
         if self.suspended {
             self.resume();
         }
@@ -7181,6 +7563,15 @@ fn letter_code(name: &str) -> Option<Code> {
 
 /// Settings that change what a translation request returns. UI-only settings
 /// (theme, scale, width, logging, ...) must not flush cached results.
+fn credentials_changed(previous: &Credentials, next: &Credentials) -> bool {
+    let previous_names = previous.configured();
+    let next_names = next.configured();
+    previous_names != next_names
+        || previous_names
+            .iter()
+            .any(|name| previous.get(name) != next.get(name))
+}
+
 fn translation_settings_changed(previous: &Settings, next: &Settings) -> bool {
     let mut previous_services = previous.services.clone();
     let mut next_services = next.services.clone();
@@ -7209,21 +7600,8 @@ pub(crate) fn build_trigger_config(settings: &Settings) -> TriggerConfig {
     }
 }
 
-fn build_tray_menu_state(
-    hotkeys: Option<&Hotkeys>,
-    errors: &[String],
-    update_state: &crate::updater::UpdateState,
-    minimal_default: bool,
-    selection_paused: bool,
-    pin_follow_selection: bool,
-) -> platform::TrayMenuState {
-    let eff = hotkeys.map(|h| &h.effective);
-    let resolve = |action| {
-        eff.and_then(|m| m.get(&action))
-            .cloned()
-            .unwrap_or_default()
-    };
-    let update_label = match update_state {
+fn tray_update_label(update_state: &crate::updater::UpdateState) -> Option<String> {
+    match update_state {
         crate::updater::UpdateState::ReadyToRestart { info, .. } => {
             Some(format!("新版本 {} 已就绪（点击重启）", info.tag))
         }
@@ -7243,6 +7621,22 @@ fn build_tray_menu_state(
             }
         }
         _ => None,
+    }
+}
+
+fn build_tray_menu_state(
+    hotkeys: Option<&Hotkeys>,
+    errors: &[String],
+    update_state: &crate::updater::UpdateState,
+    minimal_default: bool,
+    selection_paused: bool,
+    pin_follow_selection: bool,
+) -> platform::TrayMenuState {
+    let eff = hotkeys.map(|h| &h.effective);
+    let resolve = |action| {
+        eff.and_then(|m| m.get(&action))
+            .cloned()
+            .unwrap_or_default()
     };
     platform::TrayMenuState {
         panel_hotkey: resolve(HotkeyAction::Panel),
@@ -7252,7 +7646,7 @@ fn build_tray_menu_state(
         minimal_default,
         selection_paused,
         pin_follow_selection,
-        update_label,
+        update_label: tray_update_label(update_state),
         warning: errors.first().cloned(),
     }
 }
@@ -7748,6 +8142,53 @@ mod tests {
     }
 
     #[test]
+    fn resident_commands_wake_hidden_host_and_clear_only_their_own_warnings() {
+        let mut app = GlosynApp::for_test();
+        let (wake, signals) = Wake::channel();
+        app.wake = wake;
+        app.mode = Mode::Hidden;
+        let resident = app.attach_test_resident();
+        assert_ne!(app.tray_popup_hwnd, 0);
+        assert!(trigger::foreground_epoch().is_some());
+        resident.send_resident(ResidentToUi::OpenPanel).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while signals.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "missing IPC wake");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.drain_events_with_dirty().ui);
+        assert_eq!(app.mode, Mode::Bubble);
+        app.toggle_pin();
+        assert!(app.pinned_for_follow());
+        app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::TogglePanel));
+        assert_eq!(app.mode, Mode::Hidden);
+        assert!(!app.pinned_for_follow());
+        let warning = "快捷键被占用";
+        let errors = |messages| AppEvent::ResidentCommand(ResidentToUi::HotkeyErrors(messages));
+        app.handle_app_event(errors(vec![warning.into()]));
+        assert_eq!(app.notice.as_ref().unwrap().text, warning);
+        app.handle_app_event(errors(vec![]));
+        assert!(app.notice.is_none());
+        app.handle_app_event(errors(vec![warning.into()]));
+        app.notify("其他错误".into(), true);
+        app.handle_app_event(errors(vec![]));
+        assert_eq!(app.notice.as_ref().unwrap().text, "其他错误");
+    }
+
+    #[test]
+    fn visible_edits_coalesce_without_redrawing_on_background_wakes() {
+        let mut app = GlosynApp::for_test();
+        app.wake.send();
+        assert_eq!(app.drain_events_with_dirty(), DrainDirty::default());
+        app.request_ui_refresh();
+        app.request_ui_refresh();
+        let dirty = app.drain_events_with_dirty();
+        assert!(dirty.ui);
+        assert!(!dirty.theme && !dirty.geometry);
+        assert_eq!(app.drain_events_with_dirty(), DrainDirty::default());
+    }
+
+    #[test]
     fn focus_changes_mark_ui_dirty_once() {
         let mut app = GlosynApp::for_test();
         app.last_focused = false;
@@ -7772,6 +8213,7 @@ mod tests {
                 text: "alpha 的译文".into(),
                 detected_lang: "en".into(),
                 dictionary: None,
+                ..Default::default()
             }),
         });
         app.handle_app_event(AppEvent::Lexical {
@@ -7900,11 +8342,61 @@ mod tests {
                 text: "你好".into(),
                 detected_lang: "en".into(),
                 dictionary: None,
+                ..Default::default()
             }),
         });
         assert_eq!(app.minimal_text(), "你好");
         assert!(app.minimal.error.is_none());
         assert!(!app.minimal.loading);
+    }
+
+    #[test]
+    fn stale_badge_commands_cannot_recapture_the_current_foreground() {
+        let mut app = GlosynApp::for_test();
+        let original_seq = app.capture_seq;
+        app.previous_foreground = 55;
+        app.bubble.source = "已有内容".into();
+        for text in [Some("原选区".to_owned()), None] {
+            let badge = BadgeSelection::new(0, text);
+            for command in [
+                ResidentToUi::TranslateBadge(badge.clone()),
+                ResidentToUi::ReplaceBadge(badge),
+            ] {
+                app.handle_app_event(AppEvent::ResidentCommand(command));
+                assert_eq!(app.capture_seq, original_seq);
+                assert_eq!(app.previous_foreground, 55);
+                assert_eq!(app.bubble.source, "已有内容");
+                assert!(app.selection_cancel.is_none());
+                assert!(!app.replacing());
+            }
+        }
+    }
+
+    #[test]
+    fn badge_capture_preserves_recovery_and_does_not_consume_newer_requests() {
+        let mut app = GlosynApp::for_test();
+        let seq = app.next_capture_seq();
+        app.badge_capture = Some(BadgeSelection::new(0, None));
+        app.handle_app_event(AppEvent::Selection {
+            seq: seq.wrapping_sub(1),
+            result: Ok("旧结果".into()),
+        });
+        assert!(app.badge_capture.is_some());
+        let captured = selection::CaptureResult {
+            text: "过期的选区".into(),
+            warning: Some("需要恢复剪贴板".into()),
+        };
+        let result = app.check_badge_capture(seq, Ok(captured), |capture| {
+            (&capture.text, capture.warning.as_deref())
+        });
+        assert!(matches!(
+            result,
+            Err(selection::CaptureError::RecoveryRequired(_))
+        ));
+        assert!(app.badge_capture.is_none());
+        app.badge_capture = Some(BadgeSelection::new(0, None));
+        app.next_capture_seq();
+        assert!(app.badge_capture.is_none());
     }
 
     #[test]
