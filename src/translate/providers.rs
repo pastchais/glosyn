@@ -202,12 +202,9 @@ pub(crate) fn shared_client() -> Result<reqwest::Client, TranslateError> {
 
 /// Default cooldown for [`should_prewarm_now`] so hover/typing bursts trigger
 /// at most one lightweight connection probe per service.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const PREWARM_COOLDOWN: Duration = Duration::from_secs(15);
-#[cfg_attr(not(test), allow(dead_code))]
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn prewarm_attempts() -> &'static Mutex<HashMap<String, Instant>> {
     static ATTEMPTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -216,7 +213,6 @@ fn prewarm_attempts() -> &'static Mutex<HashMap<String, Instant>> {
 /// Returns `true` when `service` may be prewarmed now, recording the attempt.
 /// Callers gate [`prewarm_engine`] with this helper so frequent hover or typing
 /// events do not keep sending packets.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn should_prewarm_now(service: Service, cooldown: Duration) -> bool {
     let now = Instant::now();
     let Ok(mut attempts) = prewarm_attempts().lock() else {
@@ -231,7 +227,6 @@ pub fn should_prewarm_now(service: Service, cooldown: Duration) -> bool {
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn prewarm_origin(url: reqwest::Url) -> Option<reqwest::Url> {
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return None;
@@ -245,7 +240,6 @@ fn prewarm_origin(url: reqwest::Url) -> Option<reqwest::Url> {
 
 /// Resolve the side-effect-free origin to probe. Offline, unknown, and
 /// unconfigured services return `None`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn prewarm_url(service: Service, settings: &Settings, creds: &Credentials) -> Option<reqwest::Url> {
     let remote = |raw: &str| reqwest::Url::parse(raw).ok().and_then(prewarm_origin);
     match service {
@@ -309,6 +303,40 @@ fn prewarm_url(service: Service, settings: &Settings, creds: &Credentials) -> Op
     }
 }
 
+/// The preferred enabled online engine that can be prewarmed with the current
+/// config and credentials. Only the first eligible service is returned so a
+/// hover burst probes one origin instead of every enabled engine.
+pub fn prewarm_target(settings: &Settings, creds: &Credentials) -> Option<Service> {
+    settings
+        .services
+        .active()
+        .find(|service| prewarm_url(*service, settings, creds).is_some())
+}
+
+/// A hedge backup must be a configured online engine rather than a keyless
+/// default web endpoint, so ordinary minimal fallback keeps its existing
+/// deferred-cascade behavior. Custom engines are configured only when both
+/// their endpoint and API key are present.
+pub fn hedge_backup_ready(service: Service, settings: &Settings, creds: &Credentials) -> bool {
+    if matches!(
+        service,
+        Service::Dictionary
+            | Service::SavedResult
+            | Service::IndexTranslate
+            | Service::Google
+            | Service::YoudaoWeb
+    ) {
+        return false;
+    }
+    if prewarm_url(service, settings, creds).is_none() {
+        return false;
+    }
+    match service {
+        Service::Custom(_) => !creds.get(&service.name()).trim().is_empty(),
+        _ => true,
+    }
+}
+
 /// Best-effort TCP/TLS prewarm for an online engine using a credential-free
 /// `HEAD` probe to its origin. Offline, unknown, or unconfigured services are
 /// no-ops. Remote endpoints keep the explicit/system proxy policy (an invalid
@@ -318,7 +346,6 @@ fn prewarm_url(service: Service, settings: &Settings, creds: &Credentials) -> Op
 ///
 /// This performs one probe when called; gate hover/typing triggers with
 /// [`should_prewarm_now`] (for example with [`PREWARM_COOLDOWN`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn prewarm_engine(service: Service, settings: &Settings, creds: &Credentials) {
     let Some(origin) = prewarm_url(service, settings, creds) else {
         return;
@@ -2653,6 +2680,63 @@ mod tests {
                 .as_str(),
             "https://api-free.deepl.com/"
         );
+    }
+
+    #[test]
+    fn prewarm_target_selects_only_the_first_configured_active_service() {
+        let mut settings = Settings::default();
+        settings.services.order = vec![
+            Service::Dictionary.name(),
+            Service::OpenAI.name(),
+            Service::Google.name(),
+            Service::YoudaoWeb.name(),
+        ];
+        settings.services.enabled = settings.services.order.clone();
+        let creds = Credentials::default();
+
+        // Dictionary is offline and OpenAI is unconfigured, so Google is first usable.
+        assert_eq!(
+            prewarm_target(&settings, &creds),
+            Some(Service::Google),
+            "must skip offline/unconfigured entries and select exactly one target"
+        );
+
+        settings
+            .services
+            .move_service(&Service::YoudaoWeb.name(), 0);
+        assert_eq!(
+            prewarm_target(&settings, &creds),
+            Some(Service::YoudaoWeb),
+            "selection must follow user order"
+        );
+
+        settings.services.enabled = vec![Service::Dictionary.name(), Service::OpenAI.name()];
+        assert_eq!(prewarm_target(&settings, &creds), None);
+    }
+
+    #[test]
+    fn hedge_backup_ready_requires_a_configured_online_backup() {
+        let mut settings = Settings::default();
+        settings.services.add_custom();
+        let custom = settings.services.custom.last_mut().unwrap();
+        custom.api.base_url = "http://127.0.0.1:9/v1".into();
+        custom.api.model = "test".into();
+        let custom = Service::Custom(custom.id);
+        let creds = Credentials::default();
+        assert!(!hedge_backup_ready(Service::Dictionary, &settings, &creds));
+        assert!(!hedge_backup_ready(Service::Google, &settings, &creds));
+        assert!(!hedge_backup_ready(Service::YoudaoWeb, &settings, &creds));
+        assert!(!hedge_backup_ready(Service::DeepL, &settings, &creds));
+        assert!(!hedge_backup_ready(custom, &settings, &creds));
+
+        let edits = std::collections::HashMap::from([
+            (keys::DEEPL_KEY.to_owned(), "deepl-key".to_owned()),
+            (custom.name(), "custom-key".to_owned()),
+        ]);
+        let creds = Credentials::default().with_edits(&edits, &std::collections::HashSet::new());
+        assert!(hedge_backup_ready(Service::DeepL, &settings, &creds));
+        assert!(hedge_backup_ready(custom, &settings, &creds));
+        assert!(!hedge_backup_ready(Service::Google, &settings, &creds));
     }
 
     #[tokio::test]

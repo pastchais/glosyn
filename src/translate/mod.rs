@@ -1045,139 +1045,606 @@ pub fn split_text(text: &str) -> Vec<String> {
 }
 
 /// Delay before minimal mode starts a backup engine while the primary is still pending.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MINIMAL_HEDGE_DELAY: Duration = Duration::from_millis(900);
 
-/// Winner (or failure summary) of a hedged minimal-mode request.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HedgeOutcome<T> {
-    Primary(T),
-    Backup(T),
-    Failed(Vec<String>),
+/// Handle used by the app to stop a scheduled hedge backup when the user
+/// explicitly expands minimal mode and the backup is started as a normal task.
+#[derive(Default)]
+pub struct HedgeControl {
+    backup_cancelled: std::sync::atomic::AtomicBool,
 }
 
-/// Race a primary minimal-mode request against a backup and return the first
-/// valid result. See [`run_hedged_minimal_outcome`] for the full semantics.
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn run_hedged_minimal<T, F1, F2, Fut1, Fut2>(
-    delay: Duration,
-    primary: F1,
-    backup: F2,
-    is_valid: impl Fn(&T) -> bool,
-) -> Option<T>
-where
-    F1: FnOnce() -> Fut1,
-    Fut1: Future<Output = Result<T, String>>,
-    F2: FnOnce() -> Fut2,
-    Fut2: Future<Output = Result<T, String>>,
-{
-    match run_hedged_minimal_outcome(delay, primary, backup, is_valid).await {
-        HedgeOutcome::Primary(value) | HedgeOutcome::Backup(value) => Some(value),
-        HedgeOutcome::Failed(_) => None,
+impl HedgeControl {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    pub fn cancel_backup(&self) {
+        self.backup_cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn backup_cancelled(&self) -> bool {
+        self.backup_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-/// Hedge a primary request with a backup engine:
-///
-/// - A valid primary result within `delay` wins and the backup is never started.
-/// - A primary error or invalid result starts the backup immediately.
-/// - A primary still pending after `delay` starts the backup while the primary keeps running.
-/// - The first valid result wins and the slower future is dropped (cancelled) immediately.
-/// - If both candidates fail or return invalid results, every failure is collected in
-///   [`HedgeOutcome::Failed`].
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn run_hedged_minimal_outcome<T, F1, F2, Fut1, Fut2>(
-    delay: Duration,
-    primary: F1,
-    backup: F2,
-    is_valid: impl Fn(&T) -> bool,
-) -> HedgeOutcome<T>
-where
-    F1: FnOnce() -> Fut1,
-    Fut1: Future<Output = Result<T, String>>,
-    F2: FnOnce() -> Fut2,
-    Fut2: Future<Output = Result<T, String>>,
-{
-    let mut primary = Some(Box::pin(primary()));
-    let mut backup_factory = Some(backup);
-    let mut backup_fut: Option<Pin<Box<Fut2>>> = None;
+/// Shared race state for the two streaming minimal candidates. The first
+/// candidate to produce non-whitespace content claims the win atomically.
+struct HedgeRace {
+    winner: std::sync::Mutex<Option<Service>>,
+}
+
+impl HedgeRace {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            winner: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn winner(&self) -> Option<Service> {
+        *self.winner.lock().expect("hedge winner mutex poisoned")
+    }
+
+    fn claim(&self, service: Service) -> bool {
+        let mut winner = self.winner.lock().expect("hedge winner mutex poisoned");
+        match *winner {
+            Some(current) => current == service,
+            None => {
+                *winner = Some(service);
+                true
+            }
+        }
+    }
+
+    fn withdraw(&self, service: Service) {
+        let mut winner = self.winner.lock().expect("hedge winner mutex poisoned");
+        if *winner == Some(service) {
+            *winner = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct HedgeSinkState {
+    pacer: Option<StreamPacer>,
+    buffered_offset: Option<usize>,
+    buffered_text: String,
+}
+
+/// Routes one candidate engine's deltas into the UI only once it wins the race.
+/// Before a winner exists, deltas (including whitespace-only prefixes) are
+/// buffered so a losing candidate never produces any UI event.
+struct HedgeCandidateSink {
+    service: Service,
+    run_id: u64,
+    tx: UnboundedSender<RunEvent>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    race: std::sync::Arc<HedgeRace>,
+    state: std::sync::Mutex<HedgeSinkState>,
+}
+
+impl HedgeCandidateSink {
+    fn new(
+        service: Service,
+        run_id: u64,
+        tx: UnboundedSender<RunEvent>,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+        race: std::sync::Arc<HedgeRace>,
+    ) -> Self {
+        Self {
+            service,
+            run_id,
+            tx,
+            wake,
+            race,
+            state: std::sync::Mutex::new(HedgeSinkState::default()),
+        }
+    }
+
+    fn push_pacer(&self, state: &mut HedgeSinkState, offset: usize, text: String) {
+        let pacer = state.pacer.get_or_insert_with(|| {
+            StreamPacer::new(
+                self.tx.clone(),
+                self.wake.clone(),
+                self.run_id,
+                self.service,
+            )
+        });
+        pacer.push(offset, text);
+    }
+
+    fn emit(&self, offset: usize, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("hedge sink mutex poisoned");
+        match self.race.winner() {
+            Some(winner) if winner != self.service => return,
+            Some(_) => {
+                self.push_pacer(&mut state, offset, text);
+                return;
+            }
+            None => {}
+        }
+        if state.buffered_offset.is_none() {
+            state.buffered_offset = Some(offset);
+        }
+        state.buffered_text.push_str(&text);
+        if state.buffered_text.trim().is_empty() {
+            return;
+        }
+        if !self.race.claim(self.service) {
+            state.buffered_offset = None;
+            state.buffered_text.clear();
+            return;
+        }
+        let start = state.buffered_offset.take().unwrap_or(offset);
+        let buffered = std::mem::take(&mut state.buffered_text);
+        self.push_pacer(&mut state, start, buffered);
+    }
+
+    /// A provider can finish a chunk without emitting deltas (for example a
+    /// non-streaming engine). Valid completed text still claims the win.
+    fn on_content_ready(&self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if !self.race.claim(self.service) {
+            return;
+        }
+        let mut state = self.state.lock().expect("hedge sink mutex poisoned");
+        state.buffered_offset = None;
+        state.buffered_text.clear();
+    }
+
+    fn finish_chunk(&self) {
+        let mut state = self.state.lock().expect("hedge sink mutex poisoned");
+        if let Some(pacer) = state.pacer.take() {
+            pacer.finish();
+        }
+        if self.race.winner() != Some(self.service) {
+            state.buffered_offset = None;
+            state.buffered_text.clear();
+        }
+    }
+
+    fn reset(&self, offset: usize, text: String) {
+        if text.is_empty() || self.race.winner() != Some(self.service) {
+            return;
+        }
+        send_streaming_event(
+            &self.tx,
+            self.wake.as_ref(),
+            self.run_id,
+            self.service,
+            offset,
+            text,
+        );
+    }
+}
+
+struct HedgeCandidateOutput {
+    result: Result<ProviderResult, TranslateError>,
+    partial: String,
+}
+
+async fn run_hedge_candidate(
+    service: Service,
+    req: Request,
+    settings: Settings,
+    creds: Credentials,
+    chunks: Vec<(String, String)>,
+    sink: std::sync::Arc<HedgeCandidateSink>,
+) -> HedgeCandidateOutput {
+    let mut completed = String::new();
+    let mut detected = String::new();
+    let mut dictionary = None;
+    let mut chunks = chunks.into_iter().peekable();
+    while let Some((before, chunk)) = chunks.next() {
+        let chunk_req = Request {
+            text: chunk,
+            ..req.clone()
+        };
+        let start = completed.len();
+        let separator = if start == 0 { "" } else { before.as_str() };
+        let emit = |offset: usize, mut text: String| {
+            if text.is_empty() {
+                return;
+            }
+            let offset = if offset == 0 {
+                text.insert_str(0, separator);
+                start
+            } else {
+                start + separator.len() + offset
+            };
+            if offset >= MAX_RESULT_BYTES {
+                return;
+            }
+            let len = truncate_utf8(&text, MAX_RESULT_BYTES - offset).len();
+            text.truncate(len);
+            sink.emit(offset, text);
+        };
+        let result = providers::translate(service, &chunk_req, &settings, &creds, &emit).await;
+        sink.finish_chunk();
+        match result {
+            Ok(result) => {
+                if !result.detected_lang.is_empty() {
+                    detected = result.detected_lang;
+                }
+                if result.dictionary.is_some() {
+                    dictionary = result.dictionary;
+                }
+                completed.push_str(separator);
+                completed.push_str(&result.text);
+                if completed.len() > MAX_RESULT_BYTES {
+                    return HedgeCandidateOutput {
+                        result: Err(TranslateError::Message("译文过长，已停止生成。".into())),
+                        partial: truncate_utf8(&completed, MAX_RESULT_BYTES).to_string(),
+                    };
+                }
+                sink.on_content_ready(&result.text);
+                if chunks.peek().is_some() {
+                    // The final chunk text can differ from its preview (e.g. trimmed quotes).
+                    let mut text = result.text;
+                    text.insert_str(0, separator);
+                    if start < MAX_RESULT_BYTES {
+                        let len = truncate_utf8(&text, MAX_RESULT_BYTES - start).len();
+                        text.truncate(len);
+                        sink.reset(start, text);
+                    }
+                }
+            }
+            Err(error) => {
+                return HedgeCandidateOutput {
+                    result: Err(error),
+                    partial: completed,
+                };
+            }
+        }
+    }
+    HedgeCandidateOutput {
+        result: Ok(ProviderResult {
+            text: completed,
+            detected_lang: detected,
+            dictionary,
+        }),
+        partial: String::new(),
+    }
+}
+
+type HedgeFuture = Pin<Box<dyn Future<Output = HedgeCandidateOutput> + Send>>;
+type HedgeBackupJob = (
+    Service,
+    Request,
+    Settings,
+    Credentials,
+    Vec<(String, String)>,
+    std::sync::Arc<HedgeCandidateSink>,
+);
+
+fn emit_hedge_winner_terminal(
+    tx: &UnboundedSender<RunEvent>,
+    wake: &dyn Fn(),
+    run_id: u64,
+    winner: Service,
+    output: HedgeCandidateOutput,
+) {
+    match output.result {
+        Ok(result) => {
+            let _ = tx.send(RunEvent::Done {
+                run_id,
+                service: winner,
+                result: Box::new(result),
+            });
+        }
+        Err(error) => {
+            let _ = tx.send(RunEvent::Failed {
+                run_id,
+                service: winner,
+                message: if error.is_skip() {
+                    String::new()
+                } else {
+                    error.user_message()
+                },
+                partial: output.partial,
+            });
+        }
+    }
+    wake();
+}
+
+/// Neither candidate produced valid content. Emit one terminal event for the
+/// whole hedge; the app suppresses the other started candidate card to a
+/// terminal empty state when it handles this event.
+fn emit_hedge_exhausted(
+    tx: &UnboundedSender<RunEvent>,
+    wake: &dyn Fn(),
+    run_id: u64,
+    primary: Service,
+    backup: Service,
+    primary_output: HedgeCandidateOutput,
+    backup_output: HedgeCandidateOutput,
+) {
+    let error_message = |output: &HedgeCandidateOutput| match &output.result {
+        Err(error) if !error.is_skip() => Some(error.user_message()),
+        _ => None,
+    };
+    if let Some(message) = error_message(&primary_output) {
+        let _ = tx.send(RunEvent::Failed {
+            run_id,
+            service: primary,
+            message,
+            partial: primary_output.partial,
+        });
+    } else if let Some(message) = error_message(&backup_output) {
+        let _ = tx.send(RunEvent::Failed {
+            run_id,
+            service: backup,
+            message,
+            partial: backup_output.partial,
+        });
+    } else {
+        match primary_output.result {
+            Ok(result) => {
+                let _ = tx.send(RunEvent::Done {
+                    run_id,
+                    service: primary,
+                    result: Box::new(result),
+                });
+            }
+            Err(_) => {
+                let _ = tx.send(RunEvent::Failed {
+                    run_id,
+                    service: primary,
+                    message: String::new(),
+                    partial: primary_output.partial,
+                });
+            }
+        }
+    }
+    wake();
+}
+
+struct HedgePlan {
+    run_id: u64,
+    primary: Service,
+    backup: Service,
+    req: Request,
+    settings: Settings,
+    creds: Credentials,
+    tx: UnboundedSender<RunEvent>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    chunks: Vec<(String, String)>,
+    control: std::sync::Arc<HedgeControl>,
+}
+
+/// Stream a minimal online translation with one alternate engine: the backup
+/// starts after `delay` without a valid first delta, or immediately when the
+/// primary fails. The first candidate to emit valid content wins and continues;
+/// the loser is dropped. Losing candidates emit no UI events.
+async fn hedge_minimal_stream(plan: HedgePlan, delay: Duration) {
+    let HedgePlan {
+        run_id,
+        primary,
+        backup,
+        req,
+        settings,
+        creds,
+        tx,
+        wake,
+        chunks,
+        control,
+    } = plan;
+    let _ = tx.send(RunEvent::Started {
+        run_id,
+        service: primary,
+    });
+    wake();
+    let race = HedgeRace::new();
+    let primary_sink = std::sync::Arc::new(HedgeCandidateSink::new(
+        primary,
+        run_id,
+        tx.clone(),
+        wake.clone(),
+        race.clone(),
+    ));
+    let backup_sink = std::sync::Arc::new(HedgeCandidateSink::new(
+        backup,
+        run_id,
+        tx.clone(),
+        wake.clone(),
+        race.clone(),
+    ));
+    let backup_job: HedgeBackupJob = (
+        backup,
+        req.clone(),
+        settings.clone(),
+        creds.clone(),
+        chunks.clone(),
+        backup_sink,
+    );
+
+    let mut primary_fut: Option<HedgeFuture> = Some(Box::pin(run_hedge_candidate(
+        primary,
+        req,
+        settings,
+        creds,
+        chunks,
+        primary_sink,
+    )));
+    let mut backup_fut: Option<HedgeFuture> = None;
+    let mut backup_pending = Some(backup_job);
+    let mut backup_started = false;
     let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = Some(Box::pin(tokio::time::sleep(delay)));
-    let mut errors: Vec<String> = Vec::new();
+    let mut primary_done: Option<HedgeCandidateOutput> = None;
+    let mut backup_done: Option<HedgeCandidateOutput> = None;
+
+    let start_backup = |backup_started: &mut bool,
+                        backup_fut: &mut Option<HedgeFuture>,
+                        backup_pending: &mut Option<HedgeBackupJob>| {
+        if control.backup_cancelled() {
+            return;
+        }
+        if !*backup_started {
+            *backup_started = true;
+            let _ = tx.send(RunEvent::Started {
+                run_id,
+                service: backup,
+            });
+            wake();
+        }
+        if let Some((service, req, settings, creds, chunks, sink)) = backup_pending.take() {
+            *backup_fut = Some(Box::pin(run_hedge_candidate(
+                service, req, settings, creds, chunks, sink,
+            )));
+        }
+    };
 
     poll_fn(|cx| {
         loop {
-            let primary_polled = primary.as_mut().map(|future| future.as_mut().poll(cx));
-            match primary_polled {
-                Some(Poll::Ready(Ok(value))) if is_valid(&value) => {
-                    primary = None;
-                    backup_fut = None;
-                    return Poll::Ready(HedgeOutcome::Primary(value));
-                }
-                Some(Poll::Ready(Ok(_))) => {
-                    primary = None;
-                    errors.push("首选引擎返回了无效结果。".into());
-                    start_backup(&mut backup_factory, &mut backup_fut);
-                    timer = None;
-                    continue;
-                }
-                Some(Poll::Ready(Err(message))) => {
-                    primary = None;
-                    errors.push(message);
-                    start_backup(&mut backup_factory, &mut backup_fut);
-                    timer = None;
-                    continue;
-                }
-                Some(Poll::Pending) | None => {}
-            }
-
-            let backup_polled = backup_fut.as_mut().map(|future| future.as_mut().poll(cx));
-            match backup_polled {
-                Some(Poll::Ready(Ok(value))) if is_valid(&value) => {
-                    primary = None;
-                    backup_fut = None;
-                    return Poll::Ready(HedgeOutcome::Backup(value));
-                }
-                Some(Poll::Ready(Ok(_))) => {
-                    backup_fut = None;
-                    errors.push("备选引擎返回了无效结果。".into());
-                }
-                Some(Poll::Ready(Err(message))) => {
-                    backup_fut = None;
-                    errors.push(message);
-                }
-                Some(Poll::Pending) | None => {}
-            }
-
-            if let Some(sleep) = timer.as_mut() {
-                let fired = sleep.as_mut().poll(cx).is_ready();
-                if fired {
-                    timer = None;
-                    start_backup(&mut backup_factory, &mut backup_fut);
-                    continue;
+            if control.backup_cancelled() {
+                timer = None;
+                backup_fut = None;
+                backup_pending = None;
+                backup_done = None;
+                race.withdraw(backup);
+                if let Some(output) = primary_done.take() {
+                    emit_hedge_winner_terminal(&tx, wake.as_ref(), run_id, primary, output);
+                    return Poll::Ready(());
                 }
             }
+            if let Some(winner) = race.winner() {
+                timer = None;
+                if winner == primary {
+                    backup_fut = None;
+                    let outcome = if let Some(output) = primary_done.take() {
+                        Some(output)
+                    } else if let Some(fut) = primary_fut.as_mut() {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(output) => {
+                                primary_fut = None;
+                                Some(output)
+                            }
+                            Poll::Pending => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(output) = outcome {
+                        emit_hedge_winner_terminal(&tx, wake.as_ref(), run_id, winner, output);
+                        return Poll::Ready(());
+                    }
+                    return Poll::Pending;
+                }
+                primary_fut = None;
+                let outcome = if let Some(output) = backup_done.take() {
+                    Some(output)
+                } else if let Some(fut) = backup_fut.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(output) => {
+                            backup_fut = None;
+                            Some(output)
+                        }
+                        Poll::Pending => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(output) = outcome {
+                    emit_hedge_winner_terminal(&tx, wake.as_ref(), run_id, winner, output);
+                    return Poll::Ready(());
+                }
+                return Poll::Pending;
+            }
 
-            if primary.is_none() && backup_fut.is_none() && backup_factory.is_none() {
-                return Poll::Ready(HedgeOutcome::Failed(std::mem::take(&mut errors)));
+            if let Some(fut) = primary_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(output) => {
+                        primary_fut = None;
+                        if control.backup_cancelled() {
+                            emit_hedge_winner_terminal(&tx, wake.as_ref(), run_id, primary, output);
+                            return Poll::Ready(());
+                        }
+                        let valid_result =
+                            matches!(&output.result, Ok(result) if !result.text.trim().is_empty());
+                        if (!valid_result || !race.claim(primary))
+                            && backup_fut.is_none()
+                            && backup_done.is_none()
+                        {
+                            start_backup(&mut backup_started, &mut backup_fut, &mut backup_pending);
+                            timer = None;
+                        }
+                        primary_done = Some(output);
+                        continue;
+                    }
+                    Poll::Pending => {}
+                }
+                if race.winner().is_some() {
+                    continue;
+                }
+            }
+
+            if let Some(fut) = backup_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(output) => {
+                        backup_fut = None;
+                        let valid_result =
+                            matches!(&output.result, Ok(result) if !result.text.trim().is_empty());
+                        if valid_result {
+                            let _ = race.claim(backup);
+                        }
+                        backup_done = Some(output);
+                        continue;
+                    }
+                    Poll::Pending => {}
+                }
+                if race.winner().is_some() {
+                    continue;
+                }
+            }
+
+            if let Some(sleep) = timer.as_mut()
+                && sleep.as_mut().poll(cx).is_ready()
+            {
+                timer = None;
+                if !control.backup_cancelled()
+                    && race.winner().is_none()
+                    && backup_fut.is_none()
+                    && backup_done.is_none()
+                {
+                    start_backup(&mut backup_started, &mut backup_fut, &mut backup_pending);
+                    continue;
+                }
+            }
+
+            if primary_done.is_some() && backup_done.is_some() {
+                let primary_output = primary_done.take().expect("primary outcome present");
+                let backup_output = backup_done.take().expect("backup outcome present");
+                emit_hedge_exhausted(
+                    &tx,
+                    wake.as_ref(),
+                    run_id,
+                    primary,
+                    backup,
+                    primary_output,
+                    backup_output,
+                );
+                return Poll::Ready(());
             }
             return Poll::Pending;
         }
     })
-    .await
+    .await;
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn start_backup<F, Fut>(factory: &mut Option<F>, slot: &mut Option<Pin<Box<Fut>>>)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future,
-{
-    if slot.is_none()
-        && let Some(make) = factory.take()
-    {
-        *slot = Some(Box::pin(make()));
-    }
+fn hedge_eligible(primary: Service, backup: Service, req: &Request) -> bool {
+    primary != backup
+        && !matches!(primary, Service::Dictionary | Service::SavedResult)
+        && !matches!(backup, Service::Dictionary | Service::SavedResult)
+        && !req.polish
+        && !req.translation_only
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1916,6 +2383,9 @@ pub fn run_refine(
 
 /// Start all enabled translators concurrently. Each service gets its own task
 /// and reports progress through `tx`, invoking `wake` after every event.
+///
+/// When `hedge_backup` is provided for a minimal online translation, the single
+/// enabled online service races that backup with a 900 ms first-delta hedge.
 pub fn run(
     run_id: u64,
     req: Request,
@@ -1923,6 +2393,7 @@ pub fn run(
     creds: Credentials,
     tx: UnboundedSender<RunEvent>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    hedge: Option<(Service, std::sync::Arc<HedgeControl>)>,
 ) -> Vec<(Service, tokio::task::JoinHandle<()>)> {
     let mut boundary = String::new();
     let chunks: Vec<_> = split_text(&req.text)
@@ -1939,8 +2410,19 @@ pub fn run(
             Some((before, body.to_owned()))
         })
         .collect();
+    let active: Vec<_> = settings.services.active().collect();
+    let online_active: Vec<_> = active
+        .iter()
+        .copied()
+        .filter(|service| !matches!(service, Service::Dictionary | Service::SavedResult))
+        .collect();
+    let hedge =
+        hedge.and_then(|(backup, control)| {
+            (online_active.len() == 1 && hedge_eligible(online_active[0], backup, &req))
+                .then_some((online_active[0], backup, control))
+        });
     let mut handles = Vec::new();
-    for service in settings.services.active() {
+    for service in active {
         let req = req.clone();
         // Dictionary eligibility is defined for the whole query; splitting long
         // whitespace can turn an unsupported sentence into unrelated word hits.
@@ -1953,6 +2435,31 @@ pub fn run(
         let creds = creds.clone();
         let tx = tx.clone();
         let wake = wake.clone();
+        let hedge_for_service = hedge.as_ref().and_then(|(primary, backup, control)| {
+            (*primary == service).then(|| (*backup, control.clone()))
+        });
+        if let Some((backup, control)) = hedge_for_service {
+            let handle = tokio::spawn(async move {
+                hedge_minimal_stream(
+                    HedgePlan {
+                        run_id,
+                        primary: service,
+                        backup,
+                        req,
+                        settings,
+                        creds,
+                        tx,
+                        wake,
+                        chunks,
+                        control,
+                    },
+                    MINIMAL_HEDGE_DELAY,
+                )
+                .await;
+            });
+            handles.push((service, handle));
+            continue;
+        }
         handles.push((
             service,
             tokio::spawn(async move {
@@ -2078,14 +2585,6 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
 
     fn refine_request(instruction: &str) -> RefineRequest {
         RefineRequest {
@@ -2757,137 +3256,429 @@ mod tests {
         assert_eq!(MINIMAL_HEDGE_DELAY, Duration::from_millis(900));
     }
 
-    #[tokio::test]
-    async fn hedged_primary_fast_valid_skips_backup_entirely() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
+    #[test]
+    fn hedge_eligibility_limits_to_online_non_polish_translation() {
+        let req = Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
         };
-        let backup_started = Arc::new(AtomicBool::new(false));
-        let flag = backup_started.clone();
-        let outcome = run_hedged_minimal_outcome(
-            Duration::from_millis(200),
-            || async { Ok::<_, String>("快速首选".to_owned()) },
-            move || {
-                flag.store(true, Ordering::SeqCst);
-                async { Ok::<_, String>("备选".to_owned()) }
-            },
-            |value: &String| !value.is_empty(),
+        assert!(hedge_eligible(Service::Google, Service::YoudaoWeb, &req));
+        assert!(!hedge_eligible(Service::Dictionary, Service::Google, &req));
+        assert!(!hedge_eligible(Service::Google, Service::SavedResult, &req));
+        assert!(!hedge_eligible(Service::Google, Service::Google, &req));
+        let polish = Request {
+            polish: true,
+            ..req.clone()
+        };
+        assert!(!hedge_eligible(
+            Service::Google,
+            Service::YoudaoWeb,
+            &polish
+        ));
+        let replacing = Request {
+            translation_only: true,
+            ..req
+        };
+        assert!(!hedge_eligible(
+            Service::Google,
+            Service::YoudaoWeb,
+            &replacing
+        ));
+    }
+
+    fn hedge_test_request() -> Request {
+        Request {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-HANS".into(),
+            translation_only: false,
+            polish: false,
+        }
+    }
+
+    fn hedge_test_settings(primary_url: &str, backup_url: &str) -> (Settings, Service, Service) {
+        let mut settings = Settings::default();
+        let primary = settings.services.add_custom_preset(
+            "Primary",
+            &format!("{primary_url}/v1"),
+            "test-model",
+        );
+        let backup = settings.services.add_custom_preset(
+            "Backup",
+            &format!("{backup_url}/v1"),
+            "test-model",
+        );
+        (settings, primary, backup)
+    }
+
+    async fn write_sse(socket: &mut tokio::net::TcpStream, deltas: &[&str]) {
+        use tokio::io::AsyncWriteExt;
+        let mut body = String::new();
+        for delta in deltas {
+            let content = serde_json::to_string(delta).unwrap();
+            body.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":{content}}}}}]}}\n\n"
+            ));
+        }
+        body.push_str("data: [DONE]\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn write_status(socket: &mut tokio::net::TcpStream, status: &str) {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    fn spawn_sse_server(
+        listener: tokio::net::TcpListener,
+        deltas: Vec<&'static str>,
+        delay_before_body: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (mut socket, _, _) = crate::app::workflow_tests::receive_request(&listener).await;
+            if !delay_before_body.is_zero() {
+                tokio::time::sleep(delay_before_body).await;
+            }
+            write_sse(&mut socket, &deltas).await;
+        })
+    }
+
+    fn spawn_status_server(
+        listener: tokio::net::TcpListener,
+        status: &'static str,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (mut socket, _, _) = crate::app::workflow_tests::receive_request(&listener).await;
+            write_status(&mut socket, status).await;
+        })
+    }
+
+    async fn run_hedge_case(
+        settings: Settings,
+        primary: Service,
+        backup: Service,
+        delay: Duration,
+    ) -> Vec<RunEvent> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let chunks = vec![(String::new(), hedge_test_request().text.clone())];
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            hedge_minimal_stream(
+                HedgePlan {
+                    run_id: 21,
+                    primary,
+                    backup,
+                    req: hedge_test_request(),
+                    settings,
+                    creds: Credentials::default(),
+                    tx,
+                    wake: std::sync::Arc::new(|| {}),
+                    chunks,
+                    control: HedgeControl::new(),
+                },
+                delay,
+            ),
         )
-        .await;
-        assert_eq!(outcome, HedgeOutcome::Primary("快速首选".to_owned()));
-        assert!(!backup_started.load(Ordering::SeqCst));
+        .await
+        .unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
     }
 
     #[tokio::test]
-    async fn hedged_slow_primary_triggers_backup_and_cancels_primary() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let primary_dropped = Arc::new(AtomicBool::new(false));
-        let dropped = primary_dropped.clone();
-        let started = Instant::now();
-        let outcome = run_hedged_minimal_outcome(
-            Duration::from_millis(40),
-            move || async move {
-                let _guard = DropFlag(dropped);
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                Ok::<_, String>("慢首选".to_owned())
-            },
-            || async {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                Ok::<_, String>("快备选".to_owned())
-            },
-            |value: &String| !value.is_empty(),
-        )
-        .await;
-        let elapsed = started.elapsed();
-        assert_eq!(outcome, HedgeOutcome::Backup("快备选".to_owned()));
-        assert!(elapsed >= Duration::from_millis(35), "elapsed {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(300), "elapsed {elapsed:?}");
+    async fn hedged_primary_first_delta_wins_skips_backup_and_preserves_offsets() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server = spawn_sse_server(primary_listener, vec!["你", "好"], Duration::ZERO);
+        let backup_probe = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(250), backup_listener.accept())
+                .await
+                .is_ok()
+        });
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(500)).await;
+        primary_server.await.unwrap();
+
+        let mut streamed = String::new();
+        let mut expected_offset = 0usize;
+        let mut done = None;
+        for event in &events {
+            match event {
+                RunEvent::Started { service, .. } => assert_eq!(*service, primary),
+                RunEvent::Streaming {
+                    service,
+                    offset,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(*service, primary);
+                    assert_eq!(*offset, expected_offset);
+                    expected_offset += text.len();
+                    streamed.push_str(text);
+                }
+                RunEvent::Done {
+                    service, result, ..
+                } => {
+                    assert_eq!(*service, primary);
+                    assert_eq!(result.text, "你好");
+                    done = Some(());
+                }
+                RunEvent::Failed { .. } => panic!("primary should win without failure"),
+            }
+        }
+        assert_eq!(streamed, "你好");
+        assert!(done.is_some());
         assert!(
-            primary_dropped.load(Ordering::SeqCst),
-            "slow primary must be cancelled as soon as the backup wins"
+            !backup_probe.await.unwrap(),
+            "backup must not start when the primary emits a valid first delta"
+        );
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, RunEvent::Started { service, .. } if *service == backup)
+            )
         );
     }
 
     #[tokio::test]
-    async fn hedged_fast_primary_failure_starts_backup_immediately() {
+    async fn hedged_backup_first_delta_wins_and_cancels_primary_without_ui_events() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server =
+            spawn_sse_server(primary_listener, vec!["慢结果"], Duration::from_millis(160));
+        let backup_server = spawn_sse_server(backup_listener, vec!["快"], Duration::ZERO);
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
         let started = Instant::now();
-        let result = run_hedged_minimal(
-            Duration::from_millis(500),
-            || async { Err::<String, String>("首选失败".to_owned()) },
-            || async {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                Ok::<_, String>("备选译文".to_owned())
-            },
-            |value: &String| !value.is_empty(),
-        )
-        .await;
-        assert_eq!(result.as_deref(), Some("备选译文"));
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(40)).await;
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(250), "elapsed {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(35), "elapsed {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "losing primary should be dropped before its late delta: {elapsed:?}"
+        );
+        backup_server.abort();
+        primary_server.abort();
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, RunEvent::Started { service, .. } if *service == backup)
+            )
+        );
+        for event in &events {
+            match event {
+                RunEvent::Started { service, .. } => {
+                    assert!(matches!(*service, s if s == primary || s == backup));
+                }
+                RunEvent::Streaming { service, text, .. } => {
+                    assert_eq!(*service, backup);
+                    assert_eq!(text, "快");
+                }
+                RunEvent::Done {
+                    service, result, ..
+                } => {
+                    assert_eq!(*service, backup);
+                    assert_eq!(result.text, "快");
+                }
+                RunEvent::Failed { .. } => panic!("backup should win"),
+            }
+        }
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                RunEvent::Streaming { service, .. } | RunEvent::Done { service, .. }
+                    if *service == primary
+            )),
+            "cancelled primary must not emit content events"
+        );
     }
 
     #[tokio::test]
-    async fn hedged_invalid_echo_starts_backup_immediately() {
+    async fn hedged_whitespace_prefix_from_loser_emits_no_ui_events() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, _, _) =
+                crate::app::workflow_tests::receive_request(&primary_listener).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"\\n\"}}]}\n\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = socket
+                .write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"\\xe6\\x85\\xa2\"}}]}\n\ndata: [DONE]\n\n",
+                )
+                .await;
+        });
+        let backup_server = spawn_sse_server(backup_listener, vec!["快"], Duration::ZERO);
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(40)).await;
+        backup_server.abort();
+        primary_server.abort();
+
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, RunEvent::Streaming { service, .. } if *service == primary)
+            ),
+            "whitespace-only deltas from a loser must stay hidden"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Done { service, result, .. } if *service == backup && result.text == "快"))
+        );
+    }
+
+    #[tokio::test]
+    async fn hedged_primary_failure_starts_backup_immediately_without_failed_event() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server = spawn_status_server(primary_listener, "500 Internal Server Error");
+        let backup_server = spawn_sse_server(backup_listener, vec!["备选"], Duration::ZERO);
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
         let started = Instant::now();
-        let outcome = run_hedged_minimal_outcome(
-            Duration::from_millis(500),
-            || async { Ok::<_, String>("原样回显".to_owned()) },
-            || async {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                Ok::<_, String>("干净译文".to_owned())
-            },
-            |value: &String| value != "原样回显" && !value.is_empty(),
-        )
-        .await;
-        assert_eq!(outcome, HedgeOutcome::Backup("干净译文".to_owned()));
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(500)).await;
         let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(250), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "elapsed {elapsed:?}");
+        primary_server.await.unwrap();
+        backup_server.await.unwrap();
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, RunEvent::Started { service, .. } if *service == backup)
+            )
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Failed { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Done { service, result, .. } if *service == backup && result.text == "备选"))
+        );
     }
 
     #[tokio::test]
     async fn hedged_backup_failure_keeps_waiting_for_primary() {
-        let outcome = run_hedged_minimal_outcome(
-            Duration::from_millis(10),
-            || async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok::<_, String>("慢但有效".to_owned())
-            },
-            || async { Err::<String, String>("备选失败".to_owned()) },
-            |value: &String| !value.is_empty(),
-        )
-        .await;
-        assert_eq!(outcome, HedgeOutcome::Primary("慢但有效".to_owned()));
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server = spawn_sse_server(
+            primary_listener,
+            vec!["慢但有效"],
+            Duration::from_millis(100),
+        );
+        let backup_server = spawn_status_server(backup_listener, "500 Internal Server Error");
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(30)).await;
+        primary_server.await.unwrap();
+        backup_server.await.unwrap();
+
+        assert!(
+            events.iter().any(
+                |event| matches!(event, RunEvent::Started { service, .. } if *service == backup)
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Done { service, result, .. } if *service == primary && result.text == "慢但有效"))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Failed { .. }))
+        );
     }
 
     #[tokio::test]
-    async fn hedged_both_failures_are_collected() {
-        let outcome = run_hedged_minimal_outcome(
-            Duration::from_millis(500),
-            || async { Err::<String, String>("primary down".to_owned()) },
-            || async { Err::<String, String>("backup down".to_owned()) },
-            |value: &String| !value.is_empty(),
-        )
-        .await;
-        match outcome {
-            HedgeOutcome::Failed(errors) => assert_eq!(
-                errors,
-                vec!["primary down".to_owned(), "backup down".to_owned()]
-            ),
-            other => panic!("unexpected outcome: {other:?}"),
-        }
+    async fn hedged_both_failures_emit_one_terminal_failed_event() {
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let primary_server = spawn_status_server(primary_listener, "500 Internal Server Error");
+        let backup_server = spawn_status_server(backup_listener, "500 Internal Server Error");
+        let (settings, primary, backup) = hedge_test_settings(
+            &format!("http://{primary_addr}"),
+            &format!("http://{backup_addr}"),
+        );
+
+        let started = Instant::now();
+        let events = run_hedge_case(settings, primary, backup, Duration::from_millis(500)).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(300), "elapsed {elapsed:?}");
+        primary_server.await.unwrap();
+        backup_server.await.unwrap();
+
         assert!(
-            run_hedged_minimal(
-                Duration::from_millis(500),
-                || async { Err::<String, String>("x".to_owned()) },
-                || async { Ok::<String, String>(String::new()) },
-                |value: &String| !value.is_empty(),
+            events.iter().any(
+                |event| matches!(event, RunEvent::Started { service, .. } if *service == backup)
             )
-            .await
-            .is_none()
+        );
+        let failed: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, RunEvent::Failed { .. }))
+            .collect();
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(
+            failed[0],
+            RunEvent::Failed { service, message, .. }
+                if *service == primary && message.contains("HTTP 500")
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Done { .. }))
         );
     }
 }

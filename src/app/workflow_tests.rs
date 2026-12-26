@@ -157,6 +157,284 @@ fn minimal_cache_hit_defers_uncached_services_until_the_panel_expands() {
     assert!(!app.has_deferred_services());
 }
 
+fn minimal_hedge_app(services: &[Service], history: bool) -> GlosynApp {
+    let mut app = offline_app();
+    app.settings.history_enabled = history;
+    app.settings.services.enabled = services.iter().map(|service| service.name()).collect();
+    app.settings.services.order = std::iter::once(Service::Dictionary)
+        .chain(services.iter().copied())
+        .map(|service| service.name())
+        .collect();
+    let edits = std::collections::HashMap::from([(
+        crate::keys::DEEPL_KEY.to_owned(),
+        "test-key".to_owned(),
+    )]);
+    app.credentials = app
+        .credentials
+        .with_edits(&edits, &std::collections::HashSet::new());
+    app.mode = Mode::Minimal;
+    app
+}
+
+fn minimal_hedge_run_id(app: &GlosynApp, service: Service) -> u64 {
+    app.bubble
+        .cards
+        .iter()
+        .find(|card| card.service == service)
+        .unwrap()
+        .run_id
+}
+
+fn hedge_card(app: &GlosynApp, service: Service) -> &CardState {
+    app.bubble
+        .cards
+        .iter()
+        .find(|card| card.service == service)
+        .unwrap()
+}
+
+#[test]
+fn minimal_hedge_primary_fast_win_never_retries_backup_from_deferred() {
+    let mut app = minimal_hedge_app(
+        &[Service::Google, Service::DeepL, Service::IndexTranslate],
+        false,
+    );
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+    assert_eq!(
+        app.active_run.as_ref().unwrap().hedge_backup,
+        Some(Service::DeepL)
+    );
+    assert_eq!(
+        app.active_run.as_ref().unwrap().deferred_services,
+        vec![Service::IndexTranslate],
+        "hedge backup must not remain in the normal deferred cascade"
+    );
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::Google,
+    });
+    app.handle_run_event(RunEvent::Streaming {
+        run_id,
+        service: Service::Google,
+        offset: 0,
+        text: "你好".into(),
+    });
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "你好".into(),
+            detected_lang: "en".into(),
+            ..Default::default()
+        }),
+    });
+
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    assert!(
+        !app.translation_handles
+            .contains_key(&Service::IndexTranslate)
+    );
+    assert!(
+        !app.bubble
+            .cards
+            .iter()
+            .any(|card| card.service == Service::DeepL)
+    );
+    assert_eq!(app.minimal.service, Some(Service::Google));
+    assert_eq!(
+        app.active_run.as_ref().unwrap().deferred_services,
+        vec![Service::IndexTranslate]
+    );
+}
+
+#[test]
+fn minimal_hedge_backup_started_does_not_suppress_later_primary_stream_winner() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], true);
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::Google,
+    });
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    assert!(!hedge_card(&app, Service::Google).is_terminal());
+    assert!(!hedge_card(&app, Service::DeepL).is_terminal());
+
+    app.handle_run_event(RunEvent::Streaming {
+        run_id,
+        service: Service::Google,
+        offset: 0,
+        text: "主胜".into(),
+    });
+    assert!(!hedge_card(&app, Service::Google).is_terminal());
+    assert_eq!(hedge_card(&app, Service::Google).text, "主胜");
+    assert!(!hedge_card(&app, Service::Google).is_suppressed());
+    assert!(hedge_card(&app, Service::DeepL).is_terminal());
+    assert!(hedge_card(&app, Service::DeepL).is_suppressed());
+
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::Google,
+        result: Box::new(translate::ProviderResult {
+            text: "主胜".into(),
+            detected_lang: "en".into(),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(app.minimal.service, Some(Service::Google));
+    assert!(hedge_card(&app, Service::Google).complete());
+
+    let request = app.active_run.as_ref().unwrap().request.clone();
+    let settings = app.active_run.as_ref().unwrap().settings.clone();
+    let winner_key = QueryKey::new(&request, Service::Google, &settings);
+    let loser_key = QueryKey::new(&request, Service::DeepL, &settings);
+    assert!(app.translation_cache.get(winner_key).is_some());
+    assert!(app.translation_cache.get(loser_key).is_none());
+}
+
+#[test]
+fn minimal_hedge_whitespace_primary_stream_keeps_backup_winner_visible() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], true);
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::Google,
+    });
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.handle_run_event(RunEvent::Streaming {
+        run_id,
+        service: Service::Google,
+        offset: 0,
+        text: " \n".into(),
+    });
+    assert!(
+        !hedge_card(&app, Service::Google).is_terminal(),
+        "whitespace must not decide the hedge winner"
+    );
+    assert!(
+        !hedge_card(&app, Service::DeepL).is_terminal(),
+        "whitespace must not hide the still-running backup card"
+    );
+
+    app.handle_run_event(RunEvent::Streaming {
+        run_id,
+        service: Service::DeepL,
+        offset: 0,
+        text: "备选".into(),
+    });
+    assert!(hedge_card(&app, Service::Google).is_terminal());
+    assert_eq!(hedge_card(&app, Service::DeepL).text, "备选");
+    assert!(!hedge_card(&app, Service::DeepL).is_terminal());
+
+    app.handle_run_event(RunEvent::Done {
+        run_id,
+        service: Service::DeepL,
+        result: Box::new(translate::ProviderResult {
+            text: "备选".into(),
+            detected_lang: "en".into(),
+            ..Default::default()
+        }),
+    });
+    let backup = hedge_card(&app, Service::DeepL);
+    assert!(backup.complete() && !backup.is_suppressed());
+    assert_eq!(backup.text, "备选");
+    assert_eq!(app.minimal.service, Some(Service::DeepL));
+    assert!(hedge_card(&app, Service::Google).is_suppressed());
+
+    let request = app.active_run.as_ref().unwrap().request.clone();
+    let settings = app.active_run.as_ref().unwrap().settings.clone();
+    let winner_key = QueryKey::new(&request, Service::DeepL, &settings);
+    let loser_key = QueryKey::new(&request, Service::Google, &settings);
+    assert!(app.translation_cache.get(winner_key).is_some());
+    assert!(app.translation_cache.get(loser_key).is_none());
+}
+
+#[test]
+fn minimal_hedge_exhausted_failure_terminalizes_every_started_card() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::Google,
+    });
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.handle_run_event(RunEvent::Failed {
+        run_id,
+        service: Service::Google,
+        message: "primary down".into(),
+        partial: String::new(),
+    });
+
+    let primary = hedge_card(&app, Service::Google);
+    assert!(primary.is_terminal() && !primary.streaming);
+    assert_eq!(primary.error.as_deref(), Some("primary down"));
+    let backup = hedge_card(&app, Service::DeepL);
+    assert!(
+        backup.is_terminal() && !backup.streaming,
+        "started backup card must not remain streaming after hedge exhaustion"
+    );
+    assert!(backup.is_suppressed());
+    assert!(!app.minimal.loading);
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+}
+
+#[test]
+fn minimal_hedge_stop_backup_cancels_the_shared_supervisor() {
+    let mut app = minimal_hedge_app(&[Service::Google, Service::DeepL], false);
+    app.start_translation("hello".into(), "auto".into(), String::new());
+    let run_id = minimal_hedge_run_id(&app, Service::Google);
+
+    app.handle_run_event(RunEvent::Started {
+        run_id,
+        service: Service::DeepL,
+    });
+    app.handle_run_event(RunEvent::Streaming {
+        run_id,
+        service: Service::DeepL,
+        offset: 0,
+        text: "备选".into(),
+    });
+    assert!(app.translation_handles.contains_key(&Service::Google));
+    app.stop_card(Service::DeepL);
+
+    assert!(!app.translation_handles.contains_key(&Service::Google));
+    assert!(!app.translation_handles.contains_key(&Service::DeepL));
+    let backup = hedge_card(&app, Service::DeepL);
+    assert!(backup.is_terminal() && !backup.streaming);
+    assert_eq!(backup.error.as_deref(), Some("已停止生成"));
+}
+
+#[test]
+fn hidden_dismiss_badge_command_keeps_ui_closed() {
+    let mut app = offline_app();
+    app.mode = Mode::Hidden;
+    let revision = app.window_revision;
+    app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::DismissBadge));
+    assert_eq!(app.mode, Mode::Hidden);
+    assert_eq!(
+        app.window_revision, revision,
+        "hidden dismiss must not reveal a window"
+    );
+    assert!(app.whats_new.is_none());
+}
+
 fn finish_dictionary(app: &mut GlosynApp) {
     let job = app
         .translation_handles
