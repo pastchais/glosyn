@@ -1010,6 +1010,7 @@ impl HistoryStore {
 
     /// Record or refresh a lookup at the front of the ring buffer, preserving
     /// any existing star and evicting oldest unstarred entries beyond `MAX_UNSTARRED`.
+    #[cfg(test)]
     pub fn record(&mut self, incoming: HistoryEntry) {
         self.record_with_lookup_increment(incoming, 1);
     }

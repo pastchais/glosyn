@@ -4820,6 +4820,7 @@ impl GlosynApp {
                         ),
                         true,
                     );
+                    self.bubble.last_edit = None;
                     return;
                 }
                 if let Some(action) = chain.action {
@@ -4844,6 +4845,7 @@ impl GlosynApp {
                                 .into(),
                             true,
                         );
+                        self.bubble.last_edit = None;
                         return;
                     }
                     if remainder.is_empty() {
@@ -4852,6 +4854,7 @@ impl GlosynApp {
                                 .into(),
                             false,
                         );
+                        self.bubble.last_edit = None;
                         return;
                     }
                 }

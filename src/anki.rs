@@ -244,7 +244,9 @@ fn build_note_fields(
             } else if is_context_field(&lower) {
                 assigned[idx] = true;
                 context.clone()
-            } else if !assigned_front && (idx == 0 || is_front_field(&lower)) {
+            } else if !assigned_front
+                && (is_front_field(&lower) || (idx == 0 && !is_meaning_field(&lower)))
+            {
                 assigned[idx] = true;
                 assigned_front = true;
                 if has_phonetic_slot {
@@ -271,7 +273,6 @@ fn build_note_fields(
                 .iter()
                 .enumerate()
                 .find(|(idx, _)| !assigned[*idx])
-                .or_else(|| field_names.first().map(|name| (0, name)))
         {
             assigned[idx] = true;
             fields.insert(
@@ -609,6 +610,51 @@ mod tests {
         assert_eq!(custom_schema["IPA"], "ɪˈfemərəl");
         assert_eq!(custom_schema["Notes"], "短暂的 &amp; 瞬息的");
         assert_eq!(custom_schema["Example"], "Beauty is ephemeral.");
+
+        // Meaning/Definition in the first slot must keep the translation, with the word in Word.
+        let meaning_first = build_note_fields(
+            &["Meaning".into(), "Word".into(), "Example".into()],
+            &entry,
+            true,
+        );
+        assert_eq!(meaning_first["Meaning"], "短暂的 &amp; 瞬息的");
+        assert!(meaning_first["Word"].contains("ephemeral &lt;x&gt;"));
+        assert!(!meaning_first["Word"].contains("短暂的"));
+        assert_eq!(meaning_first["Example"], "Beauty is ephemeral.");
+
+        let definition_first = build_note_fields(
+            &[
+                "Definition".into(),
+                "Word".into(),
+                "IPA".into(),
+                "Example".into(),
+            ],
+            &entry,
+            true,
+        );
+        assert_eq!(definition_first["Definition"], "短暂的 &amp; 瞬息的");
+        assert_eq!(definition_first["Word"], "ephemeral &lt;x&gt;");
+        assert_eq!(definition_first["IPA"], "ɪˈfemərəl");
+        assert_eq!(definition_first["Example"], "Beauty is ephemeral.");
+
+        // A schema without a front field must never overwrite phonetics or the meaning slot.
+        let no_front = build_note_fields(
+            &["Meaning".into(), "IPA".into(), "Example".into()],
+            &entry,
+            true,
+        );
+        assert_eq!(no_front["Meaning"], "短暂的 &amp; 瞬息的");
+        assert_eq!(no_front["IPA"], "ɪˈfemərəl");
+        assert_eq!(no_front["Example"], "Beauty is ephemeral.");
+
+        let no_front_phonetic_first = build_note_fields(
+            &["IPA".into(), "Context".into(), "Meaning".into()],
+            &entry,
+            true,
+        );
+        assert_eq!(no_front_phonetic_first["IPA"], "ɪˈfemərəl");
+        assert_eq!(no_front_phonetic_first["Context"], "Beauty is ephemeral.");
+        assert_eq!(no_front_phonetic_first["Meaning"], "短暂的 &amp; 瞬息的");
     }
 
     #[tokio::test]

@@ -2525,6 +2525,22 @@ fn automatic_submission_parses_slash_chain_like_manual_submit() {
 }
 
 #[test]
+fn invalid_slash_command_is_not_retried_automatically_after_notice() {
+    let mut app = offline_app();
+    app.settings.auto_translate_ms = 100;
+    app.bubble.source = "/polish".into();
+    app.bubble.dirty = true;
+    app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(1));
+    app.drain_events();
+    assert!(app.active_run.is_none());
+    assert!(app.notice.as_ref().is_some_and(|n| n.error));
+    assert!(app.pending_translation().is_none());
+
+    app.on_source_edited("/polish hello".into());
+    assert!(app.pending_translation().is_some());
+}
+
+#[test]
 fn typed_cache_preview_defers_network_reroute_and_history_until_submit() {
     let mut app = offline_app();
     app.settings.auto_translate_ms = 5000;
