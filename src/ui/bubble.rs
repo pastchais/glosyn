@@ -2616,6 +2616,117 @@ impl Panel {
             })
     }
 
+    fn open_term_dialog(
+        &self,
+        service: Service,
+        run_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let model = self.model.clone();
+        let app = model.read(cx);
+        let Some(card) = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service && card.run_id == run_id && card.complete())
+        else {
+            return;
+        };
+        let prefill = |text: &str, limit: usize| {
+            let text = text.trim();
+            if text.chars().count() > limit || text.chars().any(char::is_control) {
+                String::new()
+            } else {
+                text.to_owned()
+            }
+        };
+        let source = prefill(&app.bubble.source, 80);
+        let target = prefill(&plain_text(&card.text), 160);
+        let original = cx.new(|ctx| InputState::new(window, ctx).default_value(source));
+        let translated = cx.new(|ctx| InputState::new(window, ctx).default_value(target));
+        let error = Rc::new(RefCell::new(None));
+        let save = {
+            let original = original.clone();
+            let translated = translated.clone();
+            let error = error.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if composing(&original, window, cx) || composing(&translated, window, cx) {
+                    return false;
+                }
+                let source = original.read(cx).value().to_string();
+                let target = translated.read(cx).value().to_string();
+                model.update(cx, |app, _| {
+                    let saved = app.save_result_term(service, run_id, &source, &target);
+                    if !saved {
+                        *error.borrow_mut() = app.notice.as_ref().map(|notice| notice.text.clone());
+                    }
+                    app.request_ui_refresh();
+                    saved
+                })
+            }
+        };
+        window.open_dialog(cx, move |dialog, _, _| {
+            let original = original.clone();
+            let translated = translated.clone();
+            let error = error.clone();
+            let confirm = save.clone();
+            let enter = save.clone();
+            let buttons = row()
+                .w_full()
+                .justify_end()
+                .gap_2()
+                .child(
+                    command("term-cancel", "取消")
+                        .ghost()
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(command("term-confirm", "保存术语").primary().on_click(
+                    move |_, window, cx| {
+                        if confirm(window, cx) {
+                            window.close_dialog(cx);
+                        }
+                    },
+                ));
+            dialog
+                .centered()
+                .w(px(356.))
+                .title("记入术语表")
+                .content(move |content, _, cx| {
+                    let field = |label: &'static str, input: &Entity<InputState>| {
+                        row().gap_2().child(label).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(input).small().w_full()),
+                        )
+                    };
+                    let hint = div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("保存在本机。仅命中时随原文发给支持术语表的模型。");
+                    content.child(
+                        v_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(field("原词", &original))
+                            .child(field("译法", &translated))
+                            .child(hint)
+                            .when_some(error.borrow().clone(), |body, message| {
+                                body.child(
+                                    div().text_xs().text_color(cx.theme().danger).child(message),
+                                )
+                            }),
+                    )
+                })
+                .footer(buttons)
+                .on_ok(move |_, window, cx| enter(window, cx))
+        });
+    }
+
     fn result_cards(&self, cx: &Context<Self>) -> Div {
         let model = self.model.clone();
         let m = model.read(cx);
@@ -2693,6 +2804,20 @@ impl Panel {
                 });
             let can_refine = card.complete() && svc.supports_polish() && !m.bubble.dirty;
             let refine_open = can_refine && self.expanded_refine == Some((svc, card.run_id));
+            if source.complete() && !anchor.collapsed && !m.bubble.dirty && !m.replacing() {
+                let service = source.service;
+                let run_id = source.run_id;
+                secondary = secondary.child(
+                    tool(
+                        format!("remember-term-{id}"),
+                        "book-open",
+                        "记术语 · 确认原词和译法",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_term_dialog(service, run_id, window, cx);
+                    })),
+                );
+            }
             let can_bilingual = card.complete()
                 && !m.replacing()
                 && !m.bubble.dirty
