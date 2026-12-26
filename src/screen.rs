@@ -1,15 +1,23 @@
-//! Screen capture (xcap) and monitor geometry.
+//! Screen capture (GDI BGRA) and monitor geometry.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use windows::Win32::Foundation::POINT;
+use std::mem::MaybeUninit;
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, POINT, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, LOGPIXELSX,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::core::BOOL;
+use windows::core::HRESULT;
 use xcap::Monitor;
+
+/// Four-byte BGRA pixels stored in the existing image buffer type for compatibility.
+pub type BgraImage = RgbaImage;
 
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
@@ -84,8 +92,58 @@ impl MonitorInfo {
 
 #[derive(Clone)]
 pub struct Screenshot {
+    /// Native captures contain packed BGRA pixels. Manually constructed screenshots retain the
+    /// historical RGBA interpretation used by integration tests and external callers.
     pub image: RgbaImage,
     pub monitor: MonitorInfo,
+}
+
+type GetDpiForMonitor = unsafe extern "system" fn(
+    windows::Win32::Graphics::Gdi::HMONITOR,
+    i32,
+    *mut u32,
+    *mut u32,
+) -> HRESULT;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(
+        library_name: windows::core::PCWSTR,
+        file: windows::Win32::Foundation::HANDLE,
+        flags: u32,
+    ) -> HINSTANCE;
+    fn GetProcAddress(
+        module: HINSTANCE,
+        procedure_name: *const u8,
+    ) -> Option<unsafe extern "system" fn()>;
+    fn FreeLibrary(module: HINSTANCE) -> BOOL;
+}
+
+struct ShcoreModule(HINSTANCE);
+
+impl Drop for ShcoreModule {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+fn dpi_query() -> (Option<ShcoreModule>, Option<GetDpiForMonitor>) {
+    let library = unsafe {
+        LoadLibraryExW(
+            windows::core::w!("Shcore.dll"),
+            windows::Win32::Foundation::HANDLE::default(),
+            0x0000_0800,
+        )
+    };
+    if library.0.is_null() {
+        return (None, None);
+    }
+    let module = ShcoreModule(library);
+    let function = unsafe { GetProcAddress(module.0, c"GetDpiForMonitor".as_ptr().cast()) };
+    let function = function.map(|function| unsafe {
+        std::mem::transmute::<unsafe extern "system" fn(), GetDpiForMonitor>(function)
+    });
+    (Some(module), function)
 }
 
 pub fn cursor_position() -> Option<(i32, i32)> {
@@ -114,24 +172,127 @@ fn query_work_area(x: i32, y: i32, width: u32, height: u32) -> (i32, i32, u32, u
     (x, y, width, height)
 }
 
-fn info(monitor: &Monitor) -> Option<MonitorInfo> {
-    let x = monitor.x().ok()?;
-    let y = monitor.y().ok()?;
-    let width = monitor.width().ok()?;
-    let height = monitor.height().ok()?;
-    let (work_x, work_y, work_width, work_height) = query_work_area(x, y, width, height);
-    Some(MonitorInfo {
-        x,
-        y,
-        width,
-        height,
-        work_x,
-        work_y,
-        work_width,
-        work_height,
-        scale: monitor.scale_factor().ok()?,
-        is_primary: monitor.is_primary().unwrap_or(false),
-    })
+fn xcap_monitors() -> Option<Vec<MonitorInfo>> {
+    let monitors = Monitor::all().ok()?;
+    let list = monitors
+        .iter()
+        .filter_map(|monitor| {
+            let x = monitor.x().ok()?;
+            let y = monitor.y().ok()?;
+            let width = monitor.width().ok()?;
+            let height = monitor.height().ok()?;
+            let (work_x, work_y, work_width, work_height) = query_work_area(x, y, width, height);
+            Some(MonitorInfo {
+                x,
+                y,
+                width,
+                height,
+                work_x,
+                work_y,
+                work_width,
+                work_height,
+                scale: monitor.scale_factor().ok()?,
+                is_primary: monitor.is_primary().unwrap_or(false),
+            })
+        })
+        .collect::<Vec<_>>();
+    (!list.is_empty()).then_some(list)
+}
+
+struct MonitorEnumeration {
+    monitors: Vec<MonitorInfo>,
+    dpi: Option<GetDpiForMonitor>,
+    fallback_dpi: u32,
+}
+
+unsafe extern "system" fn collect_monitor(
+    handle: windows::Win32::Graphics::Gdi::HMONITOR,
+    device: windows::Win32::Graphics::Gdi::HDC,
+    _: *mut RECT,
+    context: LPARAM,
+) -> BOOL {
+    let output = unsafe { &mut *(context.0 as *mut MonitorEnumeration) };
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(handle, &mut monitor) }.as_bool() {
+        return BOOL(1);
+    }
+    let bounds = monitor.rcMonitor;
+    let work = monitor.rcWork;
+    let mut x_dpi = output.fallback_dpi;
+    let mut y_dpi = output.fallback_dpi;
+    if let Some(get_dpi) = output.dpi
+        && unsafe { get_dpi(handle, 0, &mut x_dpi, &mut y_dpi) } == S_OK
+        && x_dpi > 0
+        && y_dpi > 0
+    {
+        output.monitors.push(MonitorInfo {
+            x: bounds.left,
+            y: bounds.top,
+            width: bounds.right.saturating_sub(bounds.left) as u32,
+            height: bounds.bottom.saturating_sub(bounds.top) as u32,
+            work_x: work.left,
+            work_y: work.top,
+            work_width: work.right.saturating_sub(work.left) as u32,
+            work_height: work.bottom.saturating_sub(work.top) as u32,
+            scale: x_dpi as f32 / 96.0,
+            is_primary: monitor.dwFlags & 1 != 0,
+        });
+        return BOOL(1);
+    }
+    let dpi = if device.0.is_null() {
+        output.fallback_dpi
+    } else {
+        unsafe { GetDeviceCaps(Some(device), LOGPIXELSX) as u32 }
+    };
+    output.monitors.push(MonitorInfo {
+        x: bounds.left,
+        y: bounds.top,
+        width: bounds.right.saturating_sub(bounds.left) as u32,
+        height: bounds.bottom.saturating_sub(bounds.top) as u32,
+        work_x: work.left,
+        work_y: work.top,
+        work_width: work.right.saturating_sub(work.left) as u32,
+        work_height: work.bottom.saturating_sub(work.top) as u32,
+        scale: dpi.max(1) as f32 / 96.0,
+        is_primary: monitor.dwFlags & 1 != 0,
+    });
+    BOOL(1)
+}
+
+struct ScreenDc(windows::Win32::Graphics::Gdi::HDC);
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe { ReleaseDC(None, self.0) };
+    }
+}
+
+struct CaptureDc {
+    handle: windows::Win32::Graphics::Gdi::HDC,
+}
+
+impl Drop for CaptureDc {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteDC(self.handle) };
+    }
+}
+
+struct CaptureBitmap {
+    handle: windows::Win32::Graphics::Gdi::HBITMAP,
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    previous: Option<windows::Win32::Graphics::Gdi::HGDIOBJ>,
+}
+
+impl Drop for CaptureBitmap {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            unsafe { SelectObject(self.dc, previous) };
+        }
+        let _ = unsafe { DeleteObject(self.handle.into()) };
+    }
 }
 
 fn cached_monitors() -> Option<Vec<MonitorInfo>> {
@@ -145,9 +306,43 @@ fn cached_monitors() -> Option<Vec<MonitorInfo>> {
             return Some(guard.1.clone());
         }
     }
-    let list: Vec<_> = Monitor::all().ok()?.iter().filter_map(info).collect();
+    let _shcore;
+    let (shcore, dpi) = dpi_query();
+    _shcore = shcore;
+    let device = ScreenDc(unsafe { GetDC(None) });
+    if device.0.0.is_null() {
+        let list = xcap_monitors()?;
+        let mut guard = cache.lock().ok()?;
+        *guard = (Instant::now(), list);
+        return Some(guard.1.clone());
+    }
+    let fallback_dpi = unsafe { GetDeviceCaps(Some(device.0), LOGPIXELSX) }.max(1) as u32;
+    let mut context = MonitorEnumeration {
+        monitors: Vec::new(),
+        dpi,
+        fallback_dpi,
+    };
+    let enumerated = unsafe {
+        EnumDisplayMonitors(
+            Some(device.0),
+            None,
+            Some(collect_monitor),
+            LPARAM(&mut context as *mut MonitorEnumeration as isize),
+        )
+    }
+    .as_bool();
+    if !enumerated {
+        let list = xcap_monitors()?;
+        let mut guard = cache.lock().ok()?;
+        *guard = (Instant::now(), list);
+        return Some(guard.1.clone());
+    }
+    let list = context.monitors;
     if list.is_empty() {
-        return None;
+        let list = xcap_monitors()?;
+        let mut guard = cache.lock().ok()?;
+        *guard = (Instant::now(), list);
+        return Some(guard.1.clone());
     }
     let mut guard = cache.lock().ok()?;
     if guard.0 <= started {
@@ -210,45 +405,128 @@ pub fn monitor_at_cursor() -> Option<MonitorInfo> {
 
 /// Capture the whole monitor that currently contains the cursor.
 pub fn capture_at_cursor() -> std::result::Result<Screenshot, String> {
-    let monitors = Monitor::all().map_err(|err| format!("无法枚举显示器：{err}"))?;
-    if monitors.is_empty() {
-        return Err("没有找到可用的显示器".to_owned());
-    }
-    let cursor = cursor_position();
-    let mut chosen: Option<&Monitor> = None;
-    for monitor in &monitors {
-        let (x, y, width, height) = (
-            monitor.x().unwrap_or(0),
-            monitor.y().unwrap_or(0),
-            monitor.width().unwrap_or(0),
-            monitor.height().unwrap_or(0),
-        );
-        if let Some((cx, cy)) = cursor
-            && cx >= x
-            && cy >= y
-            && cx < x + width as i32
-            && cy < y + height as i32
-        {
-            chosen = Some(monitor);
-            break;
-        }
-    }
-    let monitor = chosen
-        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
-        .unwrap_or(&monitors[0]);
-    let info = info(monitor).ok_or_else(|| "无法读取显示器信息".to_owned())?;
-    let image = monitor
-        .capture_image()
-        .map_err(|err| format!("截图失败：{err}"))?;
+    let info = monitor_at_cursor().ok_or_else(|| "无法枚举可用显示器".to_owned())?;
+    let image = capture_region(info.x, info.y, info.width, info.height)?;
     Ok(Screenshot {
         image,
         monitor: info,
     })
 }
 
+pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<BgraImage, String> {
+    let width_i32 = i32::try_from(width).map_err(|_| "截图宽度超出 Windows 支持范围".to_owned())?;
+    let height_i32 =
+        i32::try_from(height).map_err(|_| "截图高度超出 Windows 支持范围".to_owned())?;
+    let length = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "截图尺寸过大".to_owned())?;
+    if width == 0 || height == 0 {
+        return Err("截图区域为空".to_owned());
+    }
+    let screen = ScreenDc(unsafe { GetDC(None) });
+    if screen.0.0.is_null() {
+        return Err("无法获取桌面绘图设备".to_owned());
+    }
+    let dc = CaptureDc {
+        handle: unsafe { CreateCompatibleDC(Some(screen.0)) },
+    };
+    if dc.handle.0.is_null() {
+        return Err("无法创建截图设备上下文".to_owned());
+    }
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width_i32,
+            biHeight: -height_i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = std::ptr::null_mut();
+    let bitmap = unsafe {
+        CreateDIBSection(
+            Some(dc.handle),
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut pixels,
+            None,
+            0,
+        )
+    }
+    .map_err(|error| format!("无法分配截图像素缓冲：{error}"))?;
+    let mut bitmap = CaptureBitmap {
+        handle: bitmap,
+        dc: dc.handle,
+        previous: None,
+    };
+    let previous = unsafe { SelectObject(dc.handle, bitmap.handle.into()) };
+    if previous.0.is_null() || previous.0 as isize == -1 {
+        return Err("无法选择截图位图".to_owned());
+    }
+    bitmap.previous = Some(previous);
+    if pixels.is_null() {
+        return Err("截图位图没有可写像素缓冲".to_owned());
+    }
+    if unsafe {
+        windows::Win32::Graphics::Gdi::BitBlt(
+            dc.handle,
+            0,
+            0,
+            width_i32,
+            height_i32,
+            Some(screen.0),
+            x,
+            y,
+            SRCCOPY,
+        )
+    }
+    .is_err()
+    {
+        return Err("桌面区域复制失败".to_owned());
+    }
+    let mut bytes = Vec::<MaybeUninit<u8>>::with_capacity(length);
+    unsafe { bytes.set_len(length) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.cast::<u8>(), bytes.as_mut_ptr().cast(), length)
+    };
+    set_alpha_opaque(&mut bytes);
+    let pointer = bytes.as_mut_ptr().cast::<u8>();
+    let capacity = bytes.capacity();
+    std::mem::forget(bytes);
+    let bytes = unsafe { Vec::from_raw_parts(pointer, length, capacity) };
+    RgbaImage::from_raw(width, height, bytes).ok_or_else(|| "无法构建 BGRA 截图".to_owned())
+}
+
+fn set_alpha_opaque(bytes: &mut [MaybeUninit<u8>]) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel[3].write(0xff);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_bgra_pixels_receive_opaque_alpha() {
+        let mut pixels = [
+            MaybeUninit::new(0x10),
+            MaybeUninit::new(0x20),
+            MaybeUninit::new(0x30),
+            MaybeUninit::new(0),
+            MaybeUninit::new(0x40),
+            MaybeUninit::new(0x50),
+            MaybeUninit::new(0x60),
+            MaybeUninit::new(0),
+        ];
+        set_alpha_opaque(&mut pixels);
+        let values = pixels.map(|value| unsafe { value.assume_init() });
+        assert_eq!(values, [0x10, 0x20, 0x30, 0xff, 0x40, 0x50, 0x60, 0xff]);
+    }
 
     #[test]
     fn converts_physical_to_logical_with_monitor_origin() {

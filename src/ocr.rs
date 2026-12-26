@@ -1,33 +1,38 @@
 //! Offline OCR through the Windows Media OCR engine (WinRT).
 
 use image::RgbaImage;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::Duration;
 use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::HSTRING;
+use windows::core::{GUID, HRESULT, HSTRING, Interface};
 
 pub fn available_languages() -> Vec<(String, String)> {
-    OcrEngine::AvailableRecognizerLanguages()
-        .ok()
-        .and_then(|languages| {
-            (0..languages.Size().ok()?)
-                .map(|index| {
-                    let language = languages.GetAt(index).ok()?;
-                    Some((
-                        language.LanguageTag().ok()?.to_string(),
-                        language.DisplayName().ok()?.to_string(),
-                    ))
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .unwrap_or_default()
+    for _ in 0..2 {
+        let (reply, result) = mpsc::sync_channel(1);
+        let Ok((generation, sender)) = worker_sender() else {
+            continue;
+        };
+        if sender.send(WorkerRequest::Languages(reply)).is_err() {
+            reset_worker(generation);
+            continue;
+        }
+        if let Ok(Ok(languages)) = result.recv() {
+            return languages;
+        }
+        reset_worker(generation);
+    }
+    Vec::new()
 }
 
-fn engine(language_tag: Option<&str>) -> std::result::Result<OcrEngine, String> {
-    let available = OcrEngine::AvailableRecognizerLanguages()
-        .map_err(|error| format!("无法枚举系统 OCR 语言包：{error}"))?;
+fn engine(
+    language_tag: Option<&str>,
+    available: &[(String, String)],
+) -> std::result::Result<OcrEngine, String> {
     if let Some(tag) = language_tag.filter(|tag| !tag.trim().is_empty() && *tag != "auto") {
         let language = Language::CreateLanguage(&HSTRING::from(tag))
             .map_err(|error| format!("无法选择 OCR 语言 {tag}：{error}"))?;
@@ -35,17 +40,12 @@ fn engine(language_tag: Option<&str>) -> std::result::Result<OcrEngine, String> 
             .map_err(|_| format!("未安装 OCR 语言包 {tag}。"));
     }
     if let Ok(profile) = OcrEngine::TryCreateFromUserProfileLanguages() {
-        let mut zh_hans = false;
-        let mut english = false;
-        for index in 0..available.Size().unwrap_or_default() {
-            if let Ok(language) = available.GetAt(index)
-                && let Ok(tag) = language.LanguageTag()
-            {
-                let tag = tag.to_string().to_ascii_lowercase();
-                zh_hans |= tag.starts_with("zh-hans");
-                english |= tag.starts_with("en-");
-            }
-        }
+        let zh_hans = available
+            .iter()
+            .any(|(tag, _)| tag.to_ascii_lowercase().starts_with("zh-hans"));
+        let english = available
+            .iter()
+            .any(|(tag, _)| tag.to_ascii_lowercase().starts_with("en-"));
         if zh_hans && english {
             return OcrEngine::TryCreateFromLanguage(
                 &Language::CreateLanguage(&HSTRING::from("zh-Hans"))
@@ -55,22 +55,22 @@ fn engine(language_tag: Option<&str>) -> std::result::Result<OcrEngine, String> 
         }
         return Ok(profile);
     }
-    for index in 0..available.Size().unwrap_or_default() {
-        let Ok(language) = available.GetAt(index) else {
-            continue;
-        };
-        if language
-            .LanguageTag()
-            .is_ok_and(|tag| tag.to_string().to_ascii_lowercase().starts_with("zh-hans"))
+    for (tag, _) in available {
+        if tag.to_ascii_lowercase().starts_with("zh-hans")
+            && let Ok(language) = Language::CreateLanguage(&HSTRING::from(tag))
             && let Ok(engine) = OcrEngine::TryCreateFromLanguage(&language)
         {
             return Ok(engine);
         }
     }
     let mut errors = Vec::new();
-    for index in 0..available.Size().unwrap_or_default() {
-        let Ok(language) = available.GetAt(index) else {
-            continue;
+    for (tag, _) in available {
+        let language = match Language::CreateLanguage(&HSTRING::from(tag)) {
+            Ok(language) => language,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
         };
         match OcrEngine::TryCreateFromLanguage(&language) {
             Ok(engine) => return Ok(engine),
@@ -88,22 +88,110 @@ pub fn recognize_with_language(
     image: &RgbaImage,
     language_tag: Option<&str>,
 ) -> std::result::Result<String, String> {
-    let width = image.width();
-    let height = image.height();
-    if width == 0 || height == 0 {
-        return Err("截图区域为空".to_owned());
-    }
+    recognize_pixels(
+        image.width(),
+        image.height(),
+        image.as_raw(),
+        language_tag,
+        false,
+    )
+}
 
-    // OCR runs on a fresh worker thread for every capture. COM apartment
-    // initialization is per-thread, so it must happen here rather than once
-    // in whichever thread happened to run first.
+pub fn recognize_bgra_with_language(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    language_tag: Option<&str>,
+) -> std::result::Result<String, String> {
+    recognize_pixels(width, height, bgra, language_tag, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recognize_bgra_crop_with_language(
+    source_width: u32,
+    source_height: u32,
+    bgra: &[u8],
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    language_tag: Option<&str>,
+) -> Result<String, String> {
+    if left == 0 && top == 0 && width == source_width && height == source_height {
+        return recognize_bgra_with_language(width, height, bgra, language_tag);
+    }
+    let crop = crop_bgra(source_width, source_height, bgra, left, top, width, height)?;
+    recognize_bgra_with_language(width, height, &crop, language_tag)
+}
+
+enum WorkerRequest {
+    Languages(mpsc::SyncSender<Result<Vec<(String, String)>, String>>),
+    Recognize {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        language_tag: String,
+        reply: mpsc::SyncSender<Result<String, String>>,
+    },
+}
+
+struct WorkerSlot {
+    generation: u64,
+    sender: mpsc::Sender<WorkerRequest>,
+}
+
+static OCR_WORKER: OnceLock<Mutex<Option<WorkerSlot>>> = OnceLock::new();
+static NEXT_WORKER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn worker_sender() -> Result<(u64, mpsc::Sender<WorkerRequest>), String> {
+    let worker = OCR_WORKER.get_or_init(|| Mutex::new(None));
+    let mut worker = worker.lock().map_err(|error| error.to_string())?;
+    if let Some(slot) = worker.as_ref() {
+        return Ok((slot.generation, slot.sender.clone()));
+    }
+    let (sender, receiver) = mpsc::channel();
+    let (ready, initialized) = mpsc::sync_channel(1);
+    let generation = NEXT_WORKER_GENERATION.fetch_add(1, Ordering::Relaxed);
+    std::thread::Builder::new()
+        .name("glosyn-ocr".into())
+        .spawn(move || worker_loop(receiver, ready, generation))
+        .map_err(|error| format!("无法启动 OCR 工作线程：{error}"))?;
+    initialized
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("OCR 工作线程未能初始化 COM MTA：{error}"))??;
+    *worker = Some(WorkerSlot {
+        generation,
+        sender: sender.clone(),
+    });
+    Ok((generation, sender))
+}
+
+fn reset_worker(generation: u64) {
+    if let Some(worker) = OCR_WORKER.get()
+        && let Ok(mut worker) = worker.lock()
+        && worker
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation)
+    {
+        *worker = None;
+    }
+}
+
+fn worker_loop(
+    receiver: mpsc::Receiver<WorkerRequest>,
+    ready: mpsc::SyncSender<Result<(), String>>,
+    generation: u64,
+) {
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if init.0 < 0 && init != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-        return Err(format!(
+    if init.is_err() {
+        let _ = ready.send(Err(format!(
             "OCR 线程 COM 初始化失败（0x{:08X}）",
             init.0 as u32
-        ));
+        )));
+        reset_worker(generation);
+        return;
     }
+    let _ = ready.send(Ok(()));
     struct ComUninit(bool);
     impl Drop for ComUninit {
         fn drop(&mut self) {
@@ -112,128 +200,425 @@ pub fn recognize_with_language(
             }
         }
     }
-    let _com = ComUninit(init.is_ok());
-
-    let run = || -> std::result::Result<String, String> {
-        let engine = engine(language_tag)?;
-        let max_dimension = OcrEngine::MaxImageDimension()
-            .map_err(|error| format!("无法读取 OCR 图片尺寸限制：{error}"))?;
-        if max_dimension == 0 {
-            return Err("系统 OCR 返回了无效的图片尺寸上限。".into());
-        }
-        let resized;
-        let image = if image.width() > max_dimension || image.height() > max_dimension {
-            let scale = (max_dimension as f64 / image.width() as f64)
-                .min(max_dimension as f64 / image.height() as f64);
-            let width = (image.width() as f64 * scale).round().max(1.0) as u32;
-            let height = (image.height() as f64 * scale).round().max(1.0) as u32;
-            resized = image::imageops::resize(
-                image,
+    let _com = ComUninit(true);
+    let mut languages: Option<Vec<(String, String)>> = None;
+    let mut engines = HashMap::<String, OcrEngine>::new();
+    while let Ok(command) = receiver.recv_timeout(Duration::from_secs(60)) {
+        match command {
+            WorkerRequest::Languages(reply) => {
+                let result = match languages.as_ref() {
+                    Some(languages) => Ok(languages.clone()),
+                    None => {
+                        let result = enumerate_languages();
+                        if let Ok(current) = &result {
+                            languages = Some(current.clone());
+                        }
+                        result
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            WorkerRequest::Recognize {
                 width,
                 height,
-                image::imageops::FilterType::Triangle,
-            );
-            &resized
-        } else {
-            image
-        };
-        let writer = DataWriter::new().map_err(|error| error.to_string())?;
-        writer
-            .WriteBytes(image.as_raw())
-            .map_err(|error| error.to_string())?;
-        let buffer = writer.DetachBuffer().map_err(|error| error.to_string())?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-            &buffer,
-            BitmapPixelFormat::Rgba8,
-            image.width() as i32,
-            image.height() as i32,
-        )
-        .map_err(|error| error.to_string())?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .map_err(|error| error.to_string())?
-            .get()
-            .map_err(|error| error.to_string())?;
-        let lines = result.Lines().map_err(|error| error.to_string())?;
-        let mut boxes =
-            Vec::with_capacity(lines.Size().map_err(|error| error.to_string())? as usize);
-        for line in lines {
-            let text =
-                clean_cjk_spaces(&line.Text().map_err(|error| error.to_string())?.to_string());
-            if text.is_empty() {
-                continue;
+                pixels,
+                language_tag,
+                reply,
+            } => {
+                let result = recognize_on_worker(
+                    width,
+                    height,
+                    &pixels,
+                    &language_tag,
+                    &mut languages,
+                    &mut engines,
+                );
+                let _ = reply.send(result);
             }
-            let mut bounds: Option<(f32, f32, f32, f32)> = None;
-            let mut word_boxes = Vec::new();
-            let mut word_count = None;
-            if let Ok(words) = line.Words() {
-                word_count = words.Size().ok();
-                for word in words {
-                    let Ok(rect) = word.BoundingRect() else {
-                        continue;
-                    };
-                    let right = rect.X + rect.Width;
-                    let bottom = rect.Y + rect.Height;
-                    if !right.is_finite()
-                        || !bottom.is_finite()
-                        || rect.Width <= 0.0
-                        || rect.Height <= 0.0
-                    {
-                        continue;
-                    }
-                    if let Ok(value) = word.Text() {
-                        word_boxes.push(OcrLineBox {
-                            text: clean_cjk_spaces(&value.to_string()),
-                            x: rect.X,
-                            y: rect.Y,
-                            width: rect.Width,
-                            height: rect.Height,
-                        });
-                    }
-                    bounds = Some(match bounds {
-                        Some((x, y, far_x, far_y)) => (
-                            x.min(rect.X),
-                            y.min(rect.Y),
-                            far_x.max(right),
-                            far_y.max(bottom),
-                        ),
-                        None => (rect.X, rect.Y, right, bottom),
+        }
+    }
+    reset_worker(generation);
+}
+
+fn recognize_pixels(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    language_tag: Option<&str>,
+    bgra: bool,
+) -> Result<String, String> {
+    if width == 0 || height == 0 {
+        return Err("截图区域为空".to_owned());
+    }
+    let expected = pixel_bytes(width, height)?;
+    let source = pixels
+        .get(..expected)
+        .ok_or_else(|| "OCR 图片像素数据不足".to_owned())?;
+    let mut owned = source.to_vec();
+    if !bgra {
+        for pixel in owned.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    }
+    let tag = language_tag
+        .filter(|tag| !tag.trim().is_empty() && !tag.eq_ignore_ascii_case("auto"))
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let owned = std::sync::Arc::<[u8]>::from(owned);
+    for _ in 0..2 {
+        let (generation, sender) = worker_sender()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        let command = WorkerRequest::Recognize {
+            width,
+            height,
+            pixels: owned.to_vec(),
+            language_tag: tag.clone(),
+            reply,
+        };
+        if sender.send(command).is_err() {
+            reset_worker(generation);
+            continue;
+        }
+        match result.recv() {
+            Ok(result) => return result,
+            Err(_) => {
+                reset_worker(generation);
+            }
+        }
+    }
+    Err("OCR 工作线程在请求完成前退出。".into())
+}
+
+fn enumerate_languages() -> Result<Vec<(String, String)>, String> {
+    let languages = OcrEngine::AvailableRecognizerLanguages().map_err(|error| error.to_string())?;
+    (0..languages.Size().map_err(|error| error.to_string())?)
+        .map(|index| {
+            let language = languages.GetAt(index).map_err(|error| error.to_string())?;
+            Ok((
+                language
+                    .LanguageTag()
+                    .map_err(|error| error.to_string())?
+                    .to_string(),
+                language
+                    .DisplayName()
+                    .map_err(|error| error.to_string())?
+                    .to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn recognize_on_worker(
+    mut width: u32,
+    mut height: u32,
+    pixels: &[u8],
+    language_tag: &str,
+    languages: &mut Option<Vec<(String, String)>>,
+    engines: &mut HashMap<String, OcrEngine>,
+) -> Result<String, String> {
+    let available = match languages.as_ref() {
+        Some(languages) => languages.clone(),
+        None => {
+            let available = enumerate_languages()?;
+            *languages = Some(available.clone());
+            available
+        }
+    };
+    let engine = if let Some(engine) = engines.get(language_tag) {
+        engine.clone()
+    } else {
+        let engine = match engine(Some(language_tag), &available) {
+            Ok(engine) => engine,
+            Err(initial_error) => {
+                let available = enumerate_languages()?;
+                *languages = Some(available.clone());
+                engine(Some(language_tag), &available).map_err(|_| initial_error)?
+            }
+        };
+        engines.insert(language_tag.to_owned(), engine.clone());
+        engine
+    };
+    let max_dimension = OcrEngine::MaxImageDimension().map_err(|error| error.to_string())?;
+    if max_dimension == 0 {
+        return Err("系统 OCR 返回了无效的图片尺寸上限。".into());
+    }
+    let (scaled_width, scaled_height) = scaled_dimensions(width, height, max_dimension)?;
+    let mut resized;
+    let image = if scaled_width != width || scaled_height != height {
+        let original = RgbaImage::from_raw(width, height, pixels.to_vec())
+            .ok_or_else(|| "OCR 图片像素数据不足".to_owned())?;
+        let mut original = original;
+        for pixel in original.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        resized = image::imageops::resize(
+            &original,
+            scaled_width,
+            scaled_height,
+            image::imageops::FilterType::Triangle,
+        );
+        for pixel in resized.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        width = scaled_width;
+        height = scaled_height;
+        resized.as_raw().as_slice()
+    } else {
+        pixels
+    };
+    let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, width as i32, height as i32)
+        .map_err(|error| error.to_string())?;
+    {
+        let buffer = bitmap
+            .LockBuffer(BitmapBufferAccessMode::Write)
+            .map_err(|error| error.to_string())?;
+        let plane = buffer
+            .GetPlaneDescription(0)
+            .map_err(|error| error.to_string())?;
+        let reference = buffer
+            .CreateReference()
+            .map_err(|error| error.to_string())?;
+        let access = MemoryBufferByteAccess::query(&reference)?;
+        let mut destination = std::ptr::null_mut();
+        let mut capacity = 0;
+        access.get_buffer(&mut destination, &mut capacity)?;
+        if destination.is_null() || capacity as usize > isize::MAX as usize {
+            return Err("Windows OCR 返回空白位图缓冲。".into());
+        }
+        let destination = unsafe { std::slice::from_raw_parts_mut(destination, capacity as usize) };
+        copy_bgra_rows(
+            width,
+            height,
+            image,
+            plane.StartIndex,
+            plane.Stride,
+            destination,
+        )?;
+    }
+    let result = engine
+        .RecognizeAsync(&bitmap)
+        .map_err(|error| error.to_string())?
+        .get()
+        .map_err(|error| error.to_string())?;
+    let lines = result.Lines().map_err(|error| error.to_string())?;
+    let mut boxes = Vec::with_capacity(lines.Size().map_err(|error| error.to_string())? as usize);
+    for line in lines {
+        let text = clean_cjk_spaces(&line.Text().map_err(|error| error.to_string())?.to_string());
+        if text.is_empty() {
+            continue;
+        }
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        let mut word_boxes = Vec::new();
+        let mut word_count = None;
+        if let Ok(words) = line.Words() {
+            word_count = words.Size().ok();
+            for word in words {
+                let Ok(rect) = word.BoundingRect() else {
+                    continue;
+                };
+                let right = rect.X + rect.Width;
+                let bottom = rect.Y + rect.Height;
+                if !right.is_finite()
+                    || !bottom.is_finite()
+                    || rect.Width <= 0.0
+                    || rect.Height <= 0.0
+                {
+                    continue;
+                }
+                if let Ok(value) = word.Text() {
+                    word_boxes.push(OcrLineBox {
+                        text: clean_cjk_spaces(&value.to_string()),
+                        x: rect.X,
+                        y: rect.Y,
+                        width: rect.Width,
+                        height: rect.Height,
                     });
                 }
-            }
-            let index = boxes.len() as f32;
-            let (x, y, width, height) = bounds
-                .map(|(x, y, far_x, far_y)| (x, y, (far_x - x).max(1.0), (far_y - y).max(1.0)))
-                .unwrap_or((0.0, index * 35.0, 10.0, 20.0));
-            let row = OcrLineBox {
-                text,
-                x,
-                y,
-                width,
-                height,
-            };
-            if word_count == Some(word_boxes.len() as u32)
-                && let Some(cells) = split_ocr_row(&row, &word_boxes)
-            {
-                boxes.extend(cells);
-            } else {
-                boxes.push(row);
+                bounds = Some(match bounds {
+                    Some((x, y, far_x, far_y)) => (
+                        x.min(rect.X),
+                        y.min(rect.Y),
+                        far_x.max(right),
+                        far_y.max(bottom),
+                    ),
+                    None => (rect.X, rect.Y, right, bottom),
+                });
             }
         }
-        Ok(join_ocr_lines(&boxes))
-    };
-
-    match run() {
-        Ok(text) => {
-            let text = text.trim().to_owned();
-            if text.is_empty() {
-                Err("未识别到文字，请重新框选。".to_owned())
-            } else {
-                Ok(text)
-            }
+        let index = boxes.len() as f32;
+        let (x, y, width, height) = bounds
+            .map(|(x, y, far_x, far_y)| (x, y, (far_x - x).max(1.0), (far_y - y).max(1.0)))
+            .unwrap_or((0.0, index * 35.0, 10.0, 20.0));
+        let row = OcrLineBox {
+            text,
+            x,
+            y,
+            width,
+            height,
+        };
+        if word_count == Some(word_boxes.len() as u32)
+            && let Some(cells) = split_ocr_row(&row, &word_boxes)
+        {
+            boxes.extend(cells);
+        } else {
+            boxes.push(row);
         }
-        Err(err) => Err(format!("系统 OCR 识别失败：{err}")),
     }
+    let text = join_ocr_lines(&boxes).trim().to_owned();
+    if text.is_empty() {
+        Err("未识别到文字，请重新框选。".into())
+    } else {
+        Ok(text)
+    }
+}
+
+struct MemoryBufferByteAccess(*mut std::ffi::c_void);
+
+impl MemoryBufferByteAccess {
+    fn query(reference: &windows::Foundation::IMemoryBufferReference) -> Result<Self, String> {
+        let identifier = GUID::from_values(
+            0x5b0d3235,
+            0x4dba,
+            0x4d44,
+            [0x86, 0x5e, 0x8f, 0x1d, 0x0e, 0x4f, 0xd0, 0x4d],
+        );
+        let pointer = reference.as_raw();
+        let vtable = unsafe { &**(pointer as *mut *const UnknownVTable) };
+        let mut result = std::ptr::null_mut();
+        unsafe { (vtable.query_interface)(pointer, &identifier, &mut result) }
+            .ok()
+            .map_err(|error| error.to_string())?;
+        if result.is_null() {
+            return Err("Windows OCR 未提供位图缓冲接口。".into());
+        }
+        Ok(Self(result))
+    }
+
+    fn get_buffer(&self, destination: &mut *mut u8, capacity: &mut u32) -> Result<(), String> {
+        let vtable = unsafe { &**(self.0 as *mut *const MemoryBufferByteAccessVTable) };
+        unsafe { (vtable.get_buffer)(self.0, destination, capacity) }
+            .ok()
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl Drop for MemoryBufferByteAccess {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let vtable = unsafe { &**(self.0 as *mut *const UnknownVTable) };
+            unsafe { (vtable.release)(self.0) };
+        }
+    }
+}
+
+#[repr(C)]
+struct UnknownVTable {
+    query_interface: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+}
+
+#[repr(C)]
+struct MemoryBufferByteAccessVTable {
+    unknown: UnknownVTable,
+    get_buffer: unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut u8, *mut u32) -> HRESULT,
+}
+
+fn pixel_bytes(width: u32, height: u32) -> Result<usize, String> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "截图尺寸过大".into())
+}
+
+fn scaled_dimensions(width: u32, height: u32, maximum: u32) -> Result<(u32, u32), String> {
+    if width == 0 || height == 0 || maximum == 0 || maximum > i32::MAX as u32 {
+        return Err("系统 OCR 返回了无效的图片尺寸上限。".into());
+    }
+    if width <= maximum && height <= maximum {
+        return Ok((width, height));
+    }
+    let scale = (maximum as f64 / width as f64).min(maximum as f64 / height as f64);
+    let scaled_width = (width as f64 * scale).round().clamp(1.0, maximum as f64) as u32;
+    let scaled_height = (height as f64 * scale).round().clamp(1.0, maximum as f64) as u32;
+    Ok((scaled_width, scaled_height))
+}
+
+fn crop_bgra(
+    source_width: u32,
+    source_height: u32,
+    source: &[u8],
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    if width == 0
+        || height == 0
+        || left
+            .checked_add(width)
+            .is_none_or(|right| right > source_width)
+        || top
+            .checked_add(height)
+            .is_none_or(|bottom| bottom > source_height)
+    {
+        return Err("OCR 裁剪区域超出截图范围。".into());
+    }
+    if source.len() < pixel_bytes(source_width, source_height)? {
+        return Err("OCR 图片像素数据不足".into());
+    }
+    let source_stride = source_width as usize * 4;
+    let row_bytes = width as usize * 4;
+    let mut result = Vec::with_capacity(pixel_bytes(width, height)?);
+    for row in top..top + height {
+        let start = row as usize * source_stride + left as usize * 4;
+        result.extend_from_slice(&source[start..start + row_bytes]);
+    }
+    Ok(result)
+}
+
+fn copy_bgra_rows(
+    width: u32,
+    height: u32,
+    source: &[u8],
+    start_index: i32,
+    stride: i32,
+    destination: &mut [u8],
+) -> Result<(), String> {
+    let row_bytes = width as usize * 4;
+    if source.len() < pixel_bytes(width, height)?
+        || start_index < 0
+        || (stride.unsigned_abs() as usize) < row_bytes
+    {
+        return Err("Windows OCR 位图平面尺寸无效。".into());
+    }
+    for row in 0..height as usize {
+        let offset = (row as i64)
+            .checked_mul(i64::from(stride))
+            .and_then(|offset| i64::from(start_index).checked_add(offset))
+            .ok_or("OCR 位图偏移过大")?;
+        let destination_start =
+            usize::try_from(offset).map_err(|_| "Windows OCR 位图行偏移无效。".to_owned())?;
+        let destination_end = destination_start
+            .checked_add(row_bytes)
+            .ok_or("OCR 位图行尺寸过大")?;
+        let source_start = row.checked_mul(row_bytes).ok_or("截图尺寸过大")?;
+        let source_end = source_start.checked_add(row_bytes).ok_or("截图尺寸过大")?;
+        destination
+            .get_mut(destination_start..destination_end)
+            .ok_or_else(|| "Windows OCR 位图缓冲长度不足。".to_owned())?
+            .copy_from_slice(
+                source
+                    .get(source_start..source_end)
+                    .ok_or_else(|| "OCR 图片像素数据不足".to_owned())?,
+            );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -657,6 +1042,49 @@ pub(crate) fn clean_cjk_spaces(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgra_crop_preserves_channel_order_and_checks_bounds() {
+        let source: Vec<u8> = (0..48).collect();
+        assert_eq!(
+            crop_bgra(4, 3, &source, 1, 1, 2, 2).unwrap(),
+            [
+                20, 21, 22, 23, 24, 25, 26, 27, 36, 37, 38, 39, 40, 41, 42, 43
+            ]
+        );
+        assert!(crop_bgra(4, 3, &source[..47], 0, 0, 4, 3).is_err());
+        assert!(crop_bgra(4, 3, &source, 3, 1, 2, 1).is_err());
+        assert!(crop_bgra(4, 3, &source, 0, 2, 1, 2).is_err());
+        assert!(crop_bgra(4, 3, &source, 0, 0, 0, 1).is_err());
+    }
+
+    #[test]
+    fn bitmap_rows_respect_start_index_and_positive_or_negative_stride() {
+        let source: Vec<u8> = (0..16).collect();
+        let mut padded = vec![0xee; 27];
+        copy_bgra_rows(2, 2, &source, 3, 12, &mut padded).unwrap();
+        assert_eq!(&padded[3..11], &source[..8]);
+        assert_eq!(&padded[15..23], &source[8..]);
+        assert_eq!(&padded[11..15], &[0xee; 4]);
+
+        let mut reversed = vec![0xee; 28];
+        copy_bgra_rows(2, 2, &source, 20, -12, &mut reversed).unwrap();
+        assert_eq!(&reversed[20..28], &source[..8]);
+        assert_eq!(&reversed[8..16], &source[8..]);
+        assert!(copy_bgra_rows(2, 2, &source, -1, 8, &mut padded).is_err());
+        assert!(copy_bgra_rows(2, 2, &source, 3, 7, &mut padded).is_err());
+        assert!(copy_bgra_rows(2, 2, &source, 24, -12, &mut reversed).is_err());
+    }
+
+    #[test]
+    fn oversized_images_scale_within_the_recognizer_limit() {
+        assert_eq!(scaled_dimensions(1920, 1080, 4096).unwrap(), (1920, 1080));
+        assert_eq!(scaled_dimensions(8192, 4096, 4096).unwrap(), (4096, 2048));
+        assert_eq!(scaled_dimensions(1, 8192, 4096).unwrap(), (1, 4096));
+        assert!(scaled_dimensions(0, 10, 4096).is_err());
+        assert!(scaled_dimensions(10, 10, 0).is_err());
+        assert!(pixel_bytes(u32::MAX, u32::MAX).is_err());
+    }
 
     #[test]
     fn removes_spaces_between_cjk_and_keeps_latin_spaces() {

@@ -178,8 +178,36 @@ struct CaptureStrategies {
 }
 
 impl CaptureStrategies {
+    #[cfg(test)]
     fn lookup(&self, exe: &str, now: Instant) -> Option<CaptureStrategy> {
         let mut entries = self.entries.lock().expect("selection strategy cache");
+        Self::lookup_locked(&mut entries, exe, now)
+    }
+
+    fn lookup_or_seed(&self, exe: &str, now: Instant) -> Option<CaptureStrategy> {
+        let mut entries = self.entries.lock().expect("selection strategy cache");
+        if entries.iter().any(|entry| entry.exe == exe) {
+            return Self::lookup_locked(&mut entries, exe, now);
+        }
+        if !known_clipboard_process(exe) {
+            return None;
+        }
+        if entries.len() == STRATEGY_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(StrategyEntry {
+            exe: exe.to_owned(),
+            observed_at: now,
+            strategy: CaptureStrategy::ClipboardFallback,
+        });
+        Some(CaptureStrategy::ClipboardFallback)
+    }
+
+    fn lookup_locked(
+        entries: &mut VecDeque<StrategyEntry>,
+        exe: &str,
+        now: Instant,
+    ) -> Option<CaptureStrategy> {
         let index = entries.iter().rposition(|entry| entry.exe == exe)?;
         let entry = entries.remove(index)?;
         let strategy = if now.duration_since(entry.observed_at) < STRATEGY_TTL {
@@ -200,10 +228,10 @@ impl CaptureStrategies {
         native: Option<String>,
         probe: impl FnOnce() -> Result<Option<String>, UiaQueryError>,
     ) -> Option<String> {
-        let Some(exe) = exe.map(str::to_lowercase) else {
+        let Some(exe) = exe.map(normalized_executable_name) else {
             return native.or_else(|| probe().ok().flatten());
         };
-        let previous = self.lookup(&exe, now);
+        let previous = self.lookup_or_seed(&exe, now);
         if previous == Some(CaptureStrategy::ClipboardFallback) {
             return native;
         }
@@ -241,14 +269,36 @@ impl CaptureStrategies {
     }
 }
 
+fn known_clipboard_process(executable: &str) -> bool {
+    matches!(
+        normalized_executable_name(executable).as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "code.exe"
+            | "wechat.exe"
+            | "weixin.exe"
+            | "feishu.exe"
+            | "lark.exe"
+            | "slack.exe"
+            | "discord.exe"
+            | "firefox.exe"
+    )
+}
+
+fn normalized_executable_name(executable: &str) -> String {
+    executable
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(executable)
+        .to_ascii_lowercase()
+}
+
 fn bounded_uia_query(
     target: isize,
     exe: Option<&str>,
     cursor: Option<(i32, i32)>,
     cancelled: &CaptureCancellation,
 ) -> Option<String> {
-    static STRATEGIES: std::sync::LazyLock<CaptureStrategies> =
-        std::sync::LazyLock::new(CaptureStrategies::default);
     if cancelled.is_cancelled()
         || target == 0
         || target != crate::platform::foreground_window()
@@ -261,6 +311,8 @@ fn bounded_uia_query(
     if !current() {
         return None;
     }
+    static STRATEGIES: std::sync::LazyLock<CaptureStrategies> =
+        std::sync::LazyLock::new(CaptureStrategies::default);
     STRATEGIES.capture(exe, Instant::now(), native, || {
         let token = cancelled.clone();
         let deadline = Instant::now() + UIA_TIMEOUT;
@@ -2046,6 +2098,50 @@ mod tests {
             cache.capture(Some("code.exe"), now, None, || panic!("unexpected UIA")),
             None
         );
+    }
+
+    #[test]
+    fn seeded_processes_skip_initial_uia_and_reprobe_after_ttl() {
+        let processes = [
+            "chrome.exe",
+            "msedge.exe",
+            "code.exe",
+            "wechat.exe",
+            "weixin.exe",
+            "feishu.exe",
+            "lark.exe",
+            "slack.exe",
+            "discord.exe",
+            "firefox.exe",
+        ];
+        let now = Instant::now();
+        for executable in processes {
+            let path = format!(r"C:\Program Files\{executable}");
+            let cache = CaptureStrategies::default();
+            let mut probes = 0;
+            assert_eq!(
+                cache.capture(Some(&path), now, None, || {
+                    probes += 1;
+                    panic!("seeded strategy must skip the initial UIA query")
+                }),
+                None
+            );
+            assert_eq!(probes, 0);
+            assert_eq!(
+                cache
+                    .capture(Some(&path), now, Some("native edit".into()), || {
+                        panic!("native edit must be checked before the seeded strategy")
+                    })
+                    .as_deref(),
+                Some("native edit")
+            );
+            let result = cache.capture(Some(&path), now + STRATEGY_TTL, None, || {
+                probes += 1;
+                Ok(Some("uia selection".into()))
+            });
+            assert_eq!(result.as_deref(), Some("uia selection"));
+            assert_eq!(probes, 1);
+        }
     }
 
     #[test]

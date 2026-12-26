@@ -114,8 +114,24 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
             let mut hidden_since = None;
             loop {
                 let (mode, serial, quit, deadline, appearance) = model.update(cx, |m, c| {
-                    m.drain_events();
-                    if !matches!(m.mode, Mode::Hidden | Mode::Badge) {
+                    #[cfg(test)]
+                    let dirty = m.drain_events_with_dirty();
+                    #[cfg(not(test))]
+                    let dirty = m.drain_events();
+                    let appearance = (
+                        m.dark,
+                        m.active_ui_scale(),
+                        panel_backdrop(m.mode, m.settings.backdrop_style),
+                    );
+                    let changed_since_last_iteration =
+                        revision.is_some_and(|previous| previous != m.window_revision)
+                            || theme != Some(appearance);
+                    if !matches!(m.mode, Mode::Hidden | Mode::Badge)
+                        && (dirty.ui
+                            || dirty.geometry
+                            || dirty.theme
+                            || changed_since_last_iteration)
+                    {
                         c.notify();
                     }
                     (
@@ -123,7 +139,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         m.window_revision,
                         m.quitting,
                         m.next_deadline(),
-                        (m.dark, m.active_ui_scale(), panel_backdrop(m.mode, m.settings.backdrop_style)),
+                        appearance,
                     )
                 });
                 if quit {

@@ -484,6 +484,13 @@ pub struct Notice {
     pub expires: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainDirty {
+    pub ui: bool,
+    pub geometry: bool,
+    pub theme: bool,
+}
+
 pub enum HistoryTaskOutcome {
     Edited,
     Starred(bool),
@@ -618,6 +625,7 @@ pub struct GlosynApp {
     pub settings: Settings,
     pub credentials: Credentials,
     pub history: Arc<HistoryStore>,
+    history_loaded: bool,
     history_dirty: bool,
     history_writer: Option<HistoryWriter>,
     deferred_flashcard_reviews: Vec<(String, String, ReviewGrade)>,
@@ -644,6 +652,7 @@ pub struct GlosynApp {
     pub window_revision: u64,
     pub window_position: Option<(i32, i32)>,
     pub restore_focus: bool,
+    ui_dirty_pending: bool,
     run_tx: UnboundedSender<RunEvent>,
     run_rx: UnboundedReceiver<RunEvent>,
     event_tx: std_mpsc::Sender<AppEvent>,
@@ -720,7 +729,26 @@ fn build_app_runtime() -> Option<tokio::runtime::Runtime> {
         .ok()
 }
 
+fn initial_history(hidden: bool) -> (HistoryStore, bool) {
+    if hidden {
+        (HistoryStore::default(), false)
+    } else {
+        (HistoryStore::load(), true)
+    }
+}
+
 impl GlosynApp {
+    pub(crate) fn ensure_history_loaded(&mut self) {
+        if self.history_loaded {
+            return;
+        }
+        self.history = Arc::new(HistoryStore::load());
+        self.history_loaded = true;
+        if let Some(error) = self.history.load_error() {
+            self.notify(error.to_owned(), true);
+        }
+    }
+
     pub fn new(wake: Wake, settings: Settings, settings_existed: bool) -> Self {
         let dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
         diagnostics::set_file_logging(settings.diagnostics_logging);
@@ -733,8 +761,8 @@ impl GlosynApp {
             }),
         );
         let credentials = Credentials::load(&settings.services);
-        let history = HistoryStore::load();
         let hidden = std::env::args().any(|arg| arg == "--hidden");
+        let (history, history_loaded) = initial_history(hidden);
         let start_settings = std::env::args().any(|arg| arg == "--settings");
         // Defer spawning Tokio worker threads when starting hidden in the tray
         // so background idle memory and OS thread count stay minimal.
@@ -841,6 +869,7 @@ impl GlosynApp {
             settings,
             credentials,
             history: Arc::new(history),
+            history_loaded,
             history_dirty: false,
             history_writer: None,
             deferred_flashcard_reviews: Vec::new(),
@@ -877,6 +906,7 @@ impl GlosynApp {
             window_revision: 0,
             window_position: None,
             restore_focus: false,
+            ui_dirty_pending: false,
             run_tx,
             run_rx,
             event_tx,
@@ -986,6 +1016,7 @@ impl GlosynApp {
             settings,
             credentials: Credentials::default(),
             history: Arc::default(),
+            history_loaded: true,
             history_dirty: false,
             history_writer: None,
             deferred_flashcard_reviews: Vec::new(),
@@ -1016,6 +1047,7 @@ impl GlosynApp {
             window_revision: 0,
             window_position: None,
             restore_focus: false,
+            ui_dirty_pending: false,
             run_tx,
             run_rx,
             event_tx,
@@ -1520,6 +1552,7 @@ impl GlosynApp {
     }
 
     pub fn load_history_entry(&mut self, entry: HistoryEntry) {
+        self.ensure_history_loaded();
         if !self.abort_translations() {
             return;
         }
@@ -1562,6 +1595,7 @@ impl GlosynApp {
     }
 
     pub fn toggle_current_star(&mut self) {
+        self.ensure_history_loaded();
         let src = self.bubble.source.trim().to_owned();
         if src.is_empty() {
             return;
@@ -1593,6 +1627,7 @@ impl GlosynApp {
         target_lang: &str,
         grade: ReviewGrade,
     ) {
+        self.ensure_history_loaded();
         if self.history_busy
             || matches!(
                 self.update_state,
@@ -1924,6 +1959,30 @@ impl GlosynApp {
         anchor_logical: Point<f32>,
         monitor: &screen::MonitorInfo,
     ) {
+        self.start_ocr_with(anchor_logical, monitor, move |ocr_lang| {
+            crate::ocr::recognize_with_language(&crop, Some(&ocr_lang))
+        });
+    }
+
+    pub(crate) fn start_ocr_bgra_from_snip(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        anchor_logical: Point<f32>,
+        monitor: &screen::MonitorInfo,
+    ) {
+        self.start_ocr_with(anchor_logical, monitor, move |ocr_lang| {
+            crate::ocr::recognize_bgra_with_language(width, height, &pixels, Some(&ocr_lang))
+        });
+    }
+
+    fn start_ocr_with(
+        &mut self,
+        anchor_logical: Point<f32>,
+        monitor: &screen::MonitorInfo,
+        recognize: impl FnOnce(String) -> Result<String, String> + Send + 'static,
+    ) {
         let use_minimal = self.snip.text_only || self.settings.screenshot_minimal();
         self.ocr_from_clipboard = false;
         self.ocr_prefer_minimal = Some(use_minimal);
@@ -1975,7 +2034,7 @@ impl GlosynApp {
         std::thread::spawn(move || {
             let _ = tx.send(AppEvent::Ocr {
                 seq,
-                result: crate::ocr::recognize_with_language(&crop, Some(&ocr_lang)),
+                result: recognize(ocr_lang),
             });
             wake_ctx.send();
         });
@@ -2269,6 +2328,12 @@ impl GlosynApp {
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
+        if matches!(
+            mode,
+            Mode::Bubble | Mode::Minimal | Mode::Settings | Mode::WhatsNew
+        ) {
+            self.ensure_history_loaded();
+        }
         self.bubble.composing = false;
         if self.mode != mode {
             if self.mode == Mode::Snip {
@@ -3256,6 +3321,44 @@ impl GlosynApp {
         self.finish_run_events();
     }
 
+    fn run_event_changes_ui(&self, event: &RunEvent) -> bool {
+        let (run_id, service) = match event {
+            RunEvent::Started { run_id, service }
+            | RunEvent::Streaming {
+                run_id, service, ..
+            }
+            | RunEvent::Done {
+                run_id, service, ..
+            }
+            | RunEvent::Failed {
+                run_id, service, ..
+            } => (*run_id, *service),
+        };
+        let Some(card) = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service && card.run_id == run_id)
+        else {
+            return false;
+        };
+        let active = if card.has_refinement() {
+            self.translation_handles.contains_key(&service)
+        } else {
+            self.active_run.is_some()
+        };
+        if !active || card.is_terminal() {
+            return false;
+        }
+        match event {
+            RunEvent::Started { .. } => !card.streaming || card.started_at.is_none(),
+            RunEvent::Streaming { offset, text, .. } => {
+                card.text.get(*offset..).is_none_or(|suffix| suffix != text)
+            }
+            RunEvent::Done { .. } | RunEvent::Failed { .. } => true,
+        }
+    }
+
     fn apply_run_event(&mut self, event: RunEvent) {
         let (run_id, service) = match &event {
             RunEvent::Started { run_id, service } => (*run_id, *service),
@@ -3648,6 +3751,7 @@ impl GlosynApp {
     }
 
     fn enqueue_history(&mut self) -> Result<(), String> {
+        self.ensure_history_loaded();
         if !self.history_dirty || !self.settings.history_enabled || self.bubble.dirty {
             return Ok(());
         }
@@ -3673,6 +3777,7 @@ impl GlosynApp {
     }
 
     fn ensure_history_writer(&mut self) -> Result<&HistoryWriter, String> {
+        self.ensure_history_loaded();
         if self.history_writer.is_none() {
             let wake = self.wake.clone();
             self.history_writer = Some(HistoryWriter::new(
@@ -3693,6 +3798,7 @@ impl GlosynApp {
         + Send
         + 'static,
     ) {
+        self.ensure_history_loaded();
         if self.history_busy || self.update_state.blocks_work() || self.history_exit_ready {
             self.notify("正在保存历史，请稍候。".into(), true);
             return;
@@ -3846,6 +3952,7 @@ impl GlosynApp {
     }
 
     pub fn sync_vocabulary_anki(&mut self) {
+        self.ensure_history_loaded();
         if self.anki_syncing {
             return;
         }
@@ -3916,6 +4023,7 @@ impl GlosynApp {
         path: &std::path::Path,
         change: impl FnOnce(&mut HistoryStore) -> T,
     ) -> Result<T, String> {
+        self.ensure_history_loaded();
         self.flush_history()?;
         let tracked = self
             .active_run
@@ -3929,6 +4037,100 @@ impl GlosynApp {
             run.history_removed = true;
         }
         Ok(result)
+    }
+
+    fn app_event_changes_ui(&self, event: &AppEvent) -> bool {
+        match event {
+            AppEvent::HistoryFinished { .. } => self.history_busy,
+            AppEvent::ClipboardRestored(_) => true,
+            AppEvent::ModelsLoaded {
+                service,
+                request_id,
+                ..
+            } => self
+                .settings_ui
+                .as_ref()
+                .and_then(|ui| ui.model_lists.get(service))
+                .is_some_and(|list| matches!(list, ModelList::Loading(id) if id == request_id)),
+            AppEvent::Selection { seq, result } => match result {
+                Err(selection::CaptureError::RecoveryRequired(_)) => selection::has_backup(),
+                Err(selection::CaptureError::Cancelled) => false,
+                _ => *seq == self.capture_seq,
+            },
+            AppEvent::FollowCaptured {
+                seq,
+                source_hwnd,
+                result: Ok(_),
+            } => {
+                *seq == self.capture_seq
+                    && self.pin_follow_active()
+                    && trigger::window_allowed(&self.trigger_config(), *source_hwnd)
+                    && platform::window_integrity_relation(*source_hwnd)
+                        != platform::IntegrityRelation::ElevatedTarget
+            }
+            AppEvent::FollowCaptured { .. } => false,
+            AppEvent::Ocr { seq, .. } => *seq == self.capture_seq,
+            AppEvent::ReplacementCaptured { seq, result } => {
+                *seq == self.capture_seq
+                    && !matches!(result, Err(selection::CaptureError::Cancelled))
+            }
+            AppEvent::ReplacementFinished { seq, .. } => {
+                *seq == self.capture_seq && self.replacement_writing()
+            }
+            AppEvent::SnipReady { seq, .. } => *seq == self.capture_seq,
+            AppEvent::BackTranslation { seq, .. } => *seq == self.capture_seq,
+            AppEvent::TestConnection {
+                service,
+                request_id,
+                ..
+            } => self
+                .settings_ui
+                .as_ref()
+                .and_then(|ui| ui.tests.get(service))
+                .is_some_and(|state| state.running && state.request_id == *request_id),
+            AppEvent::Lexical {
+                run_id,
+                card,
+                result,
+            } => {
+                if let Some(service) = card {
+                    self.bubble.cards.iter().any(|candidate| {
+                        candidate.service == *service
+                            && candidate.run_id == *run_id
+                            && candidate.reverse_lookup_pending
+                    })
+                } else {
+                    self.active_run
+                        .as_ref()
+                        .is_some_and(|run| run.id == *run_id)
+                        && matches!(result, Err(_) | Ok(Some(_)))
+                        && (result.is_err() || self.bubble.lexical.is_none())
+                }
+            }
+            AppEvent::UpdateChecked { .. } => {
+                matches!(self.update_state, crate::updater::UpdateState::Checking)
+            }
+            AppEvent::UpdateProgress { seq, progress } => {
+                if *seq != self.download_seq {
+                    return false;
+                }
+                matches!(
+                    &self.update_state,
+                    crate::updater::UpdateState::Downloading { progress: current, .. }
+                        if crate::updater::format_download_status(current, false)
+                            != crate::updater::format_download_status(progress, false)
+                )
+            }
+            AppEvent::UpdateStaged { seq, .. } => *seq == self.download_seq,
+            AppEvent::UpdateInstalled { .. } => {
+                matches!(self.update_state, crate::updater::UpdateState::Installing)
+            }
+            AppEvent::WindowProbeFinished(_) => self.probe_running,
+            AppEvent::AnkiTested { .. } => self.anki_testing,
+            AppEvent::AnkiSynced(_) => self.anki_syncing,
+            AppEvent::Wakeup { .. } => true,
+            AppEvent::BadgeClicked => self.mode == Mode::Badge,
+        }
     }
 
     fn handle_app_event(&mut self, event: AppEvent) {
@@ -5476,8 +5678,11 @@ impl GlosynApp {
     }
 
     pub fn cancel_settings_close(&mut self) {
-        if let Some(ui) = &mut self.settings_ui {
+        if let Some(ui) = &mut self.settings_ui
+            && ui.confirm_discard
+        {
             ui.confirm_discard = false;
+            self.ui_dirty_pending = true;
         }
         self.wake.send();
     }
@@ -5871,8 +6076,10 @@ impl GlosynApp {
         }
     }
 
-    fn poll_tray(&mut self) {
+    fn poll_tray(&mut self) -> bool {
+        let mut handled = false;
         while let Ok(event) = self.tray_rx.try_recv() {
+            handled = true;
             let action = match event {
                 TrayEvent::TogglePanel => {
                     let recently_focused = self.last_focused
@@ -5965,24 +6172,65 @@ impl GlosynApp {
                 }
             }
         }
+        handled
     }
 }
 
 impl GlosynApp {
+    #[cfg(test)]
     pub fn drain_events(&mut self) {
+        let _ = self.drain_events_with_dirty();
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn drain_events(&mut self) -> DrainDirty {
+        self.drain_events_with_dirty()
+    }
+
+    pub(crate) fn drain_events_with_dirty(&mut self) -> DrainDirty {
+        let previous_mode = self.mode;
+        let previous_revision = self.window_revision;
+        let previous_theme = (
+            self.dark,
+            self.active_ui_scale(),
+            self.settings.backdrop_style,
+        );
+        let previous_notice = self
+            .notice
+            .as_ref()
+            .map(|notice| (notice.text.clone(), notice.error, notice.expires));
+        let previous_selection_paused = self.selection_paused;
+        let previous_pin_follow = self.settings.pin_follow_selection;
+        let mut ui_dirty = std::mem::take(&mut self.ui_dirty_pending);
+
+        let was_saving_history = matches!(
+            self.update_state,
+            crate::updater::UpdateState::SavingHistory { .. }
+        );
         self.poll_update_history();
+        ui_dirty |= was_saving_history
+            && !matches!(
+                self.update_state,
+                crate::updater::UpdateState::SavingHistory { .. }
+            );
+        let history_before = Arc::clone(&self.history);
         if let Some(writer) = &self.history_writer
             && let Err(error) = writer.poll(&mut self.history)
         {
             self.notify(error, true);
+            ui_dirty = true;
         }
-        self.poll_tray();
+        if !Arc::ptr_eq(&history_before, &self.history) {
+            ui_dirty = true;
+        }
+        ui_dirty |= self.poll_tray();
 
         let recording = self
             .settings_ui
             .as_ref()
             .is_some_and(|ui| ui.recording.is_some() || ui.hold_hotkeys);
         if recording != self.hotkey_recording {
+            ui_dirty |= self.mode == Mode::Settings;
             self.hotkey_recording = recording;
             if let Some(hotkeys) = &mut self.hotkeys {
                 if recording {
@@ -6004,6 +6252,7 @@ impl GlosynApp {
             }
             match trig_ev {
                 TriggerEvent::DoubleCtrl { source_hwnd } => {
+                    ui_dirty = true;
                     self.capture_selection_from(source_hwnd)
                 }
                 TriggerEvent::HoverSelection { .. } if self.selection_paused => {}
@@ -6021,6 +6270,7 @@ impl GlosynApp {
                         && platform::window_integrity_relation(source_hwnd)
                             != platform::IntegrityRelation::ElevatedTarget
                     {
+                        ui_dirty = true;
                         self.follow_selected_text(text, source_hwnd);
                     }
                 }
@@ -6056,18 +6306,22 @@ impl GlosynApp {
                 && !recording
                 && let Some(action) = self.hotkeys.as_ref().and_then(|h| h.action(event.id))
             {
+                ui_dirty = true;
                 self.apply_hotkey(action);
             }
         }
 
         if let Ok(event) = self.run_rx.try_recv() {
+            ui_dirty |= self.run_event_changes_ui(&event);
             self.apply_run_event(event);
             while let Ok(event) = self.run_rx.try_recv() {
+                ui_dirty |= self.run_event_changes_ui(&event);
                 self.apply_run_event(event);
             }
             self.finish_run_events();
         }
         while let Ok(event) = self.event_rx.try_recv() {
+            ui_dirty |= self.app_event_changes_ui(&event);
             self.handle_app_event(event);
         }
         self.poll_replacement();
@@ -6075,6 +6329,7 @@ impl GlosynApp {
         if self.settings.update.auto_check && (self.runtime.is_some() || self.lazy_runtime) {
             match self.next_auto_update_check {
                 Some(due) if Instant::now() >= due && self.update_state.can_auto_check() => {
+                    ui_dirty = true;
                     self.check_updates(false);
                 }
                 None => {
@@ -6089,6 +6344,7 @@ impl GlosynApp {
         if let Some((due, intent)) = self.pending_translation()
             && Instant::now() >= due
         {
+            ui_dirty = true;
             if intent == TranslationIntent::Submit {
                 self.submit();
             } else {
@@ -6109,6 +6365,7 @@ impl GlosynApp {
             .is_some_and(|n| Instant::now() >= n.expires)
         {
             self.notice = None;
+            ui_dirty = true;
         }
         // Keep background-load warnings until a result/settings panel can display them.
         if matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings)
@@ -6116,6 +6373,25 @@ impl GlosynApp {
             && let Some(warning) = audio::take_error().or_else(translate::dictionary::take_warning)
         {
             self.notify(warning, true);
+            ui_dirty = true;
+        }
+
+        let geometry = self.window_revision != previous_revision;
+        let theme = previous_theme.0 != self.dark
+            || previous_theme.1 != self.active_ui_scale()
+            || previous_theme.2 != self.settings.backdrop_style;
+        DrainDirty {
+            ui: ui_dirty
+                || previous_mode != self.mode
+                || previous_notice
+                    != self
+                        .notice
+                        .as_ref()
+                        .map(|notice| (notice.text.clone(), notice.error, notice.expires))
+                || previous_selection_paused != self.selection_paused
+                || previous_pin_follow != self.settings.pin_follow_selection,
+            geometry,
+            theme,
         }
     }
 
@@ -6174,6 +6450,10 @@ impl GlosynApp {
     }
 
     pub fn activation_changed(&mut self, focused: bool) {
+        if self.last_focused != focused {
+            self.ui_dirty_pending = true;
+            self.wake.send();
+        }
         if !focused && self.mode == Mode::Snip {
             self.cancel_snip();
             self.last_focused = false;
@@ -6241,38 +6521,35 @@ fn ocr_language_options() -> Vec<(String, String)> {
 }
 
 fn recapture_snip_region(region: &LastSnipRegion, ocr_language: &str) -> Result<String, String> {
-    let monitors = xcap::Monitor::all().map_err(|err| format!("无法枚举显示器：{err}"))?;
     let center_x = region.monitor_x.saturating_add(region.monitor_w as i32 / 2);
     let center_y = region.monitor_y.saturating_add(region.monitor_h as i32 / 2);
-    let monitor = monitors
-        .iter()
-        .find(|monitor| {
-            monitor.x().unwrap_or(i32::MIN) == region.monitor_x
-                && monitor.y().unwrap_or(i32::MIN) == region.monitor_y
-        })
-        .or_else(|| {
-            monitors.iter().find(|monitor| {
-                let x = monitor.x().unwrap_or(0);
-                let y = monitor.y().unwrap_or(0);
-                let width = monitor.width().unwrap_or(0) as i32;
-                let height = monitor.height().unwrap_or(0) as i32;
-                center_x >= x && center_y >= y && center_x < x + width && center_y < y + height
-            })
-        })
+    let monitor = screen::monitor_at_point(center_x, center_y)
+        .filter(|monitor| monitor.x == region.monitor_x && monitor.y == region.monitor_y)
         .ok_or_else(|| "找不到上次截图所在的显示器".to_owned())?;
-    let image = monitor
-        .capture_image()
-        .map_err(|err| format!("截图失败：{err}"))?;
     let (x, y, width, height) = region.crop;
     if width == 0
         || height == 0
-        || x.saturating_add(width) > image.width()
-        || y.saturating_add(height) > image.height()
+        || x.saturating_add(width) > monitor.width
+        || y.saturating_add(height) > monitor.height
     {
         return Err("上次选区已超出当前屏幕范围。".into());
     }
-    let crop = image::imageops::crop_imm(&image, x, y, width, height).to_image();
-    crate::ocr::recognize_with_language(&crop, Some(ocr_language))
+    let image = screen::capture_region(
+        monitor.x.saturating_add(x as i32),
+        monitor.y.saturating_add(y as i32),
+        width,
+        height,
+    )?;
+    crate::ocr::recognize_bgra_crop_with_language(
+        width,
+        height,
+        image.as_raw(),
+        0,
+        0,
+        width,
+        height,
+        Some(ocr_language),
+    )
 }
 
 fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
@@ -7023,6 +7300,88 @@ mod tests {
         assert_eq!(app.bubble.cards[0].text, "保存的译文");
         assert!(!app.bubble.dirty && app.active_run.is_none());
         assert!(app.translation_handles.is_empty());
+    }
+
+    #[test]
+    fn hidden_history_is_loaded_only_on_the_first_history_access() {
+        let mut app = GlosynApp::for_test();
+        let mut stored = HistoryStore::default();
+        stored.record(HistoryEntry {
+            source: "lazy history".into(),
+            translation: "loaded on demand".into(),
+            target_lang: "zh-HANS".into(),
+            ..Default::default()
+        });
+        stored.save_to(&crate::history::history_path()).unwrap();
+        let (history, loaded) = initial_history(true);
+        app.history = Arc::new(history);
+        app.history_loaded = loaded;
+
+        assert!(app.history.entries.is_empty());
+        assert!(!app.history_loaded);
+        app.ensure_history_loaded();
+
+        assert!(app.history_loaded);
+        assert_eq!(
+            app.history
+                .lookup("lazy history", "zh-HANS")
+                .unwrap()
+                .translation,
+            "loaded on demand"
+        );
+        let mut replacement = HistoryStore::default();
+        replacement.record(HistoryEntry {
+            source: "later history".into(),
+            translation: "must stay unread".into(),
+            target_lang: "zh-HANS".into(),
+            ..Default::default()
+        });
+        replacement
+            .save_to(&crate::history::history_path())
+            .unwrap();
+        app.ensure_history_loaded();
+        assert_eq!(app.history.entries.len(), 1);
+    }
+
+    #[test]
+    fn drain_dirty_marks_only_visible_changes_and_applies_render_causes() {
+        let mut app = GlosynApp::for_test();
+        assert_eq!(app.drain_events_with_dirty(), DrainDirty::default());
+
+        let system_dark = platform::is_dark_mode();
+        app.settings.dark_mode = None;
+        app.dark = !system_dark;
+        app.event_tx
+            .send(AppEvent::Wakeup {
+                open_settings: false,
+            })
+            .unwrap();
+        let dirty = app.drain_events_with_dirty();
+        assert!(dirty.theme && dirty.geometry && dirty.ui);
+        assert_eq!(app.dark, system_dark);
+
+        app.probe_running = true;
+        app.event_tx
+            .send(AppEvent::WindowProbeFinished(Ok("probe complete".into())))
+            .unwrap();
+        assert!(app.drain_events_with_dirty().ui);
+
+        app.event_tx
+            .send(AppEvent::Ocr {
+                seq: app.capture_seq.wrapping_sub(1),
+                result: Ok("stale result".into()),
+            })
+            .unwrap();
+        assert_eq!(app.drain_events_with_dirty(), DrainDirty::default());
+    }
+
+    #[test]
+    fn focus_changes_mark_ui_dirty_once() {
+        let mut app = GlosynApp::for_test();
+        app.last_focused = false;
+        app.activation_changed(true);
+        assert!(app.drain_events_with_dirty().ui);
+        assert_eq!(app.drain_events_with_dirty(), DrainDirty::default());
     }
 
     #[test]
