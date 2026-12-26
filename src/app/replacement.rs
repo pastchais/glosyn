@@ -475,6 +475,21 @@ impl GlosynApp {
         } else if !self.bubble.source_lang.is_empty() && self.bubble.source_lang != "auto" {
             languages::canonical(&self.bubble.source_lang).to_owned()
         } else {
+            let detected = langdetect::detect(&self.bubble.source);
+            if let Some(pair) = &self.settings.language_pair
+                && (detected == "unknown"
+                    || detected == "latin"
+                    || langdetect::is_mixed_language(&self.bubble.source))
+            {
+                let source = if languages::same_language(&self.bubble.target_lang, &pair.native) {
+                    &pair.foreign
+                } else if languages::same_language(&self.bubble.target_lang, &pair.foreign) {
+                    &pair.native
+                } else {
+                    &pair.foreign
+                };
+                return source.to_owned();
+            }
             let mut has_han = false;
             let mut has_kana = false;
             let mut has_hangul = false;
@@ -517,7 +532,6 @@ impl GlosynApp {
             } else if has_han {
                 languages::ZH_HANS.into()
             } else if has_latin {
-                let detected = langdetect::detect(&self.bubble.source);
                 self.settings
                     .language_pair
                     .as_ref()
@@ -1285,6 +1299,31 @@ mod tests {
         app.bubble.target_lang = "en".into();
         app.sync_replacement_polish_with_target();
         assert!(!app.replacement_polishing());
+    }
+
+    #[test]
+    fn slash_polish_uses_the_language_pair_source_for_unknown_mixed_text() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "zh-HANS".into(),
+            foreign: "en".into(),
+        });
+        app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+        app.on_source_edited("/polish i need 爱你".into());
+
+        app.submit();
+
+        assert_eq!(app.bubble.source, "i need 爱你");
+        assert_eq!(app.bubble.target_lang, "en");
+        let request = &app.active_run.as_ref().unwrap().request;
+        assert!(request.polish);
+        assert_eq!(request.target_lang, "en");
     }
 
     #[test]

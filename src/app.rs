@@ -3060,7 +3060,12 @@ impl GlosynApp {
             self.notify(error, true);
             return;
         }
-        let polish = self.replacement_polishing();
+        let polish = self.replacement_polishing()
+            || (!self.replacing()
+                && self
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.request.polish));
         let prepared = match self.prepare_source_with_scene(&self.bubble.source, polish) {
             Ok(prepared) => prepared,
             Err(err) => {
@@ -4808,20 +4813,6 @@ impl GlosynApp {
                 let chain_style = chain.style;
                 let chain_polish = chain.polish;
                 let remainder = chain.remainder.to_owned();
-                let mut notes = Vec::new();
-                if let Some((code, label)) = chain_target {
-                    self.bubble.target_lang = code.into();
-                    self.bubble.target_lang_manual = code != "auto";
-                    notes.push(format!("目标语言：{label}"));
-                }
-                if let Some((code, label)) = chain_style {
-                    self.bubble.llm_profile_override = (self.bubble.active_scene.is_some()
-                        || code != self.settings.llm_profile)
-                        .then_some(code);
-                    notes.push(format!("风格：{label}"));
-                }
-                self.bubble.source = remainder;
-                self.bubble.dirty = !self.bubble.source.is_empty();
                 if chain_polish {
                     let has_polish = self
                         .settings
@@ -4838,7 +4829,7 @@ impl GlosynApp {
                         );
                         return;
                     }
-                    if self.bubble.source.is_empty() {
+                    if remainder.is_empty() {
                         self.notify(
                             "请在 /polish 后输入要润色的文本（例如：/polish 请润色这句话）。"
                                 .into(),
@@ -4846,6 +4837,31 @@ impl GlosynApp {
                         );
                         return;
                     }
+                }
+                if !remainder.is_empty() {
+                    if !self.translation_change_allowed() {
+                        return;
+                    }
+                    if let Err(error) = self.enqueue_history() {
+                        self.notify(error, true);
+                        return;
+                    }
+                }
+                let mut notes = Vec::new();
+                if let Some((code, label)) = chain_target {
+                    self.bubble.target_lang = code.into();
+                    self.bubble.target_lang_manual = code != "auto";
+                    notes.push(format!("目标语言：{label}"));
+                }
+                if let Some((code, label)) = chain_style {
+                    self.bubble.llm_profile_override = (self.bubble.active_scene.is_some()
+                        || code != self.settings.llm_profile)
+                        .then_some(code);
+                    notes.push(format!("风格：{label}"));
+                }
+                self.bubble.source = remainder;
+                self.bubble.dirty = !self.bubble.source.is_empty();
+                if chain_polish {
                     polish = true;
                     if chain_target.is_none() {
                         self.bubble.target_lang = self.polish_language();
@@ -6058,14 +6074,18 @@ impl GlosynApp {
         if let Some((due, intent)) = self.pending_translation()
             && Instant::now() >= due
         {
-            self.translate_text(
-                self.bubble.source.clone(),
-                self.bubble.source_lang.clone(),
-                self.bubble.target_lang.clone(),
-                intent,
-                self.replacement_polishing(),
-                self.replacing(),
-            );
+            if intent == TranslationIntent::Submit {
+                self.submit();
+            } else {
+                self.translate_text(
+                    self.bubble.source.clone(),
+                    self.bubble.source_lang.clone(),
+                    self.bubble.target_lang.clone(),
+                    intent,
+                    self.replacement_polishing(),
+                    self.replacing(),
+                );
+            }
         }
 
         if self
@@ -6102,6 +6122,15 @@ impl GlosynApp {
 
     fn pending_translation(&self) -> Option<(Instant, TranslationIntent)> {
         let submit = self.translation_deadline()?;
+        if !self.bubble.local_ocr {
+            let chain = crate::slash::parse_chain(&self.bubble.source, &self.settings);
+            if chain.matched {
+                if chain.action.is_some() {
+                    return None;
+                }
+                return Some((submit, TranslationIntent::Submit));
+            }
+        }
         if self.active_run.is_none()
             && Instant::now() < submit
             && (self.settings.history_enabled || self.settings.service_enabled("dictionary"))
@@ -7500,11 +7529,30 @@ mod tests {
         app.bubble.source = "/polish".into();
         app.bubble.dirty = true;
         app.submit();
-        assert!(app.bubble.source.is_empty());
+        assert_eq!(app.bubble.source, "/polish");
         assert!(
             app.notice
                 .as_ref()
                 .is_some_and(|n| !n.error && n.text.contains("/polish"))
         );
+    }
+
+    #[test]
+    fn blocked_slash_submit_preserves_input_and_ui_direction() {
+        let mut app = GlosynApp::for_test();
+        app.bubble.source = "/ja /tech hello".into();
+        app.bubble.dirty = true;
+        app.bubble.target_lang = "en".into();
+        app.bubble.target_lang_manual = false;
+        app.bubble.llm_profile_override = Some("academic".into());
+        app.history_busy = true;
+
+        app.submit();
+
+        assert_eq!(app.bubble.source, "/ja /tech hello");
+        assert_eq!(app.bubble.target_lang, "en");
+        assert!(!app.bubble.target_lang_manual);
+        assert_eq!(app.bubble.llm_profile_override.as_deref(), Some("academic"));
+        assert!(app.active_run.is_none());
     }
 }

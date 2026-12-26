@@ -181,6 +181,28 @@ fn retry_card_finishes_in_minimal_after_collapse() {
     assert!(app.minimal.dictionary.is_some());
 }
 
+#[test]
+fn regular_polish_retry_reuses_the_original_request_intent() {
+    let mut app = GlosynApp::for_test();
+    app.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+    app.settings.history_enabled = false;
+    app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+    app.bubble.source = "/polish hello".into();
+    app.bubble.dirty = true;
+
+    app.submit();
+
+    let initial = app.active_run.as_ref().unwrap().request.clone();
+    assert!(initial.polish);
+    app.retry_card(Service::IndexTranslate);
+
+    let retried = &app.active_run.as_ref().unwrap().request;
+    assert!(retried.polish);
+    assert_eq!(retried.text, initial.text);
+    assert_eq!(retried.source_lang, initial.source_lang);
+    assert_eq!(retried.target_lang, initial.target_lang);
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
 
@@ -2350,6 +2372,45 @@ fn automatic_submission_obeys_delay_ime_and_manual_override() {
     assert_eq!(app.active_run.as_ref().unwrap().id, id);
     assert_eq!(app.bubble.cards[0].run_id, lookup);
     assert_eq!(app.primary_text(), Some(definition.as_str()));
+}
+
+#[test]
+fn automatic_submission_parses_slash_chain_like_manual_submit() {
+    let mut manual = GlosynApp::for_test();
+    manual.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+    manual.settings.history_enabled = false;
+    manual.settings.services.enabled = vec![Service::Dictionary.name()];
+    manual.bubble.source = "/ja /tech hello".into();
+    manual.bubble.dirty = true;
+    manual.submit();
+
+    let mut automatic = GlosynApp::for_test();
+    automatic.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+    automatic.settings.history_enabled = false;
+    automatic.settings.services.enabled = vec![Service::Dictionary.name()];
+    automatic.settings.auto_translate_ms = 100;
+    automatic.bubble.source = "/ja /tech hello".into();
+    automatic.bubble.dirty = true;
+    automatic.bubble.last_edit = Some(Instant::now() - Duration::from_secs(1));
+    automatic.drain_events();
+
+    let manual_run = manual.active_run.as_ref().unwrap();
+    let automatic_run = automatic.active_run.as_ref().unwrap();
+    assert_eq!(automatic.bubble.source, manual.bubble.source);
+    assert_eq!(automatic.bubble.target_lang, manual.bubble.target_lang);
+    assert_eq!(
+        automatic.bubble.llm_profile_override,
+        manual.bubble.llm_profile_override
+    );
+    assert_eq!(automatic_run.request.text, manual_run.request.text);
+    assert_eq!(
+        automatic_run.request.target_lang,
+        manual_run.request.target_lang
+    );
+    assert_eq!(
+        automatic_run.settings.llm_profile,
+        manual_run.settings.llm_profile
+    );
 }
 
 #[test]
