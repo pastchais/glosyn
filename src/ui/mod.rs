@@ -1,3 +1,4 @@
+pub(super) mod actions;
 mod bubble;
 mod markdown;
 mod onboarding;

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     ChatMessage, DictionaryEntry, PosItem, ProviderResult, RefineRequest, Request, SenseItem,
-    Service, TranslateError, dictionary, hunyuan_prompt, hunyuan_refine_prompt,
+    Service, ThinkFilter, TranslateError, dictionary, hunyuan_prompt, hunyuan_refine_prompt,
     index_refine_prompt, index_translate_prompt, normalize_pos_tag, parse_pos_items,
-    refine_messages, short_detail_pos, translation_messages,
+    refine_messages, short_detail_pos, split_thinking_blocks, translation_messages,
 };
 use crate::config::Settings;
 use crate::keys::{self, Credentials};
@@ -197,6 +198,139 @@ fn client() -> Result<reqwest::Client, TranslateError> {
 /// Shared HTTP client for auxiliary runtime work such as audio downloads.
 pub(crate) fn shared_client() -> Result<reqwest::Client, TranslateError> {
     client()
+}
+
+/// Default cooldown for [`should_prewarm_now`] so hover/typing bursts trigger
+/// at most one lightweight connection probe per service.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PREWARM_COOLDOWN: Duration = Duration::from_secs(15);
+#[cfg_attr(not(test), allow(dead_code))]
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn prewarm_attempts() -> &'static Mutex<HashMap<String, Instant>> {
+    static ATTEMPTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns `true` when `service` may be prewarmed now, recording the attempt.
+/// Callers gate [`prewarm_engine`] with this helper so frequent hover or typing
+/// events do not keep sending packets.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_prewarm_now(service: Service, cooldown: Duration) -> bool {
+    let now = Instant::now();
+    let Ok(mut attempts) = prewarm_attempts().lock() else {
+        return false;
+    };
+    if let Some(previous) = attempts.get(&service.name())
+        && now.saturating_duration_since(*previous) < cooldown
+    {
+        return false;
+    }
+    attempts.insert(service.name(), now);
+    true
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn prewarm_origin(url: reqwest::Url) -> Option<reqwest::Url> {
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    let mut origin = url;
+    origin.set_path("/");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    Some(origin)
+}
+
+/// Resolve the side-effect-free origin to probe. Offline, unknown, and
+/// unconfigured services return `None`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn prewarm_url(service: Service, settings: &Settings, creds: &Credentials) -> Option<reqwest::Url> {
+    let remote = |raw: &str| reqwest::Url::parse(raw).ok().and_then(prewarm_origin);
+    match service {
+        Service::IndexTranslate => remote("https://index-translate.bilibili.com/"),
+        Service::Google => remote("https://translate.googleapis.com/"),
+        Service::YoudaoWeb => remote("https://fanyi.youdao.com/"),
+        Service::DeepL => {
+            let key = creds.get(keys::DEEPL_KEY);
+            if key.trim().is_empty() {
+                return None;
+            }
+            if key.trim_end().ends_with(":fx") {
+                remote("https://api-free.deepl.com/")
+            } else {
+                remote("https://api.deepl.com/")
+            }
+        }
+        Service::SiliconFlow => {
+            creds.require(&[keys::SILICONFLOW_KEY]).ok()?;
+            remote("https://api.siliconflow.cn/")
+        }
+        Service::Zhipu => {
+            creds.require(&[keys::ZHIPU_KEY]).ok()?;
+            remote("https://open.bigmodel.cn/")
+        }
+        Service::OpenAI => {
+            creds.require(&[keys::OPENAI_KEY]).ok()?;
+            prewarm_origin(settings.services.openai.endpoint().ok()?)
+        }
+        Service::Custom(id) => {
+            let custom = settings.services.custom.iter().find(|s| s.id == id)?;
+            prewarm_origin(custom.api.endpoint().ok()?)
+        }
+        Service::Baidu => {
+            creds.require(&[keys::BAIDU_APPID, keys::BAIDU_KEY]).ok()?;
+            remote("https://fanyi-api.baidu.com/")
+        }
+        Service::Volcengine => {
+            creds
+                .require(&[keys::VOLCENGINE_ACCESS_KEY, keys::VOLCENGINE_SECRET_KEY])
+                .ok()?;
+            remote("https://translate.volcengineapi.com/")
+        }
+        Service::Tencent => {
+            creds
+                .require(&[keys::TENCENT_SECRET_ID, keys::TENCENT_SECRET_KEY])
+                .ok()?;
+            remote("https://tmt.tencentcloudapi.com/")
+        }
+        Service::Youdao => {
+            creds
+                .require(&[keys::YOUDAO_APP_KEY, keys::YOUDAO_SECRET])
+                .ok()?;
+            remote("https://openapi.youdao.com/")
+        }
+        Service::Azure => {
+            creds.require(&[keys::AZURE_KEY]).ok()?;
+            remote("https://api.cognitive.microsofttranslator.com/")
+        }
+        Service::Dictionary | Service::SavedResult => None,
+    }
+}
+
+/// Best-effort TCP/TLS prewarm for an online engine using a credential-free
+/// `HEAD` probe to its origin. Offline, unknown, or unconfigured services are
+/// no-ops. Remote endpoints keep the explicit/system proxy policy (an invalid
+/// proxy fails closed instead of connecting directly), while loopback model
+/// endpoints keep their `no_proxy` bypass. No user text, credentials, or
+/// billable completion endpoint is ever sent.
+///
+/// This performs one probe when called; gate hover/typing triggers with
+/// [`should_prewarm_now`] (for example with [`PREWARM_COOLDOWN`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn prewarm_engine(service: Service, settings: &Settings, creds: &Credentials) {
+    let Some(origin) = prewarm_url(service, settings, creds) else {
+        return;
+    };
+    let client = match service {
+        Service::OpenAI | Service::Custom(_) => model_client(&origin),
+        _ => client(),
+    };
+    let Ok(client) = client else {
+        return;
+    };
+    crate::http_client::head_probe(&client, origin, PREWARM_TIMEOUT).await;
 }
 
 fn timeout_error() -> TranslateError {
@@ -387,6 +521,7 @@ fn process_sse_event(
     provider: &str,
     data: &str,
     text: &mut String,
+    filter: &mut ThinkFilter,
     finish: &mut Option<String>,
     emit: &StreamCallback<'_>,
 ) -> Result<bool, TranslateError> {
@@ -408,17 +543,32 @@ fn process_sse_event(
         )));
     }
     if let Some(delta) = extract_json_chat(&value) {
-        let offset = text.len();
-        text.push_str(&delta);
-        if text.len() > super::MAX_RESULT_BYTES {
-            return Err(TranslateError::Message("译文过长，已停止生成。".into()));
-        }
-        emit(offset, delta);
+        let clean = filter.push(&delta);
+        push_model_delta(text, clean, emit)?;
     }
     if let Some(reason) = finish_reason(&value) {
         *finish = Some(reason);
     }
     Ok(false)
+}
+
+/// Append one filtered model delta to the clean transcript and emit it with a
+/// contiguous byte offset. Thinking drafts never reach `text` or the callback.
+fn push_model_delta(
+    text: &mut String,
+    delta: String,
+    emit: &StreamCallback<'_>,
+) -> Result<(), TranslateError> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    if text.len() + delta.len() > super::MAX_RESULT_BYTES {
+        return Err(TranslateError::Message("译文过长，已停止生成。".into()));
+    }
+    let offset = text.len();
+    text.push_str(&delta);
+    emit(offset, delta);
+    Ok(())
 }
 
 fn model_client(url: &reqwest::Url) -> Result<reqwest::Client, TranslateError> {
@@ -502,6 +652,7 @@ async fn chat_completion(
     let mut buffer: Vec<u8> = Vec::new();
     let mut decoder = SseDecoder::new();
     let mut text = String::new();
+    let mut filter = ThinkFilter::new();
     let mut finish: Option<String> = None;
     let mut done = false;
 
@@ -530,7 +681,7 @@ async fn chat_completion(
         }
         if sse == Some(true) {
             done = decoder.push(chunk, |data| {
-                process_sse_event(provider, data, &mut text, &mut finish, emit)
+                process_sse_event(provider, data, &mut text, &mut filter, &mut finish, emit)
             })?;
         } else {
             append_response_bytes(&mut buffer, chunk)?;
@@ -538,8 +689,13 @@ async fn chat_completion(
     }
 
     if sse == Some(true) && !done {
-        done = decoder
-            .finish(|data| process_sse_event(provider, data, &mut text, &mut finish, emit))?;
+        done = decoder.finish(|data| {
+            process_sse_event(provider, data, &mut text, &mut filter, &mut finish, emit)
+        })?;
+    }
+    if sse == Some(true) {
+        let tail = filter.finish();
+        push_model_delta(&mut text, tail, emit)?;
     }
     if sse == Some(true) && !done && finish.as_deref().is_none_or(str::is_empty) {
         return Err(TranslateError::Message(format!(
@@ -559,7 +715,7 @@ async fn chat_completion(
             )));
         }
         if let Some(content) = extract_json_chat(&value) {
-            text = content;
+            text = split_thinking_blocks(&content).0;
         }
         if let Some(reason) = finish_reason(&value) {
             finish = Some(reason);
@@ -2193,12 +2349,14 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let delivered = AtomicUsize::new(0);
         let mut text = String::new();
+        let mut filter = ThinkFilter::new();
         let mut finish = None;
         for _ in 0..4096 {
             process_sse_event(
                 "test",
                 r#"{"choices":[{"delta":{"content":"word"}}]}"#,
                 &mut text,
+                &mut filter,
                 &mut finish,
                 &|offset, part| {
                     assert_eq!(delivered.fetch_add(part.len(), Ordering::Relaxed), offset);
@@ -2363,5 +2521,205 @@ mod tests {
 
         let derivs = parse_youdao_derivatives(&payload, "charge");
         assert_eq!(derivs, vec![("n.".into(), "charger 充电器；军马".into())]);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_filters_think_blocks_across_sse_events() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"nk>草稿 <b>x</b>\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"</THOUGHT>\\n\\n你\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好 < 世界 😀\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<\"}}]}\n\n",
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let payload = json!({"model": "test", "messages": [], "stream": true});
+        let result = chat_completion(
+            "test",
+            &endpoint,
+            None,
+            "source",
+            payload,
+            &|offset, text| {
+                emitted.lock().unwrap().push((offset, text));
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result, "你好 < 世界 😀<");
+        let emitted = emitted.into_inner().unwrap();
+        let mut joined = String::new();
+        for (offset, text) in &emitted {
+            assert_eq!(*offset, joined.len());
+            joined.push_str(text);
+        }
+        assert_eq!(joined, result);
+        assert!(!joined.to_ascii_lowercase().contains("think"));
+        assert!(!joined.contains("草稿"));
+    }
+
+    #[tokio::test]
+    async fn chat_completion_cleans_non_streaming_think_blocks() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let payload = json!({
+                "choices": [{
+                    "message": {"content": "<think>draft</think>\n最终译文"},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let payload = json!({"model": "test", "messages": [], "stream": false});
+        let result = chat_completion("test", &endpoint, None, "source", payload, &|_, _| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(result, "最终译文");
+    }
+
+    #[test]
+    fn prewarm_skips_offline_and_unconfigured_services() {
+        assert_eq!(PREWARM_COOLDOWN, Duration::from_secs(15));
+        let mut settings = Settings::default();
+        settings.services.add_custom();
+        let custom = settings.services.custom.last_mut().unwrap();
+        custom.api.base_url = "http://127.0.0.1:9/v1".into();
+        let service = Service::Custom(custom.id);
+        let creds = Credentials::default();
+
+        assert!(prewarm_url(Service::Dictionary, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::SavedResult, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::OpenAI, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::SiliconFlow, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::Zhipu, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::DeepL, &settings, &creds).is_none());
+        assert!(prewarm_url(Service::Baidu, &settings, &creds).is_none());
+        assert!(prewarm_url(service, &settings, &creds).is_some());
+        assert_eq!(
+            prewarm_url(Service::Google, &settings, &creds)
+                .unwrap()
+                .as_str(),
+            "https://translate.googleapis.com/"
+        );
+
+        let mut edits = std::collections::HashMap::new();
+        edits.insert(keys::DEEPL_KEY.to_owned(), "free-key:fx".to_owned());
+        let creds = Credentials::default().with_edits(&edits, &std::collections::HashSet::new());
+        assert_eq!(
+            prewarm_url(Service::DeepL, &settings, &creds)
+                .unwrap()
+                .as_str(),
+            "https://api-free.deepl.com/"
+        );
+    }
+
+    #[tokio::test]
+    async fn prewarm_engine_loopback_head_is_secret_free_and_cooldown_gated() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut settings = Settings::default();
+        settings.services.add_custom();
+        let custom = settings.services.custom.last_mut().unwrap();
+        custom.api.base_url = format!("http://{addr}/v1");
+        let service = Service::Custom(custom.id);
+        let mut edits = std::collections::HashMap::new();
+        edits.insert(service.name(), "super-secret-token".to_owned());
+        let creds = Credentials::default().with_edits(&edits, &std::collections::HashSet::new());
+
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    bytes.push(byte[0]);
+                    assert!(bytes.len() < 8192);
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+
+        let cooldown = Duration::from_millis(250);
+        assert!(should_prewarm_now(service, cooldown));
+        prewarm_engine(service, &settings, &creds).await;
+        // A rapid second hover/typing trigger is throttled by the gate.
+        assert!(!should_prewarm_now(service, cooldown));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(should_prewarm_now(service, cooldown));
+        prewarm_engine(service, &settings, &creds).await;
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.starts_with("HEAD / HTTP/1.1\r\n"), "{request:?}");
+            let lower = request.to_ascii_lowercase();
+            assert!(!lower.contains("authorization"));
+            assert!(!lower.contains("super-secret-token"));
+            assert!(!lower.contains("content-length:") || lower.contains("content-length: 0"));
+        }
+
+        // Offline dictionary and unconfigured engines complete without a probe.
+        prewarm_engine(Service::Dictionary, &settings, &creds).await;
+        prewarm_engine(Service::OpenAI, &settings, &creds).await;
     }
 }
