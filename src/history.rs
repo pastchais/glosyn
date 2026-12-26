@@ -4,6 +4,7 @@
 //! Unstarred lookups are capped at `MAX_UNSTARRED` (200) entries; starred
 //! vocabulary items are preserved indefinitely and can be exported to Markdown.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -206,15 +207,9 @@ fn next_wal_revision(revision: u64) -> Result<u64, String> {
 }
 
 #[derive(Clone, Debug, Default)]
-struct TargetIndex {
-    exact: HashMap<String, usize>,
-    folded: HashMap<String, usize>,
-}
-
-#[derive(Clone, Debug, Default)]
 struct HistoryIndex {
     len: usize,
-    targets: HashMap<String, TargetIndex>,
+    targets: HashMap<String, HashMap<String, usize>>,
 }
 
 impl HistoryIndex {
@@ -224,17 +219,17 @@ impl HistoryIndex {
             targets: HashMap::new(),
         };
         for (position, entry) in entries.iter().enumerate() {
-            let source = entry.source.trim();
-            let target = index.targets.entry(entry.target_lang.clone()).or_default();
-            target.exact.entry(source.to_owned()).or_insert(position);
-            if is_plain_lookup_word(source) {
-                target
-                    .folded
-                    .entry(source.to_ascii_lowercase())
-                    .or_insert(position);
-            }
+            index.insert(entry, position);
         }
         index
+    }
+
+    fn insert(&mut self, entry: &HistoryEntry, position: usize) {
+        self.targets
+            .entry(entry.target_lang.clone())
+            .or_default()
+            .entry(lookup_source_key(&entry.source).into_owned())
+            .or_insert(position);
     }
 
     /// Update cached lookup positions in place after removing `removed_positions`
@@ -251,14 +246,7 @@ impl HistoryIndex {
             Some(position + 1 - removed_before)
         };
         for target in self.targets.values_mut() {
-            target.exact.retain(|_, position| {
-                let Some(next) = remap(*position) else {
-                    return false;
-                };
-                *position = next;
-                true
-            });
-            target.folded.retain(|_, position| {
+            target.retain(|_, position| {
                 let Some(next) = remap(*position) else {
                     return false;
                 };
@@ -266,26 +254,15 @@ impl HistoryIndex {
                 true
             });
         }
-        let target = self.targets.entry(entry.target_lang.clone()).or_default();
-        let source = entry.source.trim();
-        target.exact.insert(source.to_owned(), 0);
-        if is_plain_lookup_word(source) {
-            target.folded.insert(source.to_ascii_lowercase(), 0);
-        }
+        self.insert(entry, 0);
         self.len = new_len;
     }
 
     fn find(&self, source: &str, target_lang: &str) -> Option<usize> {
-        let target = self.targets.get(target_lang)?;
-        let exact = target.exact.get(source).copied();
-        let folded = is_plain_lookup_word(source)
-            .then(|| target.folded.get(&source.to_ascii_lowercase()).copied())
-            .flatten();
-        match (exact, folded) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(position), None) | (None, Some(position)) => Some(position),
-            (None, None) => None,
-        }
+        self.targets
+            .get(target_lang)?
+            .get(lookup_source_key(source).as_ref())
+            .copied()
     }
 }
 
@@ -1127,6 +1104,15 @@ fn is_plain_lookup_word(s: &str) -> bool {
             .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '\''))
 }
 
+fn lookup_source_key(source: &str) -> Cow<'_, str> {
+    let source = source.trim();
+    if source.bytes().any(|byte| byte.is_ascii_uppercase()) && is_plain_lookup_word(source) {
+        Cow::Owned(source.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(source)
+    }
+}
+
 fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &str) -> bool {
     if a_target != b_target {
         return false;
@@ -1138,7 +1124,7 @@ fn same_lookup_key(a_source: &str, a_target: &str, b_source: &str, b_target: &st
     }
     // Case-insensitive match for plain ASCII words/phrases, while preserving
     // distinct mixed-case code identifiers like `userId` vs `USERID` if needed.
-    is_plain_lookup_word(a) && is_plain_lookup_word(b) && a.eq_ignore_ascii_case(b)
+    a.eq_ignore_ascii_case(b) && is_plain_lookup_word(a) && is_plain_lookup_word(b)
 }
 
 pub fn format_relative_time(timestamp: u64) -> String {
@@ -1377,11 +1363,10 @@ impl HistoryStore {
     /// Merge missing entries, keeping starred status and the latest review
     /// snapshot on matching items. Equal review times keep the destination.
     pub fn merge_missing_from(&mut self, other: &Self) {
+        let mut index = HistoryIndex::build(&self.entries);
         for item in &other.entries {
-            if let Some(existing) = self.entries.iter_mut().find(|e| {
-                same_lookup_key(&e.source, &e.target_lang, &item.source, &item.target_lang)
-            }) {
-                let existing = Arc::make_mut(existing);
+            if let Some(position) = index.find(&item.source, &item.target_lang) {
+                let existing = Arc::make_mut(&mut self.entries[position]);
                 let newer_translation = (item.timestamp, item.lookup_count)
                     > (existing.timestamp, existing.lookup_count)
                     || (item.timestamp == existing.timestamp
@@ -1413,6 +1398,7 @@ impl HistoryStore {
                     existing.context_sentence.clone_from(&item.context_sentence);
                 }
             } else {
+                index.insert(item, self.entries.len());
                 self.entries.push(item.clone());
             }
         }
@@ -2127,6 +2113,37 @@ mod tests {
             ),
             (4, 1, 200, 6.5, 7.0, 2_000)
         );
+    }
+
+    #[test]
+    fn history_index_and_merge_preserve_word_case_rules_and_first_match() {
+        let sources = [
+            " hello ", "Hello", "hello", "HELLO", "userId", "userid", "UserId", "UI", "ui",
+            "Foo Bar", "foo bar", "Non-Stop", "non-stop", "Äpfel", "äpfel", "中文",
+        ];
+        let mut original = HistoryStore::default();
+        for source in sources {
+            original.entries.push(Arc::new(HistoryEntry {
+                source: source.to_owned(),
+                translation: source.trim().to_owned(),
+                ..Default::default()
+            }));
+        }
+        let index = original.cached_index();
+        for source in sources {
+            let expected = original
+                .entries
+                .iter()
+                .position(|entry| same_lookup_key(&entry.source, "zh-HANS", source, "zh-HANS"));
+            assert_eq!(index.find(source, "zh-HANS"), expected, "{source}");
+            assert_eq!(index.find(source, "ja"), None);
+        }
+        let mut merged = HistoryStore::default();
+        merged.merge_missing_from(&original);
+        assert_eq!(merged.entries.len(), 12);
+        assert_eq!(merged.lookup("hello", "zh-HANS").unwrap().source, " hello ");
+        assert_eq!(merged.lookup("userId", "zh-HANS").unwrap().source, "userId");
+        assert_eq!(merged.lookup("userid", "zh-HANS").unwrap().source, "userid");
     }
 
     #[test]

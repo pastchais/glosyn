@@ -3661,6 +3661,84 @@ impl GlosynApp {
         true
     }
 
+    pub(crate) fn save_result_term(
+        &mut self,
+        service: Service,
+        run_id: u64,
+        source: &str,
+        target: &str,
+    ) -> bool {
+        if self.mode != Mode::Bubble
+            || self.bubble.dirty
+            || self.replacing()
+            || !self
+                .bubble
+                .cards
+                .iter()
+                .any(|card| card.service == service && card.run_id == run_id && card.complete())
+        {
+            self.notify("翻译结果已变化，请从当前结果重新添加。".into(), true);
+            return false;
+        }
+        let source = source.trim();
+        let target = target.trim();
+        if source.is_empty()
+            || target.is_empty()
+            || source.chars().count() > 80
+            || target.chars().count() > 160
+            || source.chars().chain(target.chars()).any(char::is_control)
+        {
+            self.notify(
+                "请填写单行原词和译法，分别不超过 80 和 160 个字符。".into(),
+                true,
+            );
+            return false;
+        }
+        let line = format!("{source} = {target}");
+        if !matches!(translate::parse_glossary(&line).as_slice(), [entry]
+            if entry.source == source && entry.target.as_deref() == Some(target))
+        {
+            self.notify("请去掉术语中的注释前缀或映射分隔符。".into(), true);
+            return false;
+        }
+        let normalized = source.to_lowercase();
+        let matches = |glossary: &str| {
+            translate::parse_glossary(glossary)
+                .into_iter()
+                .filter(|entry| entry.source.to_lowercase() == normalized)
+        };
+        let mut duplicate = false;
+        for entry in matches(&self.settings.glossary) {
+            if entry.target.as_deref().unwrap_or(&entry.source) != target {
+                self.notify("该原词已有其他译法，请在设置的术语表中修改。".into(), true);
+                return false;
+            }
+            duplicate = true;
+        }
+        if duplicate {
+            self.notify("这条术语已保存，无需重复添加。".into(), false);
+            return true;
+        }
+        if self
+            .settings_ui
+            .as_ref()
+            .is_some_and(|ui| matches(&ui.draft.glossary).next().is_some())
+        {
+            self.notify("设置草稿已包含该原词，请先处理草稿。".into(), true);
+            return false;
+        }
+        if !self.save_quick_setting(|settings| {
+            if !settings.glossary.is_empty() && !settings.glossary.ends_with('\n') {
+                settings.glossary.push('\n');
+            }
+            settings.glossary.push_str(&line);
+        }) {
+            return false;
+        }
+        self.notify("已加入术语表，下次翻译时生效。".into(), false);
+        true
+    }
+
     pub fn toggle_service_enabled(&mut self, name: &str) -> bool {
         let enabled = !self.settings.service_enabled(name);
         let saved = self.save_quick_setting(|settings| {
@@ -8571,6 +8649,81 @@ mod tests {
         app.request_hide();
         assert_eq!(app.active_llm_profile(), "standard");
         assert!(app.bubble.llm_profile_override.is_none());
+    }
+
+    #[test]
+    fn save_result_term_commits_only_confirmed_mapping_and_preserves_settings_draft() {
+        let mut app = refine_fixture();
+        app.settings.glossary = "# 保留注释\nAPI => 接口".into();
+        let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+        ui.draft.glossary.push_str("\ndraft = 草稿");
+        ui.draft.hotkeys.panel = "Alt+F13".into();
+        app.settings_ui = Some(ui);
+        let service = Service::IndexTranslate;
+        let run_id = app
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service)
+            .unwrap()
+            .run_id;
+        assert!(app.save_result_term(service, run_id, "  viewport ", " 视口 "));
+        let saved = config::load().unwrap();
+        assert_eq!(saved.glossary, "# 保留注释\nAPI => 接口\nviewport = 视口");
+        assert_eq!(app.settings.glossary, saved.glossary);
+        assert_ne!(saved.hotkeys.panel, "Alt+F13");
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.hotkeys.panel, "Alt+F13");
+        assert_eq!(ui.original_draft.glossary, saved.glossary);
+        assert_eq!(
+            ui.draft.glossary,
+            "# 保留注释\nAPI => 接口\ndraft = 草稿\nviewport = 视口"
+        );
+        assert!(
+            translate::matched_glossary_prompt("resize the viewport", &saved.glossary, true)
+                .contains("视口")
+        );
+    }
+
+    #[test]
+    fn save_result_term_refuses_conflicts_stale_results_and_extra_rules() {
+        let mut app = refine_fixture();
+        let service = app.bubble.cards[0].service;
+        let run_id = app.bubble.cards[0].run_id;
+        app.settings.glossary = "# 保留\nGPU\nViewport -> 视口".into();
+        let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+        ui.draft.glossary.push_str("\nAPI = 接口");
+        app.settings_ui = Some(ui);
+        let before = app.settings.glossary.clone();
+        assert!(app.save_result_term(service, run_id, "viewport", "视口"));
+        for (source, target) in [
+            ("viewport", "窗口"),
+            ("gpu", "显卡"),
+            ("API", "其他接口"),
+            ("x = extra", "y"),
+            ("x", "y\nother = z"),
+            ("#disabled", "disabled"),
+            ("", "empty"),
+        ] {
+            assert!(!app.save_result_term(service, run_id, source, target));
+            assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+        }
+        assert!(!app.save_result_term(service, run_id + 1, "other", "其他"));
+        app.bubble.dirty = true;
+        assert!(!app.save_result_term(service, run_id, "other", "其他"));
+        assert_eq!(app.settings.glossary, before);
+        assert!(!config::settings_path().exists());
+    }
+
+    #[test]
+    fn save_result_term_propagates_storage_failure_without_mutating_state() {
+        let mut app = refine_fixture();
+        let service = app.bubble.cards[0].service;
+        let run_id = app.bubble.cards[0].run_id;
+        std::fs::create_dir_all(config::settings_path()).unwrap();
+        assert!(!app.save_result_term(service, run_id, "viewport", "视口"));
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+        assert!(app.settings.glossary.is_empty());
     }
 
     #[test]

@@ -1057,6 +1057,75 @@ fn native_snip_pin_and_overlay() {
 }
 
 #[test]
+#[ignore = "opens the result card and term dialog with an isolated local translation service"]
+fn native_result_term_requires_confirmation() {
+    use gpui_kit::component::WindowExt;
+
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, receiver) = Wake::channel();
+        let mut app = GlosynApp::for_test();
+        app.wake = wake;
+        let requests = configure_local_replies(&mut app, &["机器学习"]);
+        app.settings.bubble_width = crate::config::MIN_BUBBLE_WIDTH;
+        app.open_with_text("machine learning".into(), false);
+        let model = cx.new(|_| app);
+        drive(model.clone(), receiver, cx);
+        cx.spawn(async move |cx| {
+            let dialog_open = |app: &mut gpui_kit::App| {
+                app.windows()[0]
+                    .update(app, |_, window, context| window.has_active_dialog(context))
+                    .unwrap()
+            };
+            wait_for(cx, "translated term", |app| {
+                model.read(app).primary_text() == Some("机器学习")
+            })
+            .await;
+            assert!(requests.try_recv().is_ok());
+            let frame = check_window(&model, Mode::Bubble, "term-result", cx).await;
+            let (left, top, _, _) = platform::window_rect(platform::main_window()).unwrap();
+            let scale = crate::screen::monitor_at_point(left, top).unwrap().scale;
+            assert!((frame.width() as f32 / scale - crate::config::MIN_BUBBLE_WIDTH).abs() < 2.);
+            let click_term = || {
+                click(
+                    frame.width() as f32 / scale - 143.,
+                    frame.height() as f32 / scale - 89.,
+                )
+            };
+            click_term();
+            wait_for(cx, "term dialog opens", dialog_open).await;
+            check_window(&model, Mode::Bubble, "term-confirmation", cx).await;
+            press("escape", cx);
+            wait_for(cx, "term dialog cancels", |app| !dialog_open(app)).await;
+            assert!(model.read_with(cx, |app, _| app.settings.glossary.is_empty()));
+            click_term();
+            wait_for(cx, "term dialog reopens", dialog_open).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            press("enter", cx);
+            wait_for(cx, "term saved", |app| {
+                !dialog_open(app)
+                    && model.read(app).settings.glossary == "machine learning = 机器学习"
+            })
+            .await;
+            assert_eq!(
+                crate::config::load().unwrap().glossary,
+                "machine learning = 机器学习"
+            );
+            assert!(requests.try_recv().is_err());
+            result.set(true);
+            cx.update(|app| app.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
+#[test]
 #[ignore = "opens the native bilingual view and verifies isolated segment edits"]
 fn native_bilingual_reading_and_copy() {
     let _desktop = DESKTOP.lock().unwrap();
