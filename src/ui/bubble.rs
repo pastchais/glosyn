@@ -1737,7 +1737,7 @@ impl Panel {
                             .pb_2()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(issue),
+                            .child(issue.to_owned()),
                     );
                 }
                 bottom = bottom.child(self.replacement_actions(dock, m, cx));

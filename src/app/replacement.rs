@@ -1,6 +1,40 @@
 use super::*;
 use selection::replacement::{Captured, Target};
 
+mod protection;
+
+struct ReplacementText {
+    run_id: u64,
+    value: String,
+    issue: Option<String>,
+}
+
+impl ReplacementText {
+    fn new(run_id: u64, source: &str, value: String) -> Self {
+        let issue = protection::difference(source, &value);
+        Self {
+            run_id,
+            value,
+            issue,
+        }
+    }
+
+    fn from_provider(card: &CardState, source: &str) -> Self {
+        let plain = Self::new(card.run_id, source, crate::ui::plain_text(&card.text));
+        if plain.issue.is_some()
+            && plain.value != card.text
+            && protection::difference(source, &card.text).is_none()
+        {
+            return Self {
+                run_id: card.run_id,
+                value: card.text.clone(),
+                issue: None,
+            };
+        }
+        plain
+    }
+}
+
 pub(super) struct Replacement {
     run_id: u64,
     target: Option<Target>,
@@ -8,7 +42,7 @@ pub(super) struct Replacement {
     source_expanded: bool,
     // An identical in-flight query can be reused across runs. A per-service retry
     // gets a new event id even if the enclosing translation run stays the same.
-    texts: HashMap<Service, (u64, String)>,
+    texts: HashMap<Service, ReplacementText>,
     direct: bool,
     writing: bool,
     issue: Option<&'static str>,
@@ -274,13 +308,13 @@ impl GlosynApp {
             if preview
                 .texts
                 .get(&card.service)
-                .is_some_and(|(id, _)| *id == card.run_id)
+                .is_some_and(|text| text.run_id == card.run_id)
             {
                 continue;
             }
             preview.texts.insert(
                 card.service,
-                (card.run_id, crate::ui::plain_text(&card.text)),
+                ReplacementText::from_provider(card, &source_now),
             );
         }
         if preview.tone.as_ref().is_some_and(|state| {
@@ -317,8 +351,8 @@ impl GlosynApp {
             .cards
             .iter()
             .find(|c| c.service == service && c.complete())?;
-        let (task, text) = preview.texts.get(&service)?;
-        (*task == card.run_id).then_some(text.as_str())
+        let text = preview.texts.get(&service)?;
+        (text.run_id == card.run_id).then_some(text.value.as_str())
     }
 
     pub fn replacement_text(&self) -> Option<&str> {
@@ -342,7 +376,10 @@ impl GlosynApp {
             && let Some(r) = &mut self.replacement
         {
             let (task, service) = key;
-            r.texts.insert(service, (task, text));
+            r.texts.insert(
+                service,
+                ReplacementText::new(task, &self.bubble.source, text),
+            );
             if let Some(mut state) = r.tone.take()
                 && let Some(handle) = state.handle.take()
             {
@@ -466,7 +503,10 @@ impl GlosynApp {
                 {
                     handle.abort();
                 }
-                preview.texts.insert(card_service, (card_run_id, base_text));
+                preview.texts.insert(
+                    card_service,
+                    ReplacementText::new(card_run_id, &source_text, base_text),
+                );
             }
             self.clear_replacement_back_translation();
             return None;
@@ -534,9 +574,10 @@ impl GlosynApp {
             old_handle.abort();
         }
         if switching {
-            preview
-                .texts
-                .insert(card_service, (card_run_id, base_text.clone()));
+            preview.texts.insert(
+                card_service,
+                ReplacementText::new(card_run_id, &source_text, base_text.clone()),
+            );
         }
         preview.tone = Some(ToneState {
             tone,
@@ -602,9 +643,10 @@ impl GlosynApp {
             match result {
                 Ok(text) if !text.trim().is_empty() => {
                     state.error = None;
-                    preview
-                        .texts
-                        .insert(candidate.1, (candidate.0, text.trim().to_owned()));
+                    preview.texts.insert(
+                        candidate.1,
+                        ReplacementText::new(candidate.0, &source_text, text.trim().to_owned()),
+                    );
                     clear_back_translation = true;
                 }
                 Ok(_) => {
@@ -1022,7 +1064,7 @@ impl GlosynApp {
         }
     }
 
-    pub fn replacement_issue(&self) -> Option<&'static str> {
+    pub fn replacement_issue(&self) -> Option<&str> {
         let r = self.replacement.as_ref()?;
         if r.writing {
             return Some("正在核对原选区…");
@@ -1053,6 +1095,7 @@ impl GlosynApp {
             });
         }
         r.issue
+            .or_else(|| r.texts.get(&card.service)?.issue.as_deref())
     }
 
     pub fn can_replace(&self) -> bool {
@@ -1925,6 +1968,68 @@ mod tests {
         app.toggle_replacement_polish();
         assert!(!app.replacement_polishing());
         assert_eq!(app.bubble.target_lang, "fr");
+    }
+
+    #[test]
+    fn replacement_format_guard_stops_direct_write_and_rechecks_edits() {
+        let mut app = preview_for(
+            "Send {name} the invoice for ${amount} by 2026-12-27.",
+            Some(Target::browser_for_test()),
+        );
+        app.replacement.as_mut().unwrap().direct = true;
+        app.set_mode(Mode::Hidden);
+        complete(
+            &mut app,
+            Service::Google,
+            "请于 2026-12-27 前发送 ${amount} 的发票。",
+        );
+        assert!(app.take_replacement_write().is_none());
+        app.poll_replacement();
+        assert_eq!(app.mode, Mode::Minimal);
+        assert!(app.replacement_issue().unwrap().contains("{name}"));
+        assert!(app.replacement_output_text().unwrap().contains("${amount}"));
+        let key = app.replacement_key().unwrap();
+        app.edit_replacement(
+            key,
+            "请于 2026-11-27 前将 ${amount} 的发票发送给 {name}。".into(),
+        );
+        assert!(!app.can_replace());
+        assert!(app.replacement_issue().unwrap().contains("数字"));
+        let corrected = "请于 2026-12-27 前将 ${amount} 的发票发送给 {name}。";
+        app.edit_replacement(key, corrected.into());
+        assert!(app.can_replace());
+        let (_, text, direct) = app.take_replacement_write().unwrap();
+        assert!(!direct);
+        assert_eq!(text, corrected);
+        assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn replacement_keeps_protected_markdown_and_rechecks_tone_and_bilingual() {
+        let mut app = preview_for(
+            "Read [docs](https://example.org) and run `make`.",
+            Some(Target::browser_for_test()),
+        );
+        let translated = "阅读[文档](https://example.org) 并运行 `make`。";
+        complete(&mut app, Service::Google, translated);
+        assert_eq!(app.replacement_output_text().as_deref(), Some(translated));
+        assert!(app.can_replace());
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        let (request_id, _result) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        app.finish_replacement_tone(request_id, Ok("看文档，执行 make。".into()));
+        assert!(!app.can_replace());
+        app.toggle_replacement_bilingual();
+        assert!(
+            app.replacement_output_text()
+                .unwrap()
+                .contains("https://example.org")
+        );
+        assert!(app.take_replacement_write().is_none());
+        app.toggle_replacement_tone("friendly-chat");
+        assert!(app.can_replace());
     }
 
     #[test]
