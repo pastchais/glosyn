@@ -1461,7 +1461,7 @@ async fn probe_candidate(
             }
         }
     };
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("HTTP {}", resp.status()));
     }
     let content_length = resp.content_length();
@@ -1487,7 +1487,7 @@ async fn probe_candidate(
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|tag| tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"'))
         .map(str::to_owned);
 
     let mut initial = Vec::with_capacity(16 * 1024);
@@ -1544,9 +1544,21 @@ async fn resume_stream(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range)
         .ok_or_else(|| "断点续传响应缺少有效的 Content-Range".to_owned())?;
-    let (start, _end, range_total) = content_range;
-    if start != offset || range_total as usize > MAX_ZIP_BYTES {
+    let (start, end, range_total) = content_range;
+    if start != offset
+        || range_total > MAX_ZIP_BYTES as u64
+        || end + 1 != range_total
+        || resp
+            .content_length()
+            .is_some_and(|len| len != range_total - start)
+    {
         return Err("断点续传偏移或总长不匹配".into());
+    }
+    if let Some(expected) = etag
+        && let Some(actual) = resp.headers().get(reqwest::header::ETAG)
+        && actual != expected
+    {
+        return Err("续传文件的 ETag 已变化".into());
     }
     if let Some(prev_total) = expected_total
         && range_total != prev_total
@@ -3505,6 +3517,32 @@ mod tests {
         assert_eq!(winning_key, "fast");
         assert!(!streamed.is_zip);
         assert_eq!(verified_exe, exe_sha);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_changed_etag_or_inconsistent_range() {
+        use tokio::io::AsyncWriteExt;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (etag, range) in [
+            ("\"v2\"", "bytes 3-5/6"),
+            ("\"v1\"", "bytes 3-4/6"),
+            ("\"v1\"", "bytes 2-5/6"),
+            ("\"v1\"", "bytes 3-5/8"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/update", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {range}\r\nETag: {etag}\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let response = resume_stream(&client, &url, 3, Some(6), Some("\"v1\"")).await;
+            server.await.unwrap();
+            assert!(response.is_err(), "{etag} {range}");
+        }
     }
 
     #[tokio::test]

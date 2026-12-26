@@ -1171,6 +1171,7 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
+        self.update.auto_update &= self.update.auto_check;
         if self.auto_translate_ms != 0 {
             self.auto_translate_ms = self.auto_translate_ms.clamp(100, 5_000);
         }
@@ -1745,6 +1746,15 @@ mod tests {
         };
         assert!(save_to(&s, &file).is_err());
         assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn update_opt_out_wins_over_contradictory_legacy_flags() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"update":{"autoCheck":false,"autoUpdate":true}}"#).unwrap();
+        settings.normalize();
+        assert!(!settings.update.auto_check);
+        assert!(!settings.update.auto_update);
     }
 
     #[test]

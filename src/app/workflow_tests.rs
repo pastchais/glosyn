@@ -1888,6 +1888,73 @@ fn ready_update_for_test() -> crate::updater::UpdateState {
     }
 }
 
+#[test]
+fn update_does_not_install_on_hide_or_background_completion() {
+    use crate::updater::UpdateState;
+    for already_staged in [true, false] {
+        let mut app = GlosynApp::for_test();
+        app.mode = Mode::Bubble;
+        app.settings.update.auto_check = true;
+        app.settings.update.auto_update = true;
+        app.update_state = ready_update_for_test();
+        if already_staged {
+            app.request_hide();
+        } else {
+            app.mode = Mode::Hidden;
+            let UpdateState::ReadyToRestart { info, staged } = app.update_state.clone() else {
+                unreachable!()
+            };
+            app.update_state = UpdateState::Downloading {
+                progress: crate::updater::DownloadProgress::initial(None),
+                info: info.clone(),
+            };
+            app.handle_app_event(AppEvent::UpdateStaged {
+                seq: app.download_seq,
+                info,
+                manual: false,
+                result: Ok(staged),
+            });
+        }
+        assert_eq!(app.mode, Mode::Hidden);
+        assert!(matches!(
+            app.update_state,
+            UpdateState::ReadyToRestart { .. }
+        ));
+        assert!(!app.quitting);
+    }
+}
+
+#[test]
+fn update_rejects_unsaved_edits_and_in_flight_operations() {
+    use crate::updater::UpdateState;
+    let mut app = GlosynApp::for_test();
+    app.update_state = ready_update_for_test();
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.glossary = "release=发布".into();
+    app.apply_ready_update(false);
+    assert!(matches!(
+        app.update_state,
+        UpdateState::ReadyToRestart { .. }
+    ));
+    app.settings_ui = None;
+    app.snip.busy = true;
+    app.apply_ready_update(false);
+    assert!(app.snip.busy);
+    assert!(matches!(
+        app.update_state,
+        UpdateState::ReadyToRestart { .. }
+    ));
+    app.snip.busy = false;
+    app.bubble.source = "尚未提交".into();
+    app.bubble.dirty = true;
+    app.apply_ready_update(false);
+    assert!(app.bubble.dirty);
+    assert!(matches!(
+        app.update_state,
+        UpdateState::ReadyToRestart { .. }
+    ));
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(24))]
 

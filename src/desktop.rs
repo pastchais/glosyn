@@ -48,11 +48,11 @@ fn warm_window_expired(hidden_since: Instant, now: Instant, grace: Duration) -> 
 fn host_idle_deadline(
     since: &mut Option<Instant>,
     hidden_host: bool,
-    has_pins: bool,
+    has_pending_work: bool,
     now: Instant,
     grace: Duration,
 ) -> Option<Instant> {
-    if !hidden_host || has_pins {
+    if !hidden_host || has_pending_work {
         *since = None;
         return None;
     }
@@ -224,8 +224,8 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                         appearance,
                     )
                 });
-                let (has_pins, preview) = model.read_with(cx, |m, _| {
-                    (!m.snip.pins.is_empty(), m.snip_overlay_image().cloned())
+                let (has_pins, pending, preview) = model.read_with(cx, |m, _| {
+                    (!m.snip.pins.is_empty(), m.unfinished_work().is_some() || m.update_state.is_busy(), m.snip_overlay_image().cloned())
                 });
                 if (preview != overlay_image || quit) && let Some(old) = overlay_image.take() {
                     cx.update(|cx| cx.drop_image(old, None));
@@ -233,7 +233,7 @@ fn drive(model: Entity<GlosynApp>, rx: async_channel::Receiver<()>, cx: &App) {
                 overlay_image = preview;
                 let now = Instant::now();
                 let idle_deadline = host_idle_deadline(
-                    &mut idle_since, is_ui_host && mode == Mode::Hidden, has_pins, now, warm_window_grace()
+                    &mut idle_since, is_ui_host && mode == Mode::Hidden, pending, now, warm_window_grace()
                 );
                 if !quit && idle_deadline.is_some_and(|due| now >= due) {
                     idle_exit = true;

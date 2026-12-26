@@ -120,8 +120,11 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(false) => {
-                let open_settings = std::env::args().any(|arg| arg == "--settings");
-                platform::signal_existing_instance(open_settings);
+                if !arguments.iter().any(|arg| arg == "--hidden") {
+                    platform::signal_existing_instance(
+                        arguments.iter().any(|arg| arg == "--settings"),
+                    );
+                }
                 return;
             }
         }

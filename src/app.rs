@@ -2687,12 +2687,6 @@ impl GlosynApp {
         self.suppress_focus_restore_once = false;
         self.bubble.llm_profile_override = None;
         self.set_mode(Mode::Hidden);
-        if self.settings.update.auto_update
-            && matches!(&self.update_state,
-            crate::updater::UpdateState::ReadyToRestart { staged, .. } if !staged.needs_elevation)
-        {
-            self.apply_ready_update(true);
-        }
     }
 
     pub fn show_bubble(&mut self, text: Option<String>) {
@@ -5110,45 +5104,14 @@ impl GlosynApp {
                             staged,
                         };
                         self.refresh_tray_state();
-                        // If user clicked "Download & Update" manually, or if `auto_update` is ON
-                        // while Glosyn is quietly parked in the tray (`Mode::Hidden`), apply immediately!
-                        let manual_blocked = manual
-                            && (self
-                                .settings_ui
-                                .as_ref()
-                                .is_some_and(|ui| ui.has_unsaved_changes())
-                                || self.history_busy);
-                        if manual_blocked {
-                            self.notify(
-                                "更新已下载就绪。请先保存设置或等待历史写入完成，再重启更新。"
-                                    .into(),
-                                true,
-                            );
-                        } else if manual
-                            || (self.settings.update.auto_update
-                                && self.mode == Mode::Hidden
-                                && !needs_elevation)
-                        {
-                            self.apply_ready_update(self.mode == Mode::Hidden);
+                        let action = if needs_elevation {
+                            "点击「重启更新」并确认管理员权限。"
+                        } else if self.settings.update.auto_update {
+                            "退出时安装，也可选择「重启更新」。"
                         } else {
-                            let msg = if needs_elevation {
-                                format!(
-                                    "新版本 {} 已下载校验就绪，安装目录需要管理员权限，请在「关于」页点击重启更新。",
-                                    info.tag
-                                )
-                            } else if self.settings.update.auto_update {
-                                format!(
-                                    "新版本 {} 已下载校验就绪，关闭窗口后自动重启生效，或在「关于」页立即重启。",
-                                    info.tag
-                                )
-                            } else {
-                                format!(
-                                    "新版本 {} 已下载校验就绪，可在「关于」页重启生效。",
-                                    info.tag
-                                )
-                            };
-                            self.notify(msg, false);
-                        }
+                            "点击「重启更新」即可安装。"
+                        };
+                        self.notify(format!("{} 已下载并校验。{action}", info.tag), false);
                     }
                     Err(err) => {
                         self.update_state = crate::updater::UpdateState::Failed {
@@ -5438,10 +5401,8 @@ impl GlosynApp {
                     self.refresh_tray_state();
                     self.wake.send();
                 }
-                ResidentToUi::PrepareUpdateRestart => {
-                    self.send_resident(UiToResident::RequestRestart { args: Vec::new() })
-                }
-                ResidentToUi::Shutdown => self.quitting = true,
+                ResidentToUi::PrepareUpdateRestart => self.apply_ready_update(false),
+                ResidentToUi::Shutdown => self.request_exit(),
             },
             AppEvent::ModelsLoaded {
                 service,
@@ -6268,8 +6229,65 @@ impl GlosynApp {
         });
     }
 
+    pub(crate) fn unfinished_work(&self) -> Option<&'static str> {
+        if self
+            .settings_ui
+            .as_ref()
+            .is_some_and(SettingsUi::has_unsaved_changes)
+        {
+            return Some("请先保存或放弃设置草稿。");
+        }
+        if !self.snip.pins.is_empty() {
+            return Some("请先关闭桌面贴图。");
+        }
+        if self.replacing() || self.selection_cancel.is_some() || self.clipboard_restoring {
+            return Some("请先完成或取消选区操作。");
+        }
+        if self.mode == Mode::Snip
+            || self.snip.busy
+            || self.bubble.recognizing
+            || self.minimal.recognizing
+        {
+            return Some("请先完成截图或文字识别。");
+        }
+        if self.bubble.composing || (self.bubble.dirty && !self.bubble.source.trim().is_empty()) {
+            return Some("请先提交或清空正在编辑的原文。");
+        }
+        if self.minimal.loading
+            || self.lexical_handle.is_some()
+            || self
+                .bubble
+                .cards
+                .iter()
+                .any(|card| !card.is_terminal() || card.reverse_lookup_pending)
+        {
+            return Some("请等待翻译完成或取消翻译。");
+        }
+        if self.history_busy || self.anki_syncing {
+            return Some("请等待历史记录和学习数据保存完成。");
+        }
+        None
+    }
+
+    fn request_exit(&mut self) {
+        if self.update_state.blocks_work() || self.history_exit_ready {
+            return;
+        }
+        if let Some(reason) = self.unfinished_work() {
+            self.notify(reason.into(), true);
+            return;
+        }
+        if self.settings.update.auto_update
+            && matches!(&self.update_state, crate::updater::UpdateState::ReadyToRestart { staged, .. } if !staged.needs_elevation)
+        {
+            self.apply_ready_update(true);
+        } else {
+            self.quitting = true;
+        }
+    }
+
     pub fn apply_ready_update(&mut self, start_hidden: bool) {
-        if self.history_busy || self.history_exit_ready {
+        if self.history_exit_ready {
             return;
         }
         let crate::updater::UpdateState::ReadyToRestart { info, staged } =
@@ -6277,10 +6295,11 @@ impl GlosynApp {
         else {
             return;
         };
-        // Queue the last completed result before invalidating its run. If queueing
-        // fails, retain the run so a later retry can still save it.
-        if let Err(error) = self.enqueue_history() {
-            self.notify(format!("更新前保存历史失败：{error}"), true);
+        if let Some(reason) = self.unfinished_work() {
+            self.notify(reason.into(), true);
+            return;
+        }
+        if !self.abort_translations() {
             return;
         }
         let barrier = match self
@@ -6295,20 +6314,6 @@ impl GlosynApp {
                 return;
             }
         };
-        self.invalidate_capture();
-        if !self.abort_translations() {
-            return;
-        }
-        for card in &mut self.bubble.cards {
-            if !card.is_terminal() {
-                card.streaming = false;
-                card.finished = true;
-                card.error = Some("已停止生成".into());
-            }
-            card.reverse_lookup_pending = false;
-        }
-        self.minimal.loading = false;
-        self.bubble.dirty = false;
         self.update_history_flush = barrier;
         self.update_state = crate::updater::UpdateState::SavingHistory {
             info,
@@ -6962,7 +6967,7 @@ impl GlosynApp {
                     self.wake.send();
                 }
                 platform::TrayMenuAction::Quit => {
-                    self.quitting = true;
+                    self.request_exit();
                     self.wake.send();
                 }
             }

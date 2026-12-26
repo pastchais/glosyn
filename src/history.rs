@@ -1227,6 +1227,7 @@ impl HistoryStore {
             Err(e) => return Err(format!("读取历史增量日志失败: {e}")),
         };
         let checkpoint = self.wal_revision;
+        let mut previous_batch = None;
         for (index, line) in bytes.split_inclusive(|&byte| byte == b'\n').enumerate() {
             if line == b"\n" || line == b"\r\n" {
                 continue;
@@ -1238,11 +1239,14 @@ impl HistoryStore {
                     return Err(format!("解析历史增量日志第 {} 行失败: {error}", index + 1));
                 }
             };
+            if record.base_revision > self.wal_revision
+                || previous_batch.is_some_and(|batch| record.base_revision < batch)
+            {
+                return Err("历史增量日志与快照不连续，请检查备份文件。".into());
+            }
+            previous_batch = Some(record.base_revision);
             if record.base_revision < checkpoint {
                 continue;
-            }
-            if record.base_revision > self.wal_revision {
-                return Err("历史增量日志与快照不连续，请检查备份文件。".into());
             }
             self.wal_revision = self
                 .wal_revision
@@ -3814,6 +3818,24 @@ mod tests {
             reloaded.lookup("walrus", "zh-HANS").unwrap().translation,
             "海象"
         );
+    }
+
+    #[test]
+    fn wal_rejects_regression_to_an_earlier_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        HistoryStore::default().save_to(&path).unwrap();
+        let records = [0, 1, 0].map(|base_revision| WalRecord {
+            base_revision,
+            op: WalOperation::Put,
+            entry: HistoryEntry {
+                source: "hello".into(),
+                translation: format!("译文 {base_revision}"),
+                ..Default::default()
+            },
+        });
+        fs::write(wal_path_for(&path), encode_wal_records(&records).unwrap()).unwrap();
+        assert!(HistoryStore::try_load_from(&path).is_err());
     }
 
     #[test]
