@@ -1422,6 +1422,85 @@ proptest::proptest! {
 }
 
 #[test]
+fn deferred_flashcard_reviews_during_update_are_saved_in_order() {
+    use crate::updater::UpdateState;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let mut initial = HistoryStore::default();
+    initial.record(HistoryEntry {
+        source: "reviewed".into(),
+        translation: "reviewed translation".into(),
+        starred: true,
+        review_count: 2,
+        mastery: 1,
+        last_reviewed_at: 10,
+        stability: 2.0,
+        difficulty: 5.0,
+        next_review_at: 20,
+        ..Default::default()
+    });
+    initial.save_to(&path).unwrap();
+
+    let mut app = GlosynApp::for_test();
+    app.history = Arc::new(initial);
+    let (started, waiting) = std_mpsc::channel();
+    let (release, blocked) = std_mpsc::channel();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            started.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    })
+    .unwrap();
+    writer
+        .record(HistoryEntry {
+            source: "reviewed".into(),
+            translation: "updated translation".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    app.history_writer = Some(writer);
+    app.update_state = ready_update_for_test();
+    app.apply_ready_update(false);
+    assert!(matches!(
+        app.update_state,
+        UpdateState::SavingHistory { .. }
+    ));
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    app.record_flashcard_review_grade("reviewed", "zh-HANS", crate::history::ReviewGrade::Good);
+    app.record_flashcard_review_grade("reviewed", "zh-HANS", crate::history::ReviewGrade::Again);
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while matches!(app.update_state, UpdateState::SavingHistory { .. }) && Instant::now() < deadline
+    {
+        app.poll_update_history();
+        std::thread::yield_now();
+    }
+    assert!(matches!(app.update_state, UpdateState::Installing));
+
+    let saved = HistoryStore::try_load_from(&path).unwrap();
+    for history in [&saved, app.history.as_ref()] {
+        let reviewed = history.lookup("reviewed", "zh-HANS").unwrap();
+        assert!(reviewed.starred);
+        assert_eq!(reviewed.review_count, 4);
+        assert_eq!(reviewed.mastery, 0);
+        assert_eq!(reviewed.stability, 0.5);
+        assert!(reviewed.last_reviewed_at > 10);
+        assert_eq!(reviewed.next_review_at, reviewed.last_reviewed_at + 600);
+    }
+
+    let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        &event,
+        AppEvent::UpdateInstalled { result: Err(_), .. }
+    ));
+    app.handle_app_event(event);
+}
+
+#[test]
 fn update_waits_for_history_and_failed_save_is_retryable() {
     use crate::updater::UpdateState;
     use std::os::windows::fs::OpenOptionsExt;

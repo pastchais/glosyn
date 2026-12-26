@@ -227,6 +227,12 @@ impl Clone for HistoryStore {
 const MAX_PENDING_ENTRIES: usize = 512;
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 
+struct PendingLookup {
+    version: u64,
+    entry: HistoryEntry,
+    lookup_increment: u32,
+}
+
 fn history_entry_bytes(entry: &HistoryEntry) -> usize {
     entry.source.len()
         + entry.translation.len()
@@ -240,7 +246,7 @@ fn history_entry_bytes(entry: &HistoryEntry) -> usize {
 
 #[derive(Default)]
 struct PendingHistory {
-    entries: Vec<(u64, HistoryEntry)>,
+    entries: Vec<PendingLookup>,
     reviews: Vec<(u64, String, String, ReviewGrade)>,
     version: u64,
 }
@@ -249,7 +255,8 @@ impl PendingHistory {
     fn bytes(&self) -> usize {
         self.entries
             .iter()
-            .map(|(_, entry)| {
+            .map(|pending| {
+                let entry = &pending.entry;
                 entry.source.len()
                     + entry.translation.len()
                     + entry.phonetic.len()
@@ -272,16 +279,19 @@ impl PendingHistory {
         if entry.source.is_empty() || entry.translation.is_empty() {
             return Ok(());
         }
-        let existing = self.entries.iter().position(|(_, old)| {
+        let existing = self.entries.iter().position(|pending| {
             same_lookup_key(
-                &old.source,
-                &old.target_lang,
+                &pending.entry.source,
+                &pending.entry.target_lang,
                 &entry.source,
                 &entry.target_lang,
             )
         });
+        let lookup_increment = existing.map_or(1, |index| {
+            self.entries[index].lookup_increment.saturating_add(1)
+        });
         let old_bytes = if let Some(index) = existing {
-            let old = &self.entries[index].1;
+            let old = &self.entries[index].entry;
             entry.starred |= old.starred;
             entry.lookup_count = old.lookup_count.saturating_add(1);
             entry.review_count = entry.review_count.max(old.review_count);
@@ -318,7 +328,11 @@ impl PendingHistory {
             self.entries.remove(index);
         }
         self.version += 1;
-        self.entries.push((self.version, entry));
+        self.entries.push(PendingLookup {
+            version: self.version,
+            entry,
+            lookup_increment,
+        });
         Ok(())
     }
 
@@ -349,8 +363,27 @@ impl PendingHistory {
         Ok(())
     }
 
-    fn acknowledge(&mut self, version: u64) {
-        self.entries.retain(|(changed, _)| *changed > version);
+    fn acknowledge(&mut self, version: u64, committed: &[(HistoryEntry, u32)]) {
+        for pending in self
+            .entries
+            .iter_mut()
+            .filter(|pending| pending.version > version)
+        {
+            if let Some((_, lookup_increment)) = committed.iter().find(|(entry, _)| {
+                same_lookup_key(
+                    &pending.entry.source,
+                    &pending.entry.target_lang,
+                    &entry.source,
+                    &entry.target_lang,
+                )
+            }) {
+                pending.lookup_increment = pending
+                    .lookup_increment
+                    .saturating_sub(*lookup_increment)
+                    .max(1);
+            }
+        }
+        self.entries.retain(|pending| pending.version > version);
         self.reviews.retain(|(changed, ..)| *changed > version);
     }
 }
@@ -495,7 +528,7 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                         pending
                             .entries
                             .iter()
-                            .map(|(_, entry)| entry.clone())
+                            .map(|pending| (pending.entry.clone(), pending.lookup_increment))
                             .collect::<Vec<_>>(),
                         pending
                             .reviews
@@ -508,8 +541,8 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                 };
                 let base = shared.committed.lock().expect("committed history").clone();
                 let result = base.snapshot(&shared.path).and_then(|mut next| {
-                    for entry in batch {
-                        next.record(entry);
+                    for (entry, lookup_increment) in &batch {
+                        next.record_with_lookup_increment(entry.clone(), *lookup_increment);
                     }
                     for (source, target, grade) in reviews {
                         next.record_review_grade(&source, &target, grade);
@@ -522,7 +555,7 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                         *shared.committed.lock().expect("committed history") = next.clone();
                         let remaining = {
                             let mut pending = shared.pending.lock().expect("pending history");
-                            pending.acknowledge(version);
+                            pending.acknowledge(version, &batch);
                             !pending.entries.is_empty() || !pending.reviews.is_empty()
                         };
                         let mut saved = shared.saved.lock().expect("history updates");
@@ -977,7 +1010,11 @@ impl HistoryStore {
 
     /// Record or refresh a lookup at the front of the ring buffer, preserving
     /// any existing star and evicting oldest unstarred entries beyond `MAX_UNSTARRED`.
-    pub fn record(&mut self, mut incoming: HistoryEntry) {
+    pub fn record(&mut self, incoming: HistoryEntry) {
+        self.record_with_lookup_increment(incoming, 1);
+    }
+
+    fn record_with_lookup_increment(&mut self, mut incoming: HistoryEntry, lookup_increment: u32) {
         incoming.source = incoming.source.trim().to_string();
         incoming.translation = incoming.translation.trim().to_string();
         if incoming.source.is_empty() || incoming.translation.is_empty() {
@@ -1005,7 +1042,8 @@ impl HistoryStore {
             );
             if same {
                 was_starred |= existing.starred;
-                lookup_count = lookup_count.max(existing.lookup_count.saturating_add(1));
+                lookup_count =
+                    lookup_count.max(existing.lookup_count.saturating_add(lookup_increment));
                 review_count = review_count.max(existing.review_count);
                 mastery = mastery.max(existing.mastery);
                 last_reviewed_at = last_reviewed_at.max(existing.last_reviewed_at);
@@ -1757,7 +1795,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let entry = &pending.entries[0].1;
+        let entry = &pending.entries[0].entry;
         assert_eq!(entry.review_count, 5);
         assert_eq!(entry.mastery, 1);
         assert_eq!(entry.last_reviewed_at, 80);
@@ -1958,8 +1996,8 @@ mod tests {
                     starred: n == starred_at % repeats, ..Default::default() }).unwrap();
             }
             proptest::prop_assert_eq!(pending.entries.len(), 1);
-            proptest::prop_assert!(pending.entries[0].1.starred);
-            proptest::prop_assert_eq!(&pending.entries[0].1.translation, &format!("result{}", repeats - 1));
+            proptest::prop_assert!(pending.entries[0].entry.starred);
+            proptest::prop_assert_eq!(&pending.entries[0].entry.translation, &format!("result{}", repeats - 1));
         }
     }
 
@@ -1983,7 +2021,7 @@ mod tests {
                 proptest::prop_assert!(pending.entries.len() <= MAX_PENDING_ENTRIES);
             }
             proptest::prop_assert!(accepted.len() < MAX_PENDING_ENTRIES + extra);
-            proptest::prop_assert_eq!(pending.entries.iter().map(|(_, entry)| entry.source.clone()).collect::<Vec<_>>(), accepted);
+            proptest::prop_assert_eq!(pending.entries.iter().map(|pending| pending.entry.source.clone()).collect::<Vec<_>>(), accepted);
         }
 
         #[test]
@@ -1991,14 +2029,16 @@ mod tests {
             let mut pending = PendingHistory::default();
             pending.record(HistoryEntry { source: "same".into(), translation: "old".into(), starred: true, ..Default::default() }).unwrap();
             let saved = pending.version;
+            let committed = vec![(pending.entries[0].entry.clone(), pending.entries[0].lookup_increment)];
             for n in 0..count {
                 pending.record(HistoryEntry { source: "same".into(), translation: format!("new{n}"), ..Default::default() }).unwrap();
             }
-            pending.acknowledge(saved);
+            pending.acknowledge(saved, &committed);
             proptest::prop_assert_eq!(pending.entries.len(), 1);
-            proptest::prop_assert!(pending.entries[0].1.starred);
-            proptest::prop_assert_eq!(&pending.entries[0].1.translation, &format!("new{}", count - 1));
-            pending.acknowledge(pending.version);
+            proptest::prop_assert_eq!(pending.entries[0].lookup_increment, count as u32);
+            proptest::prop_assert!(pending.entries[0].entry.starred);
+            proptest::prop_assert_eq!(&pending.entries[0].entry.translation, &format!("new{}", count - 1));
+            pending.acknowledge(pending.version, &[]);
             proptest::prop_assert!(pending.entries.is_empty());
         }
     }
@@ -2343,6 +2383,54 @@ mod tests {
                 .is_some()
         );
         writer.stop().unwrap();
+    }
+
+    #[test]
+    fn writer_replays_each_lookup_in_a_coalesced_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let mut initial = HistoryStore::default();
+        initial.record(HistoryEntry {
+            source: "hello".into(),
+            translation: "你好".into(),
+            starred: true,
+            lookup_count: 1,
+            ..Default::default()
+        });
+        initial.save_to(&path).unwrap();
+
+        let mut live = Arc::new(initial);
+        let writer = HistoryWriter::new(path.clone(), live.clone(), || {}).unwrap();
+        for translation in ["你好", "哈喽"] {
+            writer
+                .record(HistoryEntry {
+                    source: "hello".into(),
+                    translation: translation.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        writer
+            .record(HistoryEntry {
+                source: "hello".into(),
+                translation: "bonjour".into(),
+                target_lang: "fr".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+
+        for history in [
+            &live,
+            &Arc::new(HistoryStore::try_load_from(&path).unwrap()),
+        ] {
+            let chinese = history.lookup("hello", "zh-HANS").unwrap();
+            assert_eq!(chinese.lookup_count, 3);
+            assert!(chinese.starred);
+            assert_eq!(history.lookup("hello", "fr").unwrap().lookup_count, 1);
+        }
     }
 
     #[test]
