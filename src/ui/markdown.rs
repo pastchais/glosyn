@@ -22,7 +22,7 @@ pub(super) struct ResultText {
     rendered: Option<SharedString>,
     /// Pre-prepared stable Markdown blocks frozen during streaming so long
     /// responses update in O(tail) instead of O(N^2).
-    blocks: Arc<[SharedString]>,
+    blocks: Arc<Vec<SharedString>>,
     tail: Option<SharedString>,
     stable_raw_len: usize,
     has_markdown: bool,
@@ -30,149 +30,63 @@ pub(super) struct ResultText {
 
 impl ResultText {
     fn new(text: &str) -> Self {
-        let raw: SharedString = text.to_owned().into();
-        if looks_like_markdown(text) {
-            let rendered: SharedString = prepare_for_render(text).into();
-            Self {
-                raw,
-                plain: Arc::new(OnceLock::new()),
-                rendered: Some(rendered),
-                blocks: Arc::from([]),
-                tail: None,
-                stable_raw_len: 0,
-                has_markdown: true,
-            }
-        } else {
-            let plain = Arc::new(OnceLock::new());
-            let _ = plain.set(raw.clone());
-            Self {
-                raw,
-                plain,
-                rendered: None,
-                blocks: Arc::from([]),
-                tail: None,
-                stable_raw_len: 0,
-                has_markdown: false,
-            }
+        let has_markdown = looks_like_markdown(text);
+        Self {
+            raw: SharedString::from(text),
+            rendered: has_markdown.then(|| prepare_for_render(text).into()),
+            has_markdown,
+            ..Self::default()
         }
     }
 
-    /// Incrementally advance a streaming result in O(tail) when `text` extends
-    /// `self.raw` by pure append. Falls back cleanly to full recomputation on
-    /// replacement or non-monotonic updates.
     fn update_streaming(&mut self, text: &str) {
         if self.raw.as_ref() == text {
             return;
         }
-        let pure_append = !self.raw.is_empty() && text.starts_with(self.raw.as_ref());
-        if !pure_append {
-            *self = Self::new_streaming(text);
-            return;
+        if !text.starts_with(self.raw.as_ref()) {
+            *self = Self::default();
         }
-        let tail_slice = &text[self.stable_raw_len..];
-        let (committed, split_offset) = split_completed_blocks(tail_slice);
-        let mut has_markdown = self.has_markdown;
+        let (committed, offset) = split_completed_blocks(&text[self.stable_raw_len..]);
         if !committed.is_empty() {
-            let mut blocks = self.blocks.to_vec();
+            let blocks = Arc::make_mut(&mut self.blocks);
             blocks.reserve(committed.len());
             for chunk in committed {
-                if !has_markdown && looks_like_markdown(chunk) {
-                    has_markdown = true;
-                }
+                self.has_markdown = self.has_markdown || looks_like_markdown(chunk);
                 blocks.push(prepare_for_render(chunk).into());
             }
-            self.blocks = blocks.into();
         }
-        let next_stable_len = self.stable_raw_len + split_offset;
-        let active_tail = &text[next_stable_len..];
-        if !has_markdown && looks_like_markdown(active_tail) {
-            has_markdown = true;
-        }
-        let tail_rendered = (!active_tail.is_empty()).then(|| {
-            if has_markdown {
-                SharedString::from(prepare_for_render(active_tail))
-            } else {
-                SharedString::from(active_tail.to_owned())
-            }
-        });
-        let raw: SharedString = text.to_owned().into();
-        let plain = Arc::new(OnceLock::new());
-        if !has_markdown {
-            let _ = plain.set(raw.clone());
-        }
-        self.raw = raw;
-        self.plain = plain;
+        self.stable_raw_len += offset;
+        let tail = &text[self.stable_raw_len..];
+        self.has_markdown = self.has_markdown || looks_like_markdown(tail);
+        self.tail = self.has_markdown.then(|| prepare_for_render(tail).into());
+        self.raw = SharedString::from(text);
+        self.plain = Arc::default();
         self.rendered = None;
-        self.tail = tail_rendered;
-        self.stable_raw_len = next_stable_len;
-        self.has_markdown = has_markdown;
     }
 
-    fn new_streaming(text: &str) -> Self {
-        let (committed, split_offset) = split_completed_blocks(text);
-        let mut has_markdown = false;
-        let mut blocks = Vec::with_capacity(committed.len());
-        for chunk in committed {
-            if !has_markdown && looks_like_markdown(chunk) {
-                has_markdown = true;
-            }
-            blocks.push(SharedString::from(prepare_for_render(chunk)));
-        }
-        let active_tail = &text[split_offset..];
-        if !has_markdown && looks_like_markdown(active_tail) {
-            has_markdown = true;
-        }
-        let tail = (!active_tail.is_empty()).then(|| {
-            if has_markdown {
-                SharedString::from(prepare_for_render(active_tail))
-            } else {
-                SharedString::from(active_tail.to_owned())
-            }
-        });
-        let raw: SharedString = text.to_owned().into();
-        let plain = Arc::new(OnceLock::new());
-        if !has_markdown {
-            let _ = plain.set(raw.clone());
-        }
-        Self {
-            raw,
-            plain,
-            rendered: None,
-            blocks: blocks.into(),
-            tail,
-            stable_raw_len: split_offset,
-            has_markdown,
-        }
-    }
-
-    /// Materialize the unified Markdown document once streaming completes.
-    /// Streaming updates stay block-incremental, with one full pass at the end.
     fn finalize_if_needed(&mut self, text: &str) {
         if self.raw.as_ref() != text {
-            if !self.blocks.is_empty() && text.starts_with(self.raw.as_ref()) {
-                self.update_streaming(text);
-            } else {
-                *self = Self::new(text);
-                return;
-            }
+            *self = Self::new(text);
+            return;
         }
-        let has_streaming_state =
-            !self.blocks.is_empty() || self.tail.is_some() || self.stable_raw_len != 0;
-        if self.rendered.is_some() || !has_streaming_state {
+        if self.stable_raw_len == 0 && self.tail.is_none() {
             return;
         }
         let final_has_markdown = looks_like_markdown(text);
         if self.has_markdown != final_has_markdown {
-            *self = Self::new(text);
-            return;
+            self.plain = Arc::default();
+            self.has_markdown = final_has_markdown;
         }
-        if self.has_markdown && self.rendered.is_none() {
-            self.rendered = Some(prepare_for_render(text).into());
-        } else {
-            self.blocks = Arc::from([]);
-            self.tail = None;
-            self.stable_raw_len = 0;
+        if final_has_markdown {
+            self.rendered = if self.stable_raw_len == 0 {
+                self.tail.take()
+            } else {
+                Some(prepare_for_render(text).into())
+            };
         }
+        self.blocks = Arc::default();
+        self.tail = None;
+        self.stable_raw_len = 0;
     }
 
     pub(super) fn is_markdown(&self) -> bool {
@@ -292,7 +206,7 @@ fn split_completed_blocks(text: &str) -> (Vec<&str>, usize) {
     let mut pos = 0usize;
     let mut in_fence: Option<Fence> = None;
     let mut last_non_empty_end = 0usize;
-    let mut saw_non_empty = false;
+    let mut pending_split = false;
 
     while pos < bytes.len() {
         let line_start = pos;
@@ -309,51 +223,25 @@ fn split_completed_blocks(text: &str) -> (Vec<&str>, usize) {
         }
         let line = &text[line_start..line_end];
         if let Some(fence) = in_fence {
-            saw_non_empty = true;
             last_non_empty_end = line_end;
             if fence.closes(line) {
                 in_fence = None;
             }
             continue;
         }
-        if let Some(opener) = Fence::open(line) {
-            in_fence = Some(opener);
-            saw_non_empty = true;
-            last_non_empty_end = line_end;
+        if line.trim().is_empty() {
+            pending_split = last_non_empty_end > block_start;
             continue;
         }
-        if line.trim().is_empty() {
-            if saw_non_empty && pos < bytes.len() {
-                // Only commit once something follows the blank line so trailing
-                // single-newline/blank-line edits remain part of the active tail.
-                let next_non_ws = bytes[pos..]
-                    .iter()
-                    .position(|&b| b != b' ' && b != b'\t' && b != b'\r' && b != b'\n');
-                if let Some(rel) = next_non_ws {
-                    // Advance to the start of the line containing the next content.
-                    let mut next_line_start = pos + rel;
-                    while next_line_start > pos
-                        && bytes[next_line_start - 1] != b'\n'
-                        && bytes[next_line_start - 1] != b'\r'
-                    {
-                        next_line_start -= 1;
-                    }
-                    let chunk = &text[block_start..last_non_empty_end];
-                    if !chunk.trim().is_empty() {
-                        blocks.push(chunk);
-                    }
-                    block_start = next_line_start;
-                    pos = next_line_start;
-                    saw_non_empty = false;
-                }
-            }
-        } else {
-            if !saw_non_empty {
-                block_start = line_start;
-            }
-            saw_non_empty = true;
-            last_non_empty_end = line_end;
+        if pending_split {
+            blocks.push(&text[block_start..last_non_empty_end]);
+            block_start = line_start;
+            pending_split = false;
+        } else if last_non_empty_end == 0 {
+            block_start = line_start;
         }
+        in_fence = Fence::open(line);
+        last_non_empty_end = line_end;
     }
 
     (blocks, block_start)
@@ -1200,6 +1088,49 @@ mod tests {
             Some(prepare_for_render(doc).as_str())
         );
         assert_eq!(final_entry.plain().as_ref(), plain_text(doc));
+    }
+
+    #[test]
+    fn finished_stream_releases_blocks_and_preserves_earlier_views() {
+        let first = "## 翻译\n\n第一段\n\n`example`";
+        let mut current = ResultText::default();
+        current.update_streaming(first);
+        let shown = current.clone();
+        assert_eq!(shown.blocks.len(), 2);
+        for last in ["", "\n\n补充内容"] {
+            let final_text = format!("{first}{last}");
+            let mut result = shown.clone();
+            result.finalize_if_needed(&final_text);
+            assert!(result.blocks.is_empty());
+            assert!(result.tail.is_none());
+            assert_eq!(result.stable_raw_len, 0);
+            assert_eq!(
+                result.rendered.as_deref(),
+                Some(prepare_for_render(&final_text).as_str())
+            );
+            assert_eq!(result.plain().as_ref(), plain_text(&final_text));
+        }
+        current.update_streaming("## 翻译\n\n第一段\n\n`example`\n\n新内容");
+        assert_eq!(current.blocks.len(), 3);
+        assert_eq!(shown.blocks.len(), 2);
+        assert_eq!(shown.raw.as_ref(), first);
+        assert_eq!(shown.tail.as_deref(), Some("`example`"));
+        current.update_streaming("重试后的纯文本");
+        assert!(!current.is_markdown());
+        assert!(current.blocks.is_empty());
+        assert_eq!(current.plain().as_ref(), "重试后的纯文本");
+    }
+
+    #[test]
+    fn streaming_split_waits_for_content_and_preserves_fenced_blank_lines() {
+        let code = "~~~rust\r\n\r\n  call();\r\n\r\n~~~";
+        let unfinished = format!("{code}\r\n{}", " \t\r\n".repeat(4_000));
+        assert_eq!(split_completed_blocks(&unfinished), (Vec::new(), 0));
+        let tail = "  ### 续文";
+        let document = format!("{unfinished}{tail}");
+        let (blocks, offset) = split_completed_blocks(&document);
+        assert_eq!(blocks, vec![code]);
+        assert_eq!(&document[offset..], tail);
     }
 
     #[test]
