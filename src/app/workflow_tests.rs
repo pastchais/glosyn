@@ -1651,6 +1651,16 @@ pub(crate) async fn receive_request(
     )
 }
 
+async fn write_json_response(stream: &mut TcpStream, result: serde_json::Value) {
+    let body = serde_json::json!({"result": result, "error": null}).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(48))]
 
@@ -1811,6 +1821,107 @@ fn model_discovery_uses_the_draft_endpoint_and_key_and_rejects_stale_replies() {
             .model
             .is_empty()
     );
+}
+
+#[test]
+fn stale_anki_connection_response_is_ignored_after_endpoint_changes() {
+    let mut app = offline_app();
+    let listener = app
+        .runtime
+        .as_ref()
+        .unwrap()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let requested_endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let changed_endpoint = "http://127.0.0.1:8766";
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.anki.endpoint = requested_endpoint;
+    let (request_received_tx, request_received_rx) = tokio::sync::oneshot::channel();
+    let (release_response_tx, release_response_rx) = tokio::sync::oneshot::channel();
+
+    let server = app.runtime.as_ref().unwrap().spawn(async move {
+        let (mut socket, _, request) = receive_request(&listener).await;
+        assert_eq!(request["action"], "version");
+        request_received_tx.send(()).unwrap();
+        release_response_rx.await.unwrap();
+        write_json_response(&mut socket, serde_json::json!(6)).await;
+
+        for (expected_action, result) in [
+            ("deckNames", serde_json::json!(["Old endpoint deck"])),
+            ("modelNames", serde_json::json!(["Old endpoint model"])),
+        ] {
+            let (mut socket, _, request) = receive_request(&listener).await;
+            assert_eq!(request["action"], expected_action);
+            write_json_response(&mut socket, result).await;
+        }
+    });
+
+    app.test_anki_connection();
+    app.runtime
+        .as_ref()
+        .unwrap()
+        .block_on(request_received_rx)
+        .unwrap();
+    app.settings_ui.as_mut().unwrap().draft.anki.endpoint = changed_endpoint.into();
+    release_response_tx.send(()).unwrap();
+    let event = app.event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.handle_app_event(event);
+
+    assert_eq!(
+        app.settings_ui.as_ref().unwrap().draft.anki.endpoint,
+        changed_endpoint
+    );
+    assert!(app.anki_decks.is_empty());
+    assert!(app.anki_models.is_empty());
+    assert!(app.anki_status.is_none());
+    assert!(!app.anki_testing);
+    app.runtime.as_ref().unwrap().block_on(server).unwrap();
+}
+
+#[test]
+fn anki_sync_status_distinguishes_added_duplicate_and_unconfirmed_notes() {
+    let mut app = offline_app();
+    let listener = app
+        .runtime
+        .as_ref()
+        .unwrap()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    app.settings.anki.enabled = true;
+    app.settings.anki.endpoint = format!("http://{}", listener.local_addr().unwrap());
+    Arc::make_mut(&mut app.history).entries = ["one", "two", "three"]
+        .map(|word| HistoryEntry {
+            source: word.into(),
+            translation: format!("{word} translation"),
+            starred: true,
+            ..Default::default()
+        })
+        .into();
+
+    let server = app.runtime.as_ref().unwrap().spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _, request) = receive_request(&listener).await;
+            let result = match request["action"].as_str().unwrap() {
+                "createDeck" => serde_json::json!(1),
+                "modelFieldNames" => serde_json::json!(["Front", "Back"]),
+                "canAddNotes" => serde_json::json!([true, true, false]),
+                "addNotes" => serde_json::json!([999001, null]),
+                _ => serde_json::Value::Null,
+            };
+            write_json_response(&mut socket, result).await;
+        }
+    });
+
+    app.sync_vocabulary_anki();
+    let event = app.event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.handle_app_event(event);
+
+    let (_, message) = app.anki_status.as_ref().unwrap();
+    assert!(message.contains("新增 1 张"), "unexpected: {message}");
+    assert!(message.contains("重复 1 张"), "unexpected: {message}");
+    assert!(message.contains("未确认 1 张"), "unexpected: {message}");
+    assert!(!message.contains("最新"), "unexpected: {message}");
+    app.runtime.as_ref().unwrap().block_on(server).unwrap();
 }
 
 #[test]

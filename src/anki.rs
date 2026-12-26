@@ -17,6 +17,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 pub struct AnkiSyncSummary {
     pub added: usize,
     pub skipped: usize,
+    pub unconfirmed: usize,
     pub total: usize,
 }
 
@@ -297,10 +298,31 @@ fn build_note_fields(
                     back_html.clone()
                 },
             );
+        } else if !assigned_meaning
+            && has_context_slot
+            && let Some(name) = field_names
+                .iter()
+                .find(|name| is_context_field(&name.to_ascii_lowercase()))
+        {
+            fields.insert(name.clone(), back_html.clone());
         }
     } else if let [first, second] = field_names {
-        fields.insert(first.clone(), front_html);
-        fields.insert(second.clone(), back_html);
+        let first_lower = first.to_ascii_lowercase();
+        let second_lower = second.to_ascii_lowercase();
+        let first_is_front = is_front_field(&first_lower);
+        let first_is_meaning = is_meaning_field(&first_lower);
+        let second_is_front = is_front_field(&second_lower);
+        let second_is_meaning = is_meaning_field(&second_lower);
+        if first_is_front && !first_is_meaning && second_is_meaning && !second_is_front {
+            fields.insert(first.clone(), front_html);
+            fields.insert(second.clone(), back_html);
+        } else if first_is_meaning && !first_is_front && second_is_front && !second_is_meaning {
+            fields.insert(first.clone(), back_html);
+            fields.insert(second.clone(), front_html);
+        } else {
+            fields.insert(first.clone(), front_html);
+            fields.insert(second.clone(), back_html);
+        }
     } else if let Some(first) = field_names.first() {
         fields.insert(first.clone(), format!("{front_html}<hr>{back_html}"));
     }
@@ -391,6 +413,7 @@ async fn sync_selected(
         return Ok(AnkiSyncSummary {
             added: 0,
             skipped: total,
+            unconfirmed: 0,
             total,
         });
     }
@@ -407,8 +430,10 @@ async fn sync_selected(
         ));
     }
     let mut added = 0usize;
+    let mut unconfirmed = 0usize;
     for item in results {
         if item.is_null() {
+            unconfirmed += 1;
             continue;
         }
         if item.is_u64() || item.is_i64() {
@@ -419,7 +444,8 @@ async fn sync_selected(
     }
     Ok(AnkiSyncSummary {
         added,
-        skipped: total.saturating_sub(added),
+        skipped: total.saturating_sub(to_add.len()),
+        unconfirmed,
         total,
     })
 }
@@ -528,6 +554,20 @@ mod tests {
         let no_ctx = build_note_fields(&["Front".into(), "Back".into()], &entry, false);
         assert!(!no_ctx["Back"].contains("Beauty is ephemeral."));
 
+        let reversed_basic = build_note_fields(&["Back".into(), "Front".into()], &entry, true);
+        assert!(reversed_basic["Front"].contains("ephemeral &lt;x&gt;"));
+        assert!(reversed_basic["Back"].contains("短暂的 &amp; 瞬息的"));
+
+        let conflicting_basic = build_note_fields(&["Word".into(), "Example".into()], &entry, true);
+        assert!(conflicting_basic["Word"].contains("ephemeral &lt;x&gt;"));
+        assert!(conflicting_basic["Example"].contains("短暂的 &amp; 瞬息的"));
+        assert!(conflicting_basic["Example"].contains("Beauty is ephemeral."));
+
+        let ambiguous_basic =
+            build_note_fields(&["Back".into(), "Word Definition".into()], &entry, true);
+        assert!(ambiguous_basic["Back"].contains("ephemeral &lt;x&gt;"));
+        assert!(ambiguous_basic["Word Definition"].contains("短暂的 &amp; 瞬息的"));
+
         // Word / IPA / Gloss / Example must keep IPA intact and assign meaning to Gloss.
         let gloss_schema = build_note_fields(
             &[
@@ -543,6 +583,16 @@ mod tests {
         assert_eq!(gloss_schema["IPA"], "ɪˈfemərəl");
         assert_eq!(gloss_schema["Gloss"], "短暂的 &amp; 瞬息的");
         assert_eq!(gloss_schema["Example"], "Beauty is ephemeral.");
+
+        let three_field_schema = build_note_fields(
+            &["Word".into(), "IPA".into(), "Example".into()],
+            &entry,
+            true,
+        );
+        assert_eq!(three_field_schema["Word"], "ephemeral &lt;x&gt;");
+        assert_eq!(three_field_schema["IPA"], "ɪˈfemərəl");
+        assert!(three_field_schema["Example"].contains("短暂的 &amp; 瞬息的"));
+        assert!(three_field_schema["Example"].contains("Beauty is ephemeral."));
 
         // Unknown 3rd field name must still fall back to unassigned slot, never overwriting IPA.
         let custom_schema = build_note_fields(
@@ -660,6 +710,7 @@ mod tests {
             AnkiSyncSummary {
                 added: 1,
                 skipped: 1,
+                unconfirmed: 0,
                 total: 2,
             }
         );
@@ -668,6 +719,46 @@ mod tests {
             actions,
             vec!["createDeck", "modelFieldNames", "canAddNotes", "addNotes"]
         );
+    }
+
+    #[tokio::test]
+    async fn sync_entries_keeps_null_add_results_unconfirmed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                let result = match req["action"].as_str().unwrap() {
+                    "createDeck" => json!(1),
+                    "modelFieldNames" => json!(["Front", "Back"]),
+                    "canAddNotes" => json!([true, true, false]),
+                    "addNotes" => json!([999001, null]),
+                    _ => Value::Null,
+                };
+                write_json_response(&mut stream, result).await;
+            }
+        });
+
+        let cfg = AnkiSettings {
+            enabled: true,
+            endpoint,
+            ..Default::default()
+        };
+        let entries = ["one", "two", "three"].map(|word| HistoryEntry {
+            source: word.into(),
+            translation: format!("{word} translation"),
+            starred: true,
+            ..Default::default()
+        });
+        let summary = sync_entries(&cfg, &entries, false).await.unwrap();
+
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.unconfirmed, 1);
+        assert_eq!(summary.total, 3);
+        server.await.unwrap();
     }
 
     #[tokio::test]

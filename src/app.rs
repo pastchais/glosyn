@@ -564,7 +564,10 @@ pub enum AppEvent {
         result: Result<(), String>,
     },
     WindowProbeFinished(Result<String, String>),
-    AnkiTested(Result<crate::anki::AnkiConnectionInfo, String>),
+    AnkiTested {
+        endpoint: String,
+        result: Result<crate::anki::AnkiConnectionInfo, String>,
+    },
     AnkiSynced(Result<crate::anki::AnkiSyncSummary, String>),
     Wakeup {
         open_settings: bool,
@@ -3831,11 +3834,13 @@ impl GlosynApp {
             .unwrap_or_else(|| self.settings.anki.effective_endpoint().to_owned());
         self.anki_testing = true;
         self.anki_status = None;
+        self.anki_decks.clear();
+        self.anki_models.clear();
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         runtime.spawn(async move {
             let result = crate::anki::test_connection(&endpoint).await;
-            let _ = tx.send(AppEvent::AnkiTested(result));
+            let _ = tx.send(AppEvent::AnkiTested { endpoint, result });
             wake.send();
         });
     }
@@ -4322,8 +4327,15 @@ impl GlosynApp {
                     }
                 }
             }
-            AppEvent::AnkiTested(result) => {
+            AppEvent::AnkiTested { endpoint, result } => {
                 self.anki_testing = false;
+                let current_endpoint = self
+                    .visible_settings()
+                    .map(|ui| ui.draft.anki.effective_endpoint())
+                    .unwrap_or_else(|| self.settings.anki.effective_endpoint());
+                if current_endpoint != endpoint {
+                    return;
+                }
                 match result {
                     Ok(info) => {
                         self.anki_decks = info.decks;
@@ -4341,7 +4353,12 @@ impl GlosynApp {
                 self.anki_syncing = false;
                 match result {
                     Ok(summary) => {
-                        let msg = if summary.added == 0 {
+                        let msg = if summary.unconfirmed > 0 {
+                            format!(
+                                "Anki 同步结果：新增 {} 张，重复 {} 张，未确认 {} 张",
+                                summary.added, summary.skipped, summary.unconfirmed
+                            )
+                        } else if summary.added == 0 {
                             format!("Anki 牌组已是最新（{} 张已存在）", summary.skipped)
                         } else if summary.skipped == 0 {
                             format!("已同步 {} 张卡片到 Anki", summary.added)
