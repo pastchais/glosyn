@@ -813,6 +813,14 @@ impl GlosynApp {
         Self::new_inner(wake, settings, settings_existed, None)
     }
 
+    pub(crate) fn startup_integrations(&self) -> Result<(), String> {
+        check_startup_integrations(
+            &self.settings,
+            self.hotkeys.as_ref(),
+            self._tray.is_some() && self.tray_popup_hwnd != 0,
+        )
+    }
+
     pub(crate) fn new_ui_host(
         wake: Wake,
         settings: Settings,
@@ -955,8 +963,8 @@ impl GlosynApp {
             .is_none()
             .then(|| build_tray(&hotkey_errors, tray_dark))
             .flatten();
-        if ui_host.is_none() && tray.is_none() {
-            hotkey_errors.push("托盘图标创建失败，请重启 Glosyn 后重试。".into());
+        if ui_host.is_none() && (tray.is_none() || tray_popup_hwnd == 0) {
+            hotkey_errors.push(TRAY_UNAVAILABLE.into());
         }
         let autostart_error = (ui_host.is_none() || start_settings)
             .then(|| platform::check_autostart(settings.login_mode).err())
@@ -7766,6 +7774,32 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&str, &str, HotkeyAction)] = &[
     (config::HK_OCR, "截图翻译", HotkeyAction::Ocr),
     (config::HK_MINIMAL, "切换极简模式", HotkeyAction::Minimal),
 ];
+
+pub(crate) const TRAY_UNAVAILABLE: &str = "托盘图标或菜单创建失败，请重启 Glosyn 后重试。";
+
+pub(crate) fn check_startup_integrations(
+    settings: &Settings,
+    hotkeys: Option<&Hotkeys>,
+    tray_ready: bool,
+) -> Result<(), String> {
+    if !tray_ready {
+        return Err(TRAY_UNAVAILABLE.into());
+    }
+    if let Some(error) = hotkeys.and_then(|keys| keys.errors.first()) {
+        return Err(error.clone());
+    }
+    for &(id, label, action) in GLOBAL_SHORTCUTS {
+        if let Some(combo) = settings.hotkeys.active_combo(id)
+            && !hotkeys.is_some_and(|keys| {
+                !keys.suspended && keys.effective.get(&action).is_some_and(|key| key == combo)
+            })
+        {
+            return Err(format!("「{label}」快捷键未生效，请在设置中修改或关闭。"));
+        }
+    }
+    Ok(())
+}
+
 impl Hotkeys {
     pub(crate) fn prepare(&mut self, combos: &[String]) -> Result<(), String> {
         self.resume();
@@ -8589,6 +8623,36 @@ mod tests {
             monitor.width = 2560;
             assert!(validate_snip_region(&region, &monitor).is_err());
             monitor.width = 1920;
+        }
+    }
+
+    #[test]
+    fn startup_requires_the_tray_and_only_enabled_global_shortcuts() {
+        let mut settings = with_hotkeys("", "", "", "");
+        assert!(check_startup_integrations(&settings, None, true).is_ok());
+        let mut keys = build_hotkeys(&settings).unwrap();
+        assert_eq!(
+            check_startup_integrations(&settings, Some(&keys), false).unwrap_err(),
+            TRAY_UNAVAILABLE
+        );
+        for &(id, label, action) in GLOBAL_SHORTCUTS {
+            *settings.hotkeys.raw_combo_mut(id).unwrap() = "Alt+F7".into();
+            assert!(
+                check_startup_integrations(&settings, None, true)
+                    .unwrap_err()
+                    .contains(label)
+            );
+            assert!(check_startup_integrations(&settings, Some(&keys), true).is_err());
+            keys.effective.insert(action, "Alt+F6".into());
+            assert!(check_startup_integrations(&settings, Some(&keys), true).is_err());
+            keys.effective.insert(action, "Alt+F7".into());
+            assert!(check_startup_integrations(&settings, Some(&keys), true).is_ok());
+            keys.errors.push("registration failed".into());
+            assert!(check_startup_integrations(&settings, Some(&keys), true).is_err());
+            keys.errors.clear();
+            keys.effective.remove(&action);
+            settings.hotkeys.set_enabled(id, false);
+            assert!(check_startup_integrations(&settings, Some(&keys), true).is_ok());
         }
     }
 

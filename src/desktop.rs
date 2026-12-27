@@ -147,7 +147,8 @@ pub fn run(settings: Settings, settings_existed: bool, startup: crate::updater::
         gpui_kit::init(cx);
         let (wake, rx) = Wake::channel();
         let model = cx.new(|_| GlosynApp::new(wake, settings, settings_existed));
-        drive_with_ready(model, rx, cx, move || startup.ready());
+        let integrations = model.read(cx).startup_integrations();
+        drive_with_ready(model, rx, cx, move || startup.ready(integrations));
     });
 }
 

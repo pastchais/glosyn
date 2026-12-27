@@ -247,6 +247,10 @@ pub fn run(
         &settings, &hotkeys, None, input,
     )));
     let tray_popup = platform::create_tray_popup_host();
+    let tray_ready = tray_icon.is_some() && tray_popup != 0;
+    if !tray_ready {
+        hotkeys.errors.push(app::TRAY_UNAVAILABLE.into());
+    }
     install_tray_events(event_tx.clone(), tray_state.clone(), tray_popup);
 
     let trigger_config = input.trigger_config(&settings);
@@ -275,11 +279,12 @@ pub fn run(
     let mut ui_host = None;
     let mut last_snip: Option<app::LastSnipRegion> = None;
 
-    let mut startup = Some(startup);
+    let integrations = app::check_startup_integrations(&settings, Some(&hotkeys), tray_ready);
+    let mut startup = Some((startup, integrations));
     if let Some(command) = initial_ui_command(hidden, open_settings) {
         start_ui_host(&mut ui_host, &job, &event_tx, command, false)?;
-    } else if let Some(startup) = startup.take() {
-        startup.ready()?;
+    } else if let Some((startup, integrations)) = startup.take() {
+        startup.ready(integrations)?;
     }
 
     loop {
@@ -447,8 +452,8 @@ pub fn run(
                             host.pending.push_back(ResidentToUi::AutostartError(error));
                         }
                         flush_pending(host)?;
-                        if let Some(startup) = startup.take() {
-                            startup.ready()?;
+                        if let Some((startup, integrations)) = startup.take() {
+                            startup.ready(integrations)?;
                         }
                     },
                     UiToResident::HideToResident => registration = input.host_hidden(),

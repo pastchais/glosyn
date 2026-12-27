@@ -2345,6 +2345,7 @@ fn apply_staged(
         handoff::launch_and_confirm(&mut command, 30_000)
     };
     if staged.needs_elevation {
+        ensure_no_pending_recovery(&current)?;
         return handoff::install_elevated(
             &current,
             &info.tag,
@@ -2382,7 +2383,7 @@ fn install_verified_reader(
     launch: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let _install_lock = lock_installation(current)?;
-    cleanup_old_binary_at(current)?;
+    ensure_no_pending_recovery(current)?;
     let mut candidate = tempfile::NamedTempFile::new_in(current.parent().ok_or("缺少安装目录")?)
         .map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
@@ -2603,6 +2604,14 @@ impl BackupRecord {
 
 fn remove_recovery_record(path: &Path) -> Result<(), String> {
     fs::remove_file(path).map_err(|error| format!("无法清理恢复记录 {}：{error}", path.display()))
+}
+
+fn ensure_no_pending_recovery(current: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(backup_manifest_path(current)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法检查更新恢复记录：{error}")),
+        Ok(_) => Err("上次更新的恢复记录仍在。请确认托盘和快捷键正常后重启 Glosyn；若仍未清理，请检查目录权限并核对旧版副本。".into()),
+    }
 }
 
 fn cleanup_old_binary_at(current: &Path) -> Result<(), String> {
@@ -3148,6 +3157,27 @@ mod tests {
         assert!(!backup.exists());
         assert_eq!(fs::read(manual).unwrap(), b"manual");
         assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn installation_refuses_to_discard_a_pending_startup_recovery_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("glosyn.exe");
+        fs::write(&current, b"old").unwrap();
+        install_verified(&current, b"new", &sha256_hex(b"new"), || Ok(())).unwrap();
+        let manifest = backup_manifest_path(&current);
+        let saved = fs::read(&manifest).unwrap();
+        let record: BackupRecord = serde_json::from_slice(&saved).unwrap();
+        let backup = record.path(&current).unwrap();
+        let error =
+            install_verified(&current, b"next", &sha256_hex(b"next"), || Ok(())).unwrap_err();
+        assert!(error.contains("恢复记录"), "{error}");
+        assert_eq!(fs::read(&current).unwrap(), b"new");
+        assert_eq!(fs::read(&manifest).unwrap(), saved);
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        cleanup_old_binary_at(&current).unwrap();
+        install_verified(&current, b"next", &sha256_hex(b"next"), || Ok(())).unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"next");
     }
 
     #[test]

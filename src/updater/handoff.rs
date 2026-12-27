@@ -72,7 +72,19 @@ impl Startup {
         self.restart.is_some()
     }
 
-    pub(crate) fn ready(self) -> Result<(), String> {
+    pub(crate) fn ready(self, integrations: Result<(), String>) -> Result<(), String> {
+        if let Err(error) = integrations {
+            crate::diagnostics::warn(
+                crate::diagnostics::Category::Updater,
+                "startup_integrations_failed",
+                serde_json::json!({ "error": error, "restart": self.is_restart() }),
+            );
+            return if self.is_restart() {
+                Err(error)
+            } else {
+                Ok(())
+            };
+        }
         let cleanup = || {
             if let Err(error) = super::cleanup_after_startup() {
                 crate::diagnostics::warn(
@@ -632,8 +644,14 @@ mod tests {
             assert!(startup.is_restart());
             match mode.as_str() {
                 "ready" => {
-                    startup.ready().unwrap();
+                    startup.ready(Ok(())).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                "tray" | "hotkey" => {
+                    let settings = crate::config::Settings::default();
+                    let checks =
+                        crate::app::check_startup_integrations(&settings, None, mode != "tray");
+                    assert!(startup.ready(checks).is_err());
                 }
                 "exit" => (),
                 "stuck" => std::thread::sleep(std::time::Duration::from_secs(10)),
@@ -641,7 +659,7 @@ mod tests {
             }
             return;
         }
-        for mode in ["exit", "stuck", "ready"] {
+        for mode in ["exit", "stuck", "tray", "hotkey", "ready"] {
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
@@ -654,7 +672,7 @@ mod tests {
                 .stdout(Stdio::null());
             let result = launch_and_confirm(&mut child, if mode == "stuck" { 500 } else { 5000 });
             match mode {
-                "exit" => assert!(result.unwrap_err().contains("退出")),
+                "exit" | "tray" | "hotkey" => assert!(result.unwrap_err().contains("退出")),
                 "stuck" => assert!(result.unwrap_err().contains("超时")),
                 "ready" => result.unwrap(),
                 _ => unreachable!(),
