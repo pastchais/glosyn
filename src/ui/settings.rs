@@ -4502,6 +4502,7 @@ impl Panel {
                     .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE_URL)),
             );
         let status = match &state {
+            _ if m.read(cx).local_only() => updater::session::LOCAL_UPDATE_PAUSED.into(),
             UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
             UpdateState::Checking => "正在检查…".into(),
             UpdateState::UpToDate { checked_at } => format!(
@@ -4682,6 +4683,7 @@ impl Panel {
                 actions = actions.child(
                     command("retry-install", "重试安装")
                         .primary()
+                        .disabled(m.read(cx).local_only())
                         .on_click(action(&m, GlosynApp::retry_install_update)),
                 );
             }
@@ -4718,6 +4720,7 @@ impl Panel {
             actions = actions.child(
                 command("restart", "重启更新")
                     .primary()
+                    .disabled(m.read(cx).local_only())
                     .on_click(action(&m, |m| m.apply_ready_update(false))),
             );
         }

@@ -6268,10 +6268,16 @@ impl GlosynApp {
         }
     }
 
+    fn updates_allowed(&mut self) -> bool {
+        if !self.local_only() {
+            return true;
+        }
+        self.notify(session::LOCAL_UPDATE_PAUSED.into(), false);
+        false
+    }
+
     fn request_update(&mut self, request: UpdateRequest) {
-        if matches!(request, UpdateRequest::Check | UpdateRequest::Download(_))
-            && !self.permit_network()
-        {
+        if !request.allowed_locally() && !self.updates_allowed() {
             return;
         }
         let installing = matches!(request, UpdateRequest::Install { .. });
@@ -6367,6 +6373,9 @@ impl GlosynApp {
     }
 
     pub fn retry_install_update(&mut self) {
+        if !self.updates_allowed() {
+            return;
+        }
         if let crate::updater::UpdateState::Failed {
             info: Some(info),
             staged: Some(staged),
@@ -6478,7 +6487,9 @@ impl GlosynApp {
         if self.show_unfinished_work() {
             return;
         }
-        if session::install_on_exit(&self.settings.update, &self.update_state).is_some() {
+        if session::install_on_exit(&self.settings.update, &self.update_state, self.local_only())
+            .is_some()
+        {
             self.apply_ready_update(true);
         } else if matches!(self.update_state, UpdateState::Downloading { .. }) {
             if platform::confirm_cancel_download() {
@@ -6515,8 +6526,14 @@ impl GlosynApp {
 
     pub fn apply_ready_update(&mut self, on_exit: bool) {
         if self.update_state.blocks_work()
+            || !self.updates_allowed()
             || (on_exit
-                && session::install_on_exit(&self.settings.update, &self.update_state).is_none())
+                && session::install_on_exit(
+                    &self.settings.update,
+                    &self.update_state,
+                    self.local_only(),
+                )
+                .is_none())
         {
             return;
         }
@@ -7203,6 +7220,9 @@ impl GlosynApp {
     }
 
     fn tray_update_action(&mut self) {
+        if !self.updates_allowed() {
+            return;
+        }
         match self.update_state.clone() {
             crate::updater::UpdateState::ReadyToRestart { .. } => {
                 self.apply_ready_update(false);

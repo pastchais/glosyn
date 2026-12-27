@@ -348,7 +348,11 @@ pub fn run(
                     TrayMenuAction::Ocr => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::StartSnip)?,
                     TrayMenuAction::TranslateClipboard => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TranslateClipboard)?,
                     TrayMenuAction::Settings => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
-                    TrayMenuAction::CheckUpdate => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettingsAbout)?,
+                    TrayMenuAction::CheckUpdate => {
+                        if input.local_session.is_none() {
+                            enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettingsAbout)?;
+                        }
+                    }
                     TrayMenuAction::ToggleMinimal => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::ToggleMinimal)?,
                     TrayMenuAction::ToggleLocalOnly => {
                         input.local_session = input.local_session.is_none().then(uuid::Uuid::new_v4);
@@ -377,7 +381,7 @@ pub fn run(
                         }
                         if ui_host.as_ref().is_some_and(|host| !host.expected_exit) {
                             enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::Shutdown)?;
-                        } else if let Some(request) = session::install_on_exit(&settings.update, &update_state) {
+                        } else if let Some(request) = session::install_on_exit(&settings.update, &update_state, input.local_session.is_some()) {
                             update_request = Some(request);
                         } else if !matches!(update_state, UpdateState::Downloading { .. }) || platform::confirm_cancel_download() {
                             break;
@@ -549,7 +553,8 @@ pub fn run(
             send_ui(&ui_host, ResidentToUi::LocalSession(input.local_session))?;
         }
         if let Some(request) = update_request {
-            let installing = matches!(request, session::Request::Install { .. });
+            let installing = input.local_session.is_none()
+                && matches!(request, session::Request::Install { .. });
             if installing {
                 dismiss_badge(&mut badge, &trigger_handle);
                 hotkeys.suspend();

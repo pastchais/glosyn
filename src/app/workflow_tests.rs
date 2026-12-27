@@ -2414,6 +2414,99 @@ fn update_does_not_install_on_hide_or_background_completion() {
 }
 
 #[test]
+fn local_session_never_forwards_install_even_after_retry_or_history_flush() {
+    for action in [
+        "settings",
+        "restart",
+        "tray",
+        "retry",
+        "exit",
+        "offline_exit",
+        "late",
+    ] {
+        let mut app = GlosynApp::for_test();
+        let resident = app.attach_test_resident();
+        app.settings
+            .update
+            .set_policy(config::UpdatePolicy::InstallOnExit);
+        let UpdateState::ReadyToRestart { info, mut staged } = ready_update_for_test() else {
+            unreachable!()
+        };
+        staged.needs_elevation = action != "offline_exit";
+        let ready = UpdateState::ReadyToRestart {
+            info: info.clone(),
+            staged,
+        };
+        let expected = if action == "retry" {
+            UpdateState::Failed {
+                info: Some(info.clone()),
+                message: "failed".into(),
+                staged: Some(staged),
+            }
+        } else {
+            ready
+        };
+        app.update_state = expected.clone();
+        if action == "settings" {
+            app.open_settings_about();
+        }
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        match action {
+            "tray" => {
+                app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::OpenSettingsAbout))
+            }
+            "retry" => app.retry_install_update(),
+            "exit" | "offline_exit" => app.request_exit(),
+            "late" => {
+                app.update_state = UpdateState::SavingHistory {
+                    info,
+                    staged,
+                    on_exit: false,
+                };
+                app.poll_update_history();
+            }
+            _ => app.apply_ready_update(false),
+        }
+        app.send_resident(UiToResident::SelectionPaused(true));
+        loop {
+            let message = resident.receive().unwrap().1.unwrap();
+            if message == UiToResident::SelectionPaused(true) {
+                break;
+            }
+            assert!(
+                !matches!(message, UiToResident::Update(_)),
+                "{action}: {message:?}"
+            );
+        }
+        assert_eq!(app.update_state, expected, "{action}");
+        assert!(app.local_only());
+        assert_eq!(app.quitting, matches!(action, "exit" | "offline_exit"));
+        if action == "retry" {
+            let id = app.local_session.unwrap();
+            app.end_local_session();
+            assert_eq!(app.update_state, expected);
+            assert_eq!(
+                resident.receive().unwrap().1,
+                Some(UiToResident::HideToResident)
+            );
+            assert_eq!(
+                resident.receive().unwrap().1,
+                Some(UiToResident::EndLocalSession(id))
+            );
+            app.retry_install_update();
+            assert_eq!(app.update_state, UpdateState::Installing);
+            assert_eq!(
+                resident.receive().unwrap().1,
+                Some(UiToResident::Update(UpdateRequest::Install {
+                    tag: "v99.0.0".into(),
+                    intent: InstallIntent::Restart,
+                }))
+            );
+        }
+    }
+}
+
+#[test]
 fn hosted_update_forwards_only_an_install_intent_and_preserves_dialog_edits() {
     for (on_exit, intent) in [(true, InstallIntent::Exit), (false, InstallIntent::Restart)] {
         let mut app = GlosynApp::for_test();

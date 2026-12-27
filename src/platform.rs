@@ -2649,7 +2649,11 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             "本次仅本机（下次查词或截图）"
         });
         let settings_text = to_wide("偏好设置…");
-        let update_text = to_wide(state.update_label.as_deref().unwrap_or("检查更新…"));
+        let update_text = to_wide(if state.local_only {
+            "更新已暂停（仅本机）"
+        } else {
+            state.update_label.as_deref().unwrap_or("检查更新…")
+        });
         let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
         let pause_text = to_wide("暂停自动划词（免打扰）");
         let pin_follow_label = if state.pin_follow_selection && state.selection_paused {
@@ -2706,7 +2710,11 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
         );
         let _ = AppendMenuW(
             menu,
-            MF_STRING,
+            if state.local_only {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            },
             TRAY_CMD_UPDATE as usize,
             PCWSTR(update_text.as_ptr()),
         );

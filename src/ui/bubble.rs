@@ -2635,6 +2635,9 @@ impl Panel {
     fn update_status(&self, cx: &Context<Self>) -> Div {
         use crate::updater::UpdateState;
         let m = self.model.read(cx);
+        if m.local_only() {
+            return div();
+        }
         let bar = row().px_3().py_1().text_xs();
         match &m.update_state {
             UpdateState::Available(info)

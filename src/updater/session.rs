@@ -11,6 +11,7 @@ use crate::diagnostics::{self, Category};
 
 const FIRST_CHECK: Duration = Duration::from_secs(6);
 const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+pub(crate) const LOCAL_UPDATE_PAUSED: &str = "更新已暂停。请先结束仅本机，再检查、下载或安装更新。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InstallIntent {
@@ -26,6 +27,12 @@ pub(crate) enum Request {
     Cancel,
     Skip(String),
     Install { tag: String, intent: InstallIntent },
+}
+
+impl Request {
+    pub(crate) fn allowed_locally(&self) -> bool {
+        matches!(self, Self::Cancel | Self::Skip(_))
+    }
 }
 
 pub(crate) enum Event {
@@ -109,8 +116,13 @@ fn record_path() -> PathBuf {
     config::data_dir().join("updates").join("check.json")
 }
 
-pub(crate) fn install_on_exit(settings: &UpdateSettings, state: &UpdateState) -> Option<Request> {
-    if let UpdateState::ReadyToRestart { info, staged } = state
+pub(crate) fn install_on_exit(
+    settings: &UpdateSettings,
+    state: &UpdateState,
+    local_only: bool,
+) -> Option<Request> {
+    if !local_only
+        && let UpdateState::ReadyToRestart { info, staged } = state
         && settings.policy() == UpdatePolicy::InstallOnExit
         && settings.skipped_version != info.tag
         && !staged.needs_elevation
@@ -267,8 +279,8 @@ impl Session {
     }
 
     pub fn request(&mut self, state: &mut UpdateState, request: Request) -> Result<bool, String> {
-        if self.network_paused && matches!(request, Request::Check | Request::Download(_)) {
-            return Err("本次仅本机，结束后可检查或下载更新。".into());
+        if self.network_paused && !request.allowed_locally() {
+            return Err(LOCAL_UPDATE_PAUSED.into());
         }
         match request {
             Request::Check if state.can_auto_check() => self.start(state, None, true),
@@ -482,7 +494,8 @@ impl Session {
         intent: InstallIntent,
     ) -> Result<(), String> {
         if state.is_busy()
-            || intent == InstallIntent::Exit && install_on_exit(&self.settings, state).is_none()
+            || intent == InstallIntent::Exit
+                && install_on_exit(&self.settings, state, self.network_paused).is_none()
         {
             return Err("当前不能安装更新，请确认更新策略与下载状态。".into());
         }
@@ -540,6 +553,63 @@ mod tests {
         assert!(matches!(state, UpdateState::Idle));
         assert!(!session.pause_network(&mut state, false));
         assert_eq!(session.delay(&state), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn local_session_rejects_install_requests_before_payload_or_elevation() {
+        config::isolate_data_dir();
+        let mut settings = UpdateSettings::default();
+        settings.set_policy(UpdatePolicy::InstallOnExit);
+        let mut session = Session::new(&settings, |_| panic!("unexpected update task"));
+        let info = crate::updater::parse_release_json(&serde_json::json!({
+            "tag_name": "v99.0.0",
+            "assets": [{"name":"glosyn.exe","browser_download_url":"invalid://local-test"}]
+        }))
+        .unwrap();
+        for needs_elevation in [true, false] {
+            let mut state = UpdateState::ReadyToRestart {
+                info: info.clone(),
+                staged: StagedInfo { needs_elevation },
+            };
+            let saved = state.clone();
+            let mut payload = StagedUpdate::invalid_for_test();
+            payload.needs_elevation = needs_elevation;
+            session.staged = Some((info.tag.clone(), payload));
+            session.pause_network(&mut state, true);
+            let seq = session.seq;
+            for intent in [
+                InstallIntent::Restart,
+                InstallIntent::Settings,
+                InstallIntent::Exit,
+            ] {
+                let request = Request::Install {
+                    tag: info.tag.clone(),
+                    intent,
+                };
+                let error = session.request(&mut state, request).unwrap_err();
+                assert!(error.contains("仅本机"), "{error}");
+                assert_eq!(state, saved);
+                assert_eq!(session.seq, seq);
+            }
+            assert!(install_on_exit(&settings, &state, true).is_none());
+            assert!(!session.pause_network(&mut state, false));
+            assert_eq!(state, saved);
+            assert_eq!(
+                install_on_exit(&settings, &state, false).is_some(),
+                !needs_elevation
+            );
+            assert_eq!(session.staged.take().unwrap().0, info.tag);
+            let request = Request::Install {
+                tag: info.tag.clone(),
+                intent: InstallIntent::Restart,
+            };
+            assert!(
+                session
+                    .request(&mut state, request)
+                    .unwrap_err()
+                    .contains("暂存")
+            );
+        }
     }
 
     #[test]
