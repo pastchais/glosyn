@@ -164,6 +164,19 @@ impl Default for HistoryEntry {
 }
 
 impl HistoryEntry {
+    fn validate_for_wal(&self) -> Result<(), &'static str> {
+        if self.source.trim().is_empty()
+            || self.translation.trim().is_empty()
+            || self.target_lang.trim().is_empty()
+        {
+            return Err("历史增量日志缺少原文、译文或目标语言");
+        }
+        if !self.stability.is_finite() || !self.difficulty.is_finite() {
+            return Err("历史增量日志含无效的复习参数");
+        }
+        Ok(())
+    }
+
     fn set_star(&mut self, starred: bool) {
         self.starred = starred;
         let now = SystemTime::now()
@@ -194,10 +207,33 @@ struct WalRecord {
     entry: HistoryEntry,
 }
 
+struct UniqueWalFields;
+
+impl<'de> serde::de::Visitor<'de> for UniqueWalFields {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("不含重复字段的历史词条")
+    }
+
+    fn visit_map<Map: serde::de::MapAccess<'de>>(
+        self,
+        mut input: Map,
+    ) -> Result<Self::Value, Map::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some((name, value)) = input.next_entry()? {
+            if fields.insert(name, value).is_some() {
+                return Err(serde::de::Error::custom("历史增量日志的词条字段重复"));
+            }
+        }
+        Ok(serde_json::Value::Object(fields))
+    }
+}
+
 fn deserialize_wal_entry<'de, Deserializer: serde::Deserializer<'de>>(
     deserializer: Deserializer,
 ) -> Result<HistoryEntry, Deserializer::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
+    let value = deserializer.deserialize_map(UniqueWalFields)?;
     for field in [
         "timestamp",
         "source",
@@ -216,14 +252,7 @@ fn deserialize_wal_entry<'de, Deserializer: serde::Deserializer<'de>>(
         }
     }
     let entry: HistoryEntry = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-    if entry.source.trim().is_empty()
-        || entry.translation.trim().is_empty()
-        || entry.target_lang.trim().is_empty()
-    {
-        return Err(serde::de::Error::custom(
-            "历史增量日志缺少原文、译文或目标语言",
-        ));
-    }
+    entry.validate_for_wal().map_err(serde::de::Error::custom)?;
     Ok(entry)
 }
 
@@ -371,11 +400,9 @@ impl PendingHistory {
     }
 
     fn record(&mut self, mut entry: HistoryEntry) -> Result<(), String> {
+        entry.validate_for_wal()?;
         entry.source = entry.source.trim().to_owned();
         entry.translation = entry.translation.trim().to_owned();
-        if entry.source.is_empty() || entry.translation.is_empty() {
-            return Ok(());
-        }
         let existing = self.entries.iter().position(|pending| {
             same_lookup_key(
                 &pending.entry.source,
@@ -440,8 +467,8 @@ impl PendingHistory {
         grade: ReviewGrade,
     ) -> Result<(), String> {
         let source = source.trim();
-        if source.is_empty() {
-            return Ok(());
+        if source.is_empty() || target_lang.trim().is_empty() {
+            return Err("无法保存复习评分：缺少原文或目标语言。".into());
         }
         if self.entries.len() + self.reviews.len() >= MAX_PENDING_ENTRIES
             || self.bytes() + source.len() + target_lang.len() > MAX_PENDING_BYTES
@@ -677,7 +704,7 @@ fn run_worker(signals: mpsc::Receiver<()>, shared: Arc<WorkerShared>) {
                         }
                     }
                     for (source, target, grade) in reviews {
-                        if let Some(entry) = next.record_review_tracked(&source, &target, grade) {
+                        if let Some(entry) = next.record_review_tracked(&source, &target, grade)? {
                             records.push(WalRecord {
                                 base_revision,
                                 op: WalOperation::Review,
@@ -925,6 +952,15 @@ impl HistoryWriter {
         if self.shared.failed.load(Ordering::SeqCst) {
             return Err("历史写入线程异常退出。".into());
         }
+        if let Some(entry) = self
+            .shared
+            .committed
+            .lock()
+            .expect("committed history")
+            .lookup(source, target_lang)
+        {
+            entry.validate_for_wal()?;
+        }
         self.shared
             .pending
             .lock()
@@ -1143,6 +1179,9 @@ fn commit_snapshot(
     records: &[WalRecord],
     wal_state: &Mutex<WalState>,
 ) -> Result<Option<String>, String> {
+    for record in records {
+        record.entry.validate_for_wal()?;
+    }
     if records.is_empty() && path.exists() {
         return Ok(None);
     }
@@ -1276,6 +1315,9 @@ impl HistoryStore {
     }
 
     fn write_snapshot(&self, path: &Path) -> Result<(), String> {
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
         let json = serde_json::to_string(self).map_err(|e| e.to_string())?;
         crate::atomic_file::write_text(path, &json, "history", "历史记录")
     }
@@ -1574,8 +1616,10 @@ impl HistoryStore {
         target_lang: &str,
         grade: ReviewGrade,
     ) -> bool {
-        self.record_review_tracked(source, target_lang, grade)
-            .is_some()
+        matches!(
+            self.record_review_tracked(source, target_lang, grade),
+            Ok(Some(_))
+        )
     }
 
     fn record_review_tracked(
@@ -1583,14 +1627,19 @@ impl HistoryStore {
         source: &str,
         target_lang: &str,
         grade: ReviewGrade,
-    ) -> Option<HistoryEntry> {
+    ) -> Result<Option<HistoryEntry>, &'static str> {
         let source = source.trim();
-        let entry = self.entries.iter_mut().find(|entry| {
-            same_lookup_key(&entry.source, &entry.target_lang, source, target_lang)
-        })?;
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| same_lookup_key(&entry.source, &entry.target_lang, source, target_lang))
+        else {
+            return Ok(None);
+        };
+        entry.validate_for_wal()?;
         let entry = Arc::make_mut(entry);
         apply_fsrs_review(entry, grade, now_secs());
-        Some(entry.clone())
+        Ok(Some(entry.clone()))
     }
 
     pub fn flashcard_deck(&self, limit: usize) -> Vec<HistoryEntry> {
@@ -1601,7 +1650,7 @@ impl HistoryStore {
         let mut deck: Vec<_> = self
             .entries
             .iter()
-            .filter(|entry| entry.starred)
+            .filter(|entry| entry.starred && entry.validate_for_wal().is_ok())
             .map(Arc::as_ref)
             .collect();
         deck.sort_by(|left, right| {
@@ -3927,6 +3976,141 @@ mod tests {
         });
         fs::write(wal_path_for(&path), encode_wal_records(&records).unwrap()).unwrap();
         assert!(HistoryStore::try_load_from(&path).is_err());
+    }
+
+    #[test]
+    fn wal_rejects_incomplete_legacy_reviews_before_acknowledging_or_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let snapshot =
+            r#"{"entries":[{"source":"cat","translation":"","starred":true,"reviewCount":6}]}"#;
+        fs::write(&path, snapshot).unwrap();
+        let mut current = Arc::new(HistoryStore::try_load_from(&path).unwrap());
+        let writer = HistoryWriter::new(path.clone(), current.clone(), || {}).unwrap();
+        let result = writer.save_review_grade("cat", "zh-HANS", ReviewGrade::Good);
+        writer.flush(&mut current).unwrap();
+        writer.stop().unwrap();
+        assert!(result.unwrap_err().contains("译文"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+        assert!(!wal_path_for(&path).exists());
+        let loaded = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(loaded.lookup("cat", "zh-HANS").unwrap().review_count, 6);
+        assert!(loaded.flashcard_deck(1).is_empty());
+    }
+
+    #[test]
+    fn wal_rejects_invalid_lookups_without_blocking_the_next_valid_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let snapshot = r#"{"entries":[{"source":"cat","translation":"猫","starred":true}]}"#;
+        fs::write(&path, snapshot).unwrap();
+        let mut live = Arc::new(HistoryStore::try_load_from(&path).unwrap());
+        let writer = HistoryWriter::new(path.clone(), live.clone(), || {}).unwrap();
+        let cat = live.flashcard_deck(1).pop().unwrap();
+        for entry in [
+            HistoryEntry {
+                source: "  ".into(),
+                ..cat.clone()
+            },
+            HistoryEntry {
+                translation: "\t".into(),
+                ..cat.clone()
+            },
+            HistoryEntry {
+                target_lang: String::new(),
+                ..cat.clone()
+            },
+            HistoryEntry {
+                stability: f32::NAN,
+                ..cat
+            },
+        ] {
+            assert!(writer.record(entry).is_err());
+        }
+        writer
+            .save_review_grade("cat", "zh-HANS", ReviewGrade::Good)
+            .unwrap();
+        writer.flush(&mut live).unwrap();
+        writer.stop().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+        let restored = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(restored.flashcard_deck(1)[0].review_count, 1);
+        assert_eq!(entries_json(&live), entries_json(&restored));
+    }
+
+    #[test]
+    fn wal_rejects_a_bad_batch_before_append_or_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        let store = seeded_store();
+        store.save_to(&path).unwrap();
+        let snapshot = fs::read(&path).unwrap();
+        let valid = store.flashcard_deck(1).pop().unwrap();
+        let records = [
+            WalRecord {
+                base_revision: 0,
+                op: WalOperation::Put,
+                entry: valid.clone(),
+            },
+            WalRecord {
+                base_revision: 0,
+                op: WalOperation::Review,
+                entry: HistoryEntry {
+                    translation: " ".into(),
+                    ..valid
+                },
+            },
+        ];
+        for tail in ["\n", r#"{"op":"put""#] {
+            fs::write(&wal, tail).unwrap();
+            let state = Mutex::new(WalState::default());
+            assert!(commit_snapshot(&store, &path, &records, &state).is_err());
+            assert_eq!(fs::read(&path).unwrap(), snapshot);
+            assert_eq!(fs::read_to_string(&wal).unwrap(), tail);
+        }
+    }
+
+    #[test]
+    fn wal_duplicate_entry_fields_block_read_and_edit_without_modifying_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        let snapshot =
+            r#"{"entries":[{"source":"cat","translation":"猫","starred":true,"reviewCount":6}]}"#;
+        fs::write(&path, snapshot).unwrap();
+        let saved = HistoryStore::try_load_from(&path).unwrap();
+        let cat = serde_json::to_string(saved.lookup("cat", "zh-HANS").unwrap()).unwrap();
+        for op in ["review", "put"] {
+            for duplicate in [
+                r#""starred":false"#,
+                r#""\u0073tarred":false"#,
+                r#""phonetic":"a","phonetic":"b""#,
+            ] {
+                let entry = cat.replace(
+                    r#""starred":true"#,
+                    &format!(r#""starred":true,{duplicate}"#),
+                );
+                for ending in ["\n", ""] {
+                    let damaged = format!(r#"{{"op":"{op}","entry":{entry}}}{ending}"#);
+                    fs::write(&wal, &damaged).unwrap();
+                    let mut recovered = HistoryStore::load_from(&path);
+                    let error = recovered.load_error().unwrap();
+                    assert!(
+                        error.contains("第 1 行") && error.contains("重复"),
+                        "{op}: {duplicate}"
+                    );
+                    assert!(
+                        recovered
+                            .edit(&path, HistoryStore::clear_unstarred)
+                            .is_err()
+                    );
+                    assert!(recovered.save_to(&path).is_err());
+                    assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+                    assert_eq!(fs::read_to_string(&wal).unwrap(), damaged);
+                }
+            }
+        }
     }
 
     #[test]
