@@ -2819,6 +2819,64 @@ fn native_badge_context_menu() {
     assert_eq!(selected.unwrap(), Some(platform::BadgeAction::Translate));
 }
 
+pub(crate) fn press_hidden_key(
+    key: &'static str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    window.dispatch_keystroke(keystroke.clone(), cx);
+    window.dispatch_event(
+        gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+        cx,
+    );
+    window.refresh();
+    window.draw(cx).clear(cx);
+}
+
+pub(crate) fn draw_hidden_panel(
+    handle: gpui_kit::AnyWindowHandle,
+    width: f32,
+    height: f32,
+    cx: &mut gpui_kit::App,
+) -> String {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::UI::{Accessibility::UiaRootObjectId, WindowsAndMessaging::WM_GETOBJECT};
+
+    let (hwnd, scale) = handle
+        .update(cx, |_, window, _| {
+            let RawWindowHandle::Win32(raw) = window.window_handle().unwrap().as_raw() else {
+                panic!("expected a native panel");
+            };
+            (raw.hwnd.get(), window.scale_factor())
+        })
+        .unwrap();
+    platform::place_window(
+        hwnd,
+        0,
+        0,
+        (width * scale).round() as i32,
+        (height * scale).round() as i32,
+    );
+    unsafe {
+        SendMessageW(
+            HWND(hwnd as *mut _),
+            WM_GETOBJECT,
+            None,
+            Some(LPARAM(UiaRootObjectId as isize)),
+        );
+    }
+    handle
+        .update(cx, |_, window, app| {
+            window.bounds_changed(app);
+            window.refresh();
+            window.draw(app).clear(app);
+            assert!((f32::from(window.viewport_size().width) - width).abs() <= 1.);
+            window.debug_a11y_tree_json().expect("accessibility tree")
+        })
+        .unwrap()
+}
+
 pub(crate) fn run_hidden_panel(
     setup: impl FnOnce(&mut GlosynApp) + 'static,
     check: impl FnOnce(
@@ -2877,6 +2935,132 @@ pub(crate) fn run_hidden_panel(
             cx.quit();
         });
     assert!(passed.get(), "hidden GPUI panel did not complete");
+}
+
+#[test]
+#[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+fn isolated_history_menu_returns_focus_and_empty_search_keeps_the_store() {
+    run_hidden_panel(
+        |app| {
+            app.settings.history_enabled = true;
+            app.bubble.show_history = true;
+            app.bubble.history_starred_only = true;
+            std::sync::Arc::make_mut(&mut app.history).record(crate::history::HistoryEntry {
+                source: "example".into(),
+                translation: "例子".into(),
+                target_lang: "zh-HANS".into(),
+                starred: true,
+                ..Default::default()
+            });
+        },
+        |model, _, handle, cx| {
+            crate::ui::style::install(false, 1., crate::config::BackdropStyle::Solid, cx);
+            let tree = draw_hidden_panel(handle, 400., 600., cx);
+            assert!(tree.contains("更多操作"));
+            handle
+                .update(cx, |_, window, app| {
+                    let mut found = false;
+                    for _ in 0..45 {
+                        press_hidden_key("tab", window, app);
+                        let tree: serde_json::Value =
+                            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                        let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+                        if tree["nodes"][focus]["aria"]["label"] == "更多操作" {
+                            found = true;
+                            break;
+                        }
+                    }
+                    assert!(found, "history menu trigger must be reachable by Tab");
+                    let trigger = window.focused(app).unwrap();
+                    press_hidden_key("enter", window, app);
+                    assert!(
+                        window
+                            .debug_a11y_tree_json()
+                            .unwrap()
+                            .contains("删除记录及学习数据")
+                    );
+                    press_hidden_key("escape", window, app);
+                    assert!(trigger.is_focused(window));
+                    assert!(model.read(app).bubble.show_history);
+                })
+                .unwrap();
+            model.update(cx, |app, cx| {
+                app.bubble.history_query = "unmatched".into();
+                cx.notify();
+            });
+            let tree = draw_hidden_panel(handle, 400., 600., cx);
+            assert!(tree.contains("清空搜索") && !tree.contains("暂无历史"));
+            assert_eq!(model.read(cx).history.entries.len(), 1);
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+fn isolated_settings_search_restores_engine_position_after_an_inline_change() {
+    use gpui_kit::{Focusable, point, px};
+    run_hidden_panel(
+        |app| {
+            app.open_settings();
+            let ui = app.settings_ui.as_mut().unwrap();
+            ui.tab = SettingsTab::Services;
+            ui.draft.services.add_custom_preset(
+                &"示例引擎".repeat(40),
+                "http://127.0.0.1:1/v1",
+                "demo",
+            );
+        },
+        |model, panel, handle, cx| {
+            crate::ui::style::install(true, 1.35, crate::config::BackdropStyle::Solid, cx);
+            let tree = draw_hidden_panel(handle, 420., 530., cx);
+            assert!(tree.contains("保存更改"));
+            let scroll = panel.read(cx).settings_scroll_handle(SettingsTab::Services);
+            assert!(scroll.max_offset().y > px(130.));
+            scroll.set_offset(point(px(0.), px(-120.)));
+            draw_hidden_panel(handle, 420., 530., cx);
+            let before = scroll.offset();
+            assert!(before.y < px(0.));
+            let search = panel.read(cx).settings_search_for_test();
+            handle
+                .update(cx, |_, window, app| {
+                    press_hidden_key("ctrl-k", window, app);
+                    assert!(search.focus_handle(app).is_focused(window));
+                    search.update(app, |editor, cx| {
+                        editor.replace_text_in_range(None, "OCR", window, cx)
+                    });
+                })
+                .unwrap();
+            let tree = draw_hidden_panel(handle, 420., 530., cx);
+            assert!(tree.contains("截图识别语言"));
+            let overlay = model.read(cx).settings.snip_overlay_default;
+            model.update(cx, |state, cx| {
+                state.apply_instant_setting(|s| s.snip_overlay_default = !overlay);
+                cx.notify();
+            });
+            handle
+                .update(cx, |_, window, app| {
+                    search.update(app, |editor, cx| {
+                        editor.replace_text_in_range(Some(0..3), "xyz-no-match", window, cx)
+                    });
+                })
+                .unwrap();
+            let empty = draw_hidden_panel(handle, 420., 530., cx);
+            assert!(empty.contains("清除设置搜索") && !empty.contains("试试「"));
+            handle
+                .update(cx, |_, window, app| {
+                    search.update(app, |editor, cx| {
+                        editor.replace_text_in_range(Some(0..12), "", window, cx)
+                    });
+                })
+                .unwrap();
+            draw_hidden_panel(handle, 420., 530., cx);
+            assert_eq!(scroll.offset(), before);
+            let state = model.read(cx);
+            assert_ne!(state.settings.snip_overlay_default, overlay);
+            let ui = state.settings_ui.as_ref().unwrap();
+            assert!(ui.tab == SettingsTab::Services && ui.has_unsaved_changes());
+        },
+    );
 }
 
 #[test]

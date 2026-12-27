@@ -1909,6 +1909,7 @@ mod tests {
                 .args([
                     "--exact",
                     std::thread::current().name().unwrap(),
+                    "--include-ignored",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")

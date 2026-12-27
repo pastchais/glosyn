@@ -9,7 +9,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::run_hidden_panel;
+pub(crate) use tests::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
 
 use crate::{
     app::{GlosynApp, Mode, position_bubble},

@@ -1284,6 +1284,7 @@ mod tests {
         let end = now + Duration::from_millis(3600);
         assert!(!badge.should_dismiss(end - Duration::from_millis(1), None, false));
         assert!(badge.should_dismiss(end, None, false));
+        assert!(!badge.should_dismiss(end, Some((1016, 1017)), false));
         assert!(!badge.should_dismiss(now, Some((725, 1000)), false));
         assert!(!badge.should_dismiss(now, Some((1315, 1042)), false));
         assert!(badge.should_dismiss(now, Some((1316, 1042)), false));
@@ -1332,6 +1333,7 @@ mod tests {
             local_foreground_epoch: Some(3),
             text: Some("原选区".into()),
             cursor: Some((-12, 34)),
+            drag_start: None,
             focused_hwnd: Some(45),
             snapshot: None,
         };

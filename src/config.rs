@@ -1208,6 +1208,9 @@ pub fn save_migrated_settings(
     settings: &Settings,
     history: &crate::history::HistoryStore,
 ) -> Result<Option<crate::history::HistoryStore>, String> {
+    if !same_win_path(&old.effective_data_dir(), &new.effective_data_dir()) {
+        load_from(&new.effective_data_dir().join("settings.json"))?;
+    }
     let migrated = persist_migration(old, new, settings, history, &bootstrap_path())?;
     set_storage_paths(new.clone());
     Ok(migrated)

@@ -2450,6 +2450,37 @@ fn ready_update_for_test() -> crate::updater::UpdateState {
 }
 
 #[test]
+fn tray_update_actions_describe_the_current_stage_without_starting_a_request() {
+    let UpdateState::ReadyToRestart { mut info, staged } = ready_update_for_test() else {
+        unreachable!()
+    };
+    assert!(tray_update_label(&UpdateState::Idle).is_none());
+    assert_eq!(
+        tray_update_label(&UpdateState::Checking).as_deref(),
+        Some("正在检查更新…")
+    );
+    assert_eq!(
+        tray_update_label(&UpdateState::Available(info.clone())).as_deref(),
+        Some("查看新版本 v99.0.0")
+    );
+    info.asset_url = Some("https://example.invalid/download".into());
+    assert_eq!(
+        tray_update_label(&UpdateState::Available(info.clone())).as_deref(),
+        Some("下载更新 v99.0.0")
+    );
+    assert!(
+        tray_update_label(&UpdateState::ReadyToRestart { info, staged })
+            .unwrap()
+            .contains("重启")
+    );
+    let mut app = GlosynApp::for_test();
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.tray_update_action();
+    assert!(matches!(app.update_state, UpdateState::Idle));
+    assert!(app.settings_ui.is_none());
+}
+
+#[test]
 fn tray_download_failure_identifies_the_retry_instead_of_offering_a_new_check() {
     let UpdateState::ReadyToRestart { mut info, .. } = ready_update_for_test() else {
         unreachable!()

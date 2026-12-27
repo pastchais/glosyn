@@ -22,6 +22,8 @@ pub struct BadgeSelection {
     pub text: Option<String>,
     #[serde(default)]
     pub cursor: Option<(i32, i32)>,
+    #[serde(skip)]
+    pub drag_start: Option<(i32, i32)>,
     #[serde(default)]
     pub(crate) focused_hwnd: Option<isize>,
     #[serde(default)]
@@ -41,9 +43,15 @@ impl BadgeSelection {
         }
     }
 
-    pub fn at_point(source_hwnd: isize, text: Option<String>, cursor: (i32, i32)) -> Self {
+    pub fn at_point(
+        source_hwnd: isize,
+        text: Option<String>,
+        cursor: (i32, i32),
+        drag_start: (i32, i32),
+    ) -> Self {
         let mut selection = Self::new(source_hwnd, text);
         selection.cursor = Some(cursor);
+        selection.drag_start = Some(drag_start);
         selection.focused_hwnd = crate::selection::focused_control(source_hwnd);
         selection.snapshot = selection
             .text

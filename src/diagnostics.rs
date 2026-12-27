@@ -138,7 +138,52 @@ pub fn record_hook_status(keyboard: bool, mouse: bool, foreground: bool) {
     );
 }
 
-pub fn record(level: Level, category: Category, event: &'static str, fields: Value) {
+fn retain_metadata(fields: &mut Value) {
+    match fields {
+        Value::Object(values) => values.retain(|key, value| {
+            if value.is_string() {
+                return matches!(
+                    key.as_str(),
+                    "exe"
+                        | "class"
+                        | "hwnd"
+                        | "integrity"
+                        | "fullscreen_reason"
+                        | "control_class"
+                        | "focused_control_hwnd"
+                        | "focused_control_class"
+                        | "owner_exe"
+                        | "current_owner_exe"
+                        | "clipboard_owner_exe"
+                        | "source_lang"
+                        | "target_lang"
+                        | "detected"
+                        | "local_detected"
+                        | "from_target"
+                        | "to_target"
+                        | "fp"
+                        | "action"
+                        | "version"
+                        | "tag"
+                        | "stage"
+                );
+            }
+            if key != "clipboard_formats" {
+                retain_metadata(value);
+            }
+            true
+        }),
+        Value::Array(values) => {
+            values.retain(|value| !value.is_string());
+            values.iter_mut().for_each(retain_metadata);
+        }
+        Value::String(_) => *fields = Value::Null,
+        _ => {}
+    }
+}
+
+pub fn record(level: Level, category: Category, event: &'static str, mut fields: Value) {
+    retain_metadata(&mut fields);
     let (entry, write_file) = {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         let seq = guard.next_seq;
@@ -355,7 +400,6 @@ fn update_state_summary(state: &updater::UpdateState) -> Value {
             "tag": info.tag,
             "downloaded": progress.downloaded,
             "total": progress.total,
-            "source": progress.source,
         }),
         updater::UpdateState::ReadyToRestart { info, staged } => json!({
             "status": "ready_to_restart",
@@ -367,15 +411,10 @@ fn update_state_summary(state: &updater::UpdateState) -> Value {
         }
         updater::UpdateState::Installing => json!({ "status": "installing" }),
         updater::UpdateState::Restarting => json!({ "status": "restarting" }),
-        updater::UpdateState::Failed {
-            message,
-            info,
-            staged,
-        } => json!({
+        updater::UpdateState::Failed { info, staged, .. } => json!({
             "status": "failed",
             "tag": info.as_ref().map(|i| i.tag.as_str()),
             "has_staged": staged.is_some(),
-            "message": message,
         }),
     }
 }
@@ -412,7 +451,7 @@ fn environment_snapshot(
         "elevated": platform::is_current_process_elevated(),
         "proxy_kind": proxy_kind(),
         "hooks": hooks,
-        "hotkey_errors": hotkey_errors,
+        "hotkey_error_count": hotkey_errors.len(),
         "monitors": monitors,
         "settings": sanitized_settings(settings),
         "updater": update_state_summary(update_state),
@@ -483,7 +522,7 @@ pub fn build_summary(
         update_state_summary(update_state),
     );
     if !hotkey_errors.is_empty() {
-        out.push_str(&format!("\n快捷键告警: {}", hotkey_errors.join("；")));
+        out.push_str(&format!("\n快捷键告警: {} 项", hotkey_errors.len()));
     }
     out
 }
@@ -647,10 +686,28 @@ mod tests {
             glossary: "secretTerm = 内部代号".into(),
             ..Default::default()
         };
-        info(Category::System, "unit_test_event", json!({ "ok": true }));
-        let path =
-            export_report_to(dir.path(), &settings, &[], &updater::UpdateState::Idle).unwrap();
+        info(
+            Category::System,
+            "unit_test_event",
+            json!({
+                "ok": true, "text": "fake-source-text", "source": text_summary("fake-source-text"),
+                "selection_probe": { "clipboard": "fake-clipboard", "uia_has_selection": true },
+                "errors": ["fake-api-key"], "error": "secretTerm",
+            }),
+        );
+        let failed = updater::UpdateState::Failed {
+            message: "https://test.invalid/?key=fake-api-key".into(),
+            info: None,
+            staged: None,
+        };
+        let errors = vec!["fake-api-key".to_owned()];
+        let path = export_report_to(dir.path(), &settings, &errors, &failed).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
+        let summary = build_summary(&settings, &errors, &failed);
+        for secret in ["fake-source-text", "fake-clipboard", "fake-api-key"] {
+            assert!(!raw.contains(secret) && !summary.contains(secret));
+        }
+        assert!(raw.contains("uia_has_selection") && raw.contains("fp"));
         assert!(!raw.contains("secretTerm"));
         assert!(!raw.contains("内部代号"));
         let parsed: Value = serde_json::from_str(&raw).unwrap();

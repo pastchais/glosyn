@@ -732,10 +732,6 @@ fn source_app_label(source_app: &str) -> String {
     stem.to_lowercase().chars().take(14).collect()
 }
 
-fn frequent_key(source: &str, target_lang: &str) -> String {
-    format!("{}\u{1f}{}", source.trim().to_lowercase(), target_lang)
-}
-
 fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
 }
@@ -921,6 +917,7 @@ impl Panel {
                 .child(message.to_owned());
         }
         let repair = repair_for(message, service, model);
+        let needs_language_pack = repair == Some(Repair::LanguagePack);
         let button_id = format!("repair-{id}");
         let mut bar = row().w_full().flex_wrap().gap_1().py_1().text_sm().child(
             div()
@@ -952,11 +949,17 @@ impl Panel {
             bar = bar.child(button);
         }
         if let Some(retry) = retry
+            && !needs_language_pack
             && message != "已停止生成"
             && (service.is_none() || !credential_error(message))
         {
+            let label = if retry == UiAction::RetryMinimal {
+                model.ocr_retry_label().unwrap_or("重试")
+            } else {
+                "重试"
+            };
             bar = bar.child(
-                command(format!("retry-error-{id}"), "重试")
+                command(format!("retry-error-{id}"), label)
                     .on_click(panel_action(&self.model, retry)),
             );
         }
@@ -999,7 +1002,8 @@ impl Panel {
         }
         buttons.child(self.copy_feedback_button(
             id,
-            tool(id.to_owned(), "copy", "复制纯文本"),
+            "复制译文纯文本",
+            tool(id.to_owned(), "copy", "复制译文纯文本"),
             move |app, _| copy_result_card(app, service),
             cx,
         ))
@@ -1008,7 +1012,8 @@ impl Panel {
     fn copy_button(&self, id: &'static str, text: String, cx: &Context<Self>) -> Button {
         self.copy_feedback_button(
             id,
-            tool(id, "copy", "复制").disabled(text.is_empty()),
+            "复制原文",
+            tool(id, "copy", "复制原文").disabled(text.is_empty()),
             move |app, button| app.copy_text(&text, Some(button)),
             cx,
         )
@@ -1200,6 +1205,102 @@ impl Panel {
         Some((trigger, list))
     }
 
+    fn back_translation_section(&self, model: &GlosynApp, cx: &App) -> Option<Div> {
+        if model.replacement_writing()
+            || model.replacement_tone_pending()
+            || model
+                .replacement_text()
+                .is_none_or(|text| text.trim().is_empty() || text.contains('\0'))
+        {
+            return None;
+        }
+        let target = model.replacement_back_translation_target()?;
+        let check = model
+            .replacement_back_translation()
+            .filter(|check| check.expanded);
+        let label = if check.is_some() {
+            format!("收起回译 · {}", languages::short_name(&target))
+        } else {
+            "回译核对".to_owned()
+        };
+        let mut section = v_flex()
+            .gap_1()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                row().child(
+                    command("check-back-translation", label)
+                        .ghost()
+                        .px_1()
+                        .aria_expanded(check.is_some())
+                        .on_click(action(&self.model, GlosynApp::toggle_back_translation)),
+                ),
+            );
+        if let Some(check) = check {
+            if check.loading {
+                section = section.child("回译中…");
+            } else if let Some(error) = &check.error {
+                section = section.child(
+                    row()
+                        .flex_wrap()
+                        .child(div().text_color(cx.theme().danger).child(error.clone()))
+                        .child(
+                            command("retry-back-translation", "重试回译").on_click(action(
+                                &self.model,
+                                GlosynApp::request_replacement_back_translation,
+                            )),
+                        ),
+                );
+            } else {
+                section = section.child(text("back-translation-text", check.text.clone()));
+            }
+        }
+        Some(section)
+    }
+
+    fn processed_source_section(&self, model: &GlosynApp, cx: &App) -> Option<Div> {
+        if self.replacement_editor.is_some() || model.replacement_writing() {
+            return None;
+        }
+        let prepared = model.processed_source()?;
+        let expanded = model.bubble.show_processed;
+        let mut section = v_flex()
+            .gap_1()
+            .px_3()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        command(
+                            "processed-source",
+                            if expanded {
+                                "收起处理后文本"
+                            } else {
+                                "查看处理后文本"
+                            },
+                        )
+                        .ghost()
+                        .px_1()
+                        .aria_expanded(expanded)
+                        .on_click(action(&self.model, |app| {
+                            app.bubble.show_processed = !app.bubble.show_processed
+                        })),
+                    )
+                    .when(expanded, |row| {
+                        row.child(
+                            command("use-original-source", "本次用原文重查")
+                                .on_click(action(&self.model, GlosynApp::use_original_for_query)),
+                        )
+                    }),
+            );
+        if expanded {
+            section = section.child(text("processed-text", prepared.to_owned()));
+        }
+        Some(section)
+    }
+
     fn replacement_actions(
         &self,
         mut dock: Div,
@@ -1255,7 +1356,8 @@ impl Panel {
         if !copy_only && let Some(text) = m.replacement_text() {
             dock = dock.child(self.copy_feedback_button(
                 "replace-copy",
-                tool("replace-copy", "copy", "复制").disabled(text.is_empty()),
+                "复制候选",
+                tool("replace-copy", "copy", "复制候选").disabled(text.is_empty()),
                 GlosynApp::copy_replacement,
                 cx,
             ));
@@ -1494,8 +1596,6 @@ impl Panel {
                                 "replace-options",
                                 if expanded {
                                     "收起选项"
-                                } else if m.replacement_bilingual() {
-                                    "双语写回中"
                                 } else {
                                     "语气与双语"
                                 },
@@ -1630,16 +1730,23 @@ impl Panel {
                         "写回或复制时，在译文后附上原文"
                     };
                     tone_row = tone_row.child(div().flex_1()).child(
-                        command("replace-bilingual", "双语写回")
-                            .ghost()
-                            .text_xs()
-                            .h(rems(1.65))
-                            .px_1()
-                            .selected(m.replacement_bilingual())
-                            .aria_expanded(m.replacement_bilingual())
-                            .disabled(locked || !m.can_toggle_replacement_bilingual())
-                            .tooltip(bilingual_tip)
-                            .on_click(action(&model, GlosynApp::toggle_replacement_bilingual)),
+                        command(
+                            "replace-bilingual",
+                            if m.replacement_read_only() {
+                                "双语复制"
+                            } else {
+                                "双语写回"
+                            },
+                        )
+                        .ghost()
+                        .text_xs()
+                        .h(rems(1.65))
+                        .px_1()
+                        .selected(m.replacement_bilingual())
+                        .toggled(m.replacement_bilingual())
+                        .disabled(locked || !m.can_toggle_replacement_bilingual())
+                        .tooltip(bilingual_tip)
+                        .on_click(action(&model, GlosynApp::toggle_replacement_bilingual)),
                     );
                     top = top.child(tone_row);
                 }
@@ -1673,10 +1780,6 @@ impl Panel {
                     );
                 }
                 let expanded = m.replacement_source_expanded();
-                let can_check = !locked
-                    && m.replacement_text()
-                        .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
-                    && m.replacement_back_translation_target().is_some();
                 content = content.child(
                     row()
                         .text_sm()
@@ -1699,25 +1802,6 @@ impl Panel {
                                     .truncate()
                                     .child(m.bubble.source.clone()),
                             )
-                        })
-                        .when(can_check, |source| {
-                            let checking = m.replacement_back_translation().is_some();
-                            source
-                                .when(expanded, |row| row.child(div().flex_1()))
-                                .child(
-                                    command("check-back-translation", "回译核对")
-                                        .ghost()
-                                        .px_1()
-                                        .selected(checking)
-                                        .aria_expanded(checking)
-                                        .on_click(action(&model, |app| {
-                                            if app.replacement_back_translation().is_some() {
-                                                app.clear_replacement_back_translation();
-                                            } else {
-                                                app.request_replacement_back_translation();
-                                            }
-                                        })),
-                                )
                         }),
                 );
                 if expanded {
@@ -1729,6 +1813,7 @@ impl Panel {
                     );
                 }
             }
+            content = content.children(self.processed_source_section(m, cx));
             let inline_notice = m.notice.as_ref().filter(|n| !n.error && !m.replacing());
             if let Some(source) = m.minimal.ocr_text.as_deref() {
                 content = content
@@ -1754,13 +1839,17 @@ impl Panel {
                     .iter()
                     .find(|card| card.error.as_ref() == Some(err))
                     .map(|card| card.service);
-                content = content.child(self.error_bar(
-                    "minimal",
-                    err,
-                    failed,
-                    (!m.local_only() && m.can_retry_minimal()).then_some(UiAction::RetryMinimal),
-                    cx,
-                ));
+                content = content.child(
+                    self.error_bar(
+                        "minimal",
+                        err,
+                        failed,
+                        ((!m.local_only() || m.ocr_retry_label().is_some())
+                            && m.can_retry_minimal())
+                        .then_some(UiAction::RetryMinimal),
+                        cx,
+                    ),
+                );
             } else if m.minimal.loading || m.minimal.recognizing {
                 if m.minimal.recognizing {
                     content = content.child("正在识别截图文字…");
@@ -1781,54 +1870,8 @@ impl Panel {
                             .text_size(rems(18. / 14.))
                             .child(text("replace-preview", value)),
                     );
-                    if let Some(check) = m.replacement_back_translation() {
-                        let message = if check.loading {
-                            "回译中…".to_owned()
-                        } else {
-                            check.error.as_ref().unwrap_or(&check.text).clone()
-                        };
-                        let preview = message.split_whitespace().collect::<Vec<_>>().join(" ");
-                        content = content.child(
-                            style::paper(cx)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "回译（{}）",
-                                    languages::short_name(&check.target_lang)
-                                ))
-                                .child(
-                                    div()
-                                        .id("back-translation-text")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .when(check.error.is_some(), |label| {
-                                            label.text_color(cx.theme().danger)
-                                        })
-                                        .child(preview)
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                message.clone(),
-                                            )
-                                            .max_w(px(340.))
-                                            .whitespace_normal()
-                                            .build(window, cx)
-                                        }),
-                                )
-                                .child(
-                                    tool("close-back-translation", "x", "收起回译核对").on_click(
-                                        action(
-                                            &model,
-                                            GlosynApp::clear_replacement_back_translation,
-                                        ),
-                                    ),
-                                ),
-                        );
+                    if let Some(check) = self.back_translation_section(m, cx) {
+                        content = content.child(check);
                     }
                 } else {
                     content = content.child(loading_lines(cx));
@@ -1871,11 +1914,6 @@ impl Panel {
                 if let Some(strip) = spelling_suggestions_bar(&model, m, "mini", &suggestions.1, cx)
                 {
                     content = content.child(strip);
-                }
-                if let Some(reminder) =
-                    frequent_lookup_banner(&model, m, "mini", &self.dismissed_frequent, cx)
-                {
-                    content = content.child(reminder);
                 }
             }
             let input = naming_input(m);
@@ -2085,15 +2123,6 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
                         );
                 }
-                let repeat_tip = if m
-                    .last_snip_region
-                    .as_ref()
-                    .is_some_and(|region| region.text_only)
-                {
-                    "重新提取上次截图区域"
-                } else {
-                    "重译上次截图区域"
-                };
                 bottom = bottom.child(
                     dock.when(!word_card && m.minimal.pinned, |r| {
                         r.child(follow_button(
@@ -2103,9 +2132,13 @@ impl Panel {
                             cx,
                         ))
                     })
-                    .when(m.last_snip_region.is_some(), |r| {
+                    .when_some(m.repeat_snip_label(), |r, label| {
                         r.child(
-                            tool("repeat-snip-mini", "crop", repeat_tip)
+                            tool("repeat-snip-mini", "crop", label)
+                                .when(
+                                    m.minimal.ocr_text.is_some() || m.ocr_retry_label().is_some(),
+                                    |button| button.label(label),
+                                )
                                 .flex_shrink_0()
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
@@ -2238,20 +2271,10 @@ impl Panel {
                         .tooltip("支持文本与剪贴板图片")
                         .on_click(action(&model, GlosynApp::paste_and_translate)),
                     )
-                    .when(m.last_snip_region.is_some(), |r| {
-                        let tip = if m
-                            .last_snip_region
-                            .as_ref()
-                            .is_some_and(|region| region.text_only)
-                        {
-                            "重新提取上次截图区域"
-                        } else if m.local_only() {
-                            "重新识别上次截图区域并查词"
-                        } else {
-                            "重译上次截图区域"
-                        };
+                    .when_some(m.repeat_snip_label(), |r, label| {
                         r.child(
-                            tool("repeat-snip-empty", "crop", tip)
+                            command("repeat-snip-empty", label)
+                                .ghost()
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     });
@@ -2292,7 +2315,16 @@ impl Panel {
                     r.child(
                         command("clear", "清空")
                             .ghost()
+                            .disabled(m.bubble.composing)
                             .on_click(action(&model, GlosynApp::clear_bubble)),
+                    )
+                })
+                .when(m.can_restore_input(), |row| {
+                    row.child(
+                        command("restore-input", "恢复原文")
+                            .ghost()
+                            .tooltip("恢复原文  Ctrl+Z")
+                            .on_click(action(&model, GlosynApp::restore_input)),
                     )
                 })
                 .child(
@@ -2312,7 +2344,7 @@ impl Panel {
                     .bg(cx.theme().muted)
                     .border_1()
                     .border_color(if composer_focused {
-                        cx.theme().accent_foreground.opacity(0.68)
+                        cx.theme().ring
                     } else {
                         cx.theme().border.opacity(0.)
                     })
@@ -2326,12 +2358,13 @@ impl Panel {
                     .when(show_naming(m, &m.bubble.source), |well| {
                         well.child(self.naming_buttons("source", &m.bubble.source, w, cx))
                     });
-                let completions = if m.bubble.dirty && has_text {
-                    slash_commands_bar(&model, slash_suggestions(m), self.slash_index, cx)
-                        .or_else(|| prefix_completions_bar(&model, &suggestions.0, cx))
-                } else {
-                    None
-                };
+                let completions =
+                    if m.bubble.dirty && has_text && !m.bubble.composing && !m.bubble.local_ocr {
+                        slash_commands_bar(&model, slash_suggestions(m), self.slash_index, cx)
+                            .or_else(|| prefix_completions_bar(&model, &suggestions.0, cx))
+                    } else {
+                        None
+                    };
                 let composer = v_flex()
                     .gap_1()
                     .child(well)
@@ -2341,33 +2374,12 @@ impl Panel {
             if !m.local_only()
                 && !has_text
                 && m.bubble.cards.is_empty()
+                && m.ocr_retry_label().is_none()
                 && !m.bubble.show_history
                 && !m.bubble.show_services
                 && let Some(guide) = super::onboarding::empty_state_guide(&model, m, cx)
             {
                 content = content.child(div().px(px(14.)).pb_2().child(guide));
-            }
-            if let Some(note) = m.whats_new.as_ref().filter(|note| note.deferred_banner) {
-                let version = note.version.clone();
-                top = top.child(
-                    row()
-                        .px_1()
-                        .py_1()
-                        .rounded(px(8.))
-                        .bg(cx.theme().secondary)
-                        .child(style::dot(cx.theme().accent_foreground))
-                        .child(format!("已更新至 v{version}"))
-                        .child(div().flex_1())
-                        .child(
-                            command("open-whats-new", "查看更新内容")
-                                .ghost()
-                                .on_click(action(&model, GlosynApp::open_whats_new)),
-                        )
-                        .child(
-                            tool("dismiss-whats-new", "x", "关闭提示")
-                                .on_click(action(&model, GlosynApp::dismiss_whats_new_banner)),
-                        ),
-                );
             }
             let mut secondary = v_flex().gap_1();
             let mut secondary_used = false;
@@ -2413,11 +2425,6 @@ impl Panel {
             if let Some(strip) = spelling_suggestions_bar(&model, m, "bubble", &suggestions.1, cx) {
                 top = top.child(strip);
             }
-            if let Some(reminder) =
-                frequent_lookup_banner(&model, m, "bubble", &self.dismissed_frequent, cx)
-            {
-                top = top.child(reminder);
-            }
             let mut memo = self.merged_dictionary.borrow_mut();
             let pair = cached_dictionary_pair(
                 &m.bubble.cards,
@@ -2431,7 +2438,15 @@ impl Panel {
             let show_progress = count > 1 && finished < count;
             if m.bubble.recognizing {
                 content = content.child(style::paper(cx).p_3().child("正在识别截图文字…"));
+            } else if m.ocr_retry_label().is_some()
+                && let Some(error) = &m.minimal.error
+            {
+                content = content.child(
+                    self.error_bar("ocr", error, None, Some(UiAction::RetryMinimal), cx)
+                        .px_3(),
+                );
             }
+            content = content.children(self.processed_source_section(m, cx));
             if count > 0 || m.bubble.lexical.is_some() {
                 content = content.child(div().px(px(14.)).py_1().child(self.result_cards(
                     pair.as_ref(),
@@ -2499,20 +2514,15 @@ impl Panel {
                         cx,
                     ));
                 }
-                if has_text && let Some(region) = &m.last_snip_region {
-                    let tip = if region.text_only {
-                        "重新提取上次截图区域"
-                    } else {
-                        "重译上次截图区域"
-                    };
+                if has_text && let Some(label) = m.repeat_snip_label() {
                     status = status.child(
-                        tool("repeat-snip", "crop", tip)
+                        command("repeat-snip", label)
+                            .ghost()
                             .on_click(action(&model, GlosynApp::repeat_last_snip)),
                     );
                 }
                 bottom = bottom.child(status);
             }
-            bottom = bottom.child(self.update_status(cx));
         }
         if let Some(message) = &model.read(cx).copy_notice {
             bottom = bottom.child(div().px_3().py_1().child(notice(message, cx)));
@@ -2783,11 +2793,7 @@ impl Panel {
                 row()
                     .flex_shrink_0()
                     .gap_2()
-                    .child(
-                        div()
-                            .child(style::logo(m.dark, 20.))
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .child(self.update_entry(m, cx))
                     .child(route),
             )
             .child(drag_gap().min_w(px(8.)).on_mouse_down(
@@ -2804,78 +2810,47 @@ impl Panel {
             .child(toolbar)
     }
 
-    fn update_status(&self, cx: &Context<Self>) -> Div {
+    fn update_entry(&self, model: &GlosynApp, cx: &App) -> Div {
         use crate::updater::UpdateState;
-        let m = self.model.read(cx);
-        if m.local_only() {
-            return div();
-        }
-        let bar = row().px_3().py_1().text_xs();
-        match &m.update_state {
-            UpdateState::Available(info)
-                if m.dismissed_update_tag.as_deref() != Some(&info.tag)
-                    && info.asset_url.is_some() =>
-            {
-                let tag = info.tag.clone();
-                let info = info.clone();
-                bar.child(style::dot(cx.theme().success))
-                    .child(format!("发现新版本 {}", info.tag))
-                    .child(div().flex_1())
-                    .child(
-                        command("release-notes", "更新日志")
-                            .ghost()
-                            .on_click(action(&self.model, GlosynApp::open_settings_about)),
-                    )
-                    .child(
-                        command("install", "下载更新").on_click(action(&self.model, move |m| {
-                            m.start_update_download(&info.tag)
-                        })),
-                    )
-                    .child(
-                        tool("dismiss", "x", "本次暂不提示")
-                            .on_click(action(&self.model, move |m| {
-                                m.dismissed_update_tag = Some(tag.clone())
-                            })),
-                    )
-            }
+        let state = match model.update_state {
+            _ if model.local_only() => None,
+            UpdateState::Checking => Some("正在检查更新"),
+            UpdateState::Available(_) => Some("有新版本，查看更新"),
+            UpdateState::Downloading { .. } => Some("正在下载，查看进度"),
+            UpdateState::ReadyToRestart { .. } => Some("已准备重启更新"),
             UpdateState::Failed {
-                info: Some(info),
-                staged: Some(_),
-                ..
-            } => bar
-                .child(style::dot(cx.theme().danger))
-                .child(format!("{} 安装未完成", info.tag))
-                .child(div().flex_1())
-                .child(
-                    command("retry-install-bar", "重试安装")
-                        .on_click(action(&self.model, GlosynApp::retry_install_update)),
-                ),
-            UpdateState::Downloading { progress, .. } => bar
-                .child(crate::updater::format_download_status(progress, true))
-                .child(div().flex_1())
-                .child(
-                    command("cancel-dl", "取消")
-                        .on_click(action(&self.model, |m| m.cancel_update_download())),
-                ),
-            UpdateState::ReadyToRestart { info, staged } => {
-                let label = if staged.needs_elevation {
-                    format!("新版本 {} 已就绪（需管理员确认）", info.tag)
-                } else {
-                    format!("新版本 {} 已就绪", info.tag)
-                };
-                bar.child(style::dot(cx.theme().success))
-                    .child(label)
-                    .child(div().flex_1())
-                    .child(
-                        command("restart", "重启更新")
-                            .on_click(action(&self.model, |m| m.apply_ready_update(false))),
-                    )
-            }
-            UpdateState::SavingHistory { .. } => bar.child("正在保存历史…"),
-            UpdateState::Installing => bar.child("正在安装更新…"),
-            UpdateState::Restarting => bar.child("正在重启…"),
-            _ => div(),
+                staged: Some(_), ..
+            } => Some("安装失败，查看详情"),
+            UpdateState::Failed { .. } => Some("更新失败，查看详情"),
+            UpdateState::SavingHistory { .. }
+            | UpdateState::Installing
+            | UpdateState::Restarting => Some("正在安装更新"),
+            _ => None,
+        };
+        let slot = div().w(rems(1.7)).flex_shrink_0();
+        if let Some(label) = state {
+            return slot.child(
+                tool("update-details", "download", label)
+                    .size_6()
+                    .text_color(cx.theme().accent_foreground)
+                    .on_click(action(&self.model, GlosynApp::open_settings_about)),
+            );
         }
+        if !model.local_only()
+            && model
+                .whats_new
+                .as_ref()
+                .is_some_and(|note| note.deferred_banner)
+        {
+            return slot.child(
+                tool("open-whats-new", "info", "查看本版更新内容")
+                    .size_6()
+                    .text_color(cx.theme().accent_foreground)
+                    .on_click(action(&self.model, GlosynApp::open_whats_new)),
+            );
+        }
+        slot.child(style::logo(model.dark, 20.))
+            .window_control_area(WindowControlArea::Drag)
     }
 
     fn toggle_refine_input(
@@ -4359,6 +4334,7 @@ impl Panel {
             )
         };
         self.history_list.filter(&store, &query, starred);
+        let searching = !query.trim().is_empty();
         let now = Instant::now();
         if let Some(session) = self.flashcard.as_mut() {
             session.refresh_timeout(now);
@@ -4438,31 +4414,37 @@ impl Panel {
                     .on_click(action(&model, GlosynApp::sync_vocabulary_anki)),
                 )
             })
-            .child({
-                let model = model.clone();
-                command("export", "导出")
-                    .ghost()
-                    .tooltip(format!(
-                        "离线导出全部 {} 条收藏",
-                        self.history_list.starred_count
-                    ))
-                    .disabled(self.history_list.starred_count == 0)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        menu.item(
-                            PopupMenuItem::new("Markdown")
-                                .on_click(action(&model, GlosynApp::export_vocabulary)),
-                        )
-                        .item(
-                            PopupMenuItem::new("Anki TSV")
-                                .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
-                        )
-                    })
+            .when(self.history_list.starred_count > 0, |row| {
+                row.child({
+                    let model = model.clone();
+                    command("export", "导出")
+                        .ghost()
+                        .tooltip(format!(
+                            "离线导出全部 {} 条收藏",
+                            self.history_list.starred_count
+                        ))
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |menu, _, _| {
+                            menu.item(
+                                PopupMenuItem::new("Markdown")
+                                    .on_click(action(&model, GlosynApp::export_vocabulary)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Anki TSV")
+                                    .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
+                            )
+                        })
+                })
             })
-            .child(self.history_purge_button(
-                tool("clear-history", "list-x", "清除未收藏历史及翻译缓存"),
-                cx,
-            ));
+            .when(
+                store.entries.len() > self.history_list.starred_count,
+                |row| {
+                    row.child(self.history_purge_button(
+                        tool("clear-history", "list-x", "清除未收藏历史及翻译缓存"),
+                        cx,
+                    ))
+                },
+            );
         let out = v_flex()
             .gap_1()
             .child(header)
@@ -4489,12 +4471,32 @@ impl Panel {
         let selected = self.history_list.selected_position();
         let count = indices.len();
         if count == 0 {
-            return out.child(
-                div()
-                    .py_2()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("暂无记录"),
-            );
+            let empty = row()
+                .py_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground);
+            return out.child(if searching {
+                empty.child("没有匹配的记录").child(
+                    command("clear-history-filter", "清空搜索")
+                        .ghost()
+                        .on_click(action(&model, |app| app.bubble.history_query.clear())),
+                )
+            } else if starred {
+                empty
+                    .child(Icon::empty().path("icons/star.svg"))
+                    .child("收藏的词会出现在这里")
+                    .when(!store.entries.is_empty(), |row| {
+                        row.child(
+                            command("back-to-history", "全部历史")
+                                .ghost()
+                                .on_click(action(&model, |app| {
+                                    app.bubble.history_starred_only = false
+                                })),
+                        )
+                    })
+            } else {
+                empty.child("暂无历史")
+            });
         }
         // Leave scaled chrome (composer, route, status) so the result scroll is never clipped.
         let available = (max_height - 360. * ui_scale).max(row_height);
@@ -4814,6 +4816,9 @@ fn spelling_suggestions_bar(
     cx: &App,
 ) -> Option<Div> {
     if m.bubble.dirty
+        || m.bubble.composing
+        || m.bubble.cards.is_empty()
+        || m.bubble.cards.iter().any(CardState::complete)
         || m.bubble.local_ocr
         || m.bubble.lexical.is_some()
         || m.minimal.dictionary.is_some()
@@ -4859,52 +4864,6 @@ fn spelling_suggestions_bar(
     Some(bar)
 }
 
-fn frequent_lookup_banner(
-    model: &Entity<GlosynApp>,
-    m: &GlosynApp,
-    prefix: &str,
-    dismissed: &HashSet<String>,
-    cx: &Context<Panel>,
-) -> Option<Div> {
-    if m.local_only()
-        || !m.settings.context_vocab_enabled
-        || m.bubble.dirty
-        || m.bubble.local_ocr
-        || m.bubble.source.trim().is_empty()
-    {
-        return None;
-    }
-    let key = frequent_key(&m.bubble.source, &m.bubble.target_lang);
-    if dismissed.contains(&key) {
-        return None;
-    }
-    let entry = m.history.lookup(&m.bubble.source, &m.bubble.target_lang)?;
-    if entry.starred || entry.lookup_count < 3 {
-        return None;
-    }
-    Some(
-        row()
-            .gap_1()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(style::dot(cx.theme().accent_foreground))
-            .child(format!("已查询 {} 次", entry.lookup_count))
-            .child(
-                command(format!("{prefix}-star-frequent"), "加入生词本")
-                    .ghost()
-                    .on_click(action(model, GlosynApp::toggle_current_star)),
-            )
-            .child(
-                tool(format!("{prefix}-dismiss-frequent"), "x", "关闭提示").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.dismissed_frequent.insert(key.clone());
-                        cx.notify();
-                    },
-                )),
-            ),
-    )
-}
-
 fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> Option<Div> {
     let label = m.active_scene_label()?;
     Some(
@@ -4944,23 +4903,26 @@ impl Panel {
         cx: &Context<Self>,
     ) -> Div {
         let app = self.model.read(cx);
-        let mut items = row()
-            .relative()
-            .flex_wrap()
-            .child(div().text_xs().child("命名转换"));
+        let hint = !app.settings.naming_hint_dismissed && !app.local_only();
+        let mut items = row().w_full().gap_1();
         let mut focused = None;
         for (style, value) in naming::format_candidates(source, &app.settings.copy_formats) {
             let id = format!("{prefix}-name-{style}");
             let handle = self.control_focus(id.clone(), cx);
+            let preview = if hint {
+                format!("{value}\n点击复制 · Alt+N 切换命名")
+            } else {
+                value.clone()
+            };
             if window.last_input_was_keyboard() && handle.is_focused(window) {
-                focused = Some(value.clone());
+                focused = Some(preview.clone());
             }
-            let preview = value.clone();
-            let accessible = format!("{} · {value}", naming::label(&style));
-            let copied = app.copy_feedback_active(&id);
+            let accessible = format!("{} · {preview}", naming::label(&style));
+            let feedback = app.copy_feedback_active(&id) || app.copy_failed(&id);
             items = items.child(
                 div()
                     .id(format!("{prefix}-preview-{style}"))
+                    .min_w_0()
                     .tooltip(move |window, cx| {
                         let width =
                             (window.viewport_size().width - px(24.)).clamp(px(1.), px(320.));
@@ -4973,43 +4935,35 @@ impl Panel {
                         self.copy_label_button(
                             id,
                             naming::label(&style),
-                            move |app, button| app.copy_text(&value, Some(button)),
+                            move |app, button| {
+                                let copied = app.copy_text(&value, Some(button));
+                                if copied
+                                    && !app.local_only()
+                                    && !app.settings.naming_hint_dismissed
+                                {
+                                    app.apply_instant_setting(|settings| {
+                                        settings.naming_hint_dismissed = true
+                                    });
+                                }
+                                copied
+                            },
                             cx,
                         )
+                        .px_1()
                         .track_focus(&handle)
-                        .when(!copied, |button| button.accessibility_label(accessible)),
+                        .when(!feedback, |button| button.accessibility_label(accessible)),
                     ),
             );
         }
-        let mut strip = v_flex().gap_1().child(items);
+        let mut strip = v_flex().gap_1().min_w_0().child(items);
         if let Some(preview) = focused {
             strip = strip.child(
                 div()
+                    .w_full()
+                    .whitespace_normal()
                     .text_sm()
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(preview),
-            );
-        } else if prefix == "source"
-            && !app.settings.naming_hint_dismissed
-            && !app.settings.onboarding_dismissed
-            && !app.local_only()
-        {
-            strip = strip.child(
-                row()
-                    .flex_wrap()
-                    .text_xs()
-                    .child("悬停或聚焦预览，点击复制。短语可按")
-                    .child(style::kbd("Alt+N", cx))
-                    .child(
-                        command("dismiss-naming-hint", "知道了")
-                            .ghost()
-                            .px_1()
-                            .on_click(action(&self.model, |app| {
-                                app.apply_instant_setting(|settings| {
-                                    settings.naming_hint_dismissed = true
-                                });
-                            })),
-                    ),
             );
         }
         strip
@@ -5020,8 +4974,8 @@ impl Panel {
 mod tests {
     use super::{
         AltFlags, BilingualView, FlashcardSession, HistoryList, alternative_card_included,
-        dictionary_pair, frequent_key, minimal_body, naming_input, show_compare_trigger,
-        show_naming, source_app_label, thinking_expanded, thinking_text,
+        dictionary_pair, minimal_body, naming_input, show_compare_trigger, show_naming,
+        source_app_label, thinking_expanded, thinking_text,
     };
     use crate::{
         app::CardState,
@@ -5032,6 +4986,103 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_naming_keyboard_preview_copy_and_clear_keep_focus() {
+        use crate::desktop::{draw_hidden_panel, press_hidden_key};
+        use gpui_kit::{EntityInputHandler, Focusable};
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        crate::desktop::run_hidden_panel(
+            |app| {
+                app.settings.history_enabled = false;
+                app.settings.auto_translate_ms = 0;
+                app.settings.services.enabled = vec![Service::Dictionary.name()];
+                app.bubble.source = "getUserName".into();
+                app.bubble.focus_composer = true;
+            },
+            move |model, panel, handle, cx| {
+                crate::ui::style::install(true, 1.35, crate::config::BackdropStyle::Solid, cx);
+                let tree = draw_hidden_panel(handle, 400., 570., cx);
+                assert!(tree.contains("复制原文") && tree.contains("Alt+N"));
+                assert!(!tree.contains("知道了"));
+                handle
+                    .update(cx, |_, window, app| {
+                        let input = panel.read(app).composer_for_test();
+                        assert!(input.focus_handle(app).is_focused(window));
+                        for style in crate::naming::styles() {
+                            let id = format!("source-name-{style}");
+                            let target = panel.read(app).control_focus(id.clone(), app);
+                            for _ in 0..30 {
+                                press_hidden_key("tab", window, app);
+                                if target.is_focused(window) {
+                                    break;
+                                }
+                            }
+                            assert!(target.is_focused(window), "missing tab stop {style}");
+                            let expected = crate::naming::format("getUserName", style);
+                            assert!(window.debug_a11y_tree_json().unwrap().contains(&expected));
+                            if style == "lowerCamel" {
+                                crate::selection::with_busy_clipboard(|| {
+                                    press_hidden_key("enter", window, app)
+                                });
+                                assert!(model.read(app).copy_failed(&id));
+                                assert!(!model.read(app).settings.naming_hint_dismissed);
+                                assert!(
+                                    window.debug_a11y_tree_json().unwrap().contains("复制失败")
+                                );
+                            }
+                            press_hidden_key("enter", window, app);
+                            assert_eq!(clipboard.get_text().unwrap(), expected);
+                            assert!(model.read(app).copy_feedback_active(&id));
+                            assert!(model.read(app).settings.naming_hint_dismissed);
+                            assert!(target.is_focused(window));
+                        }
+                    })
+                    .unwrap();
+                model.update(cx, |app, cx| {
+                    app.clear_bubble();
+                    cx.notify();
+                });
+                handle
+                    .update(cx, |_, window, app| {
+                        window.draw(app).clear(app);
+                        let input = panel.read(app).composer_for_test();
+                        assert!(input.focus_handle(app).is_focused(window));
+                        press_hidden_key("ctrl-z", window, app);
+                        assert_eq!(model.read(app).bubble.source, "getUserName");
+                        assert!(model.read(app).bubble.last_edit.is_none());
+                    })
+                    .unwrap();
+                handle
+                    .update(cx, |_, window, app| {
+                        let input = panel.read(app).composer_for_test();
+                        input.update(app, |input, cx| {
+                            input.replace_and_mark_text_in_range(
+                                Some(0..11),
+                                "pinyin",
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .unwrap();
+                handle
+                    .update(cx, |_, window, app| {
+                        assert!(model.read(app).bubble.composing);
+                        press_hidden_key("enter", window, app);
+                        let state = model.read(app);
+                        assert!(state.bubble.cards.is_empty());
+                        assert_eq!(state.bubble.source, "getUserName");
+                        assert_eq!(state.mode, crate::app::Mode::Bubble);
+                    })
+                    .unwrap();
+            },
+        );
+    }
 
     #[test]
     #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
@@ -5629,7 +5680,6 @@ mod tests {
             "abcdefghijklmn"
         );
         assert_eq!(source_app_label("Code.exe"), "code");
-        assert_eq!(frequent_key("  Hello ", "zh-Hans"), "hello\u{1f}zh-Hans");
     }
 
     #[test]

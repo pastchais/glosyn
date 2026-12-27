@@ -258,9 +258,20 @@ impl CardState {
     }
 }
 
+struct ClearedInput {
+    source: String,
+    local_ocr: bool,
+    from_ocr: bool,
+    expires: Instant,
+}
+
 #[derive(Default)]
 pub struct BubbleState {
     pub source: String,
+    cleared_input: Option<ClearedInput>,
+    use_original: bool,
+    pub(crate) show_processed: bool,
+    local_prepared: Option<String>,
     pub source_lang: String,
     pub target_lang: String,
     pub target_lang_manual: bool,
@@ -314,8 +325,14 @@ impl BadgeState {
             && !translate::scene::for_window(selection.source_hwnd, settings).is_some_and(
                 |scene| scene.replacement_policy == config::ReplacementPolicy::CopyOnly,
             );
-        let frame =
-            platform::NativeBadgeFrame::layout(&monitor, anchor, settings, writable, local_only);
+        let frame = platform::NativeBadgeFrame::layout(
+            &monitor,
+            anchor,
+            selection.drag_start.unwrap_or(anchor),
+            settings,
+            writable,
+            local_only,
+        );
         Some(Self {
             selection,
             frame,
@@ -331,11 +348,21 @@ impl BadgeState {
         cursor: Option<(i32, i32)>,
         busy: bool,
     ) -> bool {
-        !busy
-            && (now >= self.expires
-                || cursor.is_some_and(|position| {
-                    badge_cursor_drifted(position, self.anchor, self.frame.rect(), self.scale)
-                }))
+        if busy {
+            return false;
+        }
+        let Some(position) = cursor else {
+            return now >= self.expires;
+        };
+        if self
+            .frame
+            .hit(position.0 - self.frame.left, position.1 - self.frame.top)
+            .is_some()
+        {
+            return false;
+        }
+        now >= self.expires
+            || badge_cursor_drifted(position, self.anchor, self.frame.rect(), self.scale)
     }
 }
 
@@ -406,6 +433,7 @@ pub struct SettingsUi {
     pub original_storage: config::StoragePaths,
     pub creds: HashMap<String, String>,
     pub cleared: HashSet<String>,
+    pub(crate) removed_services: HashSet<uuid::Uuid>,
     pub expanded: Option<Service>,
     pub(crate) target: Option<SettingsTarget>,
     pub tests: HashMap<Service, TestState>,
@@ -420,6 +448,7 @@ pub struct SettingsUi {
     pub ocr_languages: Vec<(String, String)>,
     pub confirm_discard: bool,
     pub visible_secrets: HashSet<String>,
+    pub(crate) startup_disabled: Result<bool, String>,
 }
 
 impl SettingsUi {
@@ -453,6 +482,7 @@ impl SettingsUi {
             original_storage: cur_storage,
             creds: HashMap::new(),
             cleared: HashSet::new(),
+            removed_services: HashSet::new(),
             expanded: None,
             target: None,
             tests: HashMap::new(),
@@ -466,6 +496,7 @@ impl SettingsUi {
             ocr_languages: ocr_language_options(),
             confirm_discard: false,
             visible_secrets: HashSet::new(),
+            startup_disabled: platform::windows_startup_disabled(),
         }
     }
 
@@ -473,11 +504,66 @@ impl SettingsUi {
         &self.original_draft
     }
 
+    pub(crate) fn toggle_secret_clear(&mut self, service: Service, key: &str) {
+        self.invalidate_service_connection(service);
+        self.visible_secrets.remove(key);
+        if !self.cleared.remove(key) {
+            self.cleared.insert(key.to_owned());
+        }
+    }
+
+    pub(crate) fn toggle_service_removal(&mut self, id: uuid::Uuid) {
+        let service = Service::Custom(id);
+        self.invalidate_service_connection(service);
+        self.visible_secrets.remove(&service.name());
+        if self.removed_services.remove(&id) {
+            self.expanded = Some(service);
+        } else {
+            self.removed_services.insert(id);
+            self.expanded = None;
+        }
+    }
+
+    fn draft_for_save(&self) -> Settings {
+        let mut draft = self.draft.clone();
+        for id in &self.removed_services {
+            draft.services.remove_custom(*id);
+        }
+        draft.normalize();
+        draft
+    }
+
+    fn credential_changes(&self) -> (HashMap<String, String>, HashSet<String>) {
+        let mut cleared = self.cleared.clone();
+        cleared.extend(
+            self.removed_services
+                .iter()
+                .map(|id| Service::Custom(*id).name()),
+        );
+        let edits = self
+            .creds
+            .iter()
+            .filter(|(key, value)| !cleared.contains(*key) && !value.trim().is_empty())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        cleared.retain(|key| self.configured.contains(key));
+        (edits, cleared)
+    }
+
+    fn edited_credentials(&self, saved: &Credentials) -> Credentials {
+        let (edits, cleared) = self.credential_changes();
+        saved.with_edits(&edits, &cleared)
+    }
+
     pub fn has_unsaved_changes(&self) -> bool {
         let draft_changed = self.draft != self.original_draft;
         let storage_changed = self.storage_draft.normalized() != self.original_storage;
         let creds_changed = self.creds.values().any(|v| !v.trim().is_empty());
-        draft_changed || storage_changed || creds_changed || !self.cleared.is_empty()
+        draft_changed
+            || storage_changed
+            || creds_changed
+            || !self.cleared.is_empty()
+            || !self.removed_services.is_empty()
     }
 }
 
@@ -495,6 +581,7 @@ struct SettingsSave {
     storage: config::StoragePaths,
     creds: HashMap<String, String>,
     cleared: HashSet<String>,
+    removed_services: HashSet<uuid::Uuid>,
 }
 
 impl SettingsSave {
@@ -505,6 +592,7 @@ impl SettingsSave {
             storage: ui.storage_draft.clone(),
             creds: ui.creds.clone(),
             cleared: ui.cleared.clone(),
+            removed_services: ui.removed_services.clone(),
         }
     }
 
@@ -515,6 +603,7 @@ impl SettingsSave {
             && self.storage == ui.storage_draft
             && self.creds == ui.creds
             && self.cleared == ui.cleared
+            && self.removed_services == ui.removed_services
     }
 }
 
@@ -705,6 +794,7 @@ pub enum AppEvent {
         result: Result<Option<translate::DictionaryEntry>, String>,
     },
     Update(UpdateEvent),
+    WindowProbeCountdown(u8),
     WindowProbeFinished(Result<String, String>),
     AnkiTested {
         generation: u64,
@@ -809,10 +899,10 @@ pub struct GlosynApp {
     pub snip: SnipState,
     pub settings_ui: Option<SettingsUi>,
     pub update_state: crate::updater::UpdateState,
-    pub dismissed_update_tag: Option<String>,
     pub notice: Option<Notice>,
     term_undo: Option<Box<TermUndo>>,
     pub(crate) copy_notice: Option<Notice>,
+    failed_copy_button: Option<String>,
     copied_until: HashMap<String, Instant>,
     pub dark: bool,
     pub hotkey_errors: Vec<String>,
@@ -860,8 +950,8 @@ pub struct GlosynApp {
     history_before_local: Option<Box<HistoryEntry>>,
     updates: Option<session::Session>,
     pub(crate) panel_blocker: Option<&'static str>,
-    pub probe_running: bool,
-    pub probe_status: Option<String>,
+    pub(crate) probe_countdown: Option<u8>,
+    pub(crate) probe_status: Option<Result<String, String>>,
     anki_generation: u64,
     pub anki_testing: bool,
     pub anki_syncing: bool,
@@ -1121,11 +1211,11 @@ impl GlosynApp {
             snip: SnipState::default(),
             settings_ui: None,
             update_state: crate::updater::UpdateState::Idle,
-            dismissed_update_tag: None,
             notice: None,
             term_undo: None,
             copy_notice: None,
             copied_until: HashMap::new(),
+            failed_copy_button: None,
             dark,
             hotkey_errors,
             autostart_error,
@@ -1172,7 +1262,7 @@ impl GlosynApp {
             history_before_local: None,
             updates,
             panel_blocker: None,
-            probe_running: false,
+            probe_countdown: None,
             probe_status: None,
             anki_generation: 0,
             anki_testing: false,
@@ -1382,11 +1472,11 @@ impl GlosynApp {
             snip: SnipState::default(),
             settings_ui: None,
             update_state: crate::updater::UpdateState::Idle,
-            dismissed_update_tag: None,
             notice: None,
             term_undo: None,
             copy_notice: None,
             copied_until: HashMap::new(),
+            failed_copy_button: None,
             dark: true,
             hotkey_errors: Vec::new(),
             autostart_error: None,
@@ -1433,7 +1523,7 @@ impl GlosynApp {
             history_before_local: None,
             updates,
             panel_blocker: None,
-            probe_running: false,
+            probe_countdown: None,
             probe_status: None,
             anki_generation: 0,
             anki_testing: false,
@@ -2129,6 +2219,7 @@ impl GlosynApp {
             source_hwnd,
             Some(text),
             cursor_phys,
+            cursor_phys,
         ));
     }
 
@@ -2214,7 +2305,48 @@ impl GlosynApp {
     }
 
     pub fn clear_bubble(&mut self) {
-        self.try_clear_bubble();
+        let cleared = (self.mode == Mode::Bubble
+            && !self.local_only()
+            && !self.replacing()
+            && !self.bubble.source.is_empty())
+        .then(|| ClearedInput {
+            source: self.bubble.source.clone(),
+            local_ocr: self.bubble.local_ocr,
+            from_ocr: self.bubble.from_ocr,
+            expires: Instant::now() + Duration::from_secs(5),
+        });
+        if self.try_clear_bubble() {
+            self.bubble.cleared_input = cleared;
+        }
+    }
+
+    pub(crate) fn can_restore_input(&self) -> bool {
+        self.mode == Mode::Bubble
+            && !self.local_only()
+            && !self.bubble.composing
+            && self.bubble.source.is_empty()
+            && self
+                .bubble
+                .cleared_input
+                .as_ref()
+                .is_some_and(|input| input.expires > Instant::now())
+    }
+
+    pub(crate) fn restore_input(&mut self) {
+        if !self.can_restore_input() {
+            return;
+        }
+        let input = self
+            .bubble
+            .cleared_input
+            .take()
+            .expect("checked cleared input");
+        self.bubble.source = input.source;
+        self.bubble.local_ocr = input.local_ocr;
+        self.bubble.from_ocr = input.from_ocr;
+        self.bubble.dirty = !self.bubble.local_ocr;
+        self.bubble.last_edit = None;
+        self.bubble.focus_composer = true;
     }
 
     fn try_clear_bubble(&mut self) -> bool {
@@ -2570,26 +2702,45 @@ impl GlosynApp {
         self.last_snip_region = Some(region);
     }
 
+    fn repeat_text_only(&self, region: &LastSnipRegion) -> bool {
+        region.text_only
+            || self.bubble.local_ocr
+            || self.minimal.ocr_text.is_some()
+            || (self.mode == Mode::Snip && self.snip.text_only)
+    }
+
+    pub(crate) fn repeat_snip_label(&self) -> Option<&'static str> {
+        let region = self.last_snip_region.as_ref()?;
+        Some(if self.repeat_text_only(region) {
+            "上次区域提字"
+        } else if self.local_only() {
+            "上次区域查词"
+        } else {
+            "上次区域重译"
+        })
+    }
+
     pub fn repeat_last_snip(&mut self) {
         let Some(region) = self.last_snip_region.clone() else {
-            self.notify("还没有可重译的截图区域。".into(), true);
+            self.notify("没有上次截图区域。".into(), true);
             return;
         };
         if self.update_state.blocks_work() || self.history_busy || self.history_exit_ready {
-            self.notify("正在处理其他任务，请稍后再重译上次区域。".into(), true);
+            self.notify("正在处理其他任务，请稍后再试。".into(), true);
             return;
         }
+        let text_only = self.repeat_text_only(&region);
         let use_minimal = match self.mode {
             Mode::Bubble => false,
             Mode::Minimal => true,
-            _ => region.text_only || self.settings.screenshot_minimal(),
+            _ => text_only || self.settings.screenshot_minimal(),
         };
         if !self.try_clear_bubble() {
             return;
         }
         self.ocr_from_clipboard = false;
         self.ocr_prefer_minimal = Some(use_minimal);
-        self.snip.text_only = region.text_only;
+        self.snip.text_only = text_only;
         let was_visible = self.mode != Mode::Hidden;
         if was_visible {
             self.suppress_focus_restore_once = true;
@@ -2808,6 +2959,7 @@ impl GlosynApp {
         }
         self.bubble.composing = false;
         if self.mode != mode {
+            self.bubble.cleared_input = None;
             if self.mode == Mode::Badge {
                 self.badge = None;
             }
@@ -3013,6 +3165,7 @@ impl GlosynApp {
         self.sync_system_theme();
         self.remember_foreground();
         self.refresh_active_scene();
+        self.bubble.use_original = false;
         self.bubble.from_ocr = false;
         self.bubble.naming_requested = false;
         let in_place = std::mem::take(&mut self.snip.anchor_in_place);
@@ -3168,7 +3321,47 @@ impl GlosynApp {
         raw_text: &str,
         polish: bool,
     ) -> Result<String, TranslateError> {
+        if self.bubble.use_original {
+            translate::validate_input(raw_text)?;
+            return Ok(raw_text.to_owned());
+        }
         translate::prepare_source(raw_text, &self.source_settings(polish))
+    }
+
+    pub(crate) fn processed_source(&self) -> Option<&str> {
+        if self.bubble.dirty || self.bubble.local_ocr {
+            return None;
+        }
+        let prepared = if self.local_only() {
+            self.bubble.local_prepared.as_deref()?
+        } else {
+            let run = self.active_run.as_ref()?;
+            if run.source != self.bubble.source {
+                return None;
+            }
+            &run.request.text
+        };
+        (prepared != self.bubble.source).then_some(prepared)
+    }
+
+    pub(crate) fn use_original_for_query(&mut self) {
+        if self.processed_source().is_none() || self.replacement_writing() {
+            return;
+        }
+        if let Err(error) = translate::validate_input(&self.bubble.source) {
+            self.notify(error.user_message(), true);
+            return;
+        }
+        if !self.begin_translation() {
+            return;
+        }
+        let polish = self.replacement_polishing()
+            || self
+                .active_run
+                .as_ref()
+                .is_some_and(|run| run.request.polish);
+        self.bubble.use_original = true;
+        self.resubmit_translation(polish, TranslationIntent::Submit);
     }
 
     fn refinement_source(&self) -> Result<String, TranslateError> {
@@ -3230,6 +3423,11 @@ impl GlosynApp {
                 .as_ref()
                 .is_some_and(|run| run.source == raw_text);
         let mut selected = self.minimal.service.filter(|_| committing_preview);
+        self.bubble.cleared_input = None;
+        self.bubble.show_processed = false;
+        if previous_source != raw_text {
+            self.bubble.use_original = false;
+        }
         self.bubble.source.clone_from(&raw_text);
         self.bubble.source_lang.clone_from(&source_lang);
         self.bubble.auto_rerouted = explicit_target;
@@ -3289,7 +3487,8 @@ impl GlosynApp {
             .translation_target(direction, effective_requested);
         let scene_target_changed = scene_target.is_some()
             && resolved_target != self.settings.translation_target(direction, "");
-        let scene_source_changed = !polish
+        let scene_source_changed = !self.bubble.use_original
+            && !polish
             && self.settings.app_scene_presets
             && self.bubble.active_scene.as_ref().is_some_and(|scene| {
                 scene
@@ -4156,6 +4355,9 @@ impl GlosynApp {
             return false;
         }
         self.clear_copy_feedback();
+        self.bubble.cleared_input = None;
+        self.bubble.use_original = false;
+        self.bubble.local_prepared = None;
         self.active_run = None;
         self.cancel_translation_tasks();
         true
@@ -5353,7 +5555,9 @@ impl GlosynApp {
                 )
             }
             AppEvent::Update(_) => true,
-            AppEvent::WindowProbeFinished(_) => self.probe_running,
+            AppEvent::WindowProbeCountdown(_) | AppEvent::WindowProbeFinished(_) => {
+                self.probe_countdown.is_some()
+            }
             AppEvent::AnkiTested { .. } => self.anki_testing,
             AppEvent::AnkiSynced { .. } => self.anki_syncing,
             AppEvent::Wakeup { .. } => true,
@@ -5646,17 +5850,14 @@ impl GlosynApp {
                     }
                 }
             }
+            AppEvent::WindowProbeCountdown(seconds) => {
+                if self.probe_countdown.is_some() {
+                    self.probe_countdown = Some(seconds);
+                }
+            }
             AppEvent::WindowProbeFinished(result) => {
-                self.probe_running = false;
-                match result {
-                    Ok(summary) => {
-                        self.probe_status = Some(summary.clone());
-                        self.notify(summary, false);
-                    }
-                    Err(err) => {
-                        self.probe_status = Some(err.clone());
-                        self.notify(err, true);
-                    }
+                if self.probe_countdown.take().is_some() {
+                    self.probe_status = Some(result);
                 }
             }
             AppEvent::AnkiTested { generation, .. } | AppEvent::AnkiSynced { generation, .. }
@@ -5769,28 +5970,23 @@ impl GlosynApp {
                     }
                     Err(err) => {
                         self.snip.anchor_in_place = false;
-                        if minimal {
-                            self.minimal.loading = false;
-                            self.minimal.error = Some(err);
-                            self.minimal.retry = if from_clipboard {
-                                MinimalRetry::ClipboardImage
-                            } else {
-                                MinimalRetry::Snip
-                            };
-                            if self.mode != Mode::Minimal {
-                                self.minimal_height = 96.0;
-                                let min_w = self.minimal_width();
-                                self.window_position = self
-                                    .place_near_last_snip(min_w, self.minimal_height)
-                                    .or_else(|| position_bubble(min_w, self.minimal_height));
-                                self.set_mode(Mode::Minimal);
-                            }
-                        } else if self.mode == Mode::Hidden && !minimal {
+                        if minimal && self.mode != Mode::Minimal {
+                            self.minimal_height = 96.0;
+                            let min_w = self.minimal_width();
+                            self.window_position = self
+                                .place_near_last_snip(min_w, self.minimal_height)
+                                .or_else(|| position_bubble(min_w, self.minimal_height));
+                            self.set_mode(Mode::Minimal);
+                        } else if self.mode == Mode::Hidden {
                             self.show_bubble(Some(String::new()));
-                            self.notify(err, true);
-                        } else {
-                            self.notify(err, true);
                         }
+                        self.minimal.loading = false;
+                        self.minimal.error = Some(err);
+                        self.minimal.retry = if from_clipboard {
+                            MinimalRetry::ClipboardImage
+                        } else {
+                            MinimalRetry::Snip
+                        };
                     }
                 }
                 if repeat {
@@ -6014,6 +6210,7 @@ impl GlosynApp {
 
     fn finish_copy(&mut self, button: Option<&str>, result: Result<(), String>) -> bool {
         if let Err(error) = result {
+            self.failed_copy_button = button.map(str::to_owned);
             if let Some(id) = button {
                 self.copied_until.remove(id);
             }
@@ -6024,6 +6221,7 @@ impl GlosynApp {
             });
             return false;
         }
+        self.failed_copy_button = None;
         if let Some(id) = button {
             self.copy_notice = None;
             self.copied_until
@@ -6044,9 +6242,18 @@ impl GlosynApp {
             .is_some_and(|until| *until > Instant::now())
     }
 
+    pub(crate) fn copy_failed(&self, id: &str) -> bool {
+        self.failed_copy_button.as_deref() == Some(id)
+            && self
+                .copy_notice
+                .as_ref()
+                .is_some_and(|notice| notice.expires > Instant::now())
+    }
+
     fn clear_copy_feedback(&mut self) {
         self.copied_until.clear();
         self.copy_notice = None;
+        self.failed_copy_button = None;
     }
 
     fn expire_copy_feedback(&mut self, now: Instant) -> bool {
@@ -6058,6 +6265,7 @@ impl GlosynApp {
             .is_some_and(|notice| notice.expires <= now);
         if expired {
             self.copy_notice = None;
+            self.failed_copy_button = None;
         }
         expired || self.copied_until.len() != count
     }
@@ -6237,7 +6445,7 @@ impl GlosynApp {
     fn show_selection_error(&mut self, err: String, retry: MinimalRetry) {
         self.notice = None;
         if self.settings.minimal_translation {
-            self.clear_bubble();
+            self.try_clear_bubble();
             self.minimal = MinimalState {
                 error: Some(err),
                 retry,
@@ -6482,7 +6690,19 @@ impl GlosynApp {
             }
             crate::slash::SlashAction::Anki => self.sync_vocabulary_anki(),
             crate::slash::SlashAction::Settings => self.open_settings(),
-            crate::slash::SlashAction::Clear => self.clear_bubble(),
+            crate::slash::SlashAction::Clear => {
+                self.try_clear_bubble();
+            }
+        }
+    }
+
+    pub(crate) fn ocr_retry_label(&self) -> Option<&'static str> {
+        match self.minimal.retry {
+            MinimalRetry::Snip if self.snip.text_only => Some("重选提字"),
+            MinimalRetry::Snip if self.local_only() => Some("重选查词"),
+            MinimalRetry::Snip => Some("重选翻译"),
+            MinimalRetry::ClipboardImage => Some("重读剪贴板图片"),
+            _ => None,
         }
     }
 
@@ -6756,13 +6976,8 @@ impl GlosynApp {
     fn update_changed(&mut self, manual: bool) {
         self.refresh_tray_state();
         match &self.update_state {
-            UpdateState::Available(info) => {
-                if self.dismissed_update_tag.as_deref() != Some(&info.tag) {
-                    self.dismissed_update_tag = None;
-                }
-                if manual {
-                    self.notify(format!("发现新版本 {}。", info.tag), false);
-                }
+            UpdateState::Available(info) if manual && self.mode == Mode::Settings => {
+                self.notify(format!("发现新版本 {}。", info.tag), false);
             }
             UpdateState::UpToDate { .. } if manual => {
                 self.notify(
@@ -6845,16 +7060,22 @@ impl GlosynApp {
     }
 
     pub fn start_window_probe(&mut self) {
-        if self.probe_running {
+        if self.probe_countdown.is_some() {
             return;
         }
-        self.probe_running = true;
-        self.probe_status = Some("请在 3 秒内切换到待排查的应用并选中文字…".into());
+        self.probe_countdown = Some(3);
+        self.probe_status = None;
         let settings = self.settings.clone();
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
+            for seconds in (0..3).rev() {
+                std::thread::sleep(Duration::from_secs(1));
+                if tx.send(AppEvent::WindowProbeCountdown(seconds)).is_err() {
+                    return;
+                }
+                wake.send();
+            }
             let res = diagnostics::probe_foreground_window(&settings);
             let _ = tx.send(AppEvent::WindowProbeFinished(res));
             wake.send();
@@ -7232,8 +7453,7 @@ impl GlosynApp {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
-        let mut draft = ui.draft.clone();
-        draft.normalize();
+        let draft = ui.draft_for_save();
         if let Some(pair) = &draft.language_pair
             && let Err(error) = pair.validate()
         {
@@ -7323,14 +7543,14 @@ impl GlosynApp {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
-        let mut draft = ui.draft.clone();
-        draft.normalize();
+        let draft = ui.draft_for_save();
         let next_storage = ui.storage_draft.normalized();
         let storage_changed = next_storage != ui.original_storage;
         let old_dict_dir = config::dictionary_dir();
         let old_cache_path = config::translation_cache_path();
         let previous_settings = self.settings.clone();
-        let credentials_edited = !ui.creds.is_empty() || !ui.cleared.is_empty();
+        let (edits, cleared) = ui.credential_changes();
+        let credentials_edited = !edits.is_empty() || !cleared.is_empty();
         let mut migrated_history = None;
         let global_keys_changed = global_hotkeys_changed(&self.settings, &draft);
         if global_keys_changed && self.ui_host.is_none() {
@@ -7365,7 +7585,7 @@ impl GlosynApp {
             }
             Ok(())
         };
-        if let Err(err) = crate::keys::save_with_edits(&ui.creds, &ui.cleared, || {
+        if let Err(err) = crate::keys::save_with_edits(&edits, &cleared, || {
             platform::save_with_autostart(autostart_change, persist)
         }) {
             if autostart_change.is_some() {
@@ -7383,6 +7603,8 @@ impl GlosynApp {
         ui.manual_save = true;
         ui.confirm_discard = false;
         ui.cleared.clear();
+        ui.removed_services.clear();
+        ui.visible_secrets.clear();
         let next_credentials = Credentials::load(&draft.services);
         let keys_changed = credentials_changed(&self.credentials, &next_credentials);
         self.credentials = next_credentials;
@@ -7531,7 +7753,7 @@ impl GlosynApp {
         ui.model_lists
             .insert(service, ModelList::Loading(request_id));
         let draft = ui.draft.clone();
-        let creds = self.credentials.with_edits(&ui.creds, &ui.cleared);
+        let creds = ui.edited_credentials(&self.credentials);
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         self.track_request(runtime.spawn(async move {
@@ -7561,7 +7783,7 @@ impl GlosynApp {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
-        let credentials = self.credentials.with_edits(&ui.creds, &ui.cleared);
+        let credentials = ui.edited_credentials(&self.credentials);
         let request_id = self.next_run_id;
         self.next_run_id += 1;
         ui.tests.insert(
@@ -7912,6 +8134,15 @@ impl GlosynApp {
 
         ui_dirty |= self.expire_copy_feedback(Instant::now());
         if self
+            .bubble
+            .cleared_input
+            .as_ref()
+            .is_some_and(|input| input.expires <= Instant::now())
+        {
+            self.bubble.cleared_input = None;
+            ui_dirty = true;
+        }
+        if self
             .purge_deadline()
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
@@ -8040,6 +8271,10 @@ impl GlosynApp {
             badge,
             self.notice.as_ref().map(|n| n.expires),
             self.term_undo.as_ref().map(|undo| undo.expires),
+            self.bubble
+                .cleared_input
+                .as_ref()
+                .map(|input| input.expires),
             self.deleted_history.as_ref().map(|deleted| deleted.expires),
             self.purge_deadline(),
             self.copy_notice.as_ref().map(|notice| notice.expires),
@@ -8072,6 +8307,12 @@ impl GlosynApp {
         }
         if focused {
             self.last_focused_at = Some(Instant::now());
+            if self.mode == Mode::Settings
+                && !self.last_focused
+                && let Some(ui) = &mut self.settings_ui
+            {
+                ui.startup_disabled = platform::windows_startup_disabled();
+            }
         } else if self.mode == Mode::Settings
             && let Some(ui) = &mut self.settings_ui
             && ui.recording.take().is_some()
@@ -8526,6 +8767,10 @@ pub(crate) fn build_trigger_config(settings: &Settings) -> TriggerConfig {
 
 pub(crate) fn tray_update_label(update_state: &crate::updater::UpdateState) -> Option<String> {
     match update_state {
+        UpdateState::Checking => Some("正在检查更新…".into()),
+        UpdateState::SavingHistory { .. } => Some("正在保存历史…".into()),
+        UpdateState::Installing => Some("正在安装更新…".into()),
+        UpdateState::Restarting => Some("正在重启…".into()),
         crate::updater::UpdateState::ReadyToRestart { info, .. } => {
             Some(format!("新版本 {} 已就绪（点击重启）", info.tag))
         }
@@ -8539,9 +8784,11 @@ pub(crate) fn tray_update_label(update_state: &crate::updater::UpdateState) -> O
             staged: None,
             ..
         } if info.asset_url.is_some() => Some(format!("新版本 {} 下载失败（点击重试）", info.tag)),
-        crate::updater::UpdateState::Available(info) => {
-            Some(format!("发现新版本 {}（点击更新）", info.tag))
+        UpdateState::Available(info) if info.asset_url.is_some() => {
+            Some(format!("下载更新 {}", info.tag))
         }
+        UpdateState::Available(info) => Some(format!("查看新版本 {}", info.tag)),
+        UpdateState::Failed { .. } => Some("重试检查更新".into()),
         crate::updater::UpdateState::Downloading { info, progress } => {
             if let Some(pct) = progress.percentage() {
                 Some(format!("正在下载 {}（{pct}%）…", info.tag))
@@ -9046,12 +9293,26 @@ mod tests {
             )));
             assert!(validate_snip_region(&region, &monitor).is_ok());
             next.mode = Mode::Snip;
+            assert_eq!(
+                next.repeat_snip_label(),
+                Some(if text_only {
+                    "上次区域提字"
+                } else {
+                    "上次区域重译"
+                })
+            );
             next.repeat_last_snip();
             assert_eq!(next.snip.text_only, text_only);
             assert_eq!(next.snip.pending_repeat.as_ref().unwrap().1, region);
             next.cancel_snip();
             assert!(next.snip.pending_repeat.is_none());
             assert_eq!(next.last_snip_region.as_ref(), Some(&region));
+            next.mode = Mode::Snip;
+            next.snip.text_only = true;
+            assert_eq!(next.repeat_snip_label(), Some("上次区域提字"));
+            next.repeat_last_snip();
+            assert!(next.snip.text_only && next.active_run.is_none());
+            next.cancel_snip();
             let mut outside = region.clone();
             outside.crop.0 = 1919;
             assert!(validate_snip_region(&outside, &monitor).is_err());
@@ -9213,7 +9474,7 @@ mod tests {
         assert!(dirty.theme && dirty.geometry && dirty.ui);
         assert_eq!(app.dark, system_dark);
 
-        app.probe_running = true;
+        app.probe_countdown = Some(3);
         app.event_tx
             .send(AppEvent::WindowProbeFinished(Ok("probe complete".into())))
             .unwrap();
@@ -9380,6 +9641,84 @@ mod tests {
         assert!(!ui.has_unsaved_changes());
         ui.draft.bubble.auto_hide = !ui.draft.bubble.auto_hide;
         assert!(ui.has_unsaved_changes());
+    }
+
+    #[test]
+    fn clear_input_undo_is_short_lived_and_never_submits_or_reopens_a_local_session() {
+        let mut app = GlosynApp::for_test();
+        app.settings.auto_translate_ms = 100;
+        app.on_source_edited("  testCase\n".into());
+        app.clear_bubble();
+        assert!(app.can_restore_input() && app.bubble.focus_composer);
+        app.restore_input();
+        assert_eq!(app.bubble.source, "  testCase\n");
+        assert!(app.pending_translation().is_none());
+        assert!(app.active_run.is_none() && !app.replacing());
+        app.bubble.local_ocr = true;
+        app.bubble.from_ocr = true;
+        app.clear_bubble();
+        app.restore_input();
+        assert!(app.bubble.local_ocr && app.bubble.from_ocr);
+        assert!(app.pending_translation().is_none());
+        app.clear_bubble();
+        app.on_source_edited("new".into());
+        app.restore_input();
+        assert_eq!(app.bubble.source, "new");
+        app.clear_bubble();
+        app.bubble.cleared_input.as_mut().unwrap().expires = Instant::now();
+        assert!(!app.can_restore_input());
+        app.on_source_edited("normal".into());
+        app.clear_bubble();
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        assert!(app.bubble.cleared_input.is_none());
+        app.on_source_edited("local".into());
+        app.clear_bubble();
+        assert!(app.bubble.cleared_input.is_none());
+        app.end_local_session();
+        app.set_mode(Mode::Bubble);
+        app.restore_input();
+        assert!(app.bubble.source.is_empty() && app.pending_translation().is_none());
+    }
+
+    #[test]
+    fn processed_source_uses_the_submitted_text_and_original_only_for_this_query() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.services.enabled = vec![Service::Google.name()];
+        app.settings.identifier.strip_code_comments = true;
+        app.settings.identifier.flatten_newlines = true;
+        app.settings.identifier.strip_markdown = true;
+        for (source, prepared) in [
+            ("/// Run the test", "Run the test"),
+            ("two lines\non paper", "two lines on paper"),
+            ("[Read](https://example.org/docs)", "Read"),
+        ] {
+            app.on_source_edited(source.into());
+            app.submit();
+            assert_eq!(app.bubble.source, source);
+            assert_eq!(app.processed_source(), Some(prepared));
+            app.use_original_for_query();
+            assert!(app.processed_source().is_none());
+            assert_eq!(app.active_run.as_ref().unwrap().request.text, source);
+            assert_eq!(app.refinement_source().unwrap(), source);
+            assert!(app.settings.identifier.strip_markdown);
+        }
+        app.on_source_edited("plain text".into());
+        app.submit();
+        assert!(app.processed_source().is_none());
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        app.on_source_edited("/// hello".into());
+        app.submit();
+        assert_eq!(app.processed_source(), Some("hello"));
+        app.use_original_for_query();
+        assert!(app.active_run.is_none() && app.processed_source().is_none());
+        app.end_local_session();
+        assert!(app.bubble.local_prepared.is_none());
     }
 
     #[test]
@@ -9891,6 +10230,90 @@ mod tests {
         assert_eq!(ui.draft.glossary, "draft = 草稿");
         assert!(ui.has_unsaved_changes());
         assert!(ui.saved_at.is_some());
+    }
+
+    #[test]
+    fn pending_credentials_and_service_deletion_restore_or_roll_back_with_storage() {
+        let mut app = GlosynApp::for_test();
+        app.open_settings();
+        let ui = app.settings_ui.as_mut().unwrap();
+        let service = ui
+            .draft
+            .services
+            .add_custom_preset("Test", "http://127.0.0.1:1/v1", "test");
+        let Service::Custom(id) = service else {
+            unreachable!()
+        };
+        let key = service.name();
+        ui.creds.insert(key.clone(), "saved-test".into());
+        app.save_settings();
+        assert_eq!(app.credentials.get(&key), "saved-test");
+        let ui = app.settings_ui.as_mut().unwrap();
+        let order = ui.draft.services.order.clone();
+        ui.visible_secrets.insert(key.clone());
+        ui.creds.insert(key.clone(), "replacement-test".into());
+        ui.toggle_secret_clear(service, &key);
+        assert!(!ui.visible_secrets.contains(&key));
+        assert!(ui.edited_credentials(&app.credentials).get(&key).is_empty());
+        ui.toggle_service_removal(id);
+        assert!(ui.draft_for_save().services.resolve(&key).is_none());
+        let pending = SettingsSave::new(ui);
+        ui.toggle_service_removal(id);
+        assert!(!pending.is_current(ui));
+        assert!(ui.cleared.contains(&key));
+        assert_eq!(ui.draft.services.order, order);
+        ui.toggle_secret_clear(service, &key);
+        assert_eq!(
+            ui.edited_credentials(&app.credentials).get(&key),
+            "replacement-test"
+        );
+        ui.toggle_service_removal(id);
+        app.close_panel();
+        assert!(app.settings_ui.as_ref().unwrap().confirm_discard);
+        app.close_settings();
+        assert!(app.settings.services.resolve(&key).is_some());
+        assert_eq!(app.credentials.get(&key), "saved-test");
+
+        app.open_settings();
+        let old_dir = config::data_dir();
+        let destination = tempfile::tempdir().unwrap();
+        let path = destination.path().join("settings.json");
+        std::fs::write(&path, "{invalid").unwrap();
+        let ui = app.settings_ui.as_mut().unwrap();
+        ui.storage_draft.data_dir = destination.path().display().to_string();
+        ui.toggle_service_removal(id);
+        app.save_settings();
+        let ui = app.settings_ui.as_mut().unwrap();
+        assert!(ui.error.is_some() && ui.saved_at.is_none());
+        assert!(ui.removed_services.contains(&id) && ui.has_unsaved_changes());
+        assert_eq!(ui.storage_draft.effective_data_dir(), destination.path());
+        assert_eq!(config::data_dir(), old_dir);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
+        assert_eq!(
+            Credentials::load(&app.settings.services).get(&key),
+            "saved-test"
+        );
+        let original = app.settings.services.clone();
+        ui.storage_draft = ui.original_storage.clone();
+        app.save_settings();
+        assert!(app.settings.services.resolve(&key).is_none());
+        assert!(Credentials::load(&original).get(&key).is_empty());
+        assert!(!app.settings_ui.as_ref().unwrap().has_unsaved_changes());
+    }
+
+    #[test]
+    fn probe_events_are_inert_until_requested_and_finish_in_place() {
+        let mut app = GlosynApp::for_test();
+        app.handle_app_event(AppEvent::WindowProbeCountdown(1));
+        assert!(app.probe_countdown.is_none() && app.probe_status.is_none());
+        app.probe_countdown = Some(3);
+        for remaining in [2, 1, 0] {
+            app.handle_app_event(AppEvent::WindowProbeCountdown(remaining));
+            assert_eq!(app.probe_countdown, Some(remaining));
+        }
+        app.handle_app_event(AppEvent::WindowProbeFinished(Err("测试窗口已关闭".into())));
+        assert!(app.probe_countdown.is_none() && app.notice.is_none());
+        assert_eq!(app.probe_status, Some(Err("测试窗口已关闭".into())));
     }
 
     #[test]

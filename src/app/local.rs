@@ -72,6 +72,9 @@ impl GlosynApp {
             return;
         }
         audio::stop(None);
+        self.bubble.cleared_input = None;
+        self.bubble.use_original = false;
+        self.bubble.local_prepared = None;
         if self.mode == Mode::Badge {
             self.set_mode(Mode::Hidden);
         }
@@ -136,6 +139,7 @@ impl GlosynApp {
         self.bubble.recognizing = false;
         self.bubble.lexical = None;
         self.history_dirty = false;
+        self.bubble.local_prepared = (prepared != self.bubble.source).then(|| prepared.clone());
         let request = Request {
             text: prepared,
             source_lang: self.bubble.source_lang.clone(),

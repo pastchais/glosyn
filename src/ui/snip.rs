@@ -237,22 +237,19 @@ impl Panel {
         let model = self.model.read(cx);
         let toolbar = self
             .snip_view_switch(true)
-            .child(
-                self.copy_feedback_button(
-                    "snip-copy-text",
-                    command("snip-copy-text", "复制译文")
-                        .icon(Icon::empty().path("icons/copy.svg"))
-                        .accessibility_label("复制译文文本"),
-                    GlosynApp::copy_snip_translation,
-                    cx,
-                ),
-            )
+            .child(self.copy_feedback_button(
+                "snip-copy-text",
+                "复制译文文本",
+                command("snip-copy-text", "复制译文").icon(Icon::empty().path("icons/copy.svg")),
+                GlosynApp::copy_snip_translation,
+                cx,
+            ))
             .child(
                 self.copy_feedback_button(
                     "snip-copy-overlay",
+                    "复制叠字图片",
                     command("snip-copy-overlay", "复制叠字图")
-                        .icon(Icon::empty().path("icons/image.svg"))
-                        .accessibility_label("复制叠字图片"),
+                        .icon(Icon::empty().path("icons/image.svg")),
                     GlosynApp::copy_snip_overlay,
                     cx,
                 ),
@@ -709,15 +706,25 @@ impl Panel {
                 );
         }
         let ocr_label = m.ocr_language_display();
-        let top_badge = if let Some(error) = m.notice.as_ref().filter(|notice| notice.error) {
-            error.text.clone()
-        } else if m.local_only() {
-            format!("本次仅本机  ·  {ocr_label}（L 切换）")
-        } else if m.snip.text_only {
-            format!("仅本机提字（不联网）  ·  OCR: {ocr_label}（L 切换）")
-        } else {
-            format!("OCR: {ocr_label}（L 切换）")
-        };
+        let top_badge = hud()
+            .px_3()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(
+                m.notice.as_ref().filter(|notice| notice.error),
+                |badge, error| badge.child(error.text.clone()),
+            )
+            .when(m.local_only(), |badge| badge.child("仅本机"))
+            .when(m.snip.text_only, |badge| badge.child("仅提字"))
+            .child(style::kbd("L", cx))
+            .child(ocr_label)
+            .when(m.snip.start.is_none(), |badge| {
+                badge.when_some(m.repeat_snip_label(), |badge, label| {
+                    badge.child(style::kbd("R", cx)).child(label)
+                })
+            });
         surface = surface.child(
             div()
                 .absolute()
@@ -726,7 +733,7 @@ impl Panel {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(hud().px_3().py_1().child(top_badge)),
+                .child(top_badge),
         );
         let text_only = m.snip.text_only;
         if (!adjusting || dragging)

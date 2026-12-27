@@ -144,6 +144,7 @@ struct ToneState {
 
 pub(crate) struct BackTranslation {
     request_id: u64,
+    pub expanded: bool,
     candidate: (u64, Service),
     source_text: String,
     pub target_lang: String,
@@ -683,9 +684,7 @@ impl GlosynApp {
             error: None,
             handle: Some(handle),
         });
-        if switching {
-            self.clear_replacement_back_translation();
-        }
+        self.clear_replacement_back_translation();
         Some((request_id, rx))
     }
 
@@ -803,6 +802,19 @@ impl GlosynApp {
         }
     }
 
+    pub fn toggle_back_translation(&mut self) {
+        if self.replacement_back_translation().is_some()
+            && let Some(check) = self
+                .replacement
+                .as_mut()
+                .and_then(|preview| preview.back_translation.as_mut())
+        {
+            check.expanded = !check.expanded;
+            return;
+        }
+        self.request_replacement_back_translation();
+    }
+
     pub fn request_replacement_back_translation(&mut self) {
         if !self.permit_network() {
             return;
@@ -865,6 +877,7 @@ impl GlosynApp {
         let wake = self.wake.clone();
         self.replacement.as_mut().unwrap().back_translation = Some(BackTranslation {
             request_id,
+            expanded: true,
             candidate,
             source_text: request.text.clone(),
             target_lang,
@@ -1688,6 +1701,29 @@ mod tests {
         assert!(!app.can_tone_replacement());
         app.request_replacement_back_translation();
         assert!(app.back_translation_handle.is_none());
+    }
+
+    #[test]
+    fn back_translation_collapses_without_resending_and_failed_check_leaves_candidate() {
+        let mut app = preview();
+        app.bubble.detected = "en".into();
+        complete(&mut app, Service::Google, "再见");
+        app.toggle_back_translation();
+        let request = app.replacement_back_translation().unwrap().request_id;
+        app.toggle_back_translation();
+        assert!(!app.replacement_back_translation().unwrap().expanded);
+        app.finish_back_translation(request, Err("回译失败".into()));
+        app.toggle_back_translation();
+        let check = app.replacement_back_translation().unwrap();
+        assert_eq!(check.request_id, request);
+        assert!(check.expanded && check.error.is_some());
+        assert_eq!(app.replacement_text(), Some("再见"));
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        let (_, _result) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        assert!(app.replacement_back_translation().is_none());
     }
 
     #[test]

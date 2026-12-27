@@ -61,6 +61,7 @@ pub struct Panel {
     expanded_refine: Option<(crate::translate::Service, u64)>,
     expanded_release_notes: bool,
     update_advanced: bool,
+    diagnostics_advanced: bool,
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
     selected_card: Option<crate::translate::Service>,
@@ -80,7 +81,6 @@ pub struct Panel {
     pending_compare_scroll: bool,
     suggestion_cache: Option<SuggestionCache>,
     dictionary_ready: bool,
-    dismissed_frequent: HashSet<String>,
     flashcard: Option<bubble::FlashcardSession>,
     flashcard_run: u64,
     _subscriptions: Vec<Subscription>,
@@ -413,6 +413,7 @@ impl Panel {
             expanded_refine: None,
             expanded_release_notes: false,
             update_advanced: false,
+            diagnostics_advanced: false,
             expanded_custom_style: None,
             expanded_scene_rule: None,
             selected_card: None,
@@ -432,7 +433,6 @@ impl Panel {
             pending_compare_scroll: false,
             suggestion_cache: None,
             dictionary_ready: false,
-            dismissed_frequent: HashSet::new(),
             flashcard: None,
             flashcard_run: 0,
             _subscriptions: subscriptions,
@@ -950,13 +950,21 @@ impl Panel {
     fn copy_feedback_button(
         &self,
         id: &str,
+        label: &'static str,
         button: Button,
         copy: impl Fn(&mut GlosynApp, &str) -> bool + 'static,
         cx: &App,
     ) -> Button {
+        let model = self.model.read(cx);
         button
-            .when(self.model.read(cx).copy_feedback_active(id), |button| {
-                button.icon(copy_check(cx)).accessibility_label("已复制")
+            .accessibility_label(label)
+            .when(model.copy_feedback_active(id), |button| {
+                button
+                    .icon(copy_check(cx))
+                    .accessibility_label(format!("已复制 · {label}"))
+            })
+            .when(model.copy_failed(id), |button| {
+                button.accessibility_label(format!("{label}失败，重试"))
             })
             .on_click(copy_action(&self.model, id.to_owned(), copy))
     }
@@ -992,6 +1000,8 @@ impl Panel {
             .small()
             .accessibility_label(if copied {
                 format!("已复制 · {label}").into()
+            } else if self.model.read(cx).copy_failed(&id) {
+                format!("复制失败，重试 · {label}").into()
             } else {
                 label
             })
@@ -1457,6 +1467,15 @@ impl Panel {
                 }
             } else if !matches!(m.mode, Mode::Bubble | Mode::Minimal) {
                 return false;
+            } else if focused_composer
+                && key.modifiers.control
+                && !key.modifiers.shift
+                && !key.modifiers.alt
+                && !key.modifiers.platform
+                && key.key.eq_ignore_ascii_case("z")
+                && m.can_restore_input()
+            {
+                m.restore_input();
             } else if m.mode == Mode::Bubble
                 && focused_composer
                 && key.key == "enter"
@@ -1917,6 +1936,7 @@ fn tool(id: impl Into<ElementId>, icon: &'static str, label: &'static str) -> Bu
         .ghost()
         .small()
         .icon(Icon::empty().path(format!("icons/{icon}.svg")))
+        .accessibility_label(label)
         .tooltip(label)
 }
 
@@ -1969,13 +1989,27 @@ fn favorite(id: impl Into<ElementId>, starred: bool, cx: &App) -> Button {
     )
 }
 fn star(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &App) -> Button {
-    favorite(
-        "star",
-        m.history
-            .is_starred(&m.bubble.source, &m.bubble.target_lang),
-        cx,
-    )
-    .on_click(action(model, GlosynApp::toggle_current_star))
+    let entry = m.history.lookup(&m.bubble.source, &m.bubble.target_lang);
+    let starred = entry.is_some_and(|entry| entry.starred);
+    favorite("star", starred, cx)
+        .when_some(
+            entry.filter(|entry| {
+                !starred
+                    && entry.lookup_count >= 3
+                    && m.settings.context_vocab_enabled
+                    && !m.bubble.dirty
+                    && m.primary_card().is_some()
+            }),
+            |button, entry| {
+                let label = format!("已查询 {} 次，收藏至生词本", entry.lookup_count);
+                button
+                    .bg(cx.theme().accent)
+                    .text_color(cx.theme().accent_foreground)
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+            },
+        )
+        .on_click(action(model, GlosynApp::toggle_current_star))
 }
 fn title(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())

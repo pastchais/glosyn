@@ -141,6 +141,39 @@ pub fn check_autostart(mode: crate::config::LoginMode) -> Result<(), String> {
     verify_autostart(&desired_autostart(mode)?)
 }
 
+fn startup_disabled(bytes: &[u8]) -> Result<bool, String> {
+    match bytes {
+        [2 | 6, 0, 0, 0, ..] => Ok(false),
+        [3 | 7, 0, 0, 0, ..] => Ok(true),
+        _ => Err("无法识别 Windows 登录启动状态。".into()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn windows_startup_disabled() -> Result<bool, String> {
+    startup_disabled(&[2, 0, 0, 0])
+}
+
+#[cfg(not(test))]
+pub(crate) fn windows_startup_disabled() -> Result<bool, String> {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_BINARY},
+    };
+    let state = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            KEY_QUERY_VALUE,
+        )
+        .and_then(|key| key.get_raw_value("glosyn"));
+    match state {
+        Ok(value) if value.vtype == REG_BINARY => startup_disabled(&value.bytes),
+        Ok(_) => Err("Windows 登录启动状态格式异常。".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("无法读取 Windows 登录启动状态：{error}")),
+    }
+}
+
 fn commit_autostart<T>(
     previous: &T,
     desired: &T,
@@ -2992,6 +3025,18 @@ mod tests {
                 pixel[0] <= pixel[3] && pixel[1] <= pixel[3] && pixel[2] <= pixel[3]
             }));
         }
+    }
+
+    #[test]
+    fn startup_approval_distinguishes_windows_disabled_from_path_mismatch() {
+        for state in [2, 6] {
+            assert!(!startup_disabled(&[state, 0, 0, 0, 3, 7, 8, 9]).unwrap());
+        }
+        for state in [3, 7] {
+            assert!(startup_disabled(&[state, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+        }
+        assert!(startup_disabled(&[3]).is_err());
+        assert!(startup_disabled(&[255, 0, 0, 0]).is_err());
     }
 
     #[test]

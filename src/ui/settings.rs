@@ -47,7 +47,8 @@ fn redact_proxy(url: &str) -> String {
 
 fn service_reorder_stays_on_draft(m: &GlosynApp, service: Option<&str>) -> bool {
     let draft_diverged = m.settings_ui.as_ref().is_some_and(|ui| {
-        ui.draft.services.custom != m.settings.services.custom
+        !ui.removed_services.is_empty()
+            || ui.draft.services.custom != m.settings.services.custom
             || ui.draft.services.order != m.settings.services.order
             || ui.draft.services.enabled != m.settings.services.enabled
     });
@@ -275,12 +276,6 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         scenario: Scenario::Appearance,
         label: "登录 Windows 后",
         haystack: "登录 Windows 后 开机自动启动 开机 启动 自启 静默 驻留 托盘 打开面板 修复启动路径 autostart startup login",
-    },
-    SettingEntry {
-        id: "appearance.update_policy",
-        scenario: Scenario::Appearance,
-        label: "版本更新",
-        haystack: "版本更新 手动检查 检查更新 新版提醒 自动更新 后台下载 退出时安装 update",
     },
     // 划词与替换
     SettingEntry {
@@ -515,7 +510,7 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         id: "about.update",
         scenario: Scenario::About,
         label: "版本更新",
-        haystack: "版本更新 版本 更新 升级 检查更新 自动更新 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动 release",
+        haystack: "版本更新 版本 更新 升级 检查更新 自动更新 手动检查 新版提醒 后台下载 退出时安装 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动 release update",
     },
     SettingEntry {
         id: "about.diagnostics",
@@ -585,7 +580,7 @@ const SEARCH_SYNONYMS: &[&[&str]] = &[
     &["proxy", "代理", "网络", "直连"],
     &["hotkey", "快捷键", "按键", "键位", "组合键", "shortcut"],
     &[
-        "theme", "主题", "外观", "深色", "浅色", "暗色", "亮色", "dark", "light",
+        "theme", "主题", "外观", "深色", "夜读", "浅色", "暗色", "亮色", "dark", "light",
     ],
     &[
         "dictionary",
@@ -743,10 +738,6 @@ fn scenario_entry_matches(query: &str, scenario: Scenario) -> bool {
         .iter()
         .any(|entry| entry.scenario == scenario && matches_setting_query(query, entry.haystack))
 }
-
-const ABOUT_BRAND_SEARCH: &str = "关于 关于本应用 应用信息 应用 glosyn github 项目 发布页 releases 许可证 license mit gpui rustc 版本信息 whats new changelog";
-const ABOUT_UPDATE_SEARCH: &str = "版本更新 版本 更新 升级 检查更新 自动更新 预览版 pre-release prerelease 下载加速 镜像 下载 发布 重启 跳过 校验 启动";
-const ABOUT_DIAG_SEARCH: &str = "故障排查与诊断 故障 排查 诊断 日志 diagnostics logging 探针 兼容性 应用 采样 导出诊断报告 复制摘要 探测窗口";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServiceTone {
@@ -1162,11 +1153,12 @@ fn add_preset(app: &mut GlosynApp, name: &str, endpoint: &str, model: &str, fetc
 fn missing_service_field(ui: &SettingsUi, service: Service) -> Option<String> {
     let list = &ui.draft.services;
     let has_key = |key: &str| {
-        (ui.configured.contains(key) && !ui.cleared.contains(key))
-            || ui
-                .creds
-                .get(key)
-                .is_some_and(|value| !value.trim().is_empty())
+        !ui.cleared.contains(key)
+            && (ui.configured.contains(key)
+                || ui
+                    .creds
+                    .get(key)
+                    .is_some_and(|value| !value.trim().is_empty()))
     };
     if let Service::Custom(uuid) = service {
         let custom = list.custom.iter().find(|item| item.id == uuid)?;
@@ -1647,21 +1639,18 @@ impl Panel {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!("没有找到与「{}」匹配的设置项", query.trim())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("试试「外观」「母语」「OCR」「代理」「DeepSeek」「Anki」「快捷键」「诊断」等关键词"),
+                        .max_w_full()
+                        .truncate()
+                        .child(format!("没有匹配「{}」的设置", query.trim())),
                 )
                 .child(
                     row().gap_2().pt_1().child(
-                        command("search-empty-clear", "清除搜索")
+                        command("search-empty-clear", "清除")
                             .primary()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clear_search(window, cx)
-                            })),
+                            .accessibility_label("清除设置搜索")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.clear_search(window, cx)),
+                            ),
                     ),
                 ),
         )
@@ -2042,7 +2031,7 @@ impl Panel {
         let theme = segments(
             "theme",
             &[
-                ("深色", Some(true)),
+                ("夜读", Some(true)),
                 ("浅色", Some(false)),
                 ("跟随系统", None),
             ],
@@ -2141,12 +2130,11 @@ impl Panel {
                 cx,
             );
             let mut login = v_flex().child(setting("登录 Windows 后", control));
-            let issue = m.read(cx).autostart_error.clone();
-            if issue.is_some() || d.login_mode != LoginMode::Off {
+            if let Some(issue) = &m.read(cx).autostart_error {
                 let repair = if d.login_mode == LoginMode::Off {
                     "移除启动项"
                 } else {
-                    "修复启动路径"
+                    "修复"
                 };
                 login = login.child(
                     row()
@@ -2159,82 +2147,38 @@ impl Panel {
                                 .min_w(rems(8.))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(issue.clone().unwrap_or_else(|| {
-                                    "已登记。可到系统设置确认是否允许启动。".into()
-                                })),
+                                .child(issue.clone()),
                         )
-                        .when(issue.is_some(), |row| {
-                            row.child(
-                                command("repair-login", repair)
-                                    .on_click(action(&m, GlosynApp::repair_autostart)),
-                            )
-                        })
                         .child(
-                            command("windows-startup", "Windows 启动应用")
-                                .ghost()
-                                .on_click(|_, _, cx| cx.open_url("ms-settings:startupapps")),
+                            command("repair-login", repair)
+                                .on_click(action(&m, GlosynApp::repair_autostart)),
                         ),
                 );
+            } else if d.login_mode != LoginMode::Off {
+                match &s.startup_disabled {
+                    Ok(true) => {
+                        login = login.child(setting(
+                            "Windows 已禁用登录启动",
+                            command("windows-startup", "打开系统设置")
+                                .on_click(|_, _, cx| cx.open_url("ms-settings:startupapps")),
+                        ))
+                    }
+                    Err(error) => {
+                        login = login.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(error.clone()),
+                        )
+                    }
+                    Ok(false) => {}
+                }
             }
             startup_rows.push(login);
         }
-        if search_hit(query, "appearance.update_policy") {
-            let policy = segments(
-                "update-policy",
-                &[
-                    ("手动检查", UpdatePolicy::Manual),
-                    ("有新版时提醒", UpdatePolicy::Notify),
-                    ("后台下载，退出时安装", UpdatePolicy::InstallOnExit),
-                ],
-                d.update.policy(),
-                &m,
-                |settings, policy| settings.update.set_policy(policy),
-                cx,
-            );
-            let state = &m.read(cx).update_state;
-            let status = match state {
-                UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
-                UpdateState::Checking => "正在检查…".into(),
-                UpdateState::UpToDate { .. } => "已是最新版本".into(),
-                UpdateState::Failed { .. } => "更新失败，查看详情并重试".into(),
-                UpdateState::Available(info) => format!("发现新版本 {}", info.tag),
-                UpdateState::Downloading { progress, .. } => {
-                    updater::format_download_status(progress, true)
-                }
-                UpdateState::ReadyToRestart { info, .. } => format!("{} 已就绪", info.tag),
-                _ => "正在安装更新…".into(),
-            };
-            startup_rows.push(
-                v_flex().child(setting("版本更新", policy)).child(
-                    row()
-                        .pb_2()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(status),
-                        )
-                        .child(
-                            command("update-details", "详情与高级选项")
-                                .ghost()
-                                .on_click(action(&m, GlosynApp::open_settings_about)),
-                        )
-                        .when(state.can_auto_check(), |row| {
-                            row.child(
-                                command("check-from-startup", "检查更新")
-                                    .disabled(m.read(cx).local_only())
-                                    .on_click(action(&m, GlosynApp::check_updates)),
-                            )
-                        }),
-                ),
-            );
-        }
         if !startup_rows.is_empty() {
             shown += startup_rows.len();
-            body = body.child(group("启动与更新", startup_rows, cx));
+            body = body.child(group("启动", startup_rows, cx));
         }
         let mut appearance_rows = Vec::new();
         if search_hit(query, "appearance.theme") {
@@ -3701,14 +3645,13 @@ impl Panel {
     }
 
     fn storage_row(&self, s: &SettingsUi, dictionary: bool, cx: &App) -> Div {
-        let paths = &s.storage_draft;
-        let normalized = paths.normalized();
-        let changed = if dictionary {
-            normalized.dictionary_dir != s.original_storage.dictionary_dir
+        let paths = s.storage_draft.normalized();
+        let current = if dictionary {
+            s.original_storage.effective_dictionary_dir()
         } else {
-            normalized.data_dir != s.original_storage.data_dir
+            s.original_storage.effective_data_dir()
         };
-        let (label, current, customized) = if dictionary {
+        let (label, pending, customized) = if dictionary {
             (
                 "本地词库目录",
                 paths.effective_dictionary_dir(),
@@ -3721,12 +3664,57 @@ impl Panel {
                 !paths.data_dir.is_empty(),
             )
         };
-        let path = current.display().to_string();
-        let open = current.clone();
-        let detail = if dictionary && !customized {
-            "跟随配置目录".to_owned()
+        let changed = current != pending
+            || (dictionary && paths.dictionary_dir != s.original_storage.dictionary_dir);
+        let path = pending.display().to_string();
+        let detail = |caption: &'static str, path: &std::path::Path| {
+            let value = path.display().to_string();
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .when(!caption.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(caption),
+                    )
+                })
+                .child(
+                    div()
+                        .id(format!("{label}-{caption}"))
+                        .text_sm()
+                        .truncate()
+                        .child(value.clone())
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(value.clone())
+                                .max_w(px(480.))
+                                .whitespace_normal()
+                                .build(window, cx)
+                        }),
+                )
+        };
+        let preview = if changed {
+            row()
+                .w_full()
+                .child(detail("当前", &current))
+                .child("→")
+                .child(detail(
+                    if dictionary && !customized {
+                        "保存后 · 跟随配置"
+                    } else {
+                        "保存后"
+                    },
+                    &pending,
+                ))
+        } else if dictionary && !customized {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("跟随配置目录")
         } else {
-            path.clone()
+            detail("", &current)
         };
         let controls = row()
             .flex_wrap()
@@ -3751,62 +3739,67 @@ impl Panel {
             .when(!dictionary || customized, |r| {
                 r.child(self.copy_label_button(
                     format!("copy-{label}"),
-                    "复制",
+                    if changed { "复制新路径" } else { "复制" },
                     move |model, button| model.copy_text(&path, Some(button)),
                     cx,
                 ))
             })
             .child(
-                command(format!("open-{label}"), "打开")
-                    .on_click(move |_, _, _| platform::open_dir(&open)),
+                command(format!("open-{label}"), "打开当前")
+                    .on_click(move |_, _, _| platform::open_dir(&current)),
             )
-            .child(command(format!("choose-{label}"), "更改…").on_click(action(
-                &self.model,
-                move |m| {
-                    let Some(path) =
-                        platform::pick_folder(platform::main_window(), Some(&current), label)
-                    else {
-                        return;
-                    };
-                    let Some(s) = &mut m.settings_ui else { return };
-                    if dictionary {
-                        s.storage_draft.dictionary_dir = path.display().to_string();
-                        return;
-                    }
-                    match config::load_from(&path.join("settings.json")) {
-                        Ok(existing) => {
-                            s.storage_draft.data_dir = path.display().to_string();
-                            s.error = None;
-                            if let Some(settings) = existing {
-                                s.tests.clear();
-                                s.model_lists.clear();
-                                m.dark = settings.dark_mode.unwrap_or_else(platform::is_dark_mode);
-                                s.draft = settings;
-                                m.window_revision += 1;
-                            }
+            .child(
+                command(format!("choose-{label}"), "选择目录…").on_click(action(
+                    &self.model,
+                    move |m| {
+                        let Some(path) =
+                            platform::pick_folder(platform::main_window(), Some(&pending), label)
+                        else {
+                            return;
+                        };
+                        let Some(s) = &mut m.settings_ui else { return };
+                        if dictionary {
+                            s.storage_draft.dictionary_dir = path.display().to_string();
+                            return;
                         }
-                        Err(err) => s.error = Some(err),
-                    }
-                },
-            )));
-        row()
+                        s.storage_draft.data_dir = path.display().to_string();
+                        match config::load_from(&path.join("settings.json")) {
+                            Ok(existing) => {
+                                s.error = None;
+                                if let Some(mut settings) = existing {
+                                    s.tests.clear();
+                                    s.model_lists.clear();
+                                    settings.language_pair.clone_from(&s.draft.language_pair);
+                                    settings.context_vocab_enabled = s.draft.context_vocab_enabled;
+                                    settings.anki.clone_from(&s.draft.anki);
+                                    if !s.creds.is_empty()
+                                        || !s.cleared.is_empty()
+                                        || !s.removed_services.is_empty()
+                                    {
+                                        settings.services.clone_from(&s.draft.services);
+                                    }
+                                    let original = s.original().clone();
+                                    s.draft.restore_instant_delta(&settings, &original);
+                                    m.dark =
+                                        s.draft.dark_mode.unwrap_or_else(platform::is_dark_mode);
+                                    m.window_revision += 1;
+                                }
+                            }
+                            Err(err) => s.error = Some(err),
+                        }
+                    },
+                )),
+            );
+        v_flex()
             .py_2()
-            .flex_wrap()
             .gap_2()
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(rems(8.))
+                row()
+                    .flex_wrap()
                     .child(draft_label(label, changed))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail),
-                    ),
+                    .child(controls.ml_auto()),
             )
-            .child(controls.ml_auto())
+            .child(preview)
     }
 
     fn services(
@@ -4010,6 +4003,31 @@ impl Panel {
                 .px(px(15.))
                 .py_1()
                 .gap_1();
+            if let Service::Custom(uuid) = svc
+                && s.removed_services.contains(&uuid)
+            {
+                let pending = card
+                    .child(
+                        row()
+                            .min_h(px(45.))
+                            .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
+                            .child(div().text_color(cx.theme().danger).child("待删除"))
+                            .child(
+                                command(format!("restore-service-{id}"), "恢复")
+                                    .accessibility_label(format!("恢复服务 {label}"))
+                                    .on_click(edit(&model, move |ui| {
+                                        ui.toggle_service_removal(uuid)
+                                    })),
+                            ),
+                    )
+                    .into_any_element();
+                if on {
+                    enabled_cards.push(pending);
+                } else {
+                    available_cards.push(pending);
+                }
+                continue;
+            }
             if s.target == Some(SettingsTarget::Service(svc)) {
                 let anchor = ScrollAnchor::for_handle(scroll.clone());
                 anchor.scroll_to(w, cx);
@@ -4355,12 +4373,31 @@ impl Panel {
                 keys.push(crate::keys::AZURE_REGION.into());
             }
             for key in keys {
+                if s.cleared.contains(&key) {
+                    self.fields.remove(&format!("secret-{key}"));
+                    card = card.child(
+                        row()
+                            .flex_wrap()
+                            .child(draft_label(key_label(&key), true))
+                            .child(div().flex_1())
+                            .child(div().text_color(cx.theme().danger).child("待清除"))
+                            .child(
+                                command(format!("restore-secret-{key}"), "恢复")
+                                    .accessibility_label(format!("恢复凭据 {}", key_label(&key)))
+                                    .on_click(edit(&model, move |ui| {
+                                        ui.toggle_secret_clear(svc, &key)
+                                    })),
+                            ),
+                    );
+                    continue;
+                }
                 let visible = s.visible_secrets.contains(&key);
                 let field_key = key.clone();
                 let show = key.clone();
                 let clear = key.clone();
                 let value = s.creds.get(&key).cloned().unwrap_or_default();
-                let hint = if s.configured.contains(&key) && !s.cleared.contains(&key) {
+                let can_clear = s.configured.contains(&key) || !value.trim().is_empty();
+                let hint = if s.configured.contains(&key) {
                     "已保存，输入以替换"
                 } else {
                     "未设置"
@@ -4381,9 +4418,6 @@ impl Panel {
                             {
                                 s.invalidate_service_connection(svc);
                             }
-                            if !v.is_empty() {
-                                s.cleared.remove(&field_key);
-                            }
                             s.creds.insert(field_key.clone(), v);
                         }
                     },
@@ -4391,33 +4425,37 @@ impl Panel {
                 card = card
                     .child(draft_label(
                         key_label(&key),
-                        s.cleared.contains(&key)
-                            || s.creds
-                                .get(&key)
-                                .is_some_and(|value| !value.trim().is_empty()),
+                        s.creds
+                            .get(&key)
+                            .is_some_and(|value| !value.trim().is_empty()),
                     ))
                     .child(
                         row()
                             .child(div().flex_1().child(input))
                             .child(
-                                tool(format!("eye-{key}"), "eye", "显示或隐藏").on_click(edit(
-                                    &model,
-                                    move |s| {
-                                        if !s.visible_secrets.remove(&show) {
-                                            s.visible_secrets.insert(show.clone());
-                                        }
+                                tool(
+                                    format!("eye-{key}"),
+                                    "eye",
+                                    if visible {
+                                        "隐藏凭据"
+                                    } else {
+                                        "显示凭据"
                                     },
-                                )),
-                            )
-                            .child(tool(format!("clear-{key}"), "trash", "清除凭据").on_click(
-                                edit(&model, move |s| {
-                                    s.invalidate_service_connection(svc);
-                                    s.creds.remove(&clear);
-                                    if s.configured.contains(&clear) {
-                                        s.cleared.insert(clear.clone());
+                                )
+                                .toggled(visible)
+                                .on_click(edit(&model, move |s| {
+                                    if !s.visible_secrets.remove(&show) {
+                                        s.visible_secrets.insert(show.clone());
                                     }
-                                }),
-                            )),
+                                })),
+                            )
+                            .child(
+                                tool(format!("clear-{key}"), "x", "清除凭据")
+                                    .disabled(!can_clear)
+                                    .on_click(edit(&model, move |ui| {
+                                        ui.toggle_secret_clear(svc, &clear)
+                                    })),
+                            ),
                     );
             }
             let running = test.is_some_and(|t| t.running);
@@ -4440,17 +4478,10 @@ impl Panel {
                 }),
             );
             if let Service::Custom(uuid) = svc {
-                actions = actions.child(command(format!("remove-{id}"), "删除服务").on_click(
-                    edit(&model, move |s| {
-                        s.draft.services.remove_custom(uuid);
-                        s.invalidate_service_connection(svc);
-                        if s.configured.contains(&svc.name()) {
-                            s.cleared.insert(svc.name());
-                        }
-                        s.creds.remove(&svc.name());
-                        s.expanded = None;
-                    }),
-                ));
+                actions = actions.child(
+                    command(format!("remove-{id}"), "删除服务")
+                        .on_click(edit(&model, move |ui| ui.toggle_service_removal(uuid))),
+                );
             }
             card = card
                 .child(actions)
@@ -4745,6 +4776,87 @@ impl Panel {
         (body, shown)
     }
 
+    fn diagnostics_group(&self, searching: bool, cx: &Context<Self>) -> Div {
+        let model = &self.model;
+        let app = model.read(cx);
+        let expanded = self.diagnostics_advanced || searching || app.probe_countdown.is_some();
+        let mut rows = vec![
+            row()
+                .flex_wrap()
+                .py_2()
+                .child(self.copy_label_button(
+                    "copy-diag-summary".into(),
+                    "复制摘要",
+                    GlosynApp::copy_diagnostics_summary,
+                    cx,
+                ))
+                .child(
+                    command("export-diag", "导出诊断报告")
+                        .on_click(action(model, GlosynApp::export_diagnostics_report)),
+                )
+                .child(div().flex_1())
+                .when(!searching, |row| {
+                    row.child(
+                        command(
+                            "diag-advanced",
+                            if expanded {
+                                "收起日志与采样"
+                            } else {
+                                "日志与采样"
+                            },
+                        )
+                        .ghost()
+                        .aria_expanded(expanded)
+                        .disabled(app.probe_countdown.is_some())
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.diagnostics_advanced = !panel.diagnostics_advanced;
+                            cx.notify();
+                        })),
+                    )
+                }),
+        ];
+        if expanded {
+            rows.push(instant_toggle(
+                model,
+                "持续写入诊断日志",
+                app.settings.diagnostics_logging,
+                |settings, value| settings.diagnostics_logging = value,
+            ));
+            let label = match app.probe_countdown {
+                Some(0) => "采样中…".into(),
+                Some(seconds) => format!("{seconds} 秒后采样"),
+                None => "3 秒后采样".into(),
+            };
+            rows.push(setting(
+                "应用兼容性",
+                command("probe-window", label)
+                    .disabled(app.probe_countdown.is_some())
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.diagnostics_advanced = true;
+                        panel.model.update(cx, |app, _| app.start_window_probe());
+                        cx.notify();
+                    })),
+            ));
+        }
+        if app.probe_countdown.is_some_and(|seconds| seconds > 0) {
+            rows.push(div().py_2().text_sm().child("请切换到目标应用并选中文字"));
+        }
+        if let Some(result) = &app.probe_status {
+            let (message, color) = match result {
+                Ok(summary) => (summary, cx.theme().muted_foreground),
+                Err(error) => (error, cx.theme().danger),
+            };
+            rows.push(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(color)
+                    .child(message.clone()),
+            );
+        }
+        group("故障排查与诊断", rows, cx)
+    }
+
     fn about(
         &mut self,
         s: &SettingsUi,
@@ -4809,11 +4921,9 @@ impl Panel {
                 }
             },
         );
-        let advanced = self.update_advanced
-            || !query.is_empty()
-            || matches!(m.read(cx).update_state, UpdateState::Failed { .. });
+        let advanced = self.update_advanced || !query.is_empty();
         let mut rows = Vec::new();
-        if query.is_empty() && !matches!(m.read(cx).update_state, UpdateState::Failed { .. }) {
+        if query.is_empty() {
             rows.push(
                 row().py_1().child(
                     command(
@@ -4860,26 +4970,39 @@ impl Panel {
                 },
             )));
         }
-        let (state, auto_update_enabled, probe_running, probe_status) = {
-            let app = m.read(cx);
-            (
-                app.update_state.clone(),
-                app.settings.update.auto_update,
-                app.probe_running,
-                app.probe_status.clone(),
-            )
-        };
-        let mut actions = row()
-            .child(
-                command("check", "检查更新")
-                    .disabled(m.read(cx).local_only() || !state.can_auto_check())
-                    .on_click(action(&m, GlosynApp::check_updates)),
-            )
-            .child(
-                tool("releases", "external-link", "发布记录")
-                    .disabled(m.read(cx).local_only())
-                    .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE_URL)),
-            );
+        rows.push(setting(
+            "更新方式",
+            segments(
+                "update-policy",
+                &[
+                    ("手动检查", UpdatePolicy::Manual),
+                    ("有新版时提醒", UpdatePolicy::Notify),
+                    ("后台下载，退出时安装", UpdatePolicy::InstallOnExit),
+                ],
+                u.policy(),
+                &m,
+                |settings, policy| settings.update.set_policy(policy),
+                cx,
+            ),
+        ));
+        let app = m.read(cx);
+        let state = app.update_state.clone();
+        let auto_update_enabled = app.settings.update.auto_update;
+        let mut actions = row().flex_wrap();
+        if !app.local_only()
+            && state.can_auto_check()
+            && state
+                .available_info()
+                .is_none_or(|info| info.asset_url.is_none())
+        {
+            let label = if matches!(state, UpdateState::Failed { .. }) {
+                "重试检查"
+            } else {
+                "检查更新"
+            };
+            actions = actions
+                .child(command("check", label).on_click(action(&m, GlosynApp::check_updates)));
+        }
         let status = match &state {
             _ if m.read(cx).local_only() => updater::session::LOCAL_UPDATE_PAUSED.into(),
             UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
@@ -5071,6 +5194,7 @@ impl Panel {
             }
             if info.asset_url.is_some()
                 && !state.is_busy()
+                && (!has_staged_retry || advanced)
                 && !matches!(state, UpdateState::ReadyToRestart { .. })
             {
                 let label = if has_staged_retry {
@@ -5092,11 +5216,14 @@ impl Panel {
                         .on_click(action(&m, |m| m.cancel_update_download())),
                 );
             }
-            actions = actions.child(
-                command("skip", "跳过该版本")
-                    .disabled(state.is_busy())
-                    .on_click(action(&m, move |m| m.skip_update_version(&tag))),
-            );
+            if !state.is_busy() && (matches!(state, UpdateState::Available(_)) || advanced) {
+                actions = actions.child(
+                    command("skip", "跳过该版本")
+                        .ghost()
+                        .disabled(m.read(cx).local_only())
+                        .on_click(action(&m, move |m| m.skip_update_version(&tag))),
+                );
+            }
         }
         if matches!(state, UpdateState::ReadyToRestart { .. }) {
             actions = actions.child(
@@ -5132,77 +5259,33 @@ impl Panel {
         }
         rows.insert(0, status_row);
 
-        let diag_group = group(
-            "故障排查与诊断",
-            [
-                v_flex()
-                    .child(instant_toggle(
-                        &m,
-                        "持续写入诊断日志文件（diagnostics.log）",
-                        s.draft.diagnostics_logging,
-                        |s, v| s.diagnostics_logging = v,
-                    ))
-                    .child(
-                        div()
-                            .pb_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("即使关闭也会在内存中保留最近事件供导出；日志默认脱敏，绝不记录 API 密钥、用户原文或剪贴板内容。"),
-                    ),
-                setting(
-                    "导出诊断报告",
-                    row()
-                        .child(
-                            self.copy_label_button(
-                                "copy-diag-summary".into(),
-                                "复制摘要",
-                                GlosynApp::copy_diagnostics_summary,
-                                cx,
-                            ),
-                        )
-                        .child(
-                            command("export-diag", "导出诊断日志")
-                                .on_click(action(&m, GlosynApp::export_diagnostics_report)),
-                        ),
-                ),
-                v_flex()
-                    .child(setting(
-                        "应用兼容性探针（3 秒延迟采样）",
-                        command(
-                            "probe-window",
-                            if probe_running {
-                                "3 秒采样中…"
-                            } else {
-                                "探测当前应用"
-                            },
-                        )
-                        .disabled(probe_running)
-                        .on_click(action(&m, GlosynApp::start_window_probe)),
-                    ))
-                    .child(
-                        div()
-                            .pb_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(probe_status.unwrap_or_else(|| {
-                                "点击后在 3 秒内切到异常软件并选中文字，自动记录窗口权限、全屏判定、UIA 树与剪贴板格式供导出分析。".into()
-                            })),
-                    ),
-            ],
-            cx,
-        );
-
         let searching = !query.trim().is_empty();
-        let show_brand = matches_setting_query(query, ABOUT_BRAND_SEARCH);
-        let show_update = matches_setting_query(query, ABOUT_UPDATE_SEARCH);
-        let show_diag = matches_setting_query(query, ABOUT_DIAG_SEARCH);
+        let show_brand = search_hit(query, "about.brand");
+        let show_update = search_hit(query, "about.update");
+        let show_diag = search_hit(query, "about.diagnostics");
         let mut body = page();
         let mut shown = 0usize;
         if show_brand {
             shown += 1;
             body = body.child(brand).child(
-                command("whats-new", "查看本版更新内容")
-                    .on_click(action(&m, GlosynApp::open_whats_new)),
+                row()
+                    .child(
+                        command("whats-new", "查看本版更新内容")
+                            .on_click(action(&m, GlosynApp::open_whats_new)),
+                    )
+                    .when(
+                        m.read(cx)
+                            .whats_new
+                            .as_ref()
+                            .is_some_and(|note| note.deferred_banner),
+                        |row| {
+                            row.child(
+                                command("dismiss-whats-new", "标为已读")
+                                    .ghost()
+                                    .on_click(action(&m, GlosynApp::dismiss_whats_new_banner)),
+                            )
+                        },
+                    ),
             );
         }
         if show_update {
@@ -5211,7 +5294,7 @@ impl Panel {
         }
         if show_diag {
             shown += 1;
-            body = body.child(diag_group);
+            body = body.child(self.diagnostics_group(searching, cx));
         }
         if show_brand {
             body = body.child(

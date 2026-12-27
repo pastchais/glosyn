@@ -80,6 +80,7 @@ impl NativeBadgeFrame {
     pub fn layout(
         monitor: &MonitorInfo,
         cursor: (i32, i32),
+        start: (i32, i32),
         settings: &crate::config::Settings,
         writable: bool,
         local_only: bool,
@@ -111,11 +112,22 @@ impl NativeBadgeFrame {
         let max_left = monitor.work_x + (available - width).max(0);
         let max_top = monitor.work_y + (monitor.work_height as i32 - height).max(0);
         let gap = pixels(16.0);
-        let left = (cursor.0 + pixels(10.0)).clamp(monitor.work_x, max_left);
-        let top = if cursor.1 + gap <= max_top {
-            cursor.1 + gap
+        let mut left = (cursor.0 + pixels(10.0)).clamp(monitor.work_x, max_left);
+        let above = cursor.1.min(start.1) - height - gap;
+        let below = cursor.1.max(start.1) + gap;
+        let top = if above >= monitor.work_y && (cursor.1 < start.1 || below > max_top) {
+            above
+        } else if below <= max_top {
+            below
         } else {
-            cursor.1 - height - gap
+            let right = cursor.0 + gap;
+            left = if right <= max_left {
+                right
+            } else {
+                cursor.0 - width - gap
+            }
+            .clamp(monitor.work_x, max_left);
+            cursor.1 - height / 2
         }
         .clamp(monitor.work_y, max_top);
         Self {
@@ -327,7 +339,8 @@ mod tests {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let monitor = monitor(scale);
             for cursor in [(-1920, -200), (-1, -200), (-1920, 839), (-1, 839)] {
-                let frame = NativeBadgeFrame::layout(&monitor, cursor, &settings, true, false);
+                let frame =
+                    NativeBadgeFrame::layout(&monitor, cursor, cursor, &settings, true, false);
                 let (left, top, right, bottom) = frame.rect();
                 assert!(left >= -1920 && right <= 0 && top >= -200 && bottom <= 840);
                 assert!(top > cursor.1 || bottom < cursor.1);
@@ -348,6 +361,35 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_avoids_both_drag_endpoints_when_flipping_across_lines() {
+        let settings = Settings {
+            dark_mode: Some(true),
+            ..Default::default()
+        };
+        for scale in [1.25, 1.5] {
+            let monitor = monitor(scale);
+            for (start, end) in [
+                ((-500, 520), (-650, 130)),
+                ((-700, 140), (-650, 730)),
+                ((-1900, 680), (-1910, -192)),
+                ((-10, -195), (-12, 838)),
+            ] {
+                let frame = NativeBadgeFrame::layout(&monitor, end, start, &settings, true, false);
+                let (left, top, right, bottom) = frame.rect();
+                assert!(left >= -1920 && right <= 0 && top >= -200 && bottom <= 840);
+                for point in [start, end] {
+                    assert!(
+                        point.0 < left || point.0 >= right || point.1 < top || point.1 >= bottom
+                    );
+                }
+                if start.1 == 520 {
+                    assert!(bottom < end.1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn toolbar_filters_unavailable_actions_in_both_surfaces() {
         let mut settings = Settings {
             dark_mode: Some(true),
@@ -358,6 +400,7 @@ mod tests {
             for (writable, local_only) in [(false, false), (true, true)] {
                 let frame = NativeBadgeFrame::layout(
                     &monitor(1.5),
+                    (-600, 200),
                     (-600, 200),
                     &settings,
                     writable,
@@ -375,7 +418,8 @@ mod tests {
         settings.selection_toolbar.micro_icon = false;
         let mut narrow = monitor(1.25);
         narrow.work_width = 160;
-        let frame = NativeBadgeFrame::layout(&narrow, (-1850, 0), &settings, true, false);
+        let frame =
+            NativeBadgeFrame::layout(&narrow, (-1850, 0), (-1850, 0), &settings, true, false);
         assert_eq!(frame.quick, [Translate]);
         assert_eq!(
             frame.menu,
@@ -401,8 +445,14 @@ mod tests {
                 dark_mode: Some(dark),
                 ..Default::default()
             };
-            let frame =
-                NativeBadgeFrame::layout(&monitor(1.25), (-400, 150), &settings, true, false);
+            let frame = NativeBadgeFrame::layout(
+                &monitor(1.25),
+                (-400, 150),
+                (-400, 150),
+                &settings,
+                true,
+                false,
+            );
             crate::platform::show_native_badge(&frame).unwrap();
             let raw = crate::platform::main_window();
             let owner = HWND(raw as *mut _);

@@ -72,6 +72,12 @@ fn zoom_origin(
     )
 }
 
+enum PinFeedback {
+    Details,
+    Copied,
+    Error(String, Option<PinAction>),
+}
+
 struct PinImage {
     model: Entity<GlosynApp>,
     local_only: bool,
@@ -81,7 +87,8 @@ struct PinImage {
     scale: f32,
     view: PinView,
     drag: Option<(i32, i32)>,
-    message: Option<String>,
+    feedback: Option<PinFeedback>,
+    fade: Option<Task<()>>,
     closed: bool,
 }
 
@@ -125,6 +132,14 @@ pub(super) fn open(
             cx.new(|cx: &mut Context<PinImage>| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
+                cx.observe_window_activation(window, |pin, window, cx| {
+                    if window.is_window_active() {
+                        pin.show_details(cx);
+                    } else {
+                        pin.drag = None;
+                    }
+                })
+                .detach();
                 let weak = cx.weak_entity();
                 window.on_window_should_close(cx, move |window, cx| {
                     let _ = weak.update(cx, |pin, cx| pin.release(window, cx));
@@ -146,7 +161,8 @@ pub(super) fn open(
                     scale,
                     view: PinView::default(),
                     drag: None,
-                    message: None,
+                    feedback: None,
+                    fade: None,
                     closed: false,
                 }
             })
@@ -180,6 +196,29 @@ pub(crate) fn close_all(model: &Entity<GlosynApp>, cx: &mut App) {
 }
 
 impl PinImage {
+    fn show_details(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.feedback, None | Some(PinFeedback::Details)) {
+            self.show_feedback(PinFeedback::Details, cx);
+        }
+    }
+
+    fn show_feedback(&mut self, feedback: PinFeedback, cx: &mut Context<Self>) {
+        self.fade = None;
+        if !matches!(feedback, PinFeedback::Error(..)) {
+            self.fade = Some(cx.spawn(async move |pin, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let _ = pin.update(cx, |pin, cx| {
+                    pin.feedback = None;
+                    cx.notify();
+                });
+            }));
+        }
+        self.feedback = Some(feedback);
+        cx.notify();
+    }
+
     fn unregister(&self, owner: AnyWindowHandle, cx: &mut App) {
         self.model.update(cx, |model, _| {
             model.snip.pins.retain(|(handle, _)| *handle != owner);
@@ -225,8 +264,11 @@ impl PinImage {
                     })
                 }),
         };
-        self.message = result.err();
-        cx.notify();
+        match result {
+            Err(error) => self.show_feedback(PinFeedback::Error(error, Some(action)), cx),
+            Ok(()) if action == PinAction::Copy => self.show_feedback(PinFeedback::Copied, cx),
+            Ok(()) => self.show_feedback(PinFeedback::Details, cx),
+        }
     }
 
     fn menu(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,8 +286,7 @@ impl PinImage {
                     Ok(Some(action)) => pin.apply(action, window, cx),
                     Ok(None) => {}
                     Err(error) => {
-                        pin.message = Some(error);
-                        cx.notify();
+                        pin.show_feedback(PinFeedback::Error(error, None), cx);
                     }
                 });
             }
@@ -283,7 +324,7 @@ impl PinImage {
             let size = self.view.size((original.width.0, original.height.0));
             self.place(zoom_origin(bounds, cursor, size), size, cx);
         }
-        self.message = None;
+        self.show_details(cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -296,7 +337,6 @@ impl PinImage {
             (platform::window_rect(self.hwnd), screen::cursor_position())
         {
             self.drag = Some((cursor.0 - left, cursor.1 - top));
-            self.message = None;
             cx.notify();
         }
     }
@@ -315,10 +355,16 @@ impl PinImage {
 impl Render for PinImage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("pin-image")
             .size_full()
             .relative()
             .overflow_hidden()
             .track_focus(&self.focus)
+            .on_hover(cx.listener(|pin, hovered, _, cx| {
+                if *hovered {
+                    pin.show_details(cx);
+                }
+            }))
             .cursor(CursorStyle::OpenHand)
             .on_key_down(cx.listener(|pin, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
@@ -341,18 +387,53 @@ impl Render for PinImage {
                     .object_fit(ObjectFit::Fill)
                     .opacity(self.view.opacity),
             )
-            .when_some(self.message.clone(), |surface, message| {
-                surface.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .p_1()
-                        .text_xs()
-                        .bg(rgb(0xf0efec))
-                        .text_color(rgb(0x18181b))
-                        .child(message),
-                )
+            .when_some(self.feedback.as_ref(), |surface, feedback| {
+                let badge = row()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .max_w_full()
+                    .p_1()
+                    .text_xs()
+                    .bg(cx.theme().popover)
+                    .text_color(cx.theme().foreground);
+                let badge = match feedback {
+                    PinFeedback::Details => badge
+                        .child(format!("{:.0}%", self.view.zoom * 100.))
+                        .child(if self.view.topmost {
+                            "已置顶"
+                        } else {
+                            "未置顶"
+                        })
+                        .when(self.view.opacity < 1., |badge| {
+                            badge.child(format!("不透明度 {:.0}%", self.view.opacity * 100.))
+                        }),
+                    PinFeedback::Copied => badge.child(copy_check(cx)).child("已复制"),
+                    PinFeedback::Error(message, action) => badge
+                        .when_some(*action, |badge, action| {
+                            badge.child(
+                                command(
+                                    "retry-pin",
+                                    if action == PinAction::Copy {
+                                        "重试复制"
+                                    } else {
+                                        "重试"
+                                    },
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    move |pin, _, window, cx| pin.apply(action, window, cx),
+                                )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_color(cx.theme().danger)
+                                .child(message.clone()),
+                        ),
+                };
+                surface.child(badge)
             })
     }
 }

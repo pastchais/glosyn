@@ -481,22 +481,15 @@ fn format_words(words: &[String], text: &str, style: &str) -> String {
     }
 }
 
-/// Compute `(style, formatted_identifier)` pairs for UI display, deduplicating
-/// identical outputs on single-word inputs (`config` / `Config` / `CONFIG`) while
-/// keeping all distinct styles on multi-word identifiers.
 pub fn format_candidates(text: &str, enabled_styles: &[String]) -> Vec<(String, String)> {
     let words = split_words(text);
     if !(1..=8).contains(&words.len()) {
         return Vec::new();
     }
-    let single_word = words.len() == 1;
     let mut out: Vec<(String, String)> = Vec::with_capacity(enabled_styles.len());
     for style in enabled_styles {
         let formatted = format_words(&words, text, style);
         if formatted.is_empty() {
-            continue;
-        }
-        if single_word && out.iter().any(|(_, existing)| existing == &formatted) {
             continue;
         }
         out.push((style.clone(), formatted));
@@ -640,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_styles_and_dedupes_single_word_candidates() {
+    fn formats_keep_every_enabled_style_even_when_outputs_coincide() {
         assert_eq!(format("hello world", "lowerCamel"), "helloWorld");
         assert_eq!(
             format("To get the user's configuration.", "lowerCamel"),
@@ -654,7 +647,9 @@ mod tests {
 
         let all_styles: Vec<String> = styles().into_iter().map(str::to_owned).collect();
         let one_word = format_candidates("config", &all_styles);
-        assert_eq!(one_word.len(), 3); // config, Config, CONFIG
+        assert_eq!(one_word.len(), 5);
+        assert_eq!(one_word[2], ("snake".to_owned(), "config".to_owned()));
+        assert_eq!(one_word[4], ("kebab".to_owned(), "config".to_owned()));
 
         let two_words = format_candidates("user config", &all_styles);
         assert_eq!(two_words.len(), 5);

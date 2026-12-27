@@ -884,8 +884,9 @@ impl TriggerHandle {
                                 });
                                 wake_m();
                             } else if !cfg.follow_selection && cfg.selection_badge {
-                                let selection =
-                                    crate::ipc::BadgeSelection::at_point(fg, uia_text, up_pos);
+                                let selection = crate::ipc::BadgeSelection::at_point(
+                                    fg, uia_text, up_pos, down.pos,
+                                );
                                 if !selection.is_current()
                                     || !capture_still_enabled(&cfg, &shared_m, &suspended_m)
                                 {
@@ -914,7 +915,7 @@ impl TriggerHandle {
                                 }),
                             );
                             let _ = tx_m.send(TriggerEvent::HoverSelection(
-                                crate::ipc::BadgeSelection::at_point(fg, None, up_pos),
+                                crate::ipc::BadgeSelection::at_point(fg, None, up_pos, down.pos),
                             ));
                             wake_m();
                         } else {
