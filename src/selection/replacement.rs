@@ -554,6 +554,18 @@ impl Target {
     }
 
     #[cfg(test)]
+    pub fn edit_for_test() -> Self {
+        Self {
+            editor: Editor::Verified(DocumentEditor::Edit {
+                rich: false,
+                multiline: true,
+                limit: 32_000,
+            }),
+            ..Self::browser_for_test()
+        }
+    }
+
+    #[cfg(test)]
     pub fn paste_fallback_for_test() -> Self {
         Self {
             epoch: Some(1),

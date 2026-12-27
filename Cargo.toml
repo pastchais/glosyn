@@ -25,6 +25,7 @@ hex = "0.4"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", features = ["windows-native"] }
+markdown = "1.0"
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "cookies"] }
 ring = "0.17"

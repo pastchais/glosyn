@@ -2084,6 +2084,115 @@ mod tests {
     }
 
     #[test]
+    fn multiline_links_guard_real_direct_and_preview_dispatch() {
+        for direct in [true, false] {
+            let valid = "请先阅读[用户指南](guide.md)。";
+            for (link, preserved) in [
+                ("[user\nguide](guide.md)", valid),
+                ("[user\r\nguide](guide.md)", valid),
+                ("[user guide](\n  guide.md)", valid),
+                ("[user guide](guide.md\n  \"Using the app\")", valid),
+                ("![user\nguide](guide.png)", "请先查看![指南](guide.png)。"),
+            ] {
+                let source = format!(
+                    "Please read the {link} before you start using this software for the first time."
+                );
+                for (translated, allowed) in [
+                    ("首次使用本软件前，请先阅读用户指南。", false),
+                    ("请先阅读[用户\n指南](other.md)。", false),
+                    (preserved, true),
+                ] {
+                    let mut app = GlosynApp::for_test();
+                    app.runtime = Some(
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap(),
+                    );
+                    app.settings.history_enabled = false;
+                    app.settings.services.enabled = vec![Service::Google.name()];
+                    app.settings.language_pair = Some(languages::LanguagePair {
+                        native: "zh-HANS".into(),
+                        foreign: "en".into(),
+                    });
+                    app.settings.direct_replacement = direct;
+                    app.preview_replacement(Captured {
+                        text: source.clone(),
+                        target: Some(Target::edit_for_test()),
+                        warning: None,
+                    });
+                    assert_eq!(app.bubble.detected, "en");
+                    assert_eq!(app.replacement.as_ref().unwrap().direct, direct, "{link:?}");
+                    complete(&mut app, Service::Google, translated);
+                    if allowed {
+                        let (_, output, automatic) = app.take_replacement_write().unwrap();
+                        assert_eq!(output, translated);
+                        assert_eq!(automatic, direct);
+                    } else {
+                        assert!(
+                            app.take_replacement_write().is_none(),
+                            "{direct}: {link:?} -> {translated:?}"
+                        );
+                        assert!(!app.can_replace());
+                        assert!(app.replacement_issue().unwrap().contains("链接"));
+                        app.poll_replacement();
+                        assert!(app.take_replacement_write().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_links_block_incomplete_or_changed_angle_destinations() {
+        for (source, translated) in [
+            ("Read [guide](<../a)b.md>)", "阅读[手册](<../a)c.md>)"),
+            ("Read [guide](<../a)b.md>)", "阅读手册"),
+            ("Read [guide](<../a)b.md>)", "阅读[手册](<../a)b.md)"),
+            ("Read [guide](\n  <unfinished.md)", "阅读手册"),
+        ] {
+            let mut app = preview_for(source, Some(Target::edit_for_test()));
+            complete(&mut app, Service::Google, translated);
+            assert!(
+                app.take_replacement_write().is_none(),
+                "{source} -> {translated}"
+            );
+            assert!(app.replacement_issue().unwrap().contains("链接"));
+        }
+    }
+
+    #[test]
+    fn multiline_links_recheck_full_destinations_in_edits_tone_and_bilingual() {
+        let source = "Read [guide](<../a)b.md>) and ![user\nphoto](img.png).";
+        let valid = "查看![照片](img.png)和[用户\n指南](<../a)b.md>)。";
+        let changed = "查看![照片](img.png)和[指南](<../a)c.md>)。";
+        let mut app = preview_for(source, Some(Target::edit_for_test()));
+        complete(&mut app, Service::Google, changed);
+        assert!(app.take_replacement_write().is_none());
+        let key = app.replacement_key().unwrap();
+        app.edit_replacement(key, valid.into());
+        assert!(app.can_replace());
+        app.edit_replacement(key, "请查看[指南](<../a)b.md>)。".into());
+        assert!(app.take_replacement_write().is_none());
+        app.edit_replacement(key, valid.into());
+        app.settings
+            .services
+            .enabled
+            .push(Service::IndexTranslate.name());
+        let (request, _receiver) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        app.finish_replacement_tone(request, Ok(changed.into()));
+        assert!(app.take_replacement_write().is_none());
+        app.toggle_replacement_bilingual();
+        assert!(app.take_replacement_write().is_none());
+        app.toggle_replacement_tone("friendly-chat");
+        let (request, _receiver) = app.toggle_replacement_tone("friendly-chat").unwrap();
+        let polished = "请阅读[手册](<../a)b.md>)和查看![图片](\n  img.png)。";
+        app.finish_replacement_tone(request, Ok(polished.into()));
+        let (_, output, direct) = app.take_replacement_write().unwrap();
+        assert!(!direct);
+        assert_eq!(output, format!("{polished}\n\n{source}"));
+    }
+
+    #[test]
     fn replacement_preserves_markdown_destinations_in_direct_and_preview_modes() {
         for (source, translated) in [
             (

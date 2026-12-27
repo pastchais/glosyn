@@ -2470,6 +2470,7 @@ dependencies = [
  "hmac",
  "image",
  "keyring",
+ "markdown",
  "md-5",
  "proptest",
  "raw-window-handle",

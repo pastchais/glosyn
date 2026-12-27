@@ -620,7 +620,7 @@ fn strip_links_and_images(text: &mut InlineText) {
     text.remove(markdown_link_marks(&text.text));
 }
 
-pub(crate) fn markdown_link_marks(line: &str) -> Vec<std::ops::Range<usize>> {
+fn markdown_link_marks(line: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = line.as_bytes();
     if !bytes.contains(&b'[') || !bytes.windows(2).any(|pair| pair == b"](") {
         return Vec::new();
