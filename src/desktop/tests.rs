@@ -2517,6 +2517,8 @@ fn native_panels_and_tray_lifecycle() {
             badge_editor.select(0, 10);
             let badge_pos = crate::screen::cursor_position().unwrap();
             model.update(cx, |m, _| {
+                m.settings.selection_toolbar.micro_icon = true;
+                m.settings.hotkeys.selection_badge = true;
                 m.show_selection_badge("warm badge".into(), badge_pos, badge_editor.root);
             });
             wait_for(cx, "warm window survives native badge", |cx| {
@@ -2638,7 +2640,7 @@ fn native_panels_and_tray_lifecycle() {
                 let revision = m.window_revision;
                 m.show_selection_badge("world".into(), pos, badge_editor.root);
                 assert_eq!(m.window_revision, revision);
-                assert_eq!(m.badge.text, "world");
+                assert_eq!(m.badge.as_ref().unwrap().selection.text.as_deref(), Some("world"));
             });
             use windows::Win32::UI::WindowsAndMessaging::{
                 WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -2735,18 +2737,26 @@ fn native_badge_context_menu() {
 
     let _desktop = DESKTOP.lock().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    platform::set_badge_menu_handler(move || {
-        let _ = sender.send(());
+    platform::set_badge_click_handler(move |click| {
+        let _ = sender.send(click);
     });
     let (left, top) = crate::screen::cursor_position().unwrap();
-    platform::show_native_badge(left - 14, top - 14, 28, false).unwrap();
+    platform::show_native_badge(&platform::NativeBadgeFrame::micro_for_test(
+        left - 14,
+        top - 14,
+        28,
+    ))
+    .unwrap();
     let owner = platform::main_window();
     assert_ne!(owner, 0);
     unsafe {
         SendMessageW(HWND(owner as *mut _), WM_RBUTTONDOWN, None, None);
         SendMessageW(HWND(owner as *mut _), WM_RBUTTONUP, None, None);
     }
-    receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+        platform::BadgeClick::Menu
+    );
     let (done, closed) = std::sync::mpsc::channel();
     let observer = std::thread::spawn(move || {
         let badge = HWND(owner as *mut _);

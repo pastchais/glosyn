@@ -20,8 +20,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetClassNameW, GetWindowLongW, IsWindow,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
+    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetWindowLongW, IsWindow, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
 };
 
 const MAX_UNITS: usize = 512 * 1024;
@@ -35,12 +35,41 @@ pub(crate) struct Captured {
     pub warning: Option<String>,
 }
 
+impl Captured {
+    fn restrict_to_snapshot(
+        mut self,
+        snapshot: Option<&SelectionSnapshot>,
+    ) -> Result<Self, CaptureError> {
+        let Some(snapshot) = snapshot else {
+            self.target = None;
+            return Ok(self);
+        };
+        if !self
+            .target
+            .as_ref()
+            .is_some_and(|target| snapshot.matches(target))
+        {
+            return Err("原选区已变化，请重新选中原文。".into());
+        }
+        Ok(self)
+    }
+}
+
+impl From<Captured> for CaptureResult {
+    fn from(captured: Captured) -> Self {
+        Self {
+            text: captured.text,
+            warning: captured.warning,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WriteResult {
     pub warning: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum DocumentEditor {
     Edit {
         rich: bool,
@@ -72,6 +101,23 @@ struct Document {
     units: Vec<u16>,
     range: Range<usize>,
     writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SelectionSnapshot {
+    control: isize,
+    editor: DocumentEditor,
+    range: Range<usize>,
+    digest: [u8; 32],
+}
+
+impl SelectionSnapshot {
+    fn matches(&self, target: &Target) -> bool {
+        self.control == target.control
+            && &self.editor == target.editor.source()
+            && self.range == target.range
+            && self.digest == target.digest
+    }
 }
 
 pub(crate) struct Target {
@@ -155,14 +201,26 @@ fn native_document(control: isize, rich: bool) -> Option<Document> {
     })
 }
 
-/// Fast non-invasive selection read for native Win32 Edit/RichEdit controls.
-/// Always skips password fields.
-pub(super) fn read_native_selection(control: isize, rich: bool) -> Option<String> {
+pub(super) fn verify_native_field(control: isize) -> Result<(), &'static str> {
     let hwnd = HWND(control as *mut _);
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-    if style & ES_PASSWORD != 0 || message(control, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
-        return None;
+    if style & ES_PASSWORD != 0 {
+        return Err(PASSWORD);
     }
+    match message(control, EM_GETPASSWORDCHAR, 0, 0) {
+        Some(0) => Ok(()),
+        Some(_) => Err(PASSWORD),
+        None if platform::window_integrity_relation(control)
+            == platform::IntegrityRelation::ElevatedTarget =>
+        {
+            Err(elevated_capture_message())
+        }
+        None => Err(CHANGED),
+    }
+}
+
+pub(super) fn read_native_selection(control: isize, rich: bool) -> Option<String> {
+    verify_native_field(control).ok()?;
     let doc = native_document(control, rich)?;
     if doc.range.is_empty() {
         return None;
@@ -303,55 +361,69 @@ fn document(
     probe_document(root, control, cancelled).map(DocumentProbe::into_document)
 }
 
+pub(super) fn native_edit_kind(control: isize) -> Option<bool> {
+    let class = platform::window_class_name(control)?.to_ascii_lowercase();
+    let rich = matches!(
+        class.as_str(),
+        "richedit20w" | "richedit50w" | "richeditd2dpt"
+    ) || class.starts_with("windowsforms10.richedit");
+    (rich || class == "edit" || class.starts_with("windowsforms10.edit.")).then_some(rich)
+}
+
+fn supported_browser(root: isize) -> bool {
+    platform::process_executable_name(root).is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "chrome.exe" | "msedge.exe"
+        )
+    })
+}
+
+pub(crate) fn badge_snapshot(root: isize, text: &str) -> Option<SelectionSnapshot> {
+    let control = focused_control(root)?;
+    if platform::window_process_id(control) != platform::window_process_id(root)
+        || (native_edit_kind(control).is_none() && !supported_browser(root))
+    {
+        return None;
+    }
+    let doc = document(root, control, &CaptureCancellation::default()).ok()??;
+    let selected = String::from_utf16(doc.units.get(doc.range.clone())?).ok()?;
+    if !doc.writable || selected.trim() != text.trim() || focused_control(root) != Some(control) {
+        return None;
+    }
+    Some(SelectionSnapshot {
+        control,
+        editor: doc.editor,
+        range: doc.range,
+        digest: digest(&doc.units),
+    })
+}
+
 fn probe_document(
     root: isize,
     control: isize,
     cancelled: &CaptureCancellation,
 ) -> Result<DocumentProbe, &'static str> {
-    let mut name = [0u16; 128];
-    let len = unsafe { GetClassNameW(HWND(control as *mut _), &mut name) };
-    let class = String::from_utf16_lossy(&name[..len as usize]).to_ascii_lowercase();
-    let rich = matches!(
-        class.as_str(),
-        "richedit20w" | "richedit50w" | "richeditd2dpt"
-    ) || class.starts_with("windowsforms10.richedit");
-    if rich || class == "edit" || class.starts_with("windowsforms10.edit.") {
-        let style = unsafe { GetWindowLongW(HWND(control as *mut _), GWL_STYLE) };
-        let pw_char = message(control, EM_GETPASSWORDCHAR, 0, 0);
-        if pw_char.is_none()
-            && platform::window_integrity_relation(root)
-                == platform::IntegrityRelation::ElevatedTarget
-        {
-            return Err(
-                "目标窗口以管理员身份运行，系统拦截了自动取词，请手动复制或以管理员身份运行 Glosyn，也可使用截图翻译快捷键。",
-            );
-        }
-        if style & ES_PASSWORD != 0 || pw_char.ok_or(CHANGED)? != 0 {
-            return Err(PASSWORD);
-        }
+    if let Some(rich) = native_edit_kind(control) {
+        verify_native_field(control)?;
         return Ok(
             native_document(control, rich).map_or(DocumentProbe::Fallback, DocumentProbe::Document)
         );
     }
-    let browser = platform::process_executable_name(root).is_some_and(|name| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "chrome.exe" | "msedge.exe"
-        )
-    });
+    let browser = supported_browser(root);
     uia_gate()
         .query(cancelled, Duration::from_millis(600), move || unsafe {
             let _com = ComGuard::init_mta()?;
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let element = uia.GetFocusedElement().ok()?;
+            if element.CurrentIsPassword().ok()?.as_bool() {
+                return Some(Err(PASSWORD));
+            }
             if element.CurrentProcessId().ok()? as u32 != platform::window_process_id(root)
                 || !element.CurrentIsEnabled().ok()?.as_bool()
             {
                 return Some(Ok(DocumentProbe::ReadOnly));
-            }
-            if element.CurrentIsPassword().ok()?.as_bool() {
-                return Some(Err(PASSWORD));
             }
             if browser && let Some((doc, _)) = browser_document(root, &uia, &element) {
                 return Some(Ok(DocumentProbe::Document(doc)));
@@ -392,6 +464,47 @@ pub(crate) fn capture(
     epoch: Option<u64>,
     cancelled: &CaptureCancellation,
 ) -> Result<Captured, CaptureError> {
+    capture_checked(root, owner, epoch, cancelled, None)
+}
+
+pub(crate) fn capture_badge(
+    selection: &crate::ipc::BadgeSelection,
+    owner: isize,
+    cancelled: &CaptureCancellation,
+) -> Result<Captured, CaptureError> {
+    if !selection.is_current() || cancelled.is_cancelled() {
+        return Err(CaptureError::Cancelled);
+    }
+    let root = selection.source_hwnd;
+    if selection.snapshot.is_none() && selection.text.is_some() {
+        let exe = platform::process_executable_name(root);
+        let text = bounded_uia_query(root, exe.as_deref(), selection.cursor, cancelled)
+            .filter(|text| selection.matches_text(text))
+            .ok_or("选区已变化，请重新选中原文。")?;
+        return Ok(Captured {
+            text,
+            target: None,
+            warning: None,
+        });
+    }
+    let snapshot = selection.snapshot.as_ref();
+    capture_checked(
+        root,
+        owner,
+        selection.local_foreground_epoch,
+        cancelled,
+        snapshot,
+    )?
+    .restrict_to_snapshot(snapshot)
+}
+
+fn capture_checked(
+    root: isize,
+    owner: isize,
+    epoch: Option<u64>,
+    cancelled: &CaptureCancellation,
+    expected: Option<&SelectionSnapshot>,
+) -> Result<Captured, CaptureError> {
     let pid = platform::window_process_id(root);
     if pid == 0
         || pid == std::process::id()
@@ -401,6 +514,9 @@ pub(crate) fn capture(
         return Err(CaptureError::Cancelled);
     }
     let control = focused_control(root).ok_or(CHANGED)?;
+    if expected.is_some_and(|snapshot| snapshot.control != control) {
+        return Err("焦点已变化，请重新选中原文。".into());
+    }
     let probe = probe_document(root, control, cancelled)?;
     if let DocumentProbe::Document(doc) = probe {
         if root != platform::foreground_window()
@@ -437,7 +553,10 @@ pub(crate) fn capture(
             warning: None,
         });
     }
-    if focused_control(root) != Some(control) || root != platform::foreground_window() {
+    if expected.is_some()
+        || focused_control(root) != Some(control)
+        || root != platform::foreground_window()
+    {
         return Err(CaptureError::Cancelled);
     }
     let captured = capture_selected_text_detailed(root, owner, cancelled)?;

@@ -82,6 +82,111 @@ pub enum ReplacementPolicy {
     CopyOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeAction {
+    Translate,
+    Polish,
+    Replace,
+    Speak,
+    Lookup,
+    Copy,
+    #[serde(skip)]
+    Customize,
+}
+
+impl BadgeAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Translate => "翻译",
+            Self::Polish => "润色",
+            Self::Replace => "替换",
+            Self::Speak => "朗读",
+            Self::Lookup => "仅查词",
+            Self::Copy => "复制纯文本",
+            Self::Customize => "自定义",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Lookup => "查词",
+            Self::Copy => "复制",
+            _ => self.label(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolbarItem {
+    pub action: BadgeAction,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SelectionToolbar {
+    pub micro_icon: bool,
+    pub items: Vec<ToolbarItem>,
+}
+
+impl Default for SelectionToolbar {
+    fn default() -> Self {
+        use BadgeAction::*;
+        let items = [Translate, Polish, Replace, Speak, Lookup, Copy]
+            .into_iter()
+            .map(|action| ToolbarItem {
+                action,
+                visible: matches!(action, Translate | Polish | Replace),
+            })
+            .collect();
+        Self {
+            micro_icon: false,
+            items,
+        }
+    }
+}
+
+impl SelectionToolbar {
+    fn normalize(&mut self) {
+        let mut items = Vec::new();
+        for item in self.items.iter().chain(&Self::default().items) {
+            if item.action != BadgeAction::Customize
+                && !items
+                    .iter()
+                    .any(|seen: &ToolbarItem| seen.action == item.action)
+            {
+                items.push(*item);
+            }
+        }
+        self.items = items;
+    }
+
+    pub fn actions(
+        &self,
+        writable: bool,
+        polish: bool,
+        capacity: usize,
+    ) -> (Vec<BadgeAction>, Vec<BadgeAction>) {
+        let mut quick = Vec::new();
+        let mut menu = Vec::new();
+        for item in &self.items {
+            if (item.action == BadgeAction::Replace && !writable)
+                || (item.action == BadgeAction::Polish && !polish)
+            {
+                continue;
+            }
+            if !self.micro_icon && item.visible && quick.len() < capacity {
+                quick.push(item.action);
+            } else {
+                menu.push(item.action);
+            }
+        }
+        menu.push(BadgeAction::Customize);
+        (quick, menu)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSceneRule {
@@ -423,6 +528,7 @@ pub struct Settings {
     pub identifier: IdentifierSettings,
     pub copy_formats: Vec<String>,
     pub hotkeys: HotkeySettings,
+    pub selection_toolbar: SelectionToolbar,
     pub update: UpdateSettings,
     pub bubble: BubbleSettings,
     pub minimal_translation: bool,
@@ -808,6 +914,7 @@ impl Default for Settings {
             identifier: IdentifierSettings::default(),
             copy_formats: naming::styles().iter().map(|s| s.to_string()).collect(),
             hotkeys: HotkeySettings::default(),
+            selection_toolbar: SelectionToolbar::default(),
             update: UpdateSettings::default(),
             bubble: BubbleSettings::default(),
             minimal_translation: false,
@@ -1334,6 +1441,7 @@ impl Settings {
             .retain(|id| KNOWN_HOTKEY_IDS.contains(&id.as_str()));
         dedupe(&mut self.hotkeys.disabled);
         self.hotkeys.excluded_apps = self.hotkeys.excluded_apps.trim().to_string();
+        self.selection_toolbar.normalize();
         self.update.skipped_version = self.update.skipped_version.trim().to_string();
         self.update.last_seen_version = self.update.last_seen_version.trim().to_string();
         self.ocr_language = self.ocr_language.trim().to_string();
@@ -1464,6 +1572,11 @@ impl Settings {
             &mut self.copy_formats,
             &before.copy_formats,
             &after.copy_formats,
+        );
+        revert(
+            &mut self.selection_toolbar,
+            &before.selection_toolbar,
+            &after.selection_toolbar,
         );
         revert(
             &mut self.hotkeys.panel,
@@ -2245,6 +2358,51 @@ mod tests {
         };
         assert!(services.custom.iter().any(|c| c.id == blank_id));
         assert_eq!(services.custom.len(), 2);
+    }
+
+    #[test]
+    fn toolbar_settings_round_trip_preserves_visibility_order_and_legacy_switches() {
+        use BadgeAction::*;
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"hotkeys":{"selectionBadge":true,"selectionBadgeIbeam":false}}"#,
+        )
+        .unwrap();
+        let original = settings.clone();
+        assert_eq!(
+            settings.selection_toolbar.actions(true, true, 6),
+            (
+                vec![Translate, Polish, Replace],
+                vec![Speak, Lookup, Copy, Customize]
+            )
+        );
+        let items = &mut settings.selection_toolbar.items;
+        items.swap(0, 2);
+        items[1].visible = false;
+        items[4].visible = true;
+        items.push(items[0]);
+        items.remove(5);
+        settings.normalize();
+        let saved: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(saved.hotkeys.selection_badge);
+        assert!(!saved.hotkeys.selection_badge_ibeam);
+        assert!(!saved.direct_replacement);
+        assert_eq!(
+            saved.selection_toolbar.actions(true, true, 6),
+            (
+                vec![Replace, Translate, Lookup],
+                vec![Polish, Speak, Copy, Customize]
+            )
+        );
+        assert_eq!(
+            saved.selection_toolbar.actions(false, true, 1),
+            (
+                vec![Translate],
+                vec![Polish, Speak, Lookup, Copy, Customize]
+            )
+        );
+        settings.restore_instant_delta(&original, &saved);
+        assert_eq!(settings.selection_toolbar, original.selection_toolbar);
     }
 
     #[test]

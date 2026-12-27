@@ -329,15 +329,8 @@ fn drive_with_ready(
                         }
                         platform::trim_working_set();
                     }
-                    let badge = model.read_with(cx, |m, _| {
-                        (
-                            m.badge.badge_phys_rect.0,
-                            m.badge.badge_phys_rect.1,
-                            (m.badge.badge_phys_rect.2 - m.badge.badge_phys_rect.0).max(1) as u32,
-                            m.dark,
-                        )
-                    });
-                    if let Err(error) = platform::show_native_badge(badge.0, badge.1, badge.2, badge.3) {
+                    let frame = model.read_with(cx, |m, _| m.badge.as_ref().map(|badge| badge.frame.clone()));
+                    if let Some(frame) = frame && let Err(error) = platform::show_native_badge(&frame) {
                         platform::show_error(&error);
                         model.update(cx, |m, _| m.request_hide());
                     }
@@ -455,7 +448,12 @@ fn dimensions(m: &GlosynApp) -> (f32, f32) {
             .as_ref()
             .map(|s| (s.monitor.logical_width(), s.monitor.logical_height()))
             .unwrap_or((1., 1.)),
-        Mode::Badge => (m.badge_size(), m.badge_size()),
+        Mode::Badge => m.badge.as_ref().map_or((1., 1.), |badge| {
+            (
+                badge.frame.width as f32 / badge.scale,
+                badge.frame.height as f32 / badge.scale,
+            )
+        }),
         Mode::Minimal => (
             m.minimal_width(),
             m.minimal_height.clamp(92., m.max_minimal_height()),
@@ -605,7 +603,7 @@ fn place_window(model: &Entity<GlosynApp>, cx: &App) {
                 s.work_y + ((s.work_height as f32 - h * s.scale) / 2.) as i32,
             )
         }),
-        Mode::Badge => Some((m.badge.badge_phys_rect.0, m.badge.badge_phys_rect.1)),
+        Mode::Badge => m.window_position,
         _ => m.window_position.or_else(|| position_bubble(w, h)),
     };
     if let Some((mut x, mut y)) = pos {

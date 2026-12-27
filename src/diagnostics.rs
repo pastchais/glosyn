@@ -451,7 +451,7 @@ pub fn build_summary(
     let mut out = format!(
         "Glosyn v{} ({}) / {} / {}\n\
 权限: {} | 代理: {} | 屏幕: {}\n\
-语言对: {} | 直接替换: {} | 微图标: {} (I-Beam兜底: {}) | 全屏勿扰: {}\n\
+语言对: {} | 直接替换: {} | 划词: {} (I-Beam兜底: {}) | 全屏勿扰: {}\n\
 钩子: kbd={:?}, mouse={:?}, fg={:?} | 离线签名公钥: {}\n\
 更新状态: {}",
         env!("CARGO_PKG_VERSION"),
@@ -467,7 +467,13 @@ pub fn build_summary(
         },
         pair,
         settings.direct_replacement,
-        settings.hotkeys.selection_badge,
+        if !settings.hotkeys.selection_badge {
+            "关闭"
+        } else if settings.selection_toolbar.micro_icon {
+            "微图标"
+        } else {
+            "工具栏"
+        },
         settings.hotkeys.selection_badge_ibeam,
         settings.fullscreen_dnd,
         hooks.keyboard_hook,

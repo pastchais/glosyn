@@ -22,6 +22,116 @@ fn replacement_preserves_whitespace_and_newlines() {
 }
 
 #[test]
+fn native_selection_snapshot_rejects_identical_text_at_another_position_and_read_only_controls() {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::Win32::UI::Controls::EM_SETPASSWORDCHAR;
+    use windows::core::w;
+
+    let Some(_clipboard) = crate::selection::isolated_clipboard() else {
+        return;
+    };
+    let station_stamp = ClipboardStamp::current();
+    let _rich_edit =
+        unsafe { LoadLibraryExW(w!("Msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.unwrap();
+    let token = CaptureCancellation::default();
+    for (class, rich) in [(w!("EDIT"), false), (w!("RICHEDIT50W"), true)] {
+        let editor = TestWindow::new(class, w!("hello hello"));
+        let control = editor.0;
+        message(control, EM_SETSEL, 0, 5).unwrap();
+        assert_eq!(native_edit_kind(control), Some(rich));
+        assert_eq!(
+            read_native_selection(control, rich).as_deref(),
+            Some("hello")
+        );
+        let selected = document(control, control, &token).unwrap().unwrap();
+        let target = Target::from_document(control, std::process::id(), control, Some(1), selected);
+        let snapshot = SelectionSnapshot {
+            editor: target.editor.source().clone(),
+            control,
+            range: target.range.clone(),
+            digest: target.digest,
+        };
+        assert!(snapshot.matches(&target));
+        assert_eq!(target.supports_direct(), !rich);
+        let capture = |target| Captured {
+            text: "hello".into(),
+            target: Some(target),
+            warning: None,
+        };
+        let target = capture(target)
+            .restrict_to_snapshot(Some(&snapshot))
+            .unwrap()
+            .target
+            .unwrap();
+        message(control, EM_SETSEL, 6, 11).unwrap();
+        let moved = document(control, control, &token).unwrap().unwrap();
+        assert!(moved.selection_is("hello"));
+        assert!(!target.matches_document(&moved));
+        let moved = Target::from_document(control, std::process::id(), control, Some(1), moved);
+        assert!(!snapshot.matches(&moved));
+        assert!(
+            capture(moved)
+                .restrict_to_snapshot(Some(&snapshot))
+                .is_err()
+        );
+        message(control, EM_SETSEL, 0, 5).unwrap();
+        message(control, EM_SETREADONLY, 1, 0).unwrap();
+        let locked = document(control, control, &token).unwrap().unwrap();
+        assert!(!locked.writable);
+        assert!(!target.matches_document(&locked));
+        if !rich {
+            message(control, EM_SETPASSWORDCHAR, b'*' as usize, 0).unwrap();
+            assert!(read_native_selection(control, false).is_none());
+            assert!(matches!(
+                probe_document(control, control, &token),
+                Err(PASSWORD)
+            ));
+        }
+    }
+    assert_eq!(station_stamp, ClipboardStamp::current());
+}
+
+#[test]
+fn toolbar_deferred_capture_cannot_upgrade_to_a_writable_target() {
+    let captured = Captured {
+        text: "new selection".into(),
+        target: Some(Target::edit_for_test()),
+        warning: Some("保留剪贴板备份".into()),
+    }
+    .restrict_to_snapshot(None)
+    .unwrap();
+    assert!(captured.target.is_none());
+    assert_eq!(captured.text, "new selection");
+    assert_eq!(captured.warning.as_deref(), Some("保留剪贴板备份"));
+}
+
+#[test]
+fn isolated_native_editor_rejects_write_without_foreground_focus() {
+    use windows::core::w;
+    let Some(_clipboard) = crate::selection::isolated_clipboard() else {
+        return;
+    };
+    let editor = TestWindow::new(w!("EDIT"), w!("hello hello"));
+    let control = editor.0;
+    let token = CaptureCancellation::default();
+    let stamp = ClipboardStamp::current();
+    assert_ne!(platform::foreground_window(), control);
+    message(control, EM_SETSEL, 0, 5).unwrap();
+    let selected = document(control, control, &token).unwrap().unwrap();
+    let target = Target::from_document(
+        control,
+        std::process::id(),
+        control,
+        crate::trigger::foreground_epoch(),
+        selected,
+    );
+    assert!(badge_snapshot(control, "hello").is_none());
+    assert_eq!(target.write("wrong", 0, &token), Err(CHANGED));
+    assert_eq!(native_text(control, false), "hello hello");
+    assert_eq!(stamp, ClipboardStamp::current());
+}
+
+#[test]
 fn paste_fallback_never_supports_direct_write() {
     let target = Target::paste_fallback_for_test();
     assert!(target.is_paste_fallback());
@@ -392,9 +502,7 @@ fn notepad_replacement_and_undo() {
     assert_eq!(native_text(control, true), SAMPLE);
     let token = CaptureCancellation::default();
     let stamp = ClipboardStamp::current();
-    let mut class = [0u16; 128];
-    let len = unsafe { GetClassNameW(HWND(control as *mut _), &mut class) };
-    assert!(len > 0);
+    assert!(platform::window_class_name(control).is_some());
     message(control, EM_SETSEL, 6, 11).unwrap();
     let selected = capture(root, 0, None, &token).unwrap();
     assert_eq!(selected.text, "hello");

@@ -15,11 +15,17 @@ const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
 const OPEN_EXISTING: u32 = 3;
 const GENERIC_READ_WRITE: u32 = 0xC000_0000;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeSelection {
     pub source_hwnd: isize,
     pub source_pid: u32,
     pub text: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<(i32, i32)>,
+    #[serde(default)]
+    pub(crate) focused_hwnd: Option<isize>,
+    #[serde(default)]
+    pub(crate) snapshot: Option<crate::selection::replacement::SelectionSnapshot>,
     #[serde(skip)]
     pub local_foreground_epoch: Option<u64>,
 }
@@ -31,7 +37,19 @@ impl BadgeSelection {
             source_pid: crate::platform::window_process_id(source_hwnd),
             text,
             local_foreground_epoch: crate::trigger::foreground_epoch(),
+            ..Self::default()
         }
+    }
+
+    pub fn at_point(source_hwnd: isize, text: Option<String>, cursor: (i32, i32)) -> Self {
+        let mut selection = Self::new(source_hwnd, text);
+        selection.cursor = Some(cursor);
+        selection.focused_hwnd = crate::selection::focused_control(source_hwnd);
+        selection.snapshot = selection
+            .text
+            .as_deref()
+            .and_then(|text| crate::selection::replacement::badge_snapshot(source_hwnd, text));
+        selection
     }
 
     fn matches_foreground(&self, hwnd: isize, pid: u32, epoch: Option<u64>) -> bool {
@@ -55,7 +73,10 @@ impl BadgeSelection {
             foreground,
             crate::platform::window_process_id(foreground),
             crate::trigger::foreground_epoch(),
-        )
+        ) && match self.focused_hwnd {
+            Some(control) => crate::selection::focused_control(foreground) == Some(control),
+            None => self.cursor.is_none() || self.text.is_some(),
+        }
     }
 }
 
@@ -72,7 +93,9 @@ pub enum ResidentToUi {
     TranslateClipboard,
     ToggleMinimal,
     TranslateBadge(BadgeSelection),
+    PolishBadge(BadgeSelection),
     ReplaceBadge(BadgeSelection),
+    CustomizeBadge,
     FollowSelection {
         text: String,
         source_hwnd: isize,
@@ -103,6 +126,7 @@ impl ResidentToUi {
             Self::CaptureSelection(_)
                 | Self::ReplaceSelection(_)
                 | Self::TranslateBadge(_)
+                | Self::PolishBadge(_)
                 | Self::ReplaceBadge(_)
                 | Self::StartSnip
                 | Self::TranslateClipboard
@@ -115,6 +139,7 @@ impl ResidentToUi {
         match self {
             Self::CaptureSelection(Some(selection))
             | Self::TranslateBadge(selection)
+            | Self::PolishBadge(selection)
             | Self::ReplaceBadge(selection)
             | Self::ReplaceSelection(selection) => Some(selection),
             _ => None,
@@ -136,6 +161,8 @@ pub enum UiToResident {
     EndLocalSession(uuid::Uuid),
     TraySync {
         local_blocked: bool,
+        #[serde(default)]
+        badge_blocked: bool,
         pin_follow: bool,
         minimal: bool,
         pinned: bool,
@@ -585,6 +612,7 @@ mod tests {
             source_pid: pid,
             text: None,
             local_foreground_epoch: Some(7),
+            ..Default::default()
         };
         assert!(badge.matches_foreground(42, pid, Some(7)));
         assert!(!badge.matches_foreground(43, pid, Some(7)));

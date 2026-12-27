@@ -118,6 +118,23 @@ struct ResizeDrag {
 struct ReplacementEditor {
     key: (u64, crate::translate::Service),
     input: Entity<TextareaState>,
+    _changes: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishEdit {
+    Discard,
+    Save,
+    Replace,
+    Copy,
+}
+
+fn edit_shortcut(key: &Keystroke) -> Option<FinishEdit> {
+    match key.key.as_str() {
+        "escape" => Some(FinishEdit::Discard),
+        "enter" if key.modifiers.control => Some(FinishEdit::Save),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -655,32 +672,58 @@ impl Panel {
                 .default_value(value)
         });
         input.focus_handle(cx).focus(window, cx);
-        self.replacement_editor = Some(ReplacementEditor { key, input });
+        let changes = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.replacement_editor = Some(ReplacementEditor {
+            key,
+            input,
+            _changes: changes,
+        });
         cx.notify();
     }
 
     fn finish_editing_replacement(
         &mut self,
-        save: bool,
+        finish: FinishEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(editor) = &self.replacement_editor else {
             return;
         };
-        if save {
-            let value = editor.input.read(cx).value().to_string();
-            if value.trim().is_empty() {
-                self.model.update(cx, |m, _| {
-                    m.notify("请输入替换内容".into(), true);
-                    m.request_ui_refresh();
-                });
+        if finish != FinishEdit::Discard {
+            if composing(&editor.input, window, cx) {
                 return;
             }
-            self.model.update(cx, |m, _| {
-                m.edit_replacement(editor.key, value);
-                m.request_ui_refresh();
+            let value = editor.input.read(cx).value().to_string();
+            let finished = self.model.update(cx, |model, _| {
+                model.request_ui_refresh();
+                if value.trim().is_empty() || value.contains('\0') {
+                    return false;
+                }
+                if finish == FinishEdit::Copy {
+                    return model.copy_replacement_edit(editor.key, value);
+                }
+                if finish == FinishEdit::Replace
+                    && (model.replacement_read_only()
+                        || model.replacement_edit_issue(editor.key, &value).is_some())
+                {
+                    return false;
+                }
+                if !model.edit_replacement(editor.key, value) {
+                    return false;
+                }
+                if finish == FinishEdit::Replace {
+                    model.confirm_replacement();
+                }
+                true
             });
+            if !finished {
+                return;
+            }
         }
         self.replacement_editor = None;
         self.focus.focus(window, cx);
@@ -1121,9 +1164,8 @@ impl Panel {
             return;
         }
         if self.replacement_editor.is_some() {
-            let save = key.key == "enter" && key.modifiers.control;
-            if save || key.key == "escape" {
-                self.finish_editing_replacement(save, window, cx);
+            if let Some(finish) = edit_shortcut(key) {
+                self.finish_editing_replacement(finish, window, cx);
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -2039,21 +2081,11 @@ impl Render for Panel {
             return self.snip_overlay(image, cx).track_focus(&self.focus);
         }
         let inner = match mode {
-            Mode::Badge => div()
-                .id("badge")
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .child(style::logo(self.model.read(cx).dark, 22.))
-                .on_click(action(&self.model, GlosynApp::activate_selection_badge))
-                .into_any_element(),
             Mode::Settings => self.settings(window, cx).into_any_element(),
             Mode::Bubble | Mode::Minimal => self.translation(window, cx).into_any_element(),
             Mode::Snip => self.snip(window, cx).into_any_element(),
             Mode::WhatsNew => self.whats_new_view(cx).into_any_element(),
-            Mode::Hidden => div().into_any_element(),
+            Mode::Hidden | Mode::Badge => div().into_any_element(),
         };
         let mut root = v_flex()
             .relative()
@@ -2151,6 +2183,20 @@ mod tests {
     };
     use crate::config;
     use crate::translate::{DictionaryEntry, Service};
+
+    #[test]
+    fn replacement_editor_keys_only_finish_or_discard_the_candidate() {
+        use super::{FinishEdit, Keystroke, edit_shortcut};
+        assert_eq!(
+            edit_shortcut(&Keystroke::parse("ctrl-enter").unwrap()),
+            Some(FinishEdit::Save)
+        );
+        assert_eq!(
+            edit_shortcut(&Keystroke::parse("escape").unwrap()),
+            Some(FinishEdit::Discard)
+        );
+        assert_eq!(edit_shortcut(&Keystroke::parse("enter").unwrap()), None);
+    }
 
     #[test]
     fn question_mark_yields_to_text_input_and_modified_shortcuts() {

@@ -72,16 +72,15 @@ impl GlosynApp {
             return;
         }
         audio::stop(None);
+        if self.mode == Mode::Badge {
+            self.set_mode(Mode::Hidden);
+        }
         if self.local_only() {
             self.try_clear_bubble();
             self.bubble.llm_profile_override = None;
             self.notice = None;
-            self.badge = BadgeState::default();
             self.last_snip_region = self.previous_snip_region.take();
-            if matches!(
-                self.mode,
-                Mode::Badge | Mode::Snip | Mode::Bubble | Mode::Minimal
-            ) {
+            if matches!(self.mode, Mode::Snip | Mode::Bubble | Mode::Minimal) {
                 self.set_mode(Mode::Hidden);
             }
         }

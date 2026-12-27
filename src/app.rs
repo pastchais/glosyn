@@ -125,6 +125,7 @@ fn updated_from_arg() -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     General,
+    Selection,
     Services,
     Hotkeys,
     About,
@@ -139,12 +140,20 @@ pub enum HotkeyAction {
     Minimal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionIntent {
+    Translate,
+    Polish,
+    Replace,
+}
+
 /// Width of the transient minimal translation window.
 pub const MINIMAL_WIDTH: f32 = 420.0;
 /// Keep the minimal window below this height; longer content scrolls.
 pub const MINIMAL_MAX_HEIGHT: f32 = 560.0;
 /// Logical size of the non-activating selection micro-badge.
 pub const BADGE_SIZE: f32 = 30.0;
+pub(crate) const BADGE_LIFETIME: Duration = Duration::from_millis(3600);
 pub const NO_TRANSLATION: &str = "当前启用的服务未返回结果。";
 
 // Coalesce fast edits locally without consuming the user's network debounce.
@@ -158,6 +167,7 @@ enum TranslationIntent {
     Reroute,
 }
 
+#[derive(Clone)]
 pub struct CardState {
     query: Option<QueryKey>,
     refinement: Option<translate::RefineRequest>,
@@ -270,30 +280,52 @@ pub struct BubbleState {
 }
 
 pub struct BadgeState {
-    pub text: String,
-    pub deferred_capture: bool,
-    pub anchor_phys: (i32, i32),
-    pub badge_phys_rect: (i32, i32, i32, i32),
-    pub monitor_scale: f32,
-    pub source_hwnd: isize,
-    source_pid: u32,
-    foreground_epoch: Option<u64>,
-    pub shown_at: Instant,
+    pub selection: BadgeSelection,
+    pub frame: platform::NativeBadgeFrame,
+    pub expires: Instant,
+    pub anchor: (i32, i32),
+    pub scale: f32,
 }
 
-impl Default for BadgeState {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            deferred_capture: false,
-            anchor_phys: (0, 0),
-            badge_phys_rect: (0, 0, 0, 0),
-            monitor_scale: 1.0,
-            source_hwnd: 0,
-            source_pid: 0,
-            foreground_epoch: None,
-            shown_at: Instant::now(),
+impl BadgeState {
+    pub(crate) fn place(
+        selection: BadgeSelection,
+        settings: &Settings,
+        local_only: bool,
+    ) -> Option<Self> {
+        if !selection.is_current()
+            || !trigger::window_allowed(&build_trigger_config(settings), selection.source_hwnd)
+        {
+            return None;
         }
+        let anchor = selection.cursor?;
+        let monitor = screen::monitor_at_point(anchor.0, anchor.1)?;
+        let writable = selection.snapshot.is_some()
+            && !translate::scene::for_window(selection.source_hwnd, settings).is_some_and(
+                |scene| scene.replacement_policy == config::ReplacementPolicy::CopyOnly,
+            );
+        let frame =
+            platform::NativeBadgeFrame::layout(&monitor, anchor, settings, writable, local_only);
+        Some(Self {
+            selection,
+            frame,
+            expires: Instant::now() + BADGE_LIFETIME,
+            anchor,
+            scale: monitor.scale,
+        })
+    }
+
+    pub(crate) fn should_dismiss(
+        &self,
+        now: Instant,
+        cursor: Option<(i32, i32)>,
+        busy: bool,
+    ) -> bool {
+        !busy
+            && (now >= self.expires
+                || cursor.is_some_and(|position| {
+                    badge_cursor_drifted(position, self.anchor, self.frame.rect(), self.scale)
+                }))
     }
 }
 
@@ -592,6 +624,7 @@ pub enum AppEvent {
     },
     ReplacementCaptured {
         seq: u64,
+        intent: SelectionIntent,
         result: Result<selection::replacement::Captured, selection::CaptureError>,
     },
     ReplacementFinished {
@@ -646,9 +679,7 @@ pub enum AppEvent {
     Wakeup {
         open_settings: bool,
     },
-    BadgeClicked {
-        menu: bool,
-    },
+    BadgeClicked(platform::BadgeClick),
     ResidentCommand(ResidentToUi),
     LocalCommand(uuid::Uuid, ResidentToUi),
 }
@@ -667,6 +698,8 @@ struct TranslationRun {
     target_lang: String,
     deferred_services: Vec<Service>,
     request: Request,
+    scene_target_changed: bool,
+    scene_source_changed: bool,
     settings: Settings,
     hedge: Option<ActiveHedge>,
 }
@@ -707,6 +740,8 @@ impl TranslationRun {
                 polish: false,
             },
             settings: Settings::default(),
+            scene_target_changed: false,
+            scene_source_changed: false,
             hedge: None,
         }
     }
@@ -728,7 +763,7 @@ pub struct GlosynApp {
     pending_settings: Option<PendingSettings>,
     update_history_flush: Option<std_mpsc::Receiver<Result<(), String>>>,
     pub mode: Mode,
-    pub badge: BadgeState,
+    pub badge: Option<BadgeState>,
     pub bubble: BubbleState,
     pub minimal: MinimalState,
     pub snip: SnipState,
@@ -1035,7 +1070,7 @@ impl GlosynApp {
             } else {
                 Mode::Bubble
             },
-            badge: BadgeState::default(),
+            badge: None,
             bubble: BubbleState {
                 source_lang: "auto".into(),
                 target_lang: String::new(),
@@ -1194,14 +1229,8 @@ impl GlosynApp {
         }
         let badge_tx = self.event_tx.clone();
         let badge_wake = self.wake.clone();
-        platform::set_badge_click_handler(move || {
-            let _ = badge_tx.send(AppEvent::BadgeClicked { menu: false });
-            badge_wake.send();
-        });
-        let badge_tx = self.event_tx.clone();
-        let badge_wake = self.wake.clone();
-        platform::set_badge_menu_handler(move || {
-            let _ = badge_tx.send(AppEvent::BadgeClicked { menu: true });
+        platform::set_badge_click_handler(move |click| {
+            let _ = badge_tx.send(AppEvent::BadgeClicked(click));
             badge_wake.send();
         });
     }
@@ -1301,7 +1330,7 @@ impl GlosynApp {
             pending_settings: None,
             update_history_flush: None,
             mode: Mode::Bubble,
-            badge: BadgeState::default(),
+            badge: None,
             bubble: BubbleState {
                 source_lang: "auto".into(),
                 target_lang: "zh-HANS".into(),
@@ -1592,6 +1621,17 @@ impl GlosynApp {
         self.settings.pin_follow_selection && !self.selection_paused && self.pinned_for_follow()
     }
 
+    fn can_follow_selection(&self) -> bool {
+        self.pin_follow_active()
+            && self.panel_blocker.is_none()
+            && !self.bubble.dirty
+            && !self.bubble.composing
+            && !self.bubble.local_ocr
+            && !self.replacing()
+            && !self.clipboard_restoring
+            && !selection::has_backup()
+    }
+
     fn trigger_config(&self) -> TriggerConfig {
         let mut cfg = build_trigger_config(&self.settings);
         cfg.paused = self.selection_paused;
@@ -1615,27 +1655,70 @@ impl GlosynApp {
     }
 
     fn refresh_active_scene(&mut self) {
-        if !self.settings.app_scene_presets || self.previous_foreground == 0 {
-            self.bubble.active_scene = None;
-            return;
+        self.bubble.active_scene =
+            translate::scene::for_window(self.previous_foreground, &self.settings);
+    }
+
+    fn scene_changes(&self) -> Vec<String> {
+        let mut changes = Vec::new();
+        let Some(scene) = &self.bubble.active_scene else {
+            return changes;
+        };
+        if self.bubble.llm_profile_override.is_none()
+            && let Some(profile) = &scene.llm_profile
+            && *profile != self.settings.llm_profile
+        {
+            changes.push(translate::style_short_label(profile, &self.settings));
         }
-        let title = platform::window_title(self.previous_foreground);
-        self.bubble.active_scene = platform::process_executable_name(self.previous_foreground)
-            .and_then(|exe| {
-                translate::scene::detect_scene(
-                    &exe,
-                    title.as_deref(),
-                    &self.settings.app_scene_rules,
-                )
-            });
+        if let Some(run) = &self.active_run {
+            if run.scene_target_changed {
+                changes.push(format!("→ {}", languages::short_name(&run.target_lang)));
+            }
+            if run.scene_source_changed {
+                changes.push("原文预处理".into());
+            }
+        }
+        changes
+    }
+
+    pub(crate) fn active_scene_label(&self) -> Option<String> {
+        if !self.settings.app_scene_presets {
+            return None;
+        }
+        let scene = self.bubble.active_scene.as_ref()?;
+        let mut changes = self.scene_changes();
+        if !self.replacing() {
+            match scene.replacement_policy {
+                config::ReplacementPolicy::Auto => {}
+                config::ReplacementPolicy::CopyOnly => changes.push("仅复制".into()),
+                config::ReplacementPolicy::AlwaysPreview => changes.push("总是预览".into()),
+            }
+        }
+        if changes.is_empty() {
+            return None;
+        }
+        if !scene.label.is_empty() {
+            changes.insert(0, scene.label.clone());
+        }
+        Some(changes.join(" · "))
     }
 
     pub fn clear_active_scene(&mut self) {
-        if self.bubble.active_scene.take().is_some()
-            && self.mode == Mode::Bubble
-            && self.can_resubmit_source()
-        {
-            self.submit();
+        if self.replacement_writing() || self.bubble.active_scene.is_none() {
+            return;
+        }
+        let refresh = !self.scene_changes().is_empty()
+            && matches!(self.mode, Mode::Bubble | Mode::Minimal)
+            && !self.bubble.dirty
+            && !self.bubble.composing
+            && self.active_run.is_some()
+            && self.can_resubmit_source();
+        if refresh && !self.begin_translation() {
+            return;
+        }
+        self.bubble.active_scene = None;
+        if refresh {
+            self.resubmit_translation(self.replacement_polishing(), TranslationIntent::Submit);
         }
     }
 
@@ -1691,10 +1774,6 @@ impl GlosynApp {
 
     pub fn minimal_width(&self) -> f32 {
         (MINIMAL_WIDTH * self.active_ui_scale()).round()
-    }
-
-    pub fn badge_size(&self) -> f32 {
-        (BADGE_SIZE * self.active_ui_scale()).round().max(28.0)
     }
 
     pub fn max_bubble_height(&self) -> f32 {
@@ -1987,81 +2066,61 @@ impl GlosynApp {
         );
     }
 
+    #[cfg(test)]
     pub fn show_selection_badge(
         &mut self,
         text: String,
         cursor_phys: (i32, i32),
         source_hwnd: isize,
     ) {
-        self.place_selection_badge(text, false, cursor_phys, source_hwnd);
-    }
-
-    pub fn show_deferred_selection_badge(&mut self, cursor_phys: (i32, i32), source_hwnd: isize) {
-        self.place_selection_badge(String::new(), true, cursor_phys, source_hwnd);
-    }
-
-    fn place_selection_badge(
-        &mut self,
-        text: String,
-        deferred_capture: bool,
-        cursor_phys: (i32, i32),
-        source_hwnd: isize,
-    ) {
-        if self.pin_follow_active() && !deferred_capture && !text.trim().is_empty() {
-            self.follow_selected_text(text, source_hwnd);
-            return;
-        }
-        if self.replacement.is_some() || !matches!(self.mode, Mode::Hidden | Mode::Badge) {
-            return;
-        }
-        let Some(info) = screen::monitor_at_point(cursor_phys.0, cursor_phys.1) else {
-            return;
-        };
-        let badge_sz = self.badge_size();
-        let (lx, ly) = info.physical_to_logical(cursor_phys.0, cursor_phys.1);
-        let placed = clamp_in_monitor(&info, lx + 10.0, ly + 12.0, badge_sz, badge_sz);
-        let scale = info.scale.max(0.5);
-        let (bx, by) = info.physical_position(placed);
-        let bpx = (badge_sz * scale).round() as i32;
-
-        self.previous_foreground = source_hwnd;
-        self.badge = BadgeState {
-            text,
-            deferred_capture,
-            anchor_phys: cursor_phys,
-            badge_phys_rect: (bx, by, bx + bpx, by + bpx),
-            monitor_scale: scale,
+        self.place_selection_badge(BadgeSelection::at_point(
             source_hwnd,
-            source_pid: platform::window_process_id(source_hwnd),
-            foreground_epoch: trigger::foreground_epoch(),
-            shown_at: Instant::now(),
+            Some(text),
+            cursor_phys,
+        ));
+    }
+
+    fn badge_blocked(&self) -> bool {
+        !matches!(self.mode, Mode::Hidden | Mode::Badge)
+            || self.replacing()
+            || self.selection_cancel.is_some()
+            || self.clipboard_restoring
+            || selection::has_backup()
+    }
+
+    fn place_selection_badge(&mut self, selection: BadgeSelection) {
+        if self.badge_blocked() || platform::badge_menu_active() {
+            return;
+        }
+        let Some(badge) = BadgeState::place(selection, &self.settings, self.local_only()) else {
+            return;
         };
-        if self.mode == Mode::Badge && self.window_position == Some((bx, by)) {
+        self.previous_foreground = badge.selection.source_hwnd;
+        let same_frame = self
+            .badge
+            .as_ref()
+            .is_some_and(|previous| previous.frame == badge.frame);
+        self.window_position = Some((badge.frame.left, badge.frame.top));
+        self.badge = Some(badge);
+        if self.mode == Mode::Badge && same_frame {
             self.wake.send();
             return;
         }
-        self.window_position = Some((bx, by));
         self.set_mode(Mode::Badge);
     }
 
-    pub fn activate_selection_badge(&mut self) {
-        self.handle_badge_click(false);
-    }
-
-    fn handle_badge_click(&mut self, menu: bool) {
-        if self.mode != Mode::Badge {
+    fn handle_badge_click(&mut self, click: platform::BadgeClick) {
+        let Some(badge) = self.badge.take() else {
             return;
-        }
+        };
         if let Some(trig) = &self.trigger_handle {
             trig.set_badge_visible(false);
         }
-        let action = if menu {
-            platform::show_badge_menu()
-        } else {
-            Ok(Some(platform::BadgeAction::Translate))
-        };
-        let badge = std::mem::take(&mut self.badge);
+        let action = platform::resolve_badge_click(click);
         self.set_mode(Mode::Hidden);
+        if self.selection_paused {
+            return;
+        }
         let action = match action {
             Ok(Some(action)) => action,
             Ok(None) => return,
@@ -2070,17 +2129,11 @@ impl GlosynApp {
                 return;
             }
         };
-        let selection = BadgeSelection {
-            source_hwnd: badge.source_hwnd,
-            source_pid: badge.source_pid,
-            text: (!badge.deferred_capture).then_some(badge.text),
-            local_foreground_epoch: badge.foreground_epoch,
-        };
         if let Some(command) = crate::resident::dispatch_badge_action(
             action,
-            selection,
+            badge.selection,
             self.tray_popup_hwnd,
-            self.settings.online_pronunciation,
+            &self.settings,
             self.local_only(),
             &self.wake,
         ) {
@@ -2088,24 +2141,23 @@ impl GlosynApp {
         }
     }
 
-    fn handle_badge_selection(&mut self, mut selection: BadgeSelection, replace: bool) {
+    fn handle_badge_selection(&mut self, selection: BadgeSelection, intent: SelectionIntent) {
         if self.selection_paused
+            || (selection.cursor.is_some()
+                && (self.badge_blocked() || !self.settings.hotkeys.selection_badge))
             || self.replacement_writing()
             || !selection.is_current()
             || !trigger::window_allowed(&self.trigger_config(), selection.source_hwnd)
         {
             return;
         }
-        if !replace && let Some(text) = selection.text.take() {
-            self.invalidate_capture();
-            self.previous_foreground = selection.source_hwnd;
-            self.open_with_text(text, self.settings.minimal_translation);
-            return;
-        }
-        if replace {
-            self.capture_replacement_from(selection.source_hwnd, Some(selection));
-        } else {
+        if self.local_only()
+            || (intent == SelectionIntent::Translate
+                && (selection.cursor.is_none() || self.settings.selection_toolbar.micro_icon))
+        {
             self.start_selection_capture(selection.source_hwnd, Some(selection));
+        } else {
+            self.capture_replacement_from(selection.source_hwnd, Some(selection), intent);
         }
     }
 
@@ -2704,6 +2756,9 @@ impl GlosynApp {
         }
         self.bubble.composing = false;
         if self.mode != mode {
+            if self.mode == Mode::Badge {
+                self.badge = None;
+            }
             self.clear_copy_feedback();
             if self.mode == Mode::Snip {
                 self.snip.screenshot = None;
@@ -2937,26 +2992,52 @@ impl GlosynApp {
                 self.set_mode(Mode::Bubble);
             }
         }
-        self.start_translation(trimmed, "auto".into(), String::new());
+        if self.replacement_polishing() {
+            self.bubble.source.clone_from(&trimmed);
+            self.bubble.detected.clear();
+            self.bubble.target_lang = self.settings.reading_language().into();
+            self.bubble.target_lang_manual = true;
+            self.translate_text(
+                trimmed,
+                "auto".into(),
+                self.polish_language(),
+                TranslationIntent::Submit,
+                true,
+                true,
+            );
+        } else {
+            self.start_translation(trimmed, "auto".into(), String::new());
+        }
     }
 
     pub fn follow_selected_text(&mut self, text: String, source_hwnd: isize) {
         let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() || !self.pin_follow_active() {
+        if trimmed.is_empty() || !self.can_follow_selection() {
             return;
         }
-        let existing_results_are_clean = self
-            .bubble
-            .cards
-            .iter()
-            .any(|card| card.service != Service::Dictionary && card.complete())
+        if source_hwnd != 0
+            && (platform::foreground_window() != source_hwnd
+                || !trigger::window_allowed(&self.trigger_config(), source_hwnd)
+                || platform::window_integrity_relation(source_hwnd)
+                    == platform::IntegrityRelation::ElevatedTarget)
+        {
+            return;
+        }
+        let existing_results_are_clean = self.bubble.cards.iter().any(CardState::complete)
             && self
                 .bubble
                 .cards
                 .iter()
                 .all(|card| card.complete() || card.is_suppressed());
-        if trimmed == self.bubble.source.trim() && existing_results_are_clean {
-            self.bubble.source = trimmed;
+        let pending = self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.source == trimmed)
+            && self.bubble.cards.iter().any(|card| !card.is_terminal());
+        if trimmed == self.bubble.source.trim()
+            && (source_hwnd == 0 || source_hwnd == self.previous_foreground)
+            && (pending || existing_results_are_clean)
+        {
             return;
         }
         if !self.prepare_translation_change() {
@@ -3096,7 +3177,7 @@ impl GlosynApp {
                 .active_run
                 .as_ref()
                 .is_some_and(|run| run.source == raw_text);
-        let selected = self.minimal.service.filter(|_| committing_preview);
+        let mut selected = self.minimal.service.filter(|_| committing_preview);
         self.bubble.source.clone_from(&raw_text);
         self.bubble.source_lang.clone_from(&source_lang);
         self.bubble.auto_rerouted = explicit_target;
@@ -3154,6 +3235,20 @@ impl GlosynApp {
         let resolved_target = self
             .settings
             .translation_target(direction, effective_requested);
+        let scene_target_changed = scene_target.is_some()
+            && resolved_target != self.settings.translation_target(direction, "");
+        let scene_source_changed = !polish
+            && self.settings.app_scene_presets
+            && self.bubble.active_scene.as_ref().is_some_and(|scene| {
+                scene
+                    .strip_code_comments
+                    .is_some_and(|value| value != self.settings.identifier.strip_code_comments)
+                    || scene
+                        .flatten_newlines
+                        .is_some_and(|value| value != self.settings.identifier.flatten_newlines)
+            })
+            && translate::prepare_source(&raw_text, &self.settings)
+                .is_ok_and(|original| original != prepared);
         if self.local_only() {
             self.lookup_local(prepared, resolved_target, display_detected, source_mixed);
             return;
@@ -3220,6 +3315,19 @@ impl GlosynApp {
         cards.retain_mut(|card| {
             let service = card.service;
             let key = QueryKey::new(&req, service, &run_settings);
+            if !force
+                && replacing
+                && let Some(restored) = self
+                    .replacement
+                    .as_mut()
+                    .and_then(|preview| preview.restore_variant(key, run_id))
+            {
+                selected = Some(service);
+                *card = restored;
+                online_cache_hit = true;
+                dispatched_online += 1;
+                return true;
+            }
             // Keep the event id of matching work, including a completed offline preview.
             if !force
                 && previous_hedge.is_none_or(|pair| pair.other(service).is_none())
@@ -3381,6 +3489,8 @@ impl GlosynApp {
             target_lang: resolved_target.clone(),
             deferred_services,
             request: req.clone(),
+            scene_target_changed,
+            scene_source_changed,
             settings: snapshot_settings,
             hedge,
         });
@@ -3681,6 +3791,8 @@ impl GlosynApp {
                 target_lang: req.target_lang.clone(),
                 deferred_services: Vec::new(),
                 request: req.clone(),
+                scene_target_changed: false,
+                scene_source_changed: false,
                 settings: snapshot.clone(),
                 hedge: None,
             });
@@ -4880,6 +4992,9 @@ impl GlosynApp {
 
     fn clear_translation_cache_memory(&mut self) {
         self.clear_replacement_back_translation();
+        if let Some(preview) = &mut self.replacement {
+            preview.clear_variant();
+        }
         self.translation_cache = TranslationCache::default();
         // Drop each query key so an in-flight request from before the clear
         // cannot repopulate the cache when it finishes.
@@ -5062,7 +5177,7 @@ impl GlosynApp {
                 result: Ok(_),
             } => {
                 *seq == self.capture_seq
-                    && self.pin_follow_active()
+                    && self.can_follow_selection()
                     && trigger::window_allowed(&self.trigger_config(), *source_hwnd)
                     && platform::window_integrity_relation(*source_hwnd)
                         != platform::IntegrityRelation::ElevatedTarget
@@ -5075,7 +5190,7 @@ impl GlosynApp {
                 .active_run
                 .as_ref()
                 .is_some_and(|run| run.id == *run_id),
-            AppEvent::ReplacementCaptured { seq, result } => {
+            AppEvent::ReplacementCaptured { seq, result, .. } => {
                 *seq == self.capture_seq
                     && !matches!(result, Err(selection::CaptureError::Cancelled))
             }
@@ -5126,7 +5241,7 @@ impl GlosynApp {
             AppEvent::AnkiTested { .. } => self.anki_testing,
             AppEvent::AnkiSynced { .. } => self.anki_syncing,
             AppEvent::Wakeup { .. } => true,
-            AppEvent::BadgeClicked { .. } => self.mode == Mode::Badge,
+            AppEvent::BadgeClicked(_) => self.mode == Mode::Badge,
             AppEvent::ResidentCommand(_) => true,
             AppEvent::LocalCommand(id, _) => self.local_session == Some(*id),
         }
@@ -5158,10 +5273,8 @@ impl GlosynApp {
 
     fn handle_app_event(&mut self, event: AppEvent) {
         if self.update_state.blocks_work()
-            && (matches!(
-                &event,
-                AppEvent::Wakeup { .. } | AppEvent::BadgeClicked { .. }
-            ) || matches!(&event, AppEvent::ResidentCommand(command)
+            && (matches!(&event, AppEvent::Wakeup { .. } | AppEvent::BadgeClicked(_))
+                || matches!(&event, AppEvent::ResidentCommand(command)
                     if !matches!(command, ResidentToUi::UpdateState { .. } | ResidentToUi::SettingsError(_) | ResidentToUi::LocalSession(_))))
         {
             return;
@@ -5176,16 +5289,19 @@ impl GlosynApp {
                     self.finish_back_translation(request_id, result);
                 }
             }
-            AppEvent::ReplacementCaptured { seq, result } => {
+            AppEvent::ReplacementCaptured {
+                seq,
+                intent,
+                result,
+            } => {
                 match self.check_badge_capture(seq, result, |capture| {
                     (&capture.text, capture.warning.as_deref())
                 }) {
-                    Ok(captured) if seq == self.capture_seq => self.preview_replacement(captured),
+                    Ok(captured) if seq == self.capture_seq => {
+                        self.preview_selection(captured, intent)
+                    }
                     Err(selection::CaptureError::Failed(error)) if seq == self.capture_seq => {
-                        self.show_selection_error(
-                            format!("{error} 请重新选中后按翻译替换快捷键。"),
-                            MinimalRetry::Reselect,
-                        );
+                        self.show_selection_error(error, MinimalRetry::Reselect);
                     }
                     Err(error) => self.handle_app_event(AppEvent::Selection {
                         seq,
@@ -5339,17 +5455,12 @@ impl GlosynApp {
             AppEvent::FollowCaptured {
                 seq,
                 source_hwnd,
-                result: Ok(text),
-            } if seq == self.capture_seq
-                && self.pin_follow_active()
-                && trigger::window_allowed(&self.trigger_config(), source_hwnd)
-                && platform::window_integrity_relation(source_hwnd)
-                    != platform::IntegrityRelation::ElevatedTarget =>
-            {
-                self.follow_selected_text(text, source_hwnd);
-            }
-            AppEvent::FollowCaptured { seq, .. } if seq == self.capture_seq => {
+                result,
+            } if seq == self.capture_seq => {
                 self.selection_cancel = None;
+                if let Ok(text) = result {
+                    self.follow_selected_text(text, source_hwnd);
+                }
             }
             AppEvent::FollowCaptured { .. } => (),
             AppEvent::Lexical {
@@ -5582,7 +5693,7 @@ impl GlosynApp {
                     self.show_bubble(None);
                 }
             }
-            AppEvent::BadgeClicked { menu } => self.handle_badge_click(menu),
+            AppEvent::BadgeClicked(click) => self.handle_badge_click(click),
             AppEvent::LocalCommand(id, command) => {
                 if self.local_session == Some(id) {
                     self.handle_app_event(AppEvent::ResidentCommand(command));
@@ -5606,14 +5717,27 @@ impl GlosynApp {
                 }
                 ResidentToUi::ReplaceSelection(selection) => {
                     if selection.is_current() {
-                        self.capture_replacement_from(selection.source_hwnd, Some(selection));
+                        self.capture_replacement_from(
+                            selection.source_hwnd,
+                            Some(selection),
+                            SelectionIntent::Replace,
+                        );
                     }
                 }
                 ResidentToUi::TranslateBadge(selection) => {
-                    self.handle_badge_selection(selection, false)
+                    self.handle_badge_selection(selection, SelectionIntent::Translate)
+                }
+                ResidentToUi::PolishBadge(selection) => {
+                    self.handle_badge_selection(selection, SelectionIntent::Polish)
                 }
                 ResidentToUi::ReplaceBadge(selection) => {
-                    self.handle_badge_selection(selection, true)
+                    self.handle_badge_selection(selection, SelectionIntent::Replace)
+                }
+                ResidentToUi::CustomizeBadge => {
+                    self.open_settings();
+                    if let Some(ui) = &mut self.settings_ui {
+                        ui.tab = SettingsTab::Selection;
+                    }
                 }
                 ResidentToUi::StartSnip => self.begin_snip(),
                 ResidentToUi::RestoreSnip(region) if self.local_only() => {
@@ -5911,7 +6035,8 @@ impl GlosynApp {
 
     fn capture_follow_selection_from(&mut self, source_hwnd: isize) {
         let cfg = self.trigger_config();
-        if !cfg.follow_selection
+        if !self.can_follow_selection()
+            || !cfg.selection_badge_ibeam
             || platform::foreground_window() != source_hwnd
             || !trigger::window_allowed(&cfg, source_hwnd)
             || platform::window_integrity_relation(source_hwnd)
@@ -5922,15 +6047,10 @@ impl GlosynApp {
         let seq = self.next_capture_seq();
         let cancelled = selection::CaptureCancellation::default();
         self.selection_cancel = Some(cancelled.clone());
-        let clipboard_owner = self.tray_popup_hwnd;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let result = if platform::foreground_window() == source_hwnd {
-                selection::capture_selected_text(source_hwnd, clipboard_owner, &cancelled)
-            } else {
-                Err(selection::CaptureError::Cancelled)
-            };
+            let result = selection::capture_for_follow(source_hwnd, &cancelled);
             let _ = tx.send(AppEvent::FollowCaptured {
                 seq,
                 source_hwnd,
@@ -5956,10 +6076,15 @@ impl GlosynApp {
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
-            let result = if badge.is_some_and(|selection| !selection.is_current()) {
-                Err(selection::CaptureError::Cancelled)
-            } else {
-                selection::capture_selected_text_detailed(target, clipboard_owner, &cancelled)
+            let result = match badge {
+                Some(selection) if selection.cursor.is_some() => {
+                    selection::replacement::capture_badge(&selection, clipboard_owner, &cancelled)
+                        .map(selection::CaptureResult::from)
+                }
+                Some(selection) if !selection.is_current() => {
+                    Err(selection::CaptureError::Cancelled)
+                }
+                _ => selection::capture_selected_text_detailed(target, clipboard_owner, &cancelled),
             };
             let _ = tx.send(AppEvent::Selection { seq, result });
             wake_ctx.send();
@@ -6130,19 +6255,23 @@ impl GlosynApp {
                 }
             }
         }
-        let preview = self.take_preview();
         let intent = if !self.bubble.dirty && self.bubble.cards.iter().all(CardState::is_terminal) {
             TranslationIntent::Refresh
         } else {
             TranslationIntent::Submit
         };
+        self.resubmit_translation(polish, intent);
+    }
+
+    fn resubmit_translation(&mut self, polish: bool, intent: TranslationIntent) {
+        let preview = self.take_preview();
         self.translate_text(
             self.bubble.source.clone(),
             self.bubble.source_lang.clone(),
             self.bubble.target_lang.clone(),
             intent,
             polish,
-            replacing,
+            preview.is_some(),
         );
         if let Some(preview) = preview {
             self.resume_preview(preview);
@@ -7564,50 +7693,35 @@ impl GlosynApp {
                     ui_dirty = true;
                     self.capture_selection_from(source_hwnd)
                 }
-                TriggerEvent::HoverSelection { .. } if self.selection_paused => {}
-                TriggerEvent::HoverSelection {
-                    text,
-                    cursor_phys,
-                    source_hwnd,
-                } => match text {
-                    Some(text) => self.show_selection_badge(text, cursor_phys, source_hwnd),
-                    None => self.show_deferred_selection_badge(cursor_phys, source_hwnd),
-                },
-                TriggerEvent::FollowSelection { text, source_hwnd } => {
-                    if self.pin_follow_active()
-                        && trigger::window_allowed(&self.trigger_config(), source_hwnd)
-                        && platform::window_integrity_relation(source_hwnd)
-                            != platform::IntegrityRelation::ElevatedTarget
+                TriggerEvent::HoverSelection(selection) => {
+                    if self.settings.hotkeys.selection_badge
+                        && !self.selection_paused
+                        && !self.pin_follow_active()
                     {
-                        ui_dirty = true;
-                        self.follow_selected_text(text, source_hwnd);
+                        self.place_selection_badge(selection);
                     }
+                }
+                TriggerEvent::FollowSelection { text, source_hwnd } => {
+                    ui_dirty = true;
+                    self.follow_selected_text(text, source_hwnd);
                 }
                 TriggerEvent::FollowSelectionCapture { source_hwnd } => {
                     self.capture_follow_selection_from(source_hwnd);
                 }
                 TriggerEvent::DismissBadge => {
-                    if self.mode == Mode::Badge {
+                    if self.mode == Mode::Badge && !platform::badge_menu_active() {
                         self.request_hide();
                     }
                 }
             }
         }
 
-        // Auto-dismiss the passive selection micro-badge on timeout or DPI-scaled cursor drift.
-        if self.mode == Mode::Badge {
-            let timed_out = self.badge.shown_at.elapsed() > Duration::from_millis(3600);
-            let drifted = screen::cursor_position().is_some_and(|(cx, cy)| {
-                badge_cursor_drifted(
-                    (cx, cy),
-                    self.badge.anchor_phys,
-                    self.badge.badge_phys_rect,
-                    self.badge.monitor_scale,
-                )
-            });
-            if timed_out || drifted {
-                self.request_hide();
-            }
+        if let Some(badge) = &self.badge
+            && !platform::badge_menu_active()
+            && (badge.should_dismiss(Instant::now(), screen::cursor_position(), false)
+                || !badge.selection.is_current())
+        {
+            self.request_hide();
         }
 
         while let Ok(event) = self.hotkey_rx.try_recv() {
@@ -7703,6 +7817,7 @@ impl GlosynApp {
         if let Some(connection) = &self.ui_host {
             let state = UiToResident::TraySync {
                 local_blocked,
+                badge_blocked: self.badge_blocked(),
                 pin_follow: self.settings.pin_follow_selection,
                 minimal: self.settings.minimal_translation,
                 pinned: self.pinned_for_follow(),

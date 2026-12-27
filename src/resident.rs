@@ -12,7 +12,7 @@ use futures_util::Stream;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
-use crate::app::{self, HotkeyAction, Hotkeys};
+use crate::app::{self, BadgeState, HotkeyAction, Hotkeys};
 use crate::config::{self, Settings};
 use crate::ipc::{self, BadgeSelection, PipeConnection, ResidentToUi, UiToResident};
 use crate::platform::{self, BadgeAction, TrayMenuAction, TrayMenuState, WakeupAction};
@@ -22,7 +22,6 @@ use crate::{audio, desktop::Wake, screen, selection, translate::dictionary};
 
 const MAX_PENDING_COMMANDS: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const BADGE_LIFETIME: Duration = Duration::from_millis(3600);
 const BADGE_CHECK_INTERVAL: Duration = Duration::from_millis(90);
 
 enum Event {
@@ -33,7 +32,7 @@ enum Event {
     UiMessage(UiToResident),
     Disconnected,
     BadgeHover,
-    BadgeClick { menu: bool },
+    BadgeClick(platform::BadgeClick),
 }
 
 #[derive(Clone)]
@@ -49,32 +48,6 @@ impl EventSender {
         }
         self.wake.notify();
         true
-    }
-}
-
-struct ResidentBadge {
-    selection: BadgeSelection,
-    expires: Instant,
-    anchor: (i32, i32),
-    rect: (i32, i32, i32, i32),
-    scale: f32,
-}
-
-impl ResidentBadge {
-    fn should_dismiss(&self, now: Instant, cursor: Option<(i32, i32)>, menu_active: bool) -> bool {
-        if menu_active {
-            return false;
-        }
-        if now >= self.expires {
-            return true;
-        }
-        let Some((cx, cy)) = cursor else {
-            return false;
-        };
-        let (left, top, right, bottom) = self.rect;
-        let dx = cx.abs_diff(cx.clamp(left.min(self.anchor.0), right.max(self.anchor.0)));
-        let dy = cy.abs_diff(cy.clamp(top.min(self.anchor.1), bottom.max(self.anchor.1)));
-        (dx as f32).hypot(dy as f32) > 110.0 * self.scale.max(0.5)
     }
 }
 
@@ -95,7 +68,7 @@ fn wait_timeout(
     Ok(handshake.into_iter().chain(badge).min())
 }
 
-fn dismiss_badge(badge: &mut Option<ResidentBadge>, trigger: &TriggerHandle) {
+fn dismiss_badge(badge: &mut Option<BadgeState>, trigger: &TriggerHandle) {
     if !platform::badge_menu_active() && badge.take().is_some() {
         platform::hide_native_badge();
         trigger.set_badge_visible(false);
@@ -120,6 +93,7 @@ struct ResidentInput {
     selection_paused: bool,
     local_session: Option<uuid::Uuid>,
     local_blocked: bool,
+    badge_blocked: bool,
     pinned: bool,
     recording: bool,
     pending_config: bool,
@@ -163,6 +137,7 @@ impl ResidentInput {
     fn trigger_config(&self, settings: &Settings) -> trigger::TriggerConfig {
         let mut config = app::build_trigger_config(settings);
         config.paused = self.selection_paused;
+        config.selection_badge &= !self.badge_blocked;
         config.follow_selection = self.following(settings);
         config
     }
@@ -175,8 +150,8 @@ impl ResidentInput {
             TriggerEvent::FollowSelection { .. } | TriggerEvent::FollowSelectionCapture { .. } => {
                 self.following(settings)
             }
-            TriggerEvent::HoverSelection { .. } => {
-                settings.hotkeys.selection_badge && !self.following(settings)
+            TriggerEvent::HoverSelection(_) => {
+                settings.hotkeys.selection_badge && !self.badge_blocked && !self.following(settings)
             }
             _ => true,
         }
@@ -262,14 +237,10 @@ pub fn run(
         hover_tx.send(Event::BadgeHover);
     });
     let click_tx = event_tx.clone();
-    platform::set_badge_click_handler(move || {
-        click_tx.send(Event::BadgeClick { menu: false });
+    platform::set_badge_click_handler(move |click| {
+        click_tx.send(Event::BadgeClick(click));
     });
-    let menu_tx = event_tx.clone();
-    platform::set_badge_menu_handler(move || {
-        menu_tx.send(Event::BadgeClick { menu: true });
-    });
-    let mut badge: Option<ResidentBadge> = None;
+    let mut badge: Option<BadgeState> = None;
     let (audio_wake, audio_rx) = Wake::channel();
     let mut audio_rx = std::pin::pin!(audio_rx);
     let waker = Waker::from(wake.clone());
@@ -336,7 +307,7 @@ pub fn run(
                         }
                     }
                 }
-                Ok(Event::Wakeup(_) | Event::Tray(_) | Event::BadgeClick { .. } | Event::BadgeHover | Event::UiMessage(_))
+                Ok(Event::Wakeup(_) | Event::Tray(_) | Event::BadgeClick(_) | Event::BadgeHover | Event::UiMessage(_))
                     if update_state.blocks_work() => continue,
                 Ok(Event::Wakeup(WakeupAction::Restart)) => {
                     event_tx.send(Event::Tray(TrayAction::Command(TrayMenuAction::Quit)));
@@ -393,15 +364,13 @@ pub fn run(
                         }
                     }
                 },
-                Ok(Event::BadgeClick { menu }) => {
+                Ok(Event::BadgeClick(click)) => {
                     let Some(active) = badge.take() else { continue };
                     trigger_handle.set_badge_visible(false);
-                    let selected = if menu {
-                        platform::show_badge_menu()
-                    } else {
-                        Ok(Some(BadgeAction::Translate))
-                    };
-                    platform::hide_native_badge();
+                    let selected = platform::resolve_badge_click(click);
+                    if input.selection_paused || input.recording || input.badge_blocked {
+                        continue;
+                    }
                     let action = match selected {
                         Ok(Some(action)) => action,
                         Ok(None) => continue,
@@ -411,7 +380,7 @@ pub fn run(
                         }
                     };
                     if let Some(command) = dispatch_badge_action(
-                        action, active.selection, tray_popup, settings.online_pronunciation, input.local_session.is_some(), &audio_wake,
+                        action, active.selection, tray_popup, &settings, input.local_session.is_some(), &audio_wake,
                     ) {
                         enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
                     }
@@ -473,8 +442,9 @@ pub fn run(
                     UiToResident::RememberSnip(region) => last_snip = Some(region),
                     UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
                     UiToResident::EndLocalSession(id) => input.end_local_session(id),
-                    UiToResident::TraySync { pinned, pin_follow, minimal, dark, local_blocked } => {
+                    UiToResident::TraySync { pinned, pin_follow, minimal, dark, local_blocked, badge_blocked } => {
                         input.local_blocked = local_blocked;
+                        input.badge_blocked = badge_blocked;
                         input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
                         settings.pin_follow_selection = pin_follow;
                         settings.minimal_translation = minimal;
@@ -503,6 +473,7 @@ pub fn run(
                 Ok(Event::Disconnected) => {
                     hotkeys.cancel_prepared();
                     input.local_blocked = false;
+                    input.badge_blocked = false;
                     registration = input.host_hidden();
                     if let Some(mut host) = ui_host.take() {
                         if !host.expected_exit {
@@ -524,13 +495,42 @@ pub fn run(
             recv(trigger_rx) -> event => {
                 let event = event.map_err(|_| "触发器事件通道已关闭。")?;
                 if !update_state.blocks_work() && input.accepts(&event, &settings) && !platform::badge_menu_active() {
-                    handle_trigger(event, &mut ui_host, &job, &event_tx, &trigger_handle, &mut badge)?;
+                    match event {
+                        TriggerEvent::HoverSelection(selection) => {
+                            if let Some(active) = BadgeState::place(selection, &settings, input.local_session.is_some()) {
+                                if let Err(error) = platform::show_native_badge(&active.frame) {
+                                    platform::hide_native_badge();
+                                    badge = None;
+                                    trigger_handle.set_badge_visible(false);
+                                    platform::show_error(&error);
+                                    continue;
+                                }
+                                badge = Some(active);
+                                trigger_handle.set_badge_visible(true);
+                            }
+                        }
+                        TriggerEvent::DoubleCtrl { source_hwnd } => {
+                            dismiss_badge(&mut badge, &trigger_handle);
+                            if platform::foreground_window() == source_hwnd {
+                                let selection = BadgeSelection::new(source_hwnd, None);
+                                enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TranslateBadge(selection))?;
+                            }
+                        }
+                        TriggerEvent::FollowSelection { text, source_hwnd } => {
+                            send_ui(&ui_host, ResidentToUi::FollowSelection { text, source_hwnd })?;
+                        }
+                        TriggerEvent::FollowSelectionCapture { source_hwnd } => {
+                            send_ui(&ui_host, ResidentToUi::FollowCapture { source_hwnd })?;
+                        }
+                        TriggerEvent::DismissBadge => dismiss_badge(&mut badge, &trigger_handle),
+                    }
                 }
             },
             recv(hotkey_rx) -> event => if let Ok(event) = event && !update_state.blocks_work() && !input.recording && event.state == HotKeyState::Pressed && let Some(action) = hotkeys.action(event.id) {
                 if action != HotkeyAction::Ocr && settings.fullscreen_dnd && platform::fullscreen_reason().is_busy() {
                     continue;
                 }
+                dismiss_badge(&mut badge, &trigger_handle);
                 let command = hotkey_command(action, ui_host.as_ref().is_some_and(|host| !host.expected_exit));
                 enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
             },
@@ -618,7 +618,12 @@ pub fn run(
             trigger_handle.set_suspended(input.recording);
         }
         if reloaded || previous_input != input || previous_follow != settings.pin_follow_selection {
-            if input.recording || input.selection_paused || input.following(&settings) {
+            if reloaded
+                || input.recording
+                || input.selection_paused
+                || input.badge_blocked
+                || input.following(&settings)
+            {
                 dismiss_badge(&mut badge, &trigger_handle);
             }
             trigger_handle.update_config(input.trigger_config(&settings));
@@ -653,7 +658,9 @@ pub fn run(
 fn badge_ui_command(action: BadgeAction, selection: &BadgeSelection) -> Option<ResidentToUi> {
     match action {
         BadgeAction::Translate => Some(ResidentToUi::TranslateBadge(selection.clone())),
+        BadgeAction::Polish => Some(ResidentToUi::PolishBadge(selection.clone())),
         BadgeAction::Replace => Some(ResidentToUi::ReplaceBadge(selection.clone())),
+        BadgeAction::Customize => Some(ResidentToUi::CustomizeBadge),
         BadgeAction::Speak | BadgeAction::Lookup | BadgeAction::Copy => None,
     }
 }
@@ -662,24 +669,31 @@ pub(crate) fn dispatch_badge_action(
     action: BadgeAction,
     selection: BadgeSelection,
     owner: isize,
-    online: bool,
+    settings: &Settings,
     local_only: bool,
     wake: &Wake,
 ) -> Option<ResidentToUi> {
-    if !selection.is_current() {
+    if !settings.hotkeys.selection_badge
+        || !selection.is_current()
+        || !trigger::window_allowed(&app::build_trigger_config(settings), selection.source_hwnd)
+    {
         return None;
     }
-    if local_only && action == BadgeAction::Lookup {
+    if local_only
+        && matches!(
+            action,
+            BadgeAction::Lookup | BadgeAction::Replace | BadgeAction::Polish
+        )
+    {
         return Some(ResidentToUi::TranslateBadge(selection));
     }
     if let Some(command) = badge_ui_command(action, &selection) {
         return Some(command);
     }
+    let online = settings.online_pronunciation && !local_only;
     let wake = wake.clone();
     std::thread::spawn(move || {
-        if let Err(error) =
-            local_badge_action(action, selection, owner, online && !local_only, wake)
-        {
+        if let Err(error) = local_badge_action(action, selection, owner, online, wake) {
             platform::show_error(&error);
         }
     });
@@ -728,7 +742,7 @@ fn badge_capture_text(
 
 fn local_badge_action(
     action: BadgeAction,
-    mut selection: BadgeSelection,
+    selection: BadgeSelection,
     owner: isize,
     online: bool,
     wake: Wake,
@@ -736,14 +750,12 @@ fn local_badge_action(
     if !selection.is_current() {
         return Ok(());
     }
-    let captured = match selection.text.take() {
-        Some(text) => Ok(text.into()),
-        None => selection::capture_selected_text_detailed(
-            selection.source_hwnd,
-            owner,
-            &selection::CaptureCancellation::default(),
-        ),
-    };
+    let captured = selection::replacement::capture_badge(
+        &selection,
+        owner,
+        &selection::CaptureCancellation::default(),
+    )
+    .map(selection::CaptureResult::from);
     let Some(text) = badge_capture_text(action, captured, |warning| {
         platform::resolve_badge_clipboard(owner, warning)
     })?
@@ -761,62 +773,10 @@ fn local_badge_action(
         BadgeAction::Speak => {
             audio::toggle_speak("badge", text, audio::VoiceAccent::Auto, online, wake);
         }
-        BadgeAction::Translate | BadgeAction::Replace => unreachable!(),
-    }
-    Ok(())
-}
-
-fn handle_trigger(
-    event: TriggerEvent,
-    ui_host: &mut Option<UiHost>,
-    job: &Job,
-    event_tx: &EventSender,
-    trigger: &TriggerHandle,
-    badge: &mut Option<ResidentBadge>,
-) -> Result<(), String> {
-    match event {
-        TriggerEvent::DoubleCtrl { source_hwnd } => {
-            if platform::foreground_window() == source_hwnd {
-                let selection = BadgeSelection::new(source_hwnd, None);
-                enqueue_ui_command(
-                    ui_host,
-                    job,
-                    event_tx,
-                    ResidentToUi::TranslateBadge(selection),
-                )?;
-            }
-        }
-        TriggerEvent::HoverSelection {
-            text,
-            cursor_phys,
-            source_hwnd,
-        } => {
-            let selection = BadgeSelection::new(source_hwnd, text);
-            if !selection.is_current() {
-                return Ok(());
-            }
-            let scale = screen::monitor_at_point(cursor_phys.0, cursor_phys.1)
-                .map_or(1.0, |monitor| monitor.scale);
-            let left = cursor_phys.0 + 10;
-            let top = cursor_phys.1 + 12;
-            let size = app::BADGE_SIZE as i32;
-            platform::show_native_badge(left, top, size as u32, platform::system_dark_snapshot())?;
-            *badge = Some(ResidentBadge {
-                selection,
-                expires: Instant::now() + BADGE_LIFETIME,
-                anchor: cursor_phys,
-                rect: (left, top, left + size, top + size),
-                scale,
-            });
-            trigger.set_badge_visible(true);
-        }
-        TriggerEvent::FollowSelection { text, source_hwnd } => {
-            send_ui(ui_host, ResidentToUi::FollowSelection { text, source_hwnd })?;
-        }
-        TriggerEvent::FollowSelectionCapture { source_hwnd } => {
-            send_ui(ui_host, ResidentToUi::FollowCapture { source_hwnd })?;
-        }
-        TriggerEvent::DismissBadge => dismiss_badge(badge, trigger),
+        BadgeAction::Translate
+        | BadgeAction::Polish
+        | BadgeAction::Replace
+        | BadgeAction::Customize => unreachable!(),
     }
     Ok(())
 }
@@ -1221,6 +1181,30 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_only_triggers_for_an_idle_unpaused_host() {
+        let mut settings = Settings::default();
+        let selection = TriggerEvent::HoverSelection(BadgeSelection::default());
+        let mut input = ResidentInput::default();
+        assert!(!input.accepts(&selection, &settings));
+        settings.hotkeys.selection_badge = true;
+        assert!(input.accepts(&selection, &settings));
+        input.badge_blocked = true;
+        assert!(!input.accepts(&selection, &settings));
+        assert!(!input.trigger_config(&settings).selection_badge);
+        input.pinned = true;
+        settings.pin_follow_selection = true;
+        assert!(input.trigger_config(&settings).follow_selection);
+        input.badge_blocked = false;
+        assert!(!input.accepts(&selection, &settings));
+        input.pinned = false;
+        input.selection_paused = true;
+        assert!(!input.accepts(&selection, &settings));
+        input.selection_paused = false;
+        assert!(input.accepts(&selection, &settings));
+        assert!(settings.pin_follow_selection);
+    }
+
+    #[test]
     fn follow_requires_a_pinned_host_and_drops_late_capture_after_hide() {
         let mut settings = Settings {
             pin_follow_selection: true,
@@ -1259,7 +1243,7 @@ mod tests {
     fn idle_wait_has_no_tick_and_uses_the_earliest_live_deadline() {
         let now = Instant::now();
         let handshake = Some(now + HANDSHAKE_TIMEOUT);
-        let badge = Some(now + BADGE_LIFETIME);
+        let badge = Some(now + app::BADGE_LIFETIME);
         assert_eq!(wait_timeout(now, None, None).unwrap(), None);
         assert_eq!(
             wait_timeout(now, handshake, None).unwrap(),
@@ -1284,16 +1268,17 @@ mod tests {
     #[test]
     fn badge_expires_without_cursor_and_respects_scaled_drift_except_in_menu() {
         let now = Instant::now();
-        let badge = ResidentBadge {
+        let badge = BadgeState {
             selection: BadgeSelection {
                 source_hwnd: 42,
                 source_pid: 71,
                 local_foreground_epoch: Some(3),
                 text: Some("原选区".into()),
+                ..Default::default()
             },
-            expires: now + BADGE_LIFETIME,
+            expires: now + app::BADGE_LIFETIME,
             anchor: (1000, 1000),
-            rect: (1010, 1012, 1040, 1042),
+            frame: platform::NativeBadgeFrame::micro_for_test(1010, 1012, 30),
             scale: 2.5,
         };
         let end = now + Duration::from_millis(3600);
@@ -1346,6 +1331,9 @@ mod tests {
             source_pid: 71,
             local_foreground_epoch: Some(3),
             text: Some("原选区".into()),
+            cursor: Some((-12, 34)),
+            focused_hwnd: Some(45),
+            snapshot: None,
         };
         for text in [Some("原选区".to_owned()), None] {
             selection.text = text;
@@ -1355,6 +1343,10 @@ mod tests {
                 (
                     BadgeAction::Translate,
                     ResidentToUi::TranslateBadge(expected.clone()),
+                ),
+                (
+                    BadgeAction::Polish,
+                    ResidentToUi::PolishBadge(expected.clone()),
                 ),
                 (
                     BadgeAction::Replace,

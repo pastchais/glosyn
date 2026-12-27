@@ -152,6 +152,7 @@ impl Scenario {
                 }
             }
             SettingsTab::Services => Scenario::Engines,
+            SettingsTab::Selection => Scenario::SelectionReplace,
             SettingsTab::Hotkeys => Scenario::Hotkeys,
             SettingsTab::About => Scenario::About,
         }
@@ -231,8 +232,8 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         haystack: "划词翻译默认使用极简浮窗 极简浮窗 极简 浮窗 minimal",
     },
     SettingEntry {
-        id: "appearance.pin_follow",
-        scenario: Scenario::Appearance,
+        id: "selection.pin_follow",
+        scenario: Scenario::SelectionReplace,
         label: "固定窗口时自动跟随划词",
         haystack: "固定窗口时自动跟随划词 固定 跟随 划词 pin follow",
     },
@@ -243,8 +244,8 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         haystack: "失焦后自动收起浮窗 失焦 自动收起 浮窗 auto hide",
     },
     SettingEntry {
-        id: "appearance.fullscreen_dnd",
-        scenario: Scenario::Appearance,
+        id: "selection.fullscreen_dnd",
+        scenario: Scenario::SelectionReplace,
         label: "全屏勿扰模式",
         haystack: "全屏勿扰模式 全屏 勿扰 免打扰 fullscreen dnd",
     },
@@ -267,6 +268,18 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         haystack: "版本更新 手动检查 检查更新 新版提醒 自动更新 后台下载 退出时安装 update",
     },
     // 划词与替换
+    SettingEntry {
+        id: "selection.toolbar",
+        scenario: Scenario::SelectionReplace,
+        label: "划词工具栏",
+        haystack: "自动划词 显示方式 工具栏 微图标 徽章 翻译 润色 替换 更多 朗读 查词 复制纯文本 排序 自定义 非 UIA 光标 兜底 i-beam ibeam toolbar badge polish",
+    },
+    SettingEntry {
+        id: "selection.excluded",
+        scenario: Scenario::SelectionReplace,
+        label: "划词免打扰应用名单",
+        haystack: "划词免打扰应用名单 排除应用 排除名单 勿扰 排除 自动划词 excluded apps",
+    },
     SettingEntry {
         id: "selection.direct_replacement",
         scenario: Scenario::SelectionReplace,
@@ -474,7 +487,7 @@ const SETTING_CATALOG: &[SettingEntry] = &[
         id: "hotkeys.input",
         scenario: Scenario::Hotkeys,
         label: "输入与划词",
-        haystack: "输入与划词 输入 划词 提交 ctrl+enter ctrl enter 双击 ctrl 微图标 徽章 光标 i-beam ibeam 免打扰 排除应用 应用名单 快捷键 按键 组合键",
+        haystack: "输入与划词 输入 划词 提交 ctrl+enter ctrl enter 双击 ctrl 快捷键 按键 组合键",
     },
     // 关于与诊断
     SettingEntry {
@@ -786,7 +799,6 @@ fn service_matches_query(query: &str, service: Service, label: &str, status: &st
 
 const GLOBAL_HOTKEY_SEARCH: &str = "全局快捷键 全局 触发 快捷键 恢复默认 重置 hotkey shortcut";
 const PANEL_HOTKEY_SEARCH: &str = "浮窗快捷键 浮窗 快捷键 hotkey shortcut";
-const INPUT_HOTKEY_SEARCH: &str = "输入与划词 输入 划词 提交 ctrl+enter ctrl enter 双击 ctrl 微图标 徽章 光标 i-beam ibeam 免打扰 排除应用 应用名单 快捷键 按键 组合键";
 
 fn hotkey_binding_matches(
     query: &str,
@@ -931,6 +943,121 @@ fn instant_toggle(
     set: impl Fn(&mut Settings, bool) + 'static,
 ) -> Div {
     setting(label, instant_switch(model, label, label, on, set))
+}
+
+fn toolbar_rows(model: &Entity<GlosynApp>, settings: &Settings, cx: &App) -> Vec<Div> {
+    let toolbar = &settings.selection_toolbar;
+    let mode = settings
+        .hotkeys
+        .selection_badge
+        .then_some(toolbar.micro_icon);
+    let mut rows = vec![setting(
+        "选中文字后",
+        segments(
+            "selection-mode",
+            &[
+                ("关闭", None),
+                ("工具栏", Some(false)),
+                ("微图标", Some(true)),
+            ],
+            mode,
+            model,
+            |settings, mode| {
+                settings.hotkeys.selection_badge = mode.is_some();
+                if let Some(micro_icon) = mode {
+                    settings.selection_toolbar.micro_icon = micro_icon;
+                }
+            },
+            cx,
+        ),
+    )];
+    if mode.is_none() {
+        return rows;
+    }
+    if !toolbar.micro_icon {
+        let (quick, menu) = toolbar.actions(
+            true,
+            settings.services.active().any(Service::supports_polish),
+            usize::MAX,
+        );
+        let preview = row()
+            .flex_wrap()
+            .py_2()
+            .gap_2()
+            .children(
+                quick
+                    .into_iter()
+                    .map(|item| div().px_1().child(item.short_label())),
+            )
+            .child(div().text_color(cx.theme().muted_foreground).child("···"));
+        let more = menu
+            .iter()
+            .map(|item| item.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        rows.push(
+            v_flex().pb_2().child(preview).child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("更多 · {more}")),
+            ),
+        );
+        for (index, item) in toolbar.items.iter().enumerate() {
+            let action_id = item.action;
+            let move_to = |destination: usize| {
+                action(model, move |app| {
+                    with_undo(app, |settings| {
+                        let items = &mut settings.selection_toolbar.items;
+                        if destination < items.len()
+                            && items
+                                .get(index)
+                                .is_some_and(|item| item.action == action_id)
+                        {
+                            items.swap(index, destination);
+                        }
+                    });
+                })
+            };
+            let controls = row()
+                .child(
+                    tool(("toolbar-up", index), "arrow-up", "上移")
+                        .accessibility_label(format!("上移{}", action_id.label()))
+                        .disabled(index == 0)
+                        .on_click(move_to(index.saturating_sub(1))),
+                )
+                .child(
+                    tool(("toolbar-down", index), "arrow-down", "下移")
+                        .accessibility_label(format!("下移{}", action_id.label()))
+                        .disabled(index + 1 >= toolbar.items.len())
+                        .on_click(move_to(index + 1)),
+                )
+                .child(instant_switch(
+                    model,
+                    ("toolbar-visible", index),
+                    action_id.label(),
+                    item.visible,
+                    move |settings, visible| {
+                        if let Some(item) = settings
+                            .selection_toolbar
+                            .items
+                            .iter_mut()
+                            .find(|item| item.action == action_id)
+                        {
+                            item.visible = visible;
+                        }
+                    },
+                ));
+            rows.push(setting(action_id.label(), controls));
+        }
+    }
+    rows.push(instant_toggle(
+        model,
+        "非 UIA 文本光标兜底（点击操作后取词）",
+        settings.hotkeys.selection_badge_ibeam,
+        |settings, value| settings.hotkeys.selection_badge_ibeam = value,
+    ));
+    rows
 }
 /// Preset templates offered by the "add custom service" menu:
 /// (menu label, service name, base URL, default model, fetch models after adding).
@@ -1415,7 +1542,7 @@ impl Panel {
             Scenario::CaptureOcr => self.capture_scenario(s, window, cx, query),
             Scenario::Developer => self.developer_scenario(s, window, cx, query),
             Scenario::Data => self.data_scenario(s, window, cx, query),
-            Scenario::Hotkeys => self.hotkeys(s, window, cx, query),
+            Scenario::Hotkeys => self.hotkeys(s, cx, query),
             Scenario::About => self.about(s, window, cx, query),
         }
     }
@@ -2074,28 +2201,12 @@ impl Panel {
                 |s, v| s.minimal_translation = v,
             ));
         }
-        if search_hit(query, "appearance.pin_follow") {
-            popup_rows.push(instant_toggle(
-                &m,
-                "固定窗口时自动跟随划词",
-                d.pin_follow_selection,
-                |s, v| s.pin_follow_selection = v,
-            ));
-        }
         if search_hit(query, "appearance.auto_hide") {
             popup_rows.push(instant_toggle(
                 &m,
                 "失焦后自动收起浮窗",
                 d.bubble.auto_hide,
                 |s, v| s.bubble.auto_hide = v,
-            ));
-        }
-        if search_hit(query, "appearance.fullscreen_dnd") {
-            popup_rows.push(instant_toggle(
-                &m,
-                "全屏勿扰模式",
-                d.fullscreen_dnd,
-                |s, v| s.fullscreen_dnd = v,
             ));
         }
         if search_hit(query, "appearance.collapse_thinking") {
@@ -2116,7 +2227,7 @@ impl Panel {
     fn selection_scenario(
         &mut self,
         s: &SettingsUi,
-        _w: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
     ) -> (Div, usize) {
@@ -2124,24 +2235,62 @@ impl Panel {
         let d = &s.draft;
         let mut body = page();
         let mut shown = 0usize;
+        if search_hit(query, "selection.toolbar") {
+            shown += 1;
+            body = body.child(group("划词工具栏", toolbar_rows(&m, d, cx), cx));
+        }
+        let mut selection_rows = Vec::new();
+        if search_hit(query, "selection.pin_follow") {
+            selection_rows.push(instant_toggle(
+                &m,
+                "固定窗口时自动跟随划词",
+                d.pin_follow_selection,
+                |settings, value| settings.pin_follow_selection = value,
+            ));
+        }
+        if search_hit(query, "selection.fullscreen_dnd") {
+            selection_rows.push(instant_toggle(
+                &m,
+                "全屏勿扰模式",
+                d.fullscreen_dnd,
+                |settings, value| settings.fullscreen_dnd = value,
+            ));
+        }
+        if search_hit(query, "selection.excluded") {
+            let excluded = self.field(
+                "excluded".into(),
+                d.hotkeys.excluded_apps.clone(),
+                FieldKind::Text("Code.exe, WindowsTerminal.exe, devenv.exe"),
+                window,
+                cx,
+                |model, value| {
+                    if let Some(ui) = &mut model.settings_ui {
+                        ui.draft.hotkeys.excluded_apps = value;
+                    }
+                },
+            );
+            selection_rows.push(
+                v_flex()
+                    .py_2()
+                    .gap_1()
+                    .child("划词免打扰应用名单")
+                    .child(excluded),
+            );
+        }
+        if !selection_rows.is_empty() {
+            shown += selection_rows.len();
+            body = body.child(group("自动划词", selection_rows, cx));
+        }
         if search_hit(query, "selection.direct_replacement") {
             shown += 1;
             body = body.child(group(
                 "划词与替换",
-                [v_flex()
-                    .child(instant_toggle(
-                        &m,
-                        "方向明确且可验证选区时直接替换",
-                        d.direct_replacement,
-                        |s, v| s.direct_replacement = v,
-                    ))
-                    .child(
-                        div()
-                            .pb_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("仅在语言方向明确且目标选区可验证写回时直接替换原文；不确定时仍会先展示预览。"),
-                    )],
+                [instant_toggle(
+                    &m,
+                    "方向明确且可验证选区时直接替换",
+                    d.direct_replacement,
+                    |s, v| s.direct_replacement = v,
+                )],
                 cx,
             ));
         }
@@ -4198,13 +4347,7 @@ impl Panel {
             .child(div().flex_1().child(input))
     }
 
-    fn hotkeys(
-        &mut self,
-        s: &SettingsUi,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-        query: &str,
-    ) -> (Div, usize) {
+    fn hotkeys(&mut self, s: &SettingsUi, cx: &mut Context<Self>, query: &str) -> (Div, usize) {
         let m = self.model.clone();
         let hk = &s.draft.hotkeys;
         let searching = !query.trim().is_empty();
@@ -4283,7 +4426,7 @@ impl Panel {
             })
             .map(|&(id, label)| (id, label))
             .collect();
-        let input_matches = !searching || matches_setting_query(query, INPUT_HOTKEY_SEARCH);
+        let input_matches = search_hit(query, "hotkeys.input");
         let mut body = page();
         let mut shown = 0usize;
         if !global.is_empty() {
@@ -4304,18 +4447,6 @@ impl Panel {
         }
         if input_matches {
             shown += 1;
-            let excluded = self.field(
-                "excluded".into(),
-                hk.excluded_apps.clone(),
-                FieldKind::Text("Code.exe, WindowsTerminal.exe, devenv.exe"),
-                w,
-                cx,
-                |m, v| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.draft.hotkeys.excluded_apps = v;
-                    }
-                },
-            );
             body = body.child(group(
                 "输入与划词",
                 [
@@ -4337,39 +4468,6 @@ impl Panel {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child("无法检测其他应用是否使用双击 Ctrl；同时触发时，请关闭其中一方，或改用划词组合快捷键。"),
-                        ),
-                    v_flex()
-                        .child(instant_toggle(
-                            &m,
-                            "划词悬浮微图标",
-                            hk.selection_badge,
-                            |s, v| s.hotkeys.selection_badge = v,
-                        ))
-                        .when(hk.selection_badge, |col| {
-                            col.child(instant_toggle(
-                                &m,
-                                "非 UIA 应用文本光标兜底（仅点击微图标时取词）",
-                                hk.selection_badge_ibeam,
-                                |s, v| s.hotkeys.selection_badge_ibeam = v,
-                            ))
-                            .child(
-                                div()
-                                    .pb_2()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("在不支持无障碍接口的应用中，检测到文本光标（I-Beam）拖选或双击时显示微图标；平时不触碰剪贴板，点击后才取词。"),
-                            )
-                        }),
-                    v_flex()
-                        .py_2()
-                        .gap_1()
-                        .child("划词免打扰应用名单")
-                        .child(excluded)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("仅在名单中的应用位于前台时停用自动划词，不能解决其他应用的全局手势冲突。"),
                         ),
                 ],
                 cx,
@@ -5138,6 +5236,17 @@ mod tests {
         assert!(catalog_scenarios("生词本").contains(&Scenario::Data));
         assert_eq!(catalog_scenarios("camel"), vec![Scenario::Developer]);
         assert!(catalog_scenarios("原地替换").contains(&Scenario::SelectionReplace));
+        for query in ["微图标", "工具栏", "I-Beam", "排除应用", "跟随划词"] {
+            assert_eq!(
+                catalog_scenarios(query),
+                [Scenario::SelectionReplace],
+                "{query}"
+            );
+        }
+        assert_eq!(
+            Scenario::from_tab(SettingsTab::Selection, Scenario::Appearance),
+            Scenario::SelectionReplace
+        );
         assert!(catalog_scenarios("markdown").contains(&Scenario::SelectionReplace));
         let capture = catalog_scenarios("截图");
         assert!(capture.contains(&Scenario::CaptureOcr));

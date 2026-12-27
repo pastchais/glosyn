@@ -220,6 +220,7 @@ fn local_session_never_replays_queued_selection_into_an_ordinary_panel() {
     let late = receive(&app);
     app.end_local_session();
     app.show_bubble(Some("ordinary".into()));
+    app.submit();
     app.bubble.pinned = true;
     assert!(app.pin_follow_active());
     app.handle_app_event(late);
@@ -253,10 +254,16 @@ fn local_session_clears_private_badge_in_single_process_mode() {
     let mut app = GlosynApp::for_test();
     app.set_local_session(Some(uuid::Uuid::new_v4()));
     app.mode = Mode::Badge;
-    app.badge.text = "private text".into();
+    app.badge = Some(BadgeState {
+        selection: BadgeSelection::new(0, Some("private text".into())),
+        frame: platform::NativeBadgeFrame::micro_for_test(0, 0, 30),
+        expires: Instant::now() + BADGE_LIFETIME,
+        anchor: (0, 0),
+        scale: 1.0,
+    });
     app.end_local_session();
     assert_eq!(app.mode, Mode::Hidden);
-    assert!(app.badge.text.is_empty());
+    assert!(app.badge.is_none());
 }
 
 #[test]
@@ -335,6 +342,40 @@ fn follow_selection_updates_minimal_source_without_unpinning_or_repositioning() 
     assert_eq!(app.bubble.source, "hello");
     assert!(app.minimal.pinned);
     assert_eq!(app.window_position, Some((80, 120)));
+}
+
+#[test]
+fn follow_selection_skips_pending_duplicates_and_protects_edits_and_recovery() {
+    let mut app = GlosynApp::for_test();
+    app.runtime = Some(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    );
+    app.settings.history_enabled = false;
+    app.settings.pin_follow_selection = true;
+    app.settings.services.enabled = vec![Service::Google.name()];
+    app.mode = Mode::Bubble;
+    app.bubble.pinned = true;
+    app.follow_selected_text("first".into(), 0);
+    let next = app.next_run_id;
+    app.follow_selected_text("  first ".into(), 0);
+    assert_eq!(app.next_run_id, next);
+    app.follow_selected_text("second".into(), 0);
+    assert_eq!(app.next_run_id, next + 1);
+    app.clipboard_restoring = true;
+    app.follow_selected_text("third".into(), 0);
+    assert_eq!(app.bubble.source, "second");
+    app.clipboard_restoring = false;
+    app.bubble.composing = true;
+    app.follow_selected_text("third".into(), 0);
+    assert_eq!(app.bubble.source, "second");
+    app.bubble.composing = false;
+    app.on_source_edited("manual".into());
+    app.follow_selected_text("third".into(), 0);
+    assert_eq!(app.bubble.source, "manual");
+    assert!(app.bubble.dirty && app.bubble.pinned);
+    assert_eq!(app.next_run_id, next + 1);
 }
 
 #[test]
@@ -1433,7 +1474,7 @@ fn cancelled_selection_never_opens_a_result_or_recovery_prompt() {
     app.request_hide();
     // Cancellation is checked before querying UIA or touching the clipboard.
     assert_eq!(
-        selection::capture_selected_text(0, 0, &cancel),
+        selection::capture_selected_text_detailed(0, 0, &cancel),
         Err(selection::CaptureError::Cancelled)
     );
     app.handle_app_event(AppEvent::Selection {
@@ -3611,6 +3652,7 @@ fn replacement_preview_keeps_manual_direction_and_ignores_cancelled_events() {
     app.close_panel();
     app.handle_app_event(AppEvent::ReplacementCaptured {
         seq: first,
+        intent: SelectionIntent::Replace,
         result: Ok(capture()),
     });
     app.handle_app_event(AppEvent::ReplacementFinished {

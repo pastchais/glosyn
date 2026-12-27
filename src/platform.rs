@@ -5,6 +5,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+mod toolbar;
+pub(crate) use crate::config::BadgeAction;
+pub(crate) use toolbar::{BadgeClick, NativeBadgeFrame};
+use toolbar::{Selected, Surface};
+
 #[cfg(not(test))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -753,17 +758,18 @@ fn is_glosyn_handoff_image(path: &std::path::Path, current_exe_name: Option<&str
 
 static MAIN_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static NATIVE_BADGE: AtomicIsize = AtomicIsize::new(0);
-type BadgeClickHandler = Arc<dyn Fn() + Send + Sync>;
+type BadgeClickHandler = Arc<dyn Fn(BadgeClick) + Send + Sync>;
+type BadgeHoverHandler = Arc<dyn Fn() + Send + Sync>;
 type BadgeFrameCache = std::collections::HashMap<(bool, u32), Vec<u8>>;
-type NativeBadgeFrame = (i32, i32, u32, bool);
 static BADGE_CLICK_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
-static BADGE_MENU_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
-static BADGE_HOVER_HANDLER: OnceLock<Mutex<Option<BadgeClickHandler>>> = OnceLock::new();
+static BADGE_HOVER_HANDLER: OnceLock<Mutex<Option<BadgeHoverHandler>>> = OnceLock::new();
 static BADGE_HOVER_TRACKING: AtomicBool = AtomicBool::new(false);
 static BADGE_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BADGE_FRAMES: OnceLock<Mutex<BadgeFrameCache>> = OnceLock::new();
 static BADGE_CLASS: OnceLock<bool> = OnceLock::new();
-static NATIVE_BADGE_FRAME: OnceLock<Mutex<Option<NativeBadgeFrame>>> = OnceLock::new();
+static NATIVE_BADGE_FRAME: Mutex<Option<NativeBadgeFrame>> = Mutex::new(None);
+static BADGE_HOVER: Mutex<Option<BadgeClick>> = Mutex::new(None);
+static BADGE_PRESS: Mutex<Option<BadgeClick>> = Mutex::new(None);
 
 pub fn set_main_window(hwnd: isize) {
     MAIN_WINDOW.store(hwnd, std::sync::atomic::Ordering::Release);
@@ -773,26 +779,18 @@ pub fn main_window() -> isize {
     MAIN_WINDOW.load(std::sync::atomic::Ordering::Acquire)
 }
 
-pub fn set_badge_click_handler(handler: impl Fn() + Send + Sync + 'static) {
+pub fn set_badge_click_handler(handler: impl Fn(BadgeClick) + Send + Sync + 'static) {
     let handlers = BADGE_CLICK_HANDLER.get_or_init(|| Mutex::new(None));
     if let Ok(mut current) = handlers.lock() {
         *current = Some(Arc::new(handler));
     }
 }
 
-pub fn set_badge_menu_handler(handler: impl Fn() + Send + Sync + 'static) {
-    if let Ok(mut current) = BADGE_MENU_HANDLER.get_or_init(|| Mutex::new(None)).lock() {
-        *current = Some(Arc::new(handler));
-    }
-}
-
 pub fn clear_badge_click_handler() {
-    for slot in [&BADGE_CLICK_HANDLER, &BADGE_MENU_HANDLER] {
-        if let Some(handlers) = slot.get()
-            && let Ok(mut handler) = handlers.lock()
-        {
-            *handler = None;
-        }
+    if let Some(handlers) = BADGE_CLICK_HANDLER.get()
+        && let Ok(mut handler) = handlers.lock()
+    {
+        *handler = None;
     }
 }
 
@@ -832,12 +830,29 @@ pub fn pump_thread_messages() -> bool {
     true
 }
 
-pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), String> {
+pub fn show_native_badge(frame: &NativeBadgeFrame) -> Result<(), String> {
+    if NATIVE_BADGE.load(Ordering::Acquire) != 0
+        && NATIVE_BADGE_FRAME
+            .lock()
+            .is_ok_and(|current| current.as_ref() == Some(frame))
+    {
+        set_main_window(NATIVE_BADGE.load(Ordering::Acquire));
+        return Ok(());
+    }
+    *BADGE_HOVER.lock().map_err(|_| "划词悬停状态不可用。")? = None;
+    *BADGE_PRESS.lock().map_err(|_| "划词点击状态不可用。")? = None;
+    draw_native_badge(frame, None)?;
+    *NATIVE_BADGE_FRAME
+        .lock()
+        .map_err(|_| "划词窗口状态不可用。")? = Some(frame.clone());
+    Ok(())
+}
+
+fn draw_native_badge(frame: &NativeBadgeFrame, hover: Option<BadgeClick>) -> Result<(), String> {
     use windows::Win32::Foundation::{HWND, POINT, SIZE};
     use windows::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ,
-        SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
@@ -846,17 +861,9 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
     };
     use windows::core::PCWSTR;
 
-    if size == 0 {
-        return Err("原生微图标尺寸无效。".into());
-    }
-    if NATIVE_BADGE.load(Ordering::Acquire) != 0
-        && NATIVE_BADGE_FRAME
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .is_ok_and(|frame| *frame == Some((x, y, size, dark)))
-    {
-        set_main_window(NATIVE_BADGE.load(Ordering::Acquire));
-        return Ok(());
+    let (left, top, width, height) = (frame.left, frame.top, frame.width, frame.height);
+    if width <= 0 || height <= 0 {
+        return Err("划词窗口尺寸无效。".into());
     }
     register_badge_class()?;
     let hwnd = if let Some(hwnd) =
@@ -874,10 +881,10 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
-                x,
-                y,
-                size as i32,
-                size as i32,
+                left,
+                top,
+                width,
+                height,
                 None,
                 None,
                 None,
@@ -889,24 +896,30 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
         hwnd
     };
 
-    let pixels = {
+    let icon = if frame.micro_icon {
+        let (size, dark) = (height as u32, frame.dark);
         let frames = BADGE_FRAMES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         let mut frames = frames.lock().map_err(|_| "原生微图标缓存不可用。")?;
-        frames
-            .entry((dark, size))
-            .or_insert_with(|| badge_frame(size, dark))
-            .clone()
+        Some(
+            frames
+                .entry((dark, size))
+                .or_insert_with(|| badge_frame(size, dark))
+                .clone(),
+        )
+    } else {
+        None
     };
 
+    let byte_count = (width * height * 4) as usize;
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size as i32,
-            biHeight: -(size as i32),
+            biWidth: width,
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: pixels.len() as u32,
+            biSizeImage: byte_count as u32,
             ..Default::default()
         },
         ..Default::default()
@@ -931,21 +944,18 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
         }
         return Err("原生微图标位图没有像素缓冲区。".into());
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), dib_bits.cast::<u8>(), pixels.len());
+    let surface = Surface(dc);
+    let bitmap = Selected::new(dc, HGDIOBJ(bitmap.0))?;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(dib_bits.cast::<u8>(), byte_count) };
+    if let Some(icon) = icon {
+        pixels.copy_from_slice(&icon);
+    } else {
+        frame.paint(dc, pixels, hover)?;
     }
-    let previous = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
-    if previous.0.is_null() || previous.0 as isize == -1 {
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            let _ = DeleteDC(dc);
-        }
-        return Err("无法选择原生微图标位图。".into());
-    }
-    let destination = POINT { x, y };
+    let destination = POINT { x: left, y: top };
     let dimensions = SIZE {
-        cx: size as i32,
-        cy: size as i32,
+        cx: width,
+        cy: height,
     };
     let source = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
@@ -967,20 +977,17 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
             ULW_ALPHA,
         )
     };
-    unsafe {
-        let _ = SelectObject(dc, previous);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(dc);
-    }
-    update.map_err(|error| format!("无法绘制原生微图标：{error}"))?;
+    drop(bitmap);
+    drop(surface);
+    update.map_err(|error| format!("无法绘制划词窗口：{error}"))?;
     unsafe {
         let positioned = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
-            size as i32,
-            size as i32,
+            left,
+            top,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         if positioned.is_err() {
@@ -989,9 +996,6 @@ pub fn show_native_badge(x: i32, y: i32, size: u32, dark: bool) -> Result<(), St
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     set_main_window(hwnd.0 as isize);
-    if let Ok(mut frame) = NATIVE_BADGE_FRAME.get_or_init(|| Mutex::new(None)).lock() {
-        *frame = Some((x, y, size, dark));
-    }
     Ok(())
 }
 
@@ -1084,26 +1088,18 @@ fn register_badge_class() -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BadgeAction {
-    Translate,
-    Replace,
-    Speak,
-    Lookup,
-    Copy,
+fn badge_menu_action(items: &[BadgeAction], command: i32) -> Option<BadgeAction> {
+    let index = usize::try_from(command).ok()?.checked_sub(1)?;
+    items.get(index).copied()
 }
 
-const BADGE_MENU: [(BadgeAction, &str); 5] = [
-    (BadgeAction::Translate, "翻译"),
-    (BadgeAction::Replace, "原地替换"),
-    (BadgeAction::Speak, "朗读"),
-    (BadgeAction::Lookup, "仅查词"),
-    (BadgeAction::Copy, "复制纯文本"),
-];
-
-fn badge_menu_action(command: i32) -> Option<BadgeAction> {
-    let index = usize::try_from(command).ok()?.checked_sub(1)?;
-    BADGE_MENU.get(index).map(|(action, _)| *action)
+pub fn resolve_badge_click(click: BadgeClick) -> Result<Option<BadgeAction>, String> {
+    let result = match click {
+        BadgeClick::Run(action) => Ok(Some(action)),
+        BadgeClick::Menu => show_badge_menu(),
+    };
+    hide_native_badge();
+    result
 }
 
 pub fn show_badge_menu() -> Result<Option<BadgeAction>, String> {
@@ -1118,17 +1114,21 @@ pub fn show_badge_menu() -> Result<Option<BadgeAction>, String> {
     if raw == 0 || !BADGE_MENU_ACTIVE.load(Ordering::Acquire) {
         return Ok(None);
     }
+    let items = NATIVE_BADGE_FRAME
+        .lock()
+        .map_err(|_| "划词窗口状态不可用。")?
+        .as_ref()
+        .ok_or("划词菜单已关闭。")?
+        .menu
+        .clone();
     let owner = HWND(raw as *mut core::ffi::c_void);
     let mut point = POINT::default();
     unsafe {
         GetCursorPos(&mut point).map_err(|error| error.to_string())?;
         let menu = CreatePopupMenu().map_err(|error| error.to_string())?;
-        let populated = BADGE_MENU
-            .iter()
-            .enumerate()
-            .try_for_each(|(index, (_, label))| {
-                AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(*label))
-            });
+        let populated = items.iter().enumerate().try_for_each(|(index, action)| {
+            AppendMenuW(menu, MF_STRING, index + 1, &HSTRING::from(action.label()))
+        });
         let selected = populated.map(|()| {
             TrackPopupMenu(
                 menu,
@@ -1142,7 +1142,7 @@ pub fn show_badge_menu() -> Result<Option<BadgeAction>, String> {
         });
         DestroyMenu(menu).map_err(|error| error.to_string())?;
         selected
-            .map(|command| badge_menu_action(command.0))
+            .map(|command| badge_menu_action(&items, command.0))
             .map_err(|error| format!("无法创建划词菜单：{error}"))
     }
 }
@@ -1162,6 +1162,41 @@ fn badge_can_prewarm(tracking: bool, menu_active: bool) -> bool {
     tracking && !menu_active
 }
 
+fn badge_hit(position: isize) -> Option<BadgeClick> {
+    let horizontal = position as i16 as i32;
+    let vertical = (position >> 16) as i16 as i32;
+    NATIVE_BADGE_FRAME
+        .lock()
+        .ok()?
+        .as_ref()?
+        .hit(horizontal, vertical)
+}
+
+fn update_badge_hover(next: Option<BadgeClick>) {
+    let Ok(mut hover) = BADGE_HOVER.lock() else {
+        return;
+    };
+    if *hover == next {
+        return;
+    }
+    *hover = next;
+    drop(hover);
+    let frame = NATIVE_BADGE_FRAME
+        .lock()
+        .ok()
+        .and_then(|current| current.clone());
+    if let Some(frame) = frame
+        && !frame.micro_icon
+        && let Err(error) = draw_native_badge(&frame, next)
+    {
+        crate::diagnostics::warn(
+            crate::diagnostics::Category::Trigger,
+            "toolbar_redraw_failed",
+            serde_json::json!({ "reason": error }),
+        );
+    }
+}
+
 unsafe extern "system" fn native_badge_window_proc(
     hwnd: windows::Win32::Foundation::HWND,
     message: u32,
@@ -1170,13 +1205,28 @@ unsafe extern "system" fn native_badge_window_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, KillTimer, MA_NOACTIVATE, SetTimer, WM_DESTROY, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+        DefWindowProcW, KillTimer, MA_NOACTIVATE, SetTimer, WM_DESTROY, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     };
 
     const HOVER_TIMER_ID: usize = 1;
     const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
 
+    if message == WM_LBUTTONDOWN {
+        if let Ok(mut press) = BADGE_PRESS.lock() {
+            *press = badge_hit(lparam.0);
+        }
+        return LRESULT(0);
+    }
+    if message == WM_MOUSEMOVE && !badge_menu_active() {
+        update_badge_hover(badge_hit(lparam.0));
+    }
+    if message == WM_MOUSELEAVE_MESSAGE {
+        update_badge_hover(None);
+        if let Ok(mut press) = BADGE_PRESS.lock() {
+            *press = None;
+        }
+    }
     if message == WM_MOUSEMOVE
         && !BADGE_MENU_ACTIVE.load(Ordering::Acquire)
         && wparam.0 & 0x0002 == 0
@@ -1223,19 +1273,22 @@ unsafe extern "system" fn native_badge_window_proc(
     }
 
     if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP) {
-        let slot = if message == WM_RBUTTONUP {
-            &BADGE_MENU_HANDLER
+        let click = if message == WM_RBUTTONUP {
+            BadgeClick::Menu
         } else {
-            &BADGE_CLICK_HANDLER
+            let pressed = BADGE_PRESS.lock().ok().and_then(|mut press| press.take());
+            let Some(hit) = badge_hit(lparam.0).filter(|hit| Some(*hit) == pressed) else {
+                return LRESULT(0);
+            };
+            hit
         };
-        if let Some(handler) = slot
+        if let Some(handler) = BADGE_CLICK_HANDLER
             .get()
             .and_then(|handlers| handlers.lock().ok())
             .and_then(|handler| handler.clone())
-            && !BADGE_MENU_ACTIVE.load(Ordering::Acquire)
+            && !BADGE_MENU_ACTIVE.swap(true, Ordering::AcqRel)
         {
-            BADGE_MENU_ACTIVE.store(message == WM_RBUTTONUP, Ordering::Release);
-            handler();
+            handler(click);
         }
         return LRESULT(0);
     }
@@ -1265,9 +1318,7 @@ pub fn hide_native_badge() {
     let raw = NATIVE_BADGE.swap(0, Ordering::AcqRel);
     BADGE_MENU_ACTIVE.store(false, Ordering::Release);
     BADGE_HOVER_TRACKING.store(false, Ordering::Release);
-    if let Some(frame) = NATIVE_BADGE_FRAME.get()
-        && let Ok(mut frame) = frame.lock()
-    {
+    if let Ok(mut frame) = NATIVE_BADGE_FRAME.lock() {
         *frame = None;
     }
     if raw != 0 {
@@ -1575,35 +1626,6 @@ pub(crate) fn compose_snip_overlay(
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::*;
     use windows::core::w;
-
-    struct Surface(HDC);
-    impl Drop for Surface {
-        fn drop(&mut self) {
-            let _ = unsafe { DeleteDC(self.0) };
-        }
-    }
-    struct Selected(HDC, HGDIOBJ, HGDIOBJ);
-    impl Selected {
-        fn new(dc: HDC, object: HGDIOBJ) -> Result<Self, String> {
-            if object.is_invalid() {
-                return Err("无法创建叠字绘图资源".into());
-            }
-            let previous = unsafe { SelectObject(dc, object) };
-            if previous.is_invalid() {
-                let _ = unsafe { DeleteObject(object) };
-                return Err("无法选入叠字绘图资源".into());
-            }
-            Ok(Self(dc, previous, object))
-        }
-    }
-    impl Drop for Selected {
-        fn drop(&mut self) {
-            unsafe {
-                SelectObject(self.0, self.1);
-                let _ = DeleteObject(self.2);
-            }
-        }
-    }
 
     let (width, height, pixels) = frame_pixels(frame)?;
     if blocks.is_empty() || pixels.len() > 64 * 1024 * 1024 {
@@ -2655,7 +2677,11 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             state.update_label.as_deref().unwrap_or("检查更新…")
         });
         let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
-        let pause_text = to_wide("暂停自动划词（免打扰）");
+        let pause_text = to_wide(if state.selection_paused {
+            "恢复自动划词"
+        } else {
+            "暂停自动划词"
+        });
         let pin_follow_label = if state.pin_follow_selection && state.selection_paused {
             "固定窗口跟随划词（已暂停）"
         } else {
@@ -2734,14 +2760,9 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             TRAY_CMD_TOGGLE_MINIMAL as usize,
             PCWSTR(minimal_text.as_ptr()),
         );
-        let pause_flags = if state.selection_paused {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
         let _ = AppendMenuW(
             menu,
-            pause_flags,
+            MF_STRING,
             TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
             PCWSTR(pause_text.as_ptr()),
         );
@@ -2891,14 +2912,21 @@ mod tests {
     fn badge_menu_routes_every_item_and_ignores_cancel() {
         use super::{BadgeAction, badge_menu_action};
 
-        assert_eq!(badge_menu_action(0), None);
-        assert_eq!(badge_menu_action(-1), None);
-        assert_eq!(badge_menu_action(1), Some(BadgeAction::Translate));
-        assert_eq!(badge_menu_action(2), Some(BadgeAction::Replace));
-        assert_eq!(badge_menu_action(3), Some(BadgeAction::Speak));
-        assert_eq!(badge_menu_action(4), Some(BadgeAction::Lookup));
-        assert_eq!(badge_menu_action(5), Some(BadgeAction::Copy));
-        assert_eq!(badge_menu_action(6), None);
+        let items = [
+            BadgeAction::Copy,
+            BadgeAction::Polish,
+            BadgeAction::Lookup,
+            BadgeAction::Translate,
+            BadgeAction::Replace,
+            BadgeAction::Speak,
+            BadgeAction::Customize,
+        ];
+        assert_eq!(badge_menu_action(&items, 0), None);
+        assert_eq!(badge_menu_action(&items, -1), None);
+        for (index, action) in items.iter().enumerate() {
+            assert_eq!(badge_menu_action(&items, index as i32 + 1), Some(*action));
+        }
+        assert_eq!(badge_menu_action(&items, 8), None);
     }
 
     use super::*;

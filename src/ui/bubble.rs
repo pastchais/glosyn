@@ -1152,18 +1152,58 @@ impl Panel {
         Some((trigger, list))
     }
 
-    fn replacement_actions(&self, mut dock: Div, m: &GlosynApp, cx: &Context<Self>) -> Div {
+    fn replacement_actions(
+        &self,
+        mut dock: Div,
+        m: &GlosynApp,
+        edit_blocked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         if self.replacement_editor.is_some() {
+            let (label, finish) = if m.replacement_read_only() {
+                (
+                    if m.replacement_bilingual() {
+                        "复制双语"
+                    } else {
+                        "复制"
+                    },
+                    FinishEdit::Copy,
+                )
+            } else {
+                (
+                    if m.replacement_bilingual() {
+                        "保存并替换双语"
+                    } else {
+                        "保存并替换"
+                    },
+                    FinishEdit::Replace,
+                )
+            };
             return dock
+                .flex_wrap()
+                .child(
+                    command("discard-edit", "取消  Esc")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.finish_editing_replacement(FinishEdit::Discard, w, cx)
+                        })),
+                )
                 .child(drag_gap())
-                .child(command("discard-edit", "取消编辑  Esc").ghost().on_click(
-                    cx.listener(|this, _, w, cx| this.finish_editing_replacement(false, w, cx)),
-                ))
-                .child(command("save-edit", "完成  Ctrl+Enter").primary().on_click(
-                    cx.listener(|this, _, w, cx| this.finish_editing_replacement(true, w, cx)),
-                ));
+                .child(
+                    command("save-edit", "完成编辑  Ctrl+Enter").on_click(cx.listener(
+                        |this, _, w, cx| this.finish_editing_replacement(FinishEdit::Save, w, cx),
+                    )),
+                )
+                .child(
+                    command("commit-edit", label)
+                        .primary()
+                        .disabled(edit_blocked)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.finish_editing_replacement(finish, w, cx)
+                        })),
+                );
         }
-        let copy_only = m.replacement_copy_only();
+        let copy_only = m.replacement_read_only();
         if !copy_only && let Some(text) = m.replacement_text() {
             dock = dock.child(self.copy_feedback_button(
                 "replace-copy",
@@ -1183,34 +1223,32 @@ impl Panel {
                     })),
             );
         }
-        let accept = action(&self.model, GlosynApp::accept_replacement);
         let bilingual = m.replacement_bilingual();
         let confirm = if copy_only {
             self.copy_label_button(
                 "confirm-replace".into(),
                 if bilingual {
                     "复制双语  Enter"
+                } else if m.replacement_polishing() {
+                    "复制  Enter"
                 } else {
                     "复制译文  Enter"
                 },
                 GlosynApp::copy_replacement,
                 cx,
             )
+            .disabled(!m.replacement_copy_only())
         } else {
-            let label = if bilingual {
-                if m.replacement_uses_paste_fallback() {
-                    "粘贴双语  Enter"
-                } else {
-                    "替换双语  Enter"
-                }
-            } else if m.replacement_uses_paste_fallback() {
-                "粘贴替换  Enter"
+            let label = if m.replacement_polishing() {
+                "采用  Enter"
+            } else if bilingual {
+                "替换双语  Enter"
             } else {
                 "替换  Enter"
             };
             command("confirm-replace", label)
                 .disabled(!m.can_replace())
-                .on_click(accept)
+                .on_click(action(&self.model, GlosynApp::confirm_replacement))
         };
         dock.child(drag_gap())
             .child(
@@ -1356,7 +1394,8 @@ impl Panel {
                 .pb(px(12.))
                 .gap_2()
                 .text_size(rems(15. / 14.));
-            if !m.replacing()
+            if self.replacement_editor.is_none()
+                && !m.replacement_writing()
                 && m.minimal.ocr_text.is_none()
                 && let Some(chip) = scene_chip(&model, m, "mini", cx)
             {
@@ -1407,9 +1446,7 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::toggle_replacement_options)),
                         ),
                 );
-                let source = if polishing {
-                    "润色"
-                } else if m.bubble.source_mixed {
+                let source = if m.bubble.source_mixed {
                     "混合文本"
                 } else if m.bubble.detected.is_empty() {
                     "待确认"
@@ -1422,8 +1459,26 @@ impl Panel {
                     .px_3()
                     .pb_2()
                     .text_sm()
-                    .child(source)
-                    .child(if polishing { "·" } else { "→" })
+                    .child(
+                        command("replace-translate", "翻译")
+                            .ghost()
+                            .selected(!polishing)
+                            .disabled(locked)
+                            .on_click(action(&model, |app| app.set_replacement_polish(false))),
+                    )
+                    .child(
+                        command("replace-polish", "润色")
+                            .ghost()
+                            .selected(polishing)
+                            .disabled(locked || !m.can_polish_replacement())
+                            .tooltip(if m.can_polish_replacement() {
+                                "用原文语种润色"
+                            } else {
+                                "请先启用支持润色的服务"
+                            })
+                            .on_click(action(&model, |app| app.set_replacement_polish(true))),
+                    )
+                    .when(!polishing, |route| route.child(source).child("→"))
                     .child(choice(
                         command(
                             "replace-language",
@@ -1450,19 +1505,6 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::toggle_replacement_target)),
                         )
                     });
-                let polish_tip = if m.can_polish_replacement() {
-                    "用原文语种润色，再次点击恢复翻译"
-                } else {
-                    "同语种润色需启用 Bilibili 或大模型服务"
-                };
-                let route = route.child(
-                    command("replace-polish", "润色")
-                        .ghost()
-                        .selected(m.replacement_polishing())
-                        .disabled(locked || !m.can_polish_replacement())
-                        .tooltip(polish_tip)
-                        .on_click(action(&model, GlosynApp::toggle_replacement_polish)),
-                );
                 top = top.child(route);
                 if expanded {
                     let tone_service = m.replacement_tone_service_label();
@@ -1846,20 +1888,26 @@ impl Panel {
                             .pb_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("确认后将通过受保护剪贴板写回原窗口，可用 Ctrl+Z 撤销"),
+                            .child("通过受保护的剪贴板粘贴到原选区"),
                     );
                 }
-                if let Some(issue) = m.replacement_issue() {
+                let issue = if let Some(editor) = &self.replacement_editor {
+                    m.replacement_edit_issue(editor.key, &editor.input.read(cx).value())
+                } else {
+                    m.replacement_issue().map(str::to_owned)
+                };
+                let edit_blocked = issue.is_some();
+                if let Some(issue) = issue {
                     bottom = bottom.child(
                         div()
                             .px_3()
                             .pb_2()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(issue.to_owned()),
+                            .child(issue),
                     );
                 }
-                bottom = bottom.child(self.replacement_actions(dock, m, cx));
+                bottom = bottom.child(self.replacement_actions(dock, m, edit_blocked, cx));
             } else {
                 let gap = drag_gap().on_mouse_down(
                     MouseButton::Left,
@@ -4457,13 +4505,13 @@ fn follow_button(model: &Entity<GlosynApp>, enabled: bool, paused: bool, cx: &Ap
         let next = !m.settings.pin_follow_selection;
         m.apply_instant_setting(|settings| settings.pin_follow_selection = next);
     });
-    if enabled && paused {
-        command("pin-follow", "跟随(停)")
+    if paused {
+        command("pin-follow", "恢复划词")
             .ghost()
             .flex_shrink_0()
             .bg(cx.theme().secondary)
             .text_color(cx.theme().muted_foreground)
-            .tooltip("自动划词已被托盘免打扰暂停，点击立即恢复划词")
+            .tooltip("恢复自动划词")
             .on_click(action(model, GlosynApp::toggle_pause_selection))
     } else if enabled {
         command("pin-follow", "跟随")
@@ -4658,19 +4706,7 @@ fn frequent_lookup_banner(
 }
 
 fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> Option<Div> {
-    if !m.settings.app_scene_presets {
-        return None;
-    }
-    let scene = m.bubble.active_scene.as_ref()?;
-    let mut parts = vec![scene.label.clone(), scene.app_name.clone()];
-    if let Some(target) = scene.target_language.as_deref() {
-        parts.push(format!("→ {}", languages::short_name(target)));
-    }
-    match scene.replacement_policy {
-        config::ReplacementPolicy::Auto => {}
-        config::ReplacementPolicy::AlwaysPreview => parts.push("仅预览".into()),
-        config::ReplacementPolicy::CopyOnly => parts.push("仅复制".into()),
-    }
+    let label = m.active_scene_label()?;
     Some(
         row()
             .gap_1()
@@ -4682,10 +4718,10 @@ fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> O
                     .rounded(px(6.))
                     .bg(cx.theme().accent)
                     .text_color(cx.theme().accent_foreground)
-                    .child(parts.join(" · ")),
+                    .child(label),
             )
             .child(
-                tool(format!("clear-scene-{id}"), "x", "关闭当前应用场景")
+                tool(format!("clear-scene-{id}"), "x", "本次停用应用场景")
                     .on_click(action(model, GlosynApp::clear_active_scene)),
             ),
     )

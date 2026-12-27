@@ -329,14 +329,7 @@ fn bounded_uia_query(
 
 fn try_capture_via_native_edit(target: isize) -> Option<String> {
     let control = focused_control(target)?;
-    let class = crate::platform::window_class_name(control)?.to_ascii_lowercase();
-    let rich = matches!(
-        class.as_str(),
-        "richedit20w" | "richedit50w" | "richeditd2dpt"
-    ) || class.starts_with("windowsforms10.richedit");
-    if !(rich || class == "edit" || class.starts_with("windowsforms10.edit.")) {
-        return None;
-    }
+    let rich = replacement::native_edit_kind(control)?;
     replacement::read_native_selection(control, rich)
 }
 
@@ -550,6 +543,9 @@ fn try_capture_via_uia(
     };
 
     let candidates = if let Ok(element) = unsafe { uia.GetFocusedElement() } {
+        if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
+            return None;
+        }
         collect_ancestors(element)
     } else {
         vec![root.clone()]
@@ -566,6 +562,9 @@ fn try_capture_via_uia(
         && !expired()
         && let Ok(at_point) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
     {
+        if unsafe { at_point.CurrentIsPassword() }.ok()?.as_bool() {
+            return None;
+        }
         let point_candidates = collect_ancestors(at_point);
         for element in &point_candidates {
             if expired() {
@@ -740,7 +739,7 @@ fn finish_copy(backup: Backup, stamp: ClipboardStamp, owner: HWND) -> Result<(),
         .map_err(|err| CaptureError::RecoveryRequired(keep_backup(backup, &err)))
 }
 
-fn focused_control(target: isize) -> Option<isize> {
+pub(crate) fn focused_control(target: isize) -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
     };
@@ -1176,20 +1175,16 @@ fn send_ctrl_c() -> u32 {
     send_ctrl_key(VK_C)
 }
 
-/// Capture selection without accepting results from a cancelled or changed target.
-/// Once Ctrl+C is sent, cancellation still runs clipboard cleanup.
-#[allow(dead_code)]
-pub fn capture_selected_text(
+pub(crate) fn capture_for_follow(
     target: isize,
-    clipboard_owner: isize,
     cancelled: &CaptureCancellation,
 ) -> Result<String, CaptureError> {
-    capture_selected_text_detailed(target, clipboard_owner, cancelled).map(|r| r.text)
+    let exe = crate::platform::process_executable_name(target);
+    bounded_uia_query(target, exe.as_deref(), None, cancelled)
+        .filter(|text| !text.trim().is_empty() && text.trim().chars().count() <= 4_000)
+        .ok_or(CaptureError::Cancelled)
 }
 
-/// Same as `capture_selected_text`, but preserves a captured selection even if
-/// post-capture clipboard restoration hit a transient conflict, surfacing a
-/// non-blocking recovery warning instead of discarding the translation.
 pub fn capture_selected_text_detailed(
     target: isize,
     clipboard_owner: isize,
@@ -1213,6 +1208,7 @@ pub fn capture_selected_text_detailed(
     }
     let cursor = crate::screen::cursor_position();
     let target_exe = crate::platform::process_executable_name(target);
+    let original_focus = focused_control(target);
     if let Some(text) = bounded_uia_query(target, target_exe.as_deref(), cursor, cancelled) {
         return if cancelled.is_cancelled() || foreground_changed() {
             Err(CaptureError::Cancelled)
@@ -1321,7 +1317,24 @@ pub fn capture_selected_text_detailed(
     if unsafe { GetClipboardSequenceNumber() } != before_sequence {
         return Err("剪贴板已改变，请重新划词。".into());
     }
-    let focus_pid = focused_control(target).map_or(0, crate::platform::window_process_id);
+    let control = focused_control(target).ok_or(CaptureError::Cancelled)?;
+    if original_focus.is_some_and(|original| original != control) {
+        return Err(CaptureError::Cancelled);
+    }
+    if replacement::native_edit_kind(control).is_some() {
+        replacement::verify_native_field(control)?;
+    }
+    let focus_pid = crate::platform::window_process_id(control);
+    if focus_pid == 0
+        || focus_pid == std::process::id()
+        || crate::platform::window_process_id(target) != target_pid
+        || crate::platform::foreground_window() != target
+        || focused_control(target) != Some(control)
+        || cancelled.is_cancelled()
+        || unsafe { GetClipboardSequenceNumber() } != before_sequence
+    {
+        return Err(CaptureError::Cancelled);
+    }
     let sent = send_ctrl_c();
     diagnostics::info(
         diagnostics::Category::Clipboard,

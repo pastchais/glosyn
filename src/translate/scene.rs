@@ -12,6 +12,15 @@ pub struct AppScene {
     pub is_custom: bool,
 }
 
+pub(crate) fn for_window(window: isize, settings: &crate::config::Settings) -> Option<AppScene> {
+    if !settings.app_scene_presets || window == 0 {
+        return None;
+    }
+    let executable = crate::platform::process_executable_name(window)?;
+    let title = crate::platform::window_title(window);
+    detect_scene(&executable, title.as_deref(), &settings.app_scene_rules)
+}
+
 pub fn detect_scene(
     exe_name: &str,
     window_title: Option<&str>,

@@ -3,6 +3,7 @@ use selection::replacement::{Captured, Target};
 
 mod protection;
 
+#[derive(Clone)]
 struct ReplacementText {
     run_id: u64,
     value: String,
@@ -38,6 +39,12 @@ impl ReplacementText {
     }
 }
 
+struct SelectionVariant {
+    key: QueryKey,
+    card: CardState,
+    candidate: ReplacementText,
+}
+
 pub(super) struct Replacement {
     run_id: u64,
     target: Option<Target>,
@@ -51,10 +58,30 @@ pub(super) struct Replacement {
     direct: bool,
     writing: bool,
     issue: Option<&'static str>,
+    policy: config::ReplacementPolicy,
     polish: bool,
+    translation_target: Option<String>,
+    alternate: Option<SelectionVariant>,
     bilingual: bool,
     back_translation: Option<BackTranslation>,
     tone: Option<ToneState>,
+}
+
+impl Replacement {
+    pub(super) fn restore_variant(&mut self, key: QueryKey, run_id: u64) -> Option<CardState> {
+        if self.alternate.as_ref()?.key != key {
+            return None;
+        }
+        let mut variant = self.alternate.take()?;
+        variant.card.run_id = run_id;
+        variant.candidate.run_id = run_id;
+        self.texts.insert(variant.card.service, variant.candidate);
+        Some(variant.card)
+    }
+
+    pub(super) fn clear_variant(&mut self) {
+        self.alternate = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,10 +162,19 @@ impl Drop for ToneState {
 
 impl GlosynApp {
     pub(super) fn capture_replacement(&mut self) {
-        self.capture_replacement_from(platform::foreground_window(), None);
+        self.capture_replacement_from(
+            platform::foreground_window(),
+            None,
+            SelectionIntent::Replace,
+        );
     }
 
-    pub(super) fn capture_replacement_from(&mut self, root: isize, badge: Option<BadgeSelection>) {
+    pub(super) fn capture_replacement_from(
+        &mut self,
+        root: isize,
+        badge: Option<BadgeSelection>,
+        intent: SelectionIntent,
+    ) {
         if self.replacement_writing()
             || !trigger::window_allowed(&build_trigger_config(&self.settings), root)
         {
@@ -159,17 +195,30 @@ impl GlosynApp {
         let tx = self.event_sender();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let result = if badge.is_some_and(|selection| !selection.is_current()) {
-                Err(selection::CaptureError::Cancelled)
-            } else {
-                selection::replacement::capture(root, owner, epoch, &cancelled)
+            let result = match badge {
+                Some(selection) if selection.cursor.is_some() => {
+                    selection::replacement::capture_badge(&selection, owner, &cancelled)
+                }
+                Some(selection) if !selection.is_current() => {
+                    Err(selection::CaptureError::Cancelled)
+                }
+                _ => selection::replacement::capture(root, owner, epoch, &cancelled),
             };
-            let _ = tx.send(AppEvent::ReplacementCaptured { seq, result });
+            let _ = tx.send(AppEvent::ReplacementCaptured {
+                seq,
+                intent,
+                result,
+            });
             wake.send();
         });
     }
 
+    #[cfg(test)]
     pub(super) fn preview_replacement(&mut self, captured: Captured) {
+        self.preview_selection(captured, SelectionIntent::Replace);
+    }
+
+    pub(super) fn preview_selection(&mut self, captured: Captured, intent: SelectionIntent) {
         if captured.text.trim().is_empty() {
             return;
         }
@@ -182,8 +231,6 @@ impl GlosynApp {
             .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
         let first_run = self.next_run_id;
         let warning = captured.warning;
-        let default_issue = (captured.target.is_none() && warning.is_none())
-            .then_some("选区只读或无法验证，请复制译文。");
         // Replacement previews require translation-only queries; keep the marker
         // in place so the initial query and any cached reroute see it.
         self.clear_replacement_back_translation();
@@ -201,8 +248,11 @@ impl GlosynApp {
             texts: HashMap::new(),
             direct: false,
             writing: false,
-            issue: default_issue,
-            polish: false,
+            issue: None,
+            policy: config::ReplacementPolicy::Auto,
+            polish: intent == SelectionIntent::Polish,
+            translation_target: None,
+            alternate: None,
             bilingual: false,
             back_translation: None,
             tone: None,
@@ -229,16 +279,19 @@ impl GlosynApp {
         };
         if let Some(replacement) = &mut self.replacement {
             replacement.run_id = run_id;
+            replacement.policy = policy;
             if copy_only {
                 replacement.target = None;
-                replacement.issue = Some("已按当前应用规则设为仅复制，请复制译文。");
             }
         }
         // A provider may normalize the source even when it detects the same language.
         if !self.maybe_reroute_same_language() {
             self.sync_replacement_texts();
         }
-        let direct = self.settings.direct_replacement
+        let direct = intent == SelectionIntent::Replace
+            && self.settings.direct_replacement
+            && warning.is_none()
+            && !selection::has_backup()
             && !self.bubble.auto_rerouted
             && !self.replacement_polishing()
             && self.settings.language_pair.is_some()
@@ -405,18 +458,34 @@ impl GlosynApp {
         Some((card.run_id, card.service))
     }
 
-    pub fn edit_replacement(&mut self, key: (u64, Service), text: String) {
-        if self.replacement_key() == Some(key)
-            && let Some(r) = &mut self.replacement
-        {
-            let (task, service) = key;
-            r.texts.insert(
-                service,
-                ReplacementText::new(task, &self.bubble.source, text),
-            );
-            r.tone = None;
-            self.clear_replacement_back_translation();
+    pub fn edit_replacement(&mut self, key: (u64, Service), text: String) -> bool {
+        if self.replacement_key() != Some(key) {
+            return false;
         }
+        let (task, service) = key;
+        let preview = self.replacement.as_mut().unwrap();
+        preview.texts.insert(
+            service,
+            ReplacementText::new(task, &self.bubble.source, text),
+        );
+        preview.tone = None;
+        self.clear_replacement_back_translation();
+        true
+    }
+
+    pub fn replacement_edit_issue(&self, key: (u64, Service), value: &str) -> Option<String> {
+        if self.replacement_key() != Some(key) {
+            return Some("候选已变化，请重新编辑。".into());
+        }
+        if value.trim().is_empty() || value.contains('\0') {
+            return Some("请输入有效内容。".into());
+        }
+        if self.replacement_read_only() {
+            return None;
+        }
+        self.replacement_value_issue(value)
+            .map(str::to_owned)
+            .or_else(|| protection::difference(&self.bubble.source, value))
     }
 
     pub fn replacement_tone_options() -> [(&'static str, &'static str); 4] {
@@ -901,14 +970,25 @@ impl GlosynApp {
     /// Text actually written or copied: translation only by default, or
     /// translation followed by the original when bilingual write-back is on.
     pub fn replacement_output_text(&self) -> Option<String> {
-        let text = self.replacement_text()?;
+        Some(self.replacement_output_for(self.replacement_text()?))
+    }
+
+    fn replacement_output_for(&self, text: &str) -> String {
         if self.replacement_bilingual() {
             let source = self.bubble.source.trim_end();
             if !source.is_empty() && !text.trim().is_empty() {
-                return Some(format!("{}\n\n{source}", text.trim_end()));
+                return format!("{}\n\n{source}", text.trim_end());
             }
         }
-        Some(text.to_owned())
+        text.to_owned()
+    }
+
+    pub(crate) fn copy_replacement_edit(&mut self, key: (u64, Service), text: String) -> bool {
+        if !self.replacement_read_only() || self.replacement_edit_issue(key, &text).is_some() {
+            return false;
+        }
+        let output = self.replacement_output_for(&text);
+        self.copy_text(&output, Some("confirm-replace")) && self.edit_replacement(key, text)
     }
 
     pub fn can_polish_replacement(&self) -> bool {
@@ -1042,30 +1122,69 @@ impl GlosynApp {
         }
     }
 
-    pub fn toggle_replacement_polish(&mut self) {
-        if self.replacement_writing() || self.replacement.is_none() {
+    fn completed_selection_variant(&self) -> Option<SelectionVariant> {
+        let preview = self.current_replacement()?;
+        let run = self.active_run.as_ref()?;
+        let card = self.primary_card()?;
+        let candidate = preview.texts.get(&card.service)?;
+        if !card.complete() || candidate.run_id != card.run_id || preview.tone.is_some() {
+            return None;
+        }
+        Some(SelectionVariant {
+            key: QueryKey::new(&run.request, card.service, &run.settings),
+            card: card.clone(),
+            candidate: candidate.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn toggle_replacement_polish(&mut self) {
+        self.set_replacement_polish(!self.replacement_polishing());
+    }
+
+    pub fn set_replacement_polish(&mut self, polish: bool) {
+        if self.replacement_writing()
+            || self.replacement.is_none()
+            || self.replacement_polishing() == polish
+            || (polish && !self.can_polish_replacement())
+            || !self.begin_translation()
+        {
             return;
         }
-        if self.replacement_polishing() {
-            let direction = self.polish_language();
-            self.replacement.as_mut().unwrap().polish = false;
-            self.bubble.target_lang_manual = false;
-            self.bubble.target_lang = self.settings.translation_target(&direction, "");
-            self.submit();
-            return;
+        let outgoing = self.completed_selection_variant();
+        let direction = self.polish_language();
+        let preview = self.replacement.as_mut().unwrap();
+        let target = if polish {
+            preview.translation_target = self
+                .bubble
+                .target_lang_manual
+                .then(|| self.bubble.target_lang.clone());
+            self.bubble.target_lang_manual = true;
+            direction
+        } else {
+            self.bubble.target_lang_manual = preview.translation_target.is_some();
+            preview
+                .translation_target
+                .take()
+                .unwrap_or_else(|| self.settings.translation_target(&direction, ""))
+        };
+        preview.polish = polish;
+        preview.direct = false;
+        preview.bilingual = false;
+        preview.tone = None;
+        preview.texts.clear();
+        preview.run_id = self.next_run_id;
+        self.translate_text(
+            self.bubble.source.clone(),
+            self.bubble.source_lang.clone(),
+            target,
+            TranslationIntent::Submit,
+            polish,
+            true,
+        );
+        if let Some(preview) = self.replacement.as_mut() {
+            preview.alternate = outgoing;
         }
-        if !self.can_polish_replacement() {
-            return;
-        }
-        let target = self.polish_language();
-        if let Some(replacement) = &mut self.replacement {
-            replacement.polish = true;
-            replacement.direct = false;
-            replacement.bilingual = false;
-        }
-        self.bubble.target_lang = target;
-        self.bubble.target_lang_manual = true;
-        self.submit();
     }
 
     pub fn alternate_replacement_target(&self) -> Option<String> {
@@ -1108,19 +1227,41 @@ impl GlosynApp {
             "chrome" => "Chrome",
             _ => name,
         };
-        if preview.target.is_none() && !preview.writing {
+        if self.replacement_read_only() {
             format!("{label} · 仅复制")
+        } else if preview.policy == config::ReplacementPolicy::AlwaysPreview {
+            format!("{label} · 总是预览")
         } else {
-            format!("写回到 {label} 的原选区")
+            format!("{label} · 原选区")
         }
     }
 
     pub fn replacement_issue(&self) -> Option<&str> {
-        let r = self.replacement.as_ref()?;
-        if r.writing {
+        let preview = self.replacement.as_ref()?;
+        if preview.writing {
             return Some("正在核对原选区…");
         }
+        if let Some(issue) = preview.issue {
+            return Some(issue);
+        }
         let card = self.primary_card()?;
+        if matches!(card.service, Service::Dictionary | Service::SavedResult) {
+            return Some("仅有释义，请复制或启用翻译服务。");
+        }
+        let text = self.replacement_text()?;
+        self.replacement_value_issue(text)
+            .or_else(|| preview.texts.get(&card.service)?.issue.as_deref())
+            .or_else(|| {
+                (self.replacement_read_only()
+                    && preview.policy != config::ReplacementPolicy::CopyOnly)
+                    .then_some("选区只读或无法验证。")
+            })
+    }
+
+    fn replacement_value_issue(&self, text: &str) -> Option<&'static str> {
+        if self.clipboard_restoring || selection::has_backup() {
+            return Some("请先处理剪贴板备份。");
+        }
         if !self.bubble.source_mixed
             && languages::same_language(&self.bubble.detected, &self.bubble.target_lang)
             && !self.replacement_polishing()
@@ -1131,10 +1272,6 @@ impl GlosynApp {
                 "同语种润色需启用 Bilibili 或大模型服务。"
             });
         }
-        if matches!(card.service, Service::Dictionary | Service::SavedResult) {
-            return Some("仅有释义，请复制或启用翻译服务。");
-        }
-        let text = self.replacement_text()?;
         if text.trim().is_empty() || text.contains('\0') {
             return Some("请输入有效译文。");
         }
@@ -1145,20 +1282,26 @@ impl GlosynApp {
                 "译文与原文相同，请核对翻译方向。"
             });
         }
-        r.issue
-            .or_else(|| r.texts.get(&card.service)?.issue.as_deref())
+        None
     }
 
     pub fn can_replace(&self) -> bool {
-        self.current_replacement()
-            .is_some_and(|r| r.target.is_some())
+        !self.local_only()
+            && self.current_replacement().is_some_and(|r| {
+                r.target.is_some() && r.policy != config::ReplacementPolicy::CopyOnly
+            })
             && self.replacement_text().is_some()
             && self.replacement_issue().is_none()
     }
 
+    pub fn replacement_read_only(&self) -> bool {
+        self.replacement
+            .as_ref()
+            .is_some_and(|preview| preview.target.is_none() && !preview.writing)
+    }
+
     pub fn replacement_copy_only(&self) -> bool {
-        self.current_replacement()
-            .is_some_and(|r| r.target.is_none() && !r.writing)
+        self.replacement_read_only()
             && self
                 .replacement_text()
                 .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
@@ -1253,6 +1396,7 @@ impl GlosynApp {
         if !r.writing {
             return;
         }
+        self.selection_cancel = None;
         match result {
             Err(error) => {
                 diagnostics::warn(
@@ -1362,6 +1506,7 @@ mod tests {
         app.badge_capture = Some(badge);
         app.handle_app_event(AppEvent::ReplacementCaptured {
             seq,
+            intent: SelectionIntent::Replace,
             result: Ok(Captured {
                 text: "deferred".into(),
                 target: Some(Target::browser_for_test()),
@@ -1794,6 +1939,320 @@ mod tests {
         assert!(app.replacement_copy_only());
         assert_eq!(app.primary_text(), Some(text.as_str()));
         assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn toolbar_direct_requires_explicit_intent_clear_language_pair_and_verified_editor() {
+        let source = "こんにちは、今日もよろしくお願いします。";
+        for (intent, text, target, enabled, pair, direct) in [
+            (
+                SelectionIntent::Translate,
+                source,
+                Some(Target::edit_for_test()),
+                true,
+                true,
+                false,
+            ),
+            (
+                SelectionIntent::Replace,
+                source,
+                Some(Target::edit_for_test()),
+                false,
+                true,
+                false,
+            ),
+            (
+                SelectionIntent::Replace,
+                source,
+                Some(Target::edit_for_test()),
+                true,
+                false,
+                false,
+            ),
+            (
+                SelectionIntent::Replace,
+                "hello",
+                Some(Target::edit_for_test()),
+                true,
+                true,
+                false,
+            ),
+            (
+                SelectionIntent::Replace,
+                source,
+                Some(Target::browser_for_test()),
+                true,
+                true,
+                false,
+            ),
+            (
+                SelectionIntent::Replace,
+                source,
+                Some(Target::paste_fallback_for_test()),
+                true,
+                true,
+                false,
+            ),
+            (SelectionIntent::Replace, source, None, true, true, false),
+            (
+                SelectionIntent::Replace,
+                source,
+                Some(Target::edit_for_test()),
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let mut app = GlosynApp::for_test();
+            app.runtime = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            );
+            app.settings.history_enabled = false;
+            app.settings.app_scene_presets = false;
+            app.settings.direct_replacement = enabled;
+            app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+            app.settings.language_pair = pair.then(|| languages::LanguagePair {
+                native: "ja".into(),
+                foreign: "fr".into(),
+            });
+            let read_only = target.is_none();
+            app.preview_selection(
+                Captured {
+                    text: text.into(),
+                    target,
+                    warning: None,
+                },
+                intent,
+            );
+            assert_eq!(app.mode == Mode::Hidden, direct);
+            assert_eq!(app.replacement_read_only(), read_only);
+            assert_eq!(app.settings.direct_replacement, enabled);
+            complete(&mut app, Service::IndexTranslate, "Bonjour à tous.");
+            assert_eq!(
+                app.take_replacement_write().map(|(_, _, direct)| direct),
+                (!read_only).then_some(direct)
+            );
+            assert!(app.take_replacement_write().is_none());
+        }
+    }
+
+    #[test]
+    fn toolbar_scene_constraints_survive_style_changes_and_session_dismissal() {
+        let Some(_clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        let window = platform::create_tray_popup_host();
+        let exe = platform::process_executable_name(window).unwrap();
+        for policy in [
+            config::ReplacementPolicy::CopyOnly,
+            config::ReplacementPolicy::AlwaysPreview,
+        ] {
+            let mut app = GlosynApp::for_test();
+            app.runtime = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            );
+            app.settings.history_enabled = false;
+            app.settings.direct_replacement = true;
+            app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+            app.settings.language_pair = Some(languages::LanguagePair {
+                native: "ja".into(),
+                foreign: "fr".into(),
+            });
+            app.settings.app_scene_rules = vec![config::AppSceneRule {
+                app_pattern: exe.clone(),
+                label: "IDE".into(),
+                llm_profile: "technical".into(),
+                target_language: "de".into(),
+                replacement_policy: policy,
+                ..Default::default()
+            }];
+            let original = app.settings.clone();
+            app.previous_foreground = window;
+            app.preview_selection(
+                Captured {
+                    text: "こんにちは、今日もよろしくお願いします。".into(),
+                    target: Some(Target::edit_for_test()),
+                    warning: None,
+                },
+                SelectionIntent::Replace,
+            );
+            assert_eq!(app.bubble.target_lang, "fr");
+            assert_eq!(app.active_scene_label().as_deref(), Some("IDE · 技术"));
+            assert_eq!(app.mode, Mode::Minimal);
+            let copy_only = policy == config::ReplacementPolicy::CopyOnly;
+            let label = if copy_only {
+                "仅复制"
+            } else {
+                "总是预览"
+            };
+            assert!(app.replacement_destination().contains(label));
+            complete(&mut app, Service::IndexTranslate, "Bonjour à tous.");
+            app.set_temp_llm_profile("academic");
+            assert_eq!(app.replacement_copy_only(), copy_only);
+            app.clear_active_scene();
+            assert!(app.bubble.active_scene.is_none());
+            assert!(app.replacement_destination().contains(label));
+            assert_eq!(app.settings, original);
+            assert_eq!(
+                app.take_replacement_write().map(|(_, _, direct)| direct),
+                (!copy_only).then_some(false)
+            );
+        }
+        platform::destroy_window(window);
+    }
+
+    #[test]
+    fn toolbar_read_only_copy_keeps_the_previous_candidate_on_failure() {
+        let Some(mut clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        let mut app = preview_for("See you soon", None);
+        complete(&mut app, Service::Google, "再见");
+        let key = app.replacement_key().unwrap();
+        app.toggle_replacement_bilingual();
+        let copied =
+            selection::with_busy_clipboard(|| app.copy_replacement_edit(key, "回头见".into()));
+        assert!(!copied);
+        assert_eq!(app.replacement_text(), Some("再见"));
+        assert!(!app.copy_feedback_active("confirm-replace"));
+        assert!(app.copy_replacement_edit(key, "回头见".into()));
+        assert_eq!(
+            clipboard.get_text().unwrap().replace("\r\n", "\n"),
+            "回头见\n\nSee you soon"
+        );
+        assert_eq!(app.replacement_text(), Some("回头见"));
+        assert!(app.copy_feedback_active("confirm-replace"));
+        assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn toolbar_edit_rechecks_format_and_never_dispatches_a_stale_candidate() {
+        let mut app = preview_for(
+            "Read [this](https://example.test/a)",
+            Some(Target::edit_for_test()),
+        );
+        complete(
+            &mut app,
+            Service::Google,
+            "阅读[这里](https://example.test/a)",
+        );
+        let key = app.replacement_key().unwrap();
+        let changed = "阅读[此处](https://example.test/b)";
+        assert!(app.replacement_edit_issue(key, changed).is_some());
+        assert!(app.edit_replacement(key, changed.into()));
+        assert!(app.take_replacement_write().is_none());
+        let corrected = "阅读[此处](https://example.test/a)";
+        assert!(app.replacement_edit_issue(key, corrected).is_none());
+        assert!(app.edit_replacement(key, corrected.into()));
+        assert!(!app.replacement_writing());
+        let (_, value, direct) = app.take_replacement_write().unwrap();
+        assert_eq!(value, corrected);
+        assert!(!direct);
+        assert!(!app.edit_replacement(key, "late".into()));
+        assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn toolbar_polish_starts_in_source_language_and_waits_for_adoption() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.direct_replacement = true;
+        app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "ja".into(),
+            foreign: "fr".into(),
+        });
+        app.bubble.detected = "en".into();
+        let first = app.next_run_id;
+        app.preview_selection(
+            Captured {
+                text: "こんにちは、今日もよろしくお願いします。".into(),
+                target: Some(Target::edit_for_test()),
+                warning: None,
+            },
+            SelectionIntent::Polish,
+        );
+        assert_eq!(app.mode, Mode::Minimal);
+        assert_eq!(app.active_run.as_ref().unwrap().id, first);
+        assert!(app.active_run.as_ref().unwrap().request.polish);
+        assert_eq!(app.bubble.target_lang, "ja");
+        complete(
+            &mut app,
+            Service::IndexTranslate,
+            "本日もよろしくお願いいたします。",
+        );
+        app.poll_replacement();
+        assert!(!app.replacement_writing());
+        assert!(app.can_replace());
+        let (_, value, direct) = app.take_replacement_write().unwrap();
+        assert_eq!(value, "本日もよろしくお願いいたします。");
+        assert!(!direct && app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn toolbar_switch_reuses_completed_edits_and_ignores_stale_results_without_history() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.services.enabled = vec![Service::IndexTranslate.name()];
+        app.settings.language_pair = Some(languages::LanguagePair {
+            native: "fr".into(),
+            foreign: "ja".into(),
+        });
+        app.settings.direct_replacement = true;
+        let service = Service::IndexTranslate;
+        app.preview_selection(
+            Captured {
+                text: "こんにちは".into(),
+                target: Some(Target::edit_for_test()),
+                warning: None,
+            },
+            SelectionIntent::Translate,
+        );
+        assert_eq!(app.mode, Mode::Minimal);
+        assert_eq!(app.bubble.target_lang, "fr");
+        complete(&mut app, service, "Bonjour");
+        let key = app.replacement_key().unwrap();
+        app.edit_replacement(key, "Bonjour !".into());
+        app.toggle_replacement_bilingual();
+        app.toggle_replacement_polish();
+        assert!(!app.replacement_bilingual());
+        assert_eq!(app.bubble.target_lang, "ja");
+        let polishing = app.active_run.as_ref().unwrap().id;
+        app.toggle_replacement_polish();
+        app.handle_run_event(RunEvent::Done {
+            run_id: polishing,
+            service,
+            result: Box::new(translate::ProviderResult {
+                text: "late".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.replacement_text(), Some("Bonjour !"));
+        assert_eq!(app.primary_card().unwrap().text, "Bonjour");
+        assert!(!app.translation_handles.contains_key(&service));
+        assert_ne!(app.replacement_key(), Some(key));
+        app.toggle_replacement_polish();
+        complete(&mut app, service, "こんにちは！");
+        app.toggle_replacement_polish();
+        assert_eq!(app.replacement_text(), Some("Bonjour !"));
+        app.toggle_replacement_polish();
+        assert_eq!(app.replacement_text(), Some("こんにちは！"));
+        assert!(app.translation_cache.is_empty());
+        assert!(!app.replacement_writing());
     }
 
     #[test]
@@ -2309,9 +2768,13 @@ mod tests {
         app.set_local_session(Some(uuid::Uuid::new_v4()));
         assert!(!app.local_only());
         assert!(app.replacement_writing());
+        app.selection_cancel = Some(selection::CaptureCancellation::default());
         app.finish_replacement(Err("只读"));
+        assert!(app.selection_cancel.is_none());
+        assert!(app.badge_blocked());
         assert_eq!(app.replacement_output_text().as_deref(), Some("再见"));
         app.close_panel();
+        assert!(!app.badge_blocked());
         app.set_local_session(Some(uuid::Uuid::new_v4()));
         assert!(app.local_only());
     }

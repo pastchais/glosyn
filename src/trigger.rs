@@ -87,23 +87,10 @@ pub(crate) fn watch_foreground() -> ForegroundWatch {
 
 #[derive(Debug, Clone)]
 pub enum TriggerEvent {
-    DoubleCtrl {
-        source_hwnd: isize,
-    },
-    HoverSelection {
-        /// `Some(text)` when captured passively via UIA/Win32; `None` when
-        /// triggered via I-Beam cursor heuristic (captured only on badge click).
-        text: Option<String>,
-        cursor_phys: (i32, i32),
-        source_hwnd: isize,
-    },
-    FollowSelection {
-        text: String,
-        source_hwnd: isize,
-    },
-    FollowSelectionCapture {
-        source_hwnd: isize,
-    },
+    DoubleCtrl { source_hwnd: isize },
+    HoverSelection(crate::ipc::BadgeSelection),
+    FollowSelection { text: String, source_hwnd: isize },
+    FollowSelectionCapture { source_hwnd: isize },
     DismissBadge,
 }
 
@@ -298,6 +285,7 @@ fn follow_capture_allowed(
     integrity: platform::IntegrityRelation,
 ) -> bool {
     cfg.follow_selection
+        && cfg.selection_badge_ibeam
         && uia_text.is_none()
         && beamed
         && integrity != platform::IntegrityRelation::ElevatedTarget
@@ -736,7 +724,7 @@ impl TriggerHandle {
                 was_paused = cfg.paused;
                 let visible = badge_vis_m.load(Ordering::Relaxed);
                 let capture = (cfg.selection_badge || cfg.follow_selection) && !cfg.paused;
-                if !capture && !visible {
+                if platform::badge_menu_active() || (!capture && !visible) {
                     down_state = None;
                     continue;
                 }
@@ -896,11 +884,14 @@ impl TriggerHandle {
                                 });
                                 wake_m();
                             } else if !cfg.follow_selection && cfg.selection_badge {
-                                let _ = tx_m.send(TriggerEvent::HoverSelection {
-                                    text: Some(text.to_owned()),
-                                    cursor_phys: up_pos,
-                                    source_hwnd: fg,
-                                });
+                                let selection =
+                                    crate::ipc::BadgeSelection::at_point(fg, uia_text, up_pos);
+                                if !selection.is_current()
+                                    || !capture_still_enabled(&cfg, &shared_m, &suspended_m)
+                                {
+                                    continue;
+                                }
+                                let _ = tx_m.send(TriggerEvent::HoverSelection(selection));
                                 wake_m();
                             }
                             continue;
@@ -922,11 +913,9 @@ impl TriggerHandle {
                                     "double_clicked": double_clicked,
                                 }),
                             );
-                            let _ = tx_m.send(TriggerEvent::HoverSelection {
-                                text: None,
-                                cursor_phys: up_pos,
-                                source_hwnd: fg,
-                            });
+                            let _ = tx_m.send(TriggerEvent::HoverSelection(
+                                crate::ipc::BadgeSelection::at_point(fg, None, up_pos),
+                            ));
                             wake_m();
                         } else {
                             diagnostics::info(
@@ -1082,6 +1071,16 @@ mod tests {
             None,
             true,
             platform::IntegrityRelation::ElevatedTarget
+        ));
+        let disabled = TriggerConfig {
+            selection_badge_ibeam: false,
+            ..cfg
+        };
+        assert!(!follow_capture_allowed(
+            &disabled,
+            None,
+            true,
+            platform::IntegrityRelation::Accessible
         ));
     }
 
