@@ -926,6 +926,22 @@ impl Service {
     }
 
     pub(crate) fn glossary_matches(self, text: &str, glossary: &str) -> usize {
+        if !self.supports_polish() || glossary.trim().is_empty() {
+            return 0;
+        }
+        if text.chars().nth(MAX_CHUNK_RUNES).is_none() {
+            return self.prompt_matches(text.trim(), glossary);
+        }
+        let mut terms = std::collections::HashSet::new();
+        for (_, body) in request_chunks(text) {
+            for_matched_term(&body, glossary, |rule| {
+                terms.insert(rule.lower_source.clone());
+            });
+        }
+        terms.len()
+    }
+
+    pub(crate) fn prompt_matches(self, text: &str, glossary: &str) -> usize {
         if !self.supports_polish() {
             return 0;
         }
@@ -2586,21 +2602,7 @@ pub fn run(
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     hedge: Option<(Service, std::sync::Arc<HedgeControl>)>,
 ) -> Vec<(Service, tokio::task::JoinHandle<()>)> {
-    let mut boundary = String::new();
-    let chunks: Vec<_> = split_text(&req.text)
-        .into_iter()
-        .filter_map(|raw| {
-            let rest = raw.trim_start();
-            boundary.push_str(&raw[..raw.len() - rest.len()]);
-            let body = rest.trim_end();
-            if body.is_empty() {
-                return None;
-            }
-            let before = std::mem::take(&mut boundary);
-            boundary.push_str(&rest[body.len()..]);
-            Some((before, body.to_owned()))
-        })
-        .collect();
+    let chunks = request_chunks(&req.text);
     let active: Vec<_> = settings.services.active().collect();
     let online_active: Vec<_> = active
         .iter()
@@ -2763,6 +2765,24 @@ pub fn run(
         ));
     }
     handles
+}
+
+fn request_chunks(text: &str) -> Vec<(String, String)> {
+    let mut boundary = String::new();
+    split_text(text)
+        .into_iter()
+        .filter_map(|raw| {
+            let rest = raw.trim_start();
+            boundary.push_str(&raw[..raw.len() - rest.len()]);
+            let body = rest.trim_end();
+            if body.is_empty() {
+                return None;
+            }
+            let before = std::mem::take(&mut boundary);
+            boundary.push_str(&rest[body.len()..]);
+            Some((before, body.to_owned()))
+        })
+        .collect()
 }
 
 fn truncate_utf8(s: &str, max: usize) -> &str {
@@ -3126,6 +3146,24 @@ mod tests {
             validate_input(&text),
             Err(TranslateError::InputLimit)
         ));
+    }
+
+    #[test]
+    fn glossary_matches_count_only_rules_in_sent_chunks() {
+        let raw = "machine learning=机器学习";
+        let text = format!("{} machine learning", "x".repeat(1791));
+        let chunks = split_text(&text);
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| matched_glossary_prompt(chunk.trim(), raw, true).is_empty())
+        );
+        assert_eq!(Service::IndexTranslate.glossary_matches(&text, raw), 0);
+        assert_eq!(Service::IndexTranslate.prompt_matches(&text, raw), 1);
+        let repeated = format!("machine learning {} machine learning", "x".repeat(1790));
+        assert_eq!(Service::IndexTranslate.glossary_matches(&repeated, raw), 1);
+        assert_eq!(Service::Google.glossary_matches(&repeated, raw), 0);
     }
 
     #[test]

@@ -54,8 +54,25 @@ fn collect<'text>(text: &'text str, delta: i32, changes: &mut BTreeMap<(Kind, &'
             *changes.entry((Kind::Code, code)).or_default() += delta;
             continue;
         }
+        let mut destinations = crate::translate::source::markdown_link_marks(line)
+            .into_iter()
+            .filter(|range| line.as_bytes()[range.start] == b']')
+            .peekable();
         let mut rest = line;
         while let Some(first) = rest.chars().next() {
+            if first == ']' {
+                let position = line.len() - rest.len();
+                while destinations
+                    .next_if(|range| range.start < position)
+                    .is_some()
+                {}
+                if let Some(range) = destinations.next_if(|range| range.start == position) {
+                    let link = &line[range];
+                    *changes.entry((Kind::Link, link)).or_default() += delta;
+                    rest = &rest[link.len()..];
+                    continue;
+                }
+            }
             if let Some((kind, len)) = token(rest, first) {
                 *changes.entry((kind, &rest[..len])).or_default() += delta;
                 rest = &rest[len..];
@@ -160,6 +177,27 @@ fn token(text: &str, first: char) -> Option<(Kind, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_links_protect_nested_addresses_without_leaking_destinations() {
+        assert_eq!(
+            difference(
+                "Read [manual [v]](../a_(b).md) ![art](img.png) [mail](mailto:help@example.org)",
+                "[邮件](mailto:help@example.org) [手册](../a_(b).md) ![图片](img.png)"
+            ),
+            None
+        );
+        for target in [
+            "mailto:secret@example.org",
+            "../guide.md",
+            "#local",
+            "a_(b).png",
+        ] {
+            let once = format!("[link]({target})");
+            let issue = difference(&format!("{once} {once}"), &once).unwrap();
+            assert!(issue.contains("链接") && !issue.contains(target));
+        }
+    }
 
     #[test]
     fn format_check_compares_counts_but_allows_translated_word_order() {

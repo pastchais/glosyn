@@ -617,9 +617,13 @@ fn extract_inline_code(line: &str) -> InlineText {
 }
 
 fn strip_links_and_images(text: &mut InlineText) {
-    let bytes = text.text.as_bytes();
+    text.remove(markdown_link_marks(&text.text));
+}
+
+pub(crate) fn markdown_link_marks(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
     if !bytes.contains(&b'[') || !bytes.windows(2).any(|pair| pair == b"](") {
-        return;
+        return Vec::new();
     }
     let mut pairs = vec![usize::MAX; bytes.len()];
     let (mut brackets, mut parens) = (Vec::new(), Vec::new());
@@ -680,7 +684,7 @@ fn strip_links_and_images(text: &mut InlineText) {
         }
         i += 1;
     }
-    text.remove(removed);
+    removed
 }
 
 fn is_ascii_word_char(c: char) -> bool {

@@ -1759,18 +1759,16 @@ impl Panel {
                     content = content.child(reminder);
                 }
             }
-            let naming_source = if m.minimal.ocr_text.is_some() {
-                None
-            } else if show_naming(m, &m.bubble.source) {
-                Some(("minimal", m.bubble.source.clone()))
-            } else if !derived.raw.is_empty()
+            let input = naming_input(m);
+            let naming_source = if show_naming(m, input) {
+                Some(("minimal", input.to_owned()))
+            } else if m.minimal.ocr_text.is_none()
+                && !derived.raw.is_empty()
                 && m.primary_card()
                     .is_some_and(|card| card.complete() && card.service != Service::Dictionary)
             {
                 let plain = derived.plain();
-                if !plain.is_empty()
-                    && show_naming(m, &plain)
-                    && !naming::same_words(&m.bubble.source, &plain)
+                if !plain.is_empty() && show_naming(m, &plain) && !naming::same_words(input, &plain)
                 {
                     Some(("minimal-result", plain.to_string()))
                 } else {
@@ -4744,8 +4742,8 @@ impl Panel {
 mod tests {
     use super::{
         AltFlags, BilingualView, FlashcardSession, HistoryList, alternative_card_included,
-        dictionary_pair, frequent_key, minimal_body, show_compare_trigger, show_naming,
-        source_app_label, thinking_expanded, thinking_text,
+        dictionary_pair, frequent_key, minimal_body, naming_input, show_compare_trigger,
+        show_naming, source_app_label, thinking_expanded, thinking_text,
     };
     use crate::{
         app::CardState,
@@ -5014,6 +5012,24 @@ mod tests {
         assert!(dictionary_pair(&cards, true).is_some());
         cards[0].dictionary.as_mut().unwrap().headword = "jump".into();
         assert!(dictionary_pair(&cards, true).is_none());
+    }
+
+    #[test]
+    fn minimal_ocr_naming_uses_extracted_text_without_starting_translation() {
+        use crate::app::{GlosynApp, Mode};
+
+        let mut app = GlosynApp::for_test();
+        app.mode = Mode::Minimal;
+        app.bubble.from_ocr = true;
+        app.minimal.ocr_text = Some("retry_interval_ms".into());
+        assert!(show_naming(&app, naming_input(&app)));
+        app.minimal.ocr_text = Some("retry interval".into());
+        assert!(!show_naming(&app, naming_input(&app)));
+        app.bubble.naming_requested = true;
+        assert!(show_naming(&app, naming_input(&app)));
+        assert!(app.bubble.source.is_empty() && app.bubble.cards.is_empty());
+        app.mode = Mode::Bubble;
+        assert!(naming_input(&app).is_empty());
     }
 
     #[test]

@@ -115,7 +115,7 @@ flowchart LR
 3. Press **`Enter`** to apply the replacement. Level-2 protected paste supports VS Code, WeChat, Feishu, Slack, Discord, and Firefox, including multi-line and partial selections. Glosyn verifies the target and selection before writing. `Win+V` is excluded from the paste path. If an app rule is set to preview or copy-only, that policy takes precedence.
 
 > [!TIP]
-> **Format checks apply even to direct replacement.** Glosyn checks the content and counts of variables, format tokens (such as `{name}` and `%s`), numbers, HTTP(S) links and code spans. If they differ, edit the result or copy it instead. Reselect if the destination window, selection or original text changes. These checks do not guarantee rich-text formatting.
+> **Format checks apply even to direct replacement.** Glosyn checks the content and counts of variables, format tokens (such as `{name}` and `%s`), numbers, HTTP(S) links, inline Markdown link destinations (including email and relative paths) and code spans. If they differ, edit the result or copy it instead. Reselect if the destination window, selection or original text changes. These checks do not guarantee rich-text formatting.
 
 ### 4. Dictionary Lookup & Vocabulary Export
 

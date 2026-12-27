@@ -20,6 +20,9 @@ impl ReplacementText {
     }
 
     fn from_provider(card: &CardState, source: &str) -> Self {
+        if card.text.contains("](") {
+            return Self::new(card.run_id, source, card.text.clone());
+        }
         let plain = Self::new(card.run_id, source, crate::ui::plain_text(&card.text));
         if plain.issue.is_some()
             && plain.value != card.text
@@ -2078,6 +2081,69 @@ mod tests {
         assert!(app.take_replacement_write().is_none());
         app.toggle_replacement_tone("friendly-chat");
         assert!(app.can_replace());
+    }
+
+    #[test]
+    fn replacement_preserves_markdown_destinations_in_direct_and_preview_modes() {
+        for (source, translated) in [
+            (
+                "Write to [support](mailto:help@example.org)",
+                "联系[客服](mailto:help@example.org)",
+            ),
+            (
+                "Read **[manual](../guide.md)**",
+                "阅读**[手册](../guide.md)**",
+            ),
+            (
+                "Read [part](#notes) with [fig](../img_(small).png)",
+                "阅读[部分](#notes)和[图](../img_(small).png)",
+            ),
+        ] {
+            for direct in [false, true] {
+                let mut app = preview_for(source, Some(Target::browser_for_test()));
+                app.replacement.as_mut().unwrap().direct = direct;
+                if direct {
+                    app.set_mode(Mode::Hidden);
+                }
+                complete(&mut app, Service::Google, translated);
+                let (_, output, dispatched_direct) = app.take_replacement_write().unwrap();
+                assert_eq!(output, translated);
+                assert_eq!(dispatched_direct, direct);
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_rejects_missing_or_changed_markdown_destinations_after_edits_and_tone() {
+        let original = "Read **[manual](../guide.md)**";
+        for invalid in ["阅读手册", "阅读**[手册](../other.md)**"] {
+            let mut app = preview_for(original, Some(Target::browser_for_test()));
+            app.replacement.as_mut().unwrap().direct = true;
+            app.set_mode(Mode::Hidden);
+            complete(&mut app, Service::Google, invalid);
+            assert!(app.take_replacement_write().is_none());
+            app.poll_replacement();
+            assert!(app.replacement_issue().unwrap().contains("链接"));
+            let key = app.replacement_key().unwrap();
+            let corrected = "阅读[手册](../guide.md)";
+            app.edit_replacement(key, corrected.into());
+            assert!(app.can_replace());
+            app.edit_replacement(key, invalid.into());
+            assert!(!app.can_replace());
+            app.edit_replacement(key, corrected.into());
+            app.settings
+                .services
+                .enabled
+                .push(Service::IndexTranslate.name());
+            let (request, _receiver) = app.toggle_replacement_tone("friendly-chat").unwrap();
+            app.finish_replacement_tone(request, Ok(invalid.into()));
+            app.toggle_replacement_bilingual();
+            assert!(app.take_replacement_write().is_none());
+            app.toggle_replacement_tone("friendly-chat");
+            let (_, output, direct) = app.take_replacement_write().unwrap();
+            assert!(!direct);
+            assert_eq!(output, format!("{corrected}\n\n{original}"));
+        }
     }
 
     #[test]

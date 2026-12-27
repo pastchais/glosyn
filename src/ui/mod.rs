@@ -10,6 +10,15 @@ pub(crate) mod whats_new;
 
 pub(crate) use markdown::plain_text;
 
+fn naming_input(app: &GlosynApp) -> &str {
+    if app.mode == Mode::Minimal
+        && let Some(text) = app.minimal.ocr_text.as_deref()
+    {
+        return text;
+    }
+    &app.bubble.source
+}
+
 pub(crate) fn settings_proxy_status() -> String {
     settings::proxy_status_label()
 }
@@ -1422,7 +1431,7 @@ impl Panel {
                     && key_is("n")
                     && !m.replacing()
                     && !m.settings.copy_formats.is_empty()
-                    && !m.bubble.source.is_empty()
+                    && !naming_input(m).is_empty()
                 {
                     m.bubble.naming_requested = !m.bubble.naming_requested;
                 } else if alt_only && key_is("s") {

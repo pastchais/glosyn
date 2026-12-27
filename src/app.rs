@@ -3528,7 +3528,7 @@ impl GlosynApp {
             previous.abort();
         }
         *card = CardState::new(service);
-        card.glossary_matches = service.glossary_matches(&request.source, &self.settings.glossary);
+        card.glossary_matches = service.prompt_matches(&request.source, &self.settings.glossary);
         card.refinement = Some(request);
         card.run_id = run_id;
         card.streaming = true;

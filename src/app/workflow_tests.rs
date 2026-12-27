@@ -4064,6 +4064,52 @@ fn measure_translation_requests() {
 }
 
 #[test]
+fn glossary_badge_matches_the_prompts_sent_to_each_chunk() {
+    let mut app = GlosynApp::for_test();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    app.runtime = Some(runtime);
+    app.settings.history_enabled = false;
+    app.settings.glossary = "machine learning=机器学习".into();
+    app.settings.services.enabled.clear();
+    app.settings.services.add_custom();
+    let api = &mut app.settings.services.custom[0].api;
+    api.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    api.model = "split".into();
+    app.start_translation(
+        format!("{} machine learning", "x".repeat(1791)),
+        "en".into(),
+        "zh-HANS".into(),
+    );
+    let runtime = app.runtime.take().unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            for suffix in ["machine", "learning"] {
+                let (mut socket, _, body) = receive_request(&listener).await;
+                assert!(body["messages"][1]["content"].as_str().unwrap().ends_with(suffix));
+                assert!(!body["messages"][0]["content"].as_str().unwrap().contains("机器学习"));
+                let content = serde_json::json!({"choices":[{"delta":{"content":"结果"},"finish_reason":"stop"}]});
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {content}\n\ndata: [DONE]\n\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            loop {
+                let event = app.run_rx.recv().await.unwrap();
+                assert!(!matches!(event, RunEvent::Failed { .. }), "{event:?}");
+                let done = matches!(event, RunEvent::Done { .. });
+                app.handle_run_event(event);
+                if done {
+                    break;
+                }
+            }
+        }).await.unwrap();
+    });
+    let card = app.primary_card().unwrap();
+    assert!(card.complete());
+    assert_eq!(card.glossary_matches, 0);
+}
+
+#[test]
 fn custom_models_route_independent_requests_and_keep_the_first_complete_result() {
     let mut app = GlosynApp::for_test();
     let runtime = tokio::runtime::Runtime::new().unwrap();

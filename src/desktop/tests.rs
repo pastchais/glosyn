@@ -1163,6 +1163,30 @@ fn native_local_session_and_naming() {
             .await;
             verify();
             model.update(cx, |app, _| {
+                app.clear_bubble();
+                app.notice = None;
+                app.bubble.from_ocr = true;
+                app.minimal.ocr_text = Some("retry_interval_ms".into());
+                app.request_ui_refresh();
+            });
+            check_window(&model, Mode::Minimal, "local-ocr-identifier", cx).await;
+            model.update(cx, |app, _| {
+                app.minimal.ocr_text = Some("retry interval".into());
+                app.request_ui_refresh();
+            });
+            check_window(&model, Mode::Minimal, "local-ocr-phrase", cx).await;
+            press("alt-n", cx);
+            wait_for(cx, "text-only OCR naming", |cx| {
+                model.read(cx).bubble.naming_requested
+            })
+            .await;
+            check_window(&model, Mode::Minimal, "local-ocr-naming", cx).await;
+            model.read_with(cx, |app, _| {
+                assert!(app.bubble.source.is_empty());
+                assert!(app.local_only());
+            });
+            assert!(requests.try_recv().is_err());
+            model.update(cx, |app, _| {
                 app.open_with_text("retry interval".into(), false)
             });
             check_window(&model, Mode::Bubble, "local-phrase", cx).await;
