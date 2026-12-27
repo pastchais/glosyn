@@ -1858,10 +1858,27 @@ fn read_i32(bytes: &[u8], offset: usize) -> Result<i32, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn isolated_clipboard() -> Option<arboard::Clipboard> {
+    tests::private_clipboard_process().then(|| arboard::Clipboard::new().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn with_busy_clipboard<T>(attempt: impl FnOnce() -> T) -> T {
+    let owner = HWND(crate::platform::create_tray_popup_host() as *mut _);
+    assert!(!owner.is_invalid());
+    unsafe { OpenClipboard(Some(owner)) }.unwrap();
+    let open = OpenClipboardGuard;
+    let result = attempt();
+    drop(open);
+    crate::platform::destroy_window(owner.0 as isize);
+    result
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn private_clipboard_process() -> bool {
+    pub(super) fn private_clipboard_process() -> bool {
         use windows::Win32::Foundation::GENERIC_ALL;
         use windows::Win32::System::StationsAndDesktops::{
             CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, SetProcessWindowStation,

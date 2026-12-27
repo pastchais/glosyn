@@ -5018,6 +5018,160 @@ fn exit_cache_save_failure_is_visible_and_does_not_block_exit() {
     assert!(path.is_dir(), "the cache destination was left untouched");
 }
 
+fn purge_fixture() -> GlosynApp {
+    let mut app = GlosynApp::for_test();
+    for (index, word) in ["alpha", "beta", "gamma", "delta", "unique"]
+        .into_iter()
+        .enumerate()
+    {
+        Arc::make_mut(&mut app.history).record(HistoryEntry {
+            source: word.into(),
+            target_lang: "zh-HANS".into(),
+            translation: "测试".into(),
+            starred: index < 2,
+            ..Default::default()
+        });
+    }
+    app.history
+        .save_to(&crate::history::history_path())
+        .unwrap();
+    app.bubble.history_query = "unique".into();
+    app.translation_cache.insert(
+        test_cache_key("memory-entry", Service::Google, &app.settings),
+        &translate::ProviderResult {
+            text: "测试译文".into(),
+            ..Default::default()
+        },
+    );
+    app.translation_cache
+        .save_to(&config::translation_cache_path())
+        .unwrap();
+    app
+}
+
+#[test]
+fn purge_request_uses_all_history_and_cancel_preserves_both_caches() {
+    let mut app = purge_fixture();
+    assert_eq!(
+        app.history
+            .search_indices(&app.bubble.history_query, false)
+            .len(),
+        1
+    );
+    let history = crate::history::history_path();
+    let cache = config::translation_cache_path();
+    let before = [
+        std::fs::read(&history).unwrap(),
+        std::fs::read(&cache).unwrap(),
+    ];
+    app.bubble.show_history = true;
+    let scope = app.history_purge_scope().unwrap();
+    assert_eq!(
+        scope.confirmation(),
+        "清除全部历史中的 3 条未收藏记录，保留 2 条收藏。同时清除内存和磁盘翻译缓存。此操作无法撤销。"
+    );
+    app.bubble.history_starred_only = true;
+    assert_eq!(app.history_purge_scope(), Some(scope));
+    app.mode = Mode::Settings;
+    assert_eq!(app.history_purge_scope(), Some(scope));
+    assert!(!app.history_busy && app.history_purge.is_none());
+    assert_eq!(app.history.entries.len(), 5);
+    assert!(!app.translation_cache.is_empty());
+    assert_eq!(
+        before,
+        [
+            std::fs::read(history).unwrap(),
+            std::fs::read(cache).unwrap()
+        ]
+    );
+}
+
+#[test]
+fn purge_reports_history_and_disk_cache_failures_independently_after_completion() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for (history_locked, cache_locked) in
+        [(false, true), (true, false), (true, true), (false, false)]
+    {
+        let mut app = purge_fixture();
+        let history = crate::history::history_path();
+        let cache = config::translation_cache_path();
+        let lock = |path: &std::path::Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path)
+                .unwrap()
+        };
+        let history_guard = history_locked.then(|| lock(&history));
+        let cache_guard = cache_locked.then(|| lock(&cache));
+        let scope = app.history_purge_scope().unwrap();
+        app.clear_unstarred_history(scope);
+        assert!(app.history_busy && app.notice.is_none());
+        assert!(app.history_purge_scope().is_none());
+        assert!(matches!(
+            app.history_purge,
+            Some(HistoryPurge::Running { .. })
+        ));
+        complete_history_task(&mut app);
+        drop((history_guard, cache_guard));
+        let Some(HistoryPurge::Finished(notice)) = &app.history_purge else {
+            panic!("缺少清理结果");
+        };
+        assert_eq!(notice.error, history_locked || cache_locked);
+        assert!(
+            notice.text.contains(if history_locked {
+                "历史清除失败"
+            } else {
+                "已清除 3 条未收藏历史"
+            }),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains(if cache_locked {
+                "磁盘翻译缓存清除失败"
+            } else {
+                "已清除内存和磁盘翻译缓存"
+            }),
+            "{}",
+            notice.text
+        );
+        assert!(app.translation_cache.is_empty() && app.translation_cache_loaded);
+        assert_eq!(cache.exists(), cache_locked);
+        let saved = HistoryStore::try_load_from(&history).unwrap();
+        assert_eq!(saved.starred_count(), 2);
+        assert_eq!(saved.unstarred_count(), if history_locked { 3 } else { 0 });
+        assert_eq!(app.history.entries.len(), saved.entries.len());
+        assert_eq!(app.bubble.history_query, "unique");
+        if history_locked {
+            app.clear_unstarred_history(app.history_purge_scope().unwrap());
+            complete_history_task(&mut app);
+            assert!(
+                matches!(app.history_purge, Some(HistoryPurge::Finished(ref notice)) if !notice.error)
+            );
+            assert_eq!(app.history.entries.len(), 2);
+            assert!(!cache.exists());
+        }
+    }
+}
+
+#[test]
+fn purge_rejects_stale_confirmation_and_busy_history_before_touching_cache() {
+    let mut app = purge_fixture();
+    let scope = app.history_purge_scope().unwrap();
+    app.history_busy = true;
+    app.clear_unstarred_history(scope);
+    assert!(app.history_purge.is_none());
+    app.history_busy = false;
+    Arc::make_mut(&mut app.history).toggle_star("unique", "zh-HANS", None);
+    app.clear_unstarred_history(scope);
+    assert!(!app.history_busy && app.history_purge.is_none());
+    assert_eq!(app.history.entries.len(), 5);
+    assert!(!app.translation_cache.is_empty());
+    assert!(config::translation_cache_path().exists());
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+}
+
 #[test]
 fn clearing_history_removes_translation_cache_and_prevents_restore() {
     config::isolate_data_dir();
@@ -5040,7 +5194,12 @@ fn clearing_history_removes_translation_cache_and_prevents_restore() {
             ..Default::default()
         },
     );
-    app.clear_unstarred_history();
+    Arc::make_mut(&mut app.history).record(HistoryEntry {
+        source: "hello".into(),
+        translation: "你好".into(),
+        ..Default::default()
+    });
+    app.clear_unstarred_history(app.history_purge_scope().unwrap());
     assert!(!path.exists());
     assert!(app.translation_cache.is_empty());
     assert!(app.translation_cache_loaded);

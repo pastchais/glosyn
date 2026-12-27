@@ -515,12 +515,43 @@ pub struct Notice {
     pub text: String,
     pub error: bool,
     pub expires: Instant,
-    pub(crate) undo_term: Option<Box<TermUndo>>,
 }
 
-pub(crate) struct TermUndo {
+struct TermUndo {
+    expires: Instant,
     saved: (String, usize),
     draft: Option<(Arc<()>, String, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryPurgeScope {
+    pub remove: usize,
+    pub keep: usize,
+}
+
+impl HistoryPurgeScope {
+    fn from_store(store: &HistoryStore) -> Self {
+        let keep = store.starred_count();
+        Self {
+            remove: store.entries.len() - keep,
+            keep,
+        }
+    }
+
+    pub fn confirmation(self) -> String {
+        format!(
+            "清除全部历史中的 {} 条未收藏记录，保留 {} 条收藏。同时清除内存和磁盘翻译缓存。此操作无法撤销。",
+            self.remove, self.keep
+        )
+    }
+}
+
+pub(crate) enum HistoryPurge {
+    Running {
+        scope: HistoryPurgeScope,
+        cache_error: Option<String>,
+    },
+    Finished(Notice),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -690,6 +721,7 @@ pub struct GlosynApp {
     history_writer: Option<HistoryWriter>,
     deferred_flashcard_reviews: Vec<(String, String, ReviewGrade)>,
     history_busy: bool,
+    pub(crate) history_purge: Option<HistoryPurge>,
     history_exit_ready: bool,
     history_exit_requested: bool,
     close_settings_after_save: bool,
@@ -704,6 +736,9 @@ pub struct GlosynApp {
     pub update_state: crate::updater::UpdateState,
     pub dismissed_update_tag: Option<String>,
     pub notice: Option<Notice>,
+    term_undo: Option<Box<TermUndo>>,
+    pub(crate) copy_notice: Option<Notice>,
+    copied_until: HashMap<String, Instant>,
     pub dark: bool,
     pub hotkey_errors: Vec<String>,
     pub(crate) autostart_error: Option<String>,
@@ -987,6 +1022,7 @@ impl GlosynApp {
             history_writer: None,
             deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
+            history_purge: None,
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
@@ -1011,6 +1047,9 @@ impl GlosynApp {
             update_state: crate::updater::UpdateState::Idle,
             dismissed_update_tag: None,
             notice: None,
+            term_undo: None,
+            copy_notice: None,
+            copied_until: HashMap::new(),
             dark,
             hotkey_errors,
             autostart_error,
@@ -1255,6 +1294,7 @@ impl GlosynApp {
             history_writer: None,
             deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
+            history_purge: None,
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
@@ -1273,6 +1313,9 @@ impl GlosynApp {
             update_state: crate::updater::UpdateState::Idle,
             dismissed_update_tag: None,
             notice: None,
+            term_undo: None,
+            copy_notice: None,
+            copied_until: HashMap::new(),
             dark: true,
             hotkey_errors: Vec::new(),
             autostart_error: None,
@@ -2639,10 +2682,11 @@ impl GlosynApp {
         }
     }
 
-    pub fn copy_ocr_text(&mut self) {
-        if let Some(text) = self.minimal.ocr_text.clone() {
-            self.copy_text(&text, "已复制原文");
-        }
+    pub fn copy_ocr_text(&mut self) -> bool {
+        let Some(text) = self.minimal.ocr_text.clone() else {
+            return false;
+        };
+        self.copy_text(&text, Some("ocr-copy"))
     }
 
     pub fn translate_ocr_text(&mut self) {
@@ -2660,6 +2704,7 @@ impl GlosynApp {
         }
         self.bubble.composing = false;
         if self.mode != mode {
+            self.clear_copy_feedback();
             if self.mode == Mode::Snip {
                 self.snip.screenshot = None;
                 self.snip.start = None;
@@ -3827,38 +3872,48 @@ impl GlosynApp {
         }) {
             return false;
         }
-        self.notify("已记术语，下次翻译时生效。".into(), false);
-        if let Some(notice) = &mut self.notice {
-            notice.undo_term = Some(Box::new(TermUndo {
-                saved: (self.settings.glossary.clone(), previous_len),
-                draft: self
-                    .settings_ui
-                    .as_ref()
-                    .zip(draft_len)
-                    .map(|(ui, len)| (ui.session.clone(), ui.draft.glossary.clone(), len)),
-            }));
-        }
+        self.term_undo = Some(Box::new(TermUndo {
+            expires: Instant::now() + Duration::from_secs(5),
+            saved: (self.settings.glossary.clone(), previous_len),
+            draft: self
+                .settings_ui
+                .as_ref()
+                .zip(draft_len)
+                .map(|(ui, len)| (ui.session.clone(), ui.draft.glossary.clone(), len)),
+        }));
         true
     }
 
+    pub(crate) fn pending_result_term(&self) -> Option<&str> {
+        let undo = self.term_undo.as_ref()?;
+        if self.local_only() || Instant::now() >= undo.expires {
+            return None;
+        }
+        Some(undo.saved.0[undo.saved.1..].trim_start_matches('\n'))
+    }
+
     pub(crate) fn undo_result_term(&mut self) {
-        if self.local_only() {
+        if self.pending_result_term().is_none() {
             return;
         }
-        let Some(undo) = self
-            .notice
-            .as_mut()
-            .and_then(|notice| notice.undo_term.take())
-        else {
-            return;
+        let saved = match config::load_from(&config::settings_path()) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.notify(format!("无法核对术语表：{error}"), true);
+                return;
+            }
         };
+        let undo = self.term_undo.take().expect("checked pending term");
         let (draft, draft_len) = match (&self.settings_ui, &undo.draft) {
             (Some(ui), Some((session, text, len))) if Arc::ptr_eq(&ui.session, session) => {
                 (text, *len)
             }
             _ => (&undo.saved.0, undo.saved.1),
         };
-        if self.settings.glossary != undo.saved.0
+        if saved
+            .as_ref()
+            .is_none_or(|settings| settings.glossary != undo.saved.0)
+            || self.settings.glossary != undo.saved.0
             || self.settings_ui.as_ref().is_some_and(|ui| {
                 ui.draft.glossary != *draft || ui.original_draft.glossary != undo.saved.0
             })
@@ -3875,6 +3930,8 @@ impl GlosynApp {
                 ui.draft.glossary = draft[..draft_len].to_owned();
             }
             self.notify("已撤销本次记术语。".into(), false);
+        } else {
+            self.term_undo = Some(undo);
         }
     }
 
@@ -3917,6 +3974,7 @@ impl GlosynApp {
             self.notify(error, true);
             return false;
         }
+        self.clear_copy_feedback();
         self.active_run = None;
         self.cancel_translation_tasks();
         true
@@ -4880,9 +4938,71 @@ impl GlosynApp {
         }
     }
 
-    pub(crate) fn clear_unstarred_history(&mut self) {
-        self.reset_translation_cache(&[]);
-        self.edit_history(|h| h.clear_unstarred());
+    pub(crate) fn history_purge_scope(&self) -> Option<HistoryPurgeScope> {
+        if self.local_only()
+            || !self.history_loaded
+            || self.history.load_error().is_some()
+            || self.history_busy
+            || self.history_exit_ready
+            || self.update_state.blocks_work()
+        {
+            return None;
+        }
+        let scope = HistoryPurgeScope::from_store(&self.history);
+        (scope.remove > 0).then_some(scope)
+    }
+
+    pub(crate) fn clear_unstarred_history(&mut self, scope: HistoryPurgeScope) {
+        if self.history_purge_scope() != Some(scope) {
+            self.notify("历史状态已变化，请重新核对清除范围。".into(), true);
+            return;
+        }
+        let path = crate::history::history_path();
+        self.begin_history_task(move |history| {
+            if HistoryPurgeScope::from_store(history) != scope {
+                return Err("历史记录数量已变化，请重新核对。".into());
+            }
+            Arc::make_mut(history).edit(&path, HistoryStore::clear_unstarred)?;
+            Ok(HistoryTaskOutcome::Edited)
+        });
+        if self.history_busy {
+            self.history_purge = Some(HistoryPurge::Running {
+                scope,
+                cache_error: self.clear_translation_cache().err(),
+            });
+        }
+    }
+
+    fn finish_history_purge(&mut self, history_error: Option<&str>) {
+        let Some(HistoryPurge::Running { scope, cache_error }) = &self.history_purge else {
+            return;
+        };
+        let history = match history_error {
+            Some(error) if self.history.unstarred_count() == 0 => {
+                format!("已清除 {} 条未收藏历史。{error}", scope.remove)
+            }
+            Some(error) => format!("历史清除失败：{error}"),
+            None => format!(
+                "已清除 {} 条未收藏历史，保留 {} 条收藏",
+                scope.remove, scope.keep
+            ),
+        };
+        let cache = match cache_error {
+            Some(error) => format!("已清除内存缓存，磁盘翻译缓存清除失败：{error}"),
+            None => "已清除内存和磁盘翻译缓存".to_owned(),
+        };
+        self.history_purge = Some(HistoryPurge::Finished(Notice {
+            text: format!("{history}\n{cache}"),
+            error: history_error.is_some() || cache_error.is_some(),
+            expires: Instant::now() + Duration::from_secs(5),
+        }));
+    }
+
+    fn purge_deadline(&self) -> Option<Instant> {
+        match &self.history_purge {
+            Some(HistoryPurge::Finished(notice)) => Some(notice.expires),
+            _ => None,
+        }
     }
 
     pub(crate) fn edit_history<T: Send + 'static>(
@@ -5098,6 +5218,9 @@ impl GlosynApp {
                 let operation_error = result.as_ref().err().cloned();
                 let mut close_settings = false;
                 match result {
+                    _ if matches!(self.history_purge, Some(HistoryPurge::Running { .. })) => {
+                        self.finish_history_purge(operation_error.as_deref());
+                    }
                     Ok(HistoryTaskOutcome::Exit) => (),
                     Ok(HistoryTaskOutcome::Settings) => {
                         close_settings = self.finish_settings_save();
@@ -5617,22 +5740,59 @@ impl GlosynApp {
             text,
             error,
             expires: Instant::now() + Duration::from_secs(5),
-            undo_term: None,
         });
     }
 
-    pub fn copy_text(&mut self, text: &str, confirmation: &str) {
-        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-            Ok(()) => {
-                self.notice = Some(Notice {
-                    text: confirmation.to_owned(),
-                    error: false,
-                    expires: Instant::now() + Duration::from_secs(2),
-                    undo_term: None,
-                })
+    pub(crate) fn copy_text(&mut self, text: &str, button: Option<&str>) -> bool {
+        if let Err(error) =
+            arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
+        {
+            if let Some(id) = button {
+                self.copied_until.remove(id);
             }
-            Err(error) => self.notify(format!("复制失败：{error}"), true),
+            self.copy_notice = Some(Notice {
+                text: format!("复制失败 · 重试（{error}）"),
+                error: true,
+                expires: Instant::now() + Duration::from_secs(5),
+            });
+            return false;
         }
+        if let Some(id) = button {
+            self.copy_notice = None;
+            self.copied_until
+                .insert(id.to_owned(), Instant::now() + Duration::from_millis(1200));
+        } else {
+            self.copy_notice = Some(Notice {
+                text: "已复制".into(),
+                error: false,
+                expires: Instant::now() + Duration::from_secs(2),
+            });
+        }
+        true
+    }
+
+    pub(crate) fn copy_feedback_active(&self, id: &str) -> bool {
+        self.copied_until
+            .get(id)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    fn clear_copy_feedback(&mut self) {
+        self.copied_until.clear();
+        self.copy_notice = None;
+    }
+
+    fn expire_copy_feedback(&mut self, now: Instant) -> bool {
+        let count = self.copied_until.len();
+        self.copied_until.retain(|_, until| *until > now);
+        let expired = self
+            .copy_notice
+            .as_ref()
+            .is_some_and(|notice| notice.expires <= now);
+        if expired {
+            self.copy_notice = None;
+        }
+        expired || self.copied_until.len() != count
     }
 
     pub fn recover_clipboard(&mut self) {
@@ -6096,6 +6256,7 @@ impl GlosynApp {
         CardState::primary(&self.bubble.cards, self.minimal.service)
     }
 
+    #[cfg(test)]
     pub fn primary_text(&self) -> Option<&str> {
         if self.replacing() {
             return self.replacement_text();
@@ -6405,10 +6566,10 @@ impl GlosynApp {
         }
     }
 
-    pub fn copy_diagnostics_summary(&mut self) {
+    pub fn copy_diagnostics_summary(&mut self, button: &str) -> bool {
         let summary =
             diagnostics::build_summary(&self.settings, &self.hotkey_errors, &self.update_state);
-        self.copy_text(&summary, "环境摘要已复制");
+        self.copy_text(&summary, Some(button))
     }
 
     pub fn start_window_probe(&mut self) {
@@ -7501,6 +7662,22 @@ impl GlosynApp {
             }
         }
 
+        ui_dirty |= self.expire_copy_feedback(Instant::now());
+        if self
+            .purge_deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.history_purge = None;
+            ui_dirty = true;
+        }
+        if self
+            .term_undo
+            .as_ref()
+            .is_some_and(|undo| Instant::now() >= undo.expires)
+        {
+            self.term_undo = None;
+            ui_dirty = true;
+        }
         if self
             .notice
             .as_ref()
@@ -7605,6 +7782,10 @@ impl GlosynApp {
             debounce,
             badge,
             self.notice.as_ref().map(|n| n.expires),
+            self.term_undo.as_ref().map(|undo| undo.expires),
+            self.purge_deadline(),
+            self.copy_notice.as_ref().map(|notice| notice.expires),
+            self.copied_until.values().copied().min(),
         ]
         .into_iter()
         .flatten()
@@ -9178,6 +9359,87 @@ mod tests {
         assert_eq!(ui.draft.glossary, "# 保留注释\nAPI => 接口\ndraft = 草稿");
         assert_eq!(ui.original_draft.glossary, saved.glossary);
         assert_eq!(ui.draft.hotkeys.panel, "Alt+F13");
+    }
+
+    #[test]
+    fn copy_feedback_expires_per_button_without_clearing_repeat_clicks() {
+        let Some(_clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        let mut app = GlosynApp::for_test();
+        assert!(app.copy_text("第一份", Some("source")));
+        assert!(app.copy_text("第二份", Some("card")));
+        let first = app.copied_until["card"];
+        app.copied_until
+            .insert("source".into(), first + Duration::from_millis(500));
+        assert_eq!(app.next_deadline(), Some(first));
+        assert!(app.expire_copy_feedback(first));
+        assert!(!app.copy_feedback_active("card"));
+        assert!(app.copy_feedback_active("source"));
+        assert!(app.expire_copy_feedback(first + Duration::from_millis(500)));
+        assert!(!app.copy_feedback_active("source"));
+    }
+
+    #[test]
+    fn result_term_undo_survives_successful_and_failed_copy_and_other_notices() {
+        let Some(mut clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        for busy in [false, true] {
+            let mut app = refine_fixture();
+            clipboard.set_text("旧值").unwrap();
+            let service = app.bubble.cards[0].service;
+            let run_id = app.bubble.cards[0].run_id;
+            app.settings.glossary = "API = 接口\n".into();
+            let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+            ui.draft.glossary.push_str("draft = 草稿\n");
+            app.settings_ui = Some(ui);
+            assert!(app.save_result_term(service, run_id, "release", "发布"));
+            let deadline = app.next_deadline().unwrap();
+            let mut copy = || app.copy_text("复制内容", Some("copy-result"));
+            if busy {
+                assert!(!selection::with_busy_clipboard(copy));
+            } else {
+                assert!(copy());
+            }
+            app.notify("已收藏至生词本".into(), false);
+            assert_eq!(app.pending_result_term(), Some("release = 发布"));
+            assert_eq!(app.term_undo.as_ref().unwrap().expires, deadline);
+            app.undo_result_term();
+            assert!(app.pending_result_term().is_none());
+            assert_eq!(config::load().unwrap().glossary, "API = 接口\n");
+            assert_eq!(
+                app.settings_ui.as_ref().unwrap().draft.glossary,
+                "API = 接口\ndraft = 草稿\n"
+            );
+            assert_eq!(
+                clipboard.get_text().unwrap(),
+                if busy { "旧值" } else { "复制内容" }
+            );
+        }
+    }
+
+    #[test]
+    fn result_term_undo_refuses_expired_or_externally_changed_glossaries() {
+        let mut app = refine_fixture();
+        let service = app.bubble.cards[0].service;
+        let run_id = app.bubble.cards[0].run_id;
+        assert!(app.save_result_term(service, run_id, "release", "发布"));
+        app.term_undo.as_mut().unwrap().expires = Instant::now();
+        app.undo_result_term();
+        assert!(app.pending_result_term().is_none());
+        assert_eq!(config::load().unwrap().glossary, "release = 发布");
+        assert!(app.save_result_term(service, run_id, "deploy", "部署"));
+        let mut edited = config::load().unwrap();
+        edited.glossary.push_str("\nsync = 同步");
+        config::save(&edited).unwrap();
+        app.undo_result_term();
+        assert_eq!(config::load().unwrap().glossary, edited.glossary);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| notice.error && notice.text.contains("核对"))
+        );
     }
 
     #[test]

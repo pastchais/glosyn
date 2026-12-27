@@ -49,7 +49,6 @@ pub struct Panel {
     show_cheatsheet: bool,
     style_bar_expanded: bool,
     naming_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
-    copy_feedback_until: HashMap<String, Instant>,
     snip_edit: snip::SnipEdit,
     focus: FocusHandle,
     composer: Option<Entity<TextareaState>>,
@@ -63,7 +62,7 @@ pub struct Panel {
     update_advanced: bool,
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
-    selected_card: Option<usize>,
+    selected_card: Option<crate::translate::Service>,
     slash_index: usize,
     pending_cycle: Option<EngineCycle>,
     history_list: bubble::HistoryList,
@@ -282,7 +281,6 @@ impl Panel {
                         this.expanded_refine = None;
                         this.selected_card = None;
                         this.slash_index = 0;
-                        this.copy_feedback_until.clear();
                         editor.update(cx, |input, c| input.set_value(source, win, c));
                     }
                     if this.model.read(cx).bubble.focus_composer {
@@ -340,7 +338,6 @@ impl Panel {
                                 this.expanded_refine = None;
                                 this.selected_card = None;
                                 this.slash_index = 0;
-                                this.copy_feedback_until.clear();
                                 let first_input = m.bubble.source.trim().is_empty();
                                 m.on_source_edited(value);
                                 let source = m.bubble.source.trim_start();
@@ -381,7 +378,6 @@ impl Panel {
             show_cheatsheet: false,
             style_bar_expanded: false,
             naming_focus: Default::default(),
-            copy_feedback_until: HashMap::new(),
             snip_edit: snip::SnipEdit::default(),
             focus,
             composer,
@@ -803,11 +799,6 @@ impl Panel {
         cx.notify();
     }
 
-    pub(super) fn selected_card_service(&self, m: &GlosynApp) -> Option<crate::translate::Service> {
-        let index = self.selected_card?;
-        bubble::visible_card_services(m).get(index).copied()
-    }
-
     fn cheatsheet_button(&self, cx: &Context<Self>) -> Button {
         command("shortcut-cheatsheet", "?")
             .ghost()
@@ -819,52 +810,99 @@ impl Panel {
             .on_click(cx.listener(|panel, _, window, cx| panel.toggle_cheatsheet(window, cx)))
     }
 
-    fn mark_copy_feedback(&mut self, id: String, cx: &mut Context<Self>) {
-        let until = Instant::now() + COPY_FEEDBACK_DURATION;
-        self.copy_feedback_until.insert(id.clone(), until);
-        cx.notify();
-        cx.spawn(async move |panel, cx| {
-            cx.background_executor()
-                .timer(until.saturating_duration_since(Instant::now()))
-                .await;
-            let _ = panel.update(cx, |panel, cx| {
-                if clear_copy_feedback(&mut panel.copy_feedback_until, &id, until) {
-                    cx.notify();
+    fn history_purge_button(&self, button: Button, cx: &App) -> Button {
+        let model = self.model.clone();
+        let scope = model.read(cx).history_purge_scope();
+        button
+            .disabled(scope.is_none())
+            .on_click(move |_, window, cx| {
+                let Some(scope) = scope else { return };
+                if window.has_active_dialog(cx) {
+                    return;
                 }
-            });
-        })
-        .detach();
+                let model = model.clone();
+                window.open_dialog(cx, move |dialog, _, _| {
+                    let model = model.clone();
+                    let confirm = move |cx: &mut App| {
+                        model.update(cx, |app, _| {
+                            app.clear_unstarred_history(scope);
+                            app.request_ui_refresh();
+                        });
+                    };
+                    let click = confirm.clone();
+                    let buttons = row()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            command("purge-cancel", "取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            command("purge-confirm", format!("清除 {} 条及缓存", scope.remove))
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    click(cx);
+                                    window.close_dialog(cx);
+                                }),
+                        );
+                    dialog
+                        .centered()
+                        .w(px(356.))
+                        .close_button(false)
+                        .title("清除未收藏历史及翻译缓存？")
+                        .content(move |content, _, _| content.text_sm().child(scope.confirmation()))
+                        .footer(buttons)
+                        .on_ok(move |_, _, cx| {
+                            confirm(cx);
+                            true
+                        })
+                });
+            })
     }
 
-    fn copy_feedback_active(&self, id: &str) -> bool {
-        self.copy_feedback_until
-            .get(id)
-            .is_some_and(|until| *until > Instant::now())
+    fn history_purge_status(&self, cx: &App) -> Option<Div> {
+        use crate::app::HistoryPurge;
+        let model = self.model.read(cx);
+        if model.local_only() {
+            return None;
+        }
+        let status = div().w_full().py_1().text_sm();
+        Some(match model.history_purge.as_ref()? {
+            HistoryPurge::Running { .. } => status.child("正在清除未收藏历史和翻译缓存…"),
+            HistoryPurge::Finished(message) => status
+                .text_color(if message.error {
+                    cx.theme().danger
+                } else {
+                    cx.theme().success
+                })
+                .child(message.text.clone()),
+        })
     }
 
     fn copy_feedback_button(
         &self,
         id: &str,
         button: Button,
-        callback: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &Context<Self>,
+        copy: impl Fn(&mut GlosynApp, &str) -> bool + 'static,
+        cx: &App,
     ) -> Button {
         button
-            .when(self.copy_feedback_active(id), |button| {
+            .when(self.model.read(cx).copy_feedback_active(id), |button| {
                 button.icon(copy_check(cx)).accessibility_label("已复制")
             })
-            .on_click(copy_action(cx.weak_entity(), id.to_owned(), callback))
+            .on_click(copy_action(&self.model, id.to_owned(), copy))
     }
 
     fn copy_label_button(
         &self,
         id: String,
         label: impl Into<SharedString>,
-        callback: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &Context<Self>,
+        copy: impl Fn(&mut GlosynApp, &str) -> bool + 'static,
+        cx: &App,
     ) -> Button {
         let label = label.into();
-        let copied = self.copy_feedback_active(&id);
+        let copied = self.model.read(cx).copy_feedback_active(&id);
         let content = div()
             .relative()
             .child(
@@ -885,10 +923,14 @@ impl Panel {
             });
         Button::new(id.clone())
             .small()
-            .accessibility_label(if copied { "已复制".into() } else { label })
+            .accessibility_label(if copied {
+                format!("已复制 · {label}").into()
+            } else {
+                label
+            })
             .when(copied, |button| button.bg(cx.theme().popover))
             .child(content)
-            .on_click(copy_action(cx.weak_entity(), id, callback))
+            .on_click(copy_action(&self.model, id, copy))
     }
 
     fn finish_cycle(&mut self, cx: &mut Context<Self>) {
@@ -1240,39 +1282,28 @@ impl Panel {
             if !show_history && !show_services {
                 match key.key.as_str() {
                     "up" | "down" => {
-                        let len = bubble::visible_card_services(self.model.read(cx)).len();
+                        let model = self.model.read(cx);
+                        let visible = bubble::visible_card_services(model);
                         let delta = if key.key == "up" { -1 } else { 1 };
-                        if len == 0 {
+                        if visible.is_empty() {
                             self.selected_card = None;
                             return;
                         }
-                        self.selected_card = move_card_selection(self.selected_card, delta, len);
+                        let current = self.selected_card.and_then(|service| {
+                            let anchor = bubble::card_anchor(model, service);
+                            visible.iter().position(|service| *service == anchor)
+                        });
+                        self.selected_card = move_card_selection(current, delta, visible.len())
+                            .map(|index| visible[index]);
                         window.prevent_default();
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "enter" => {
-                        if let Some(service) = self.selected_card_service(self.model.read(cx)) {
-                            let text = {
-                                let m = self.model.read(cx);
-                                selected_card_copy_text(
-                                    &m.bubble.cards,
-                                    m.settings.merge_dictionary_cards,
-                                    service,
-                                )
-                            };
-                            if let Some(text) = text {
-                                self.selected_card = None;
-                                let text = plain_text(&text);
-                                self.model.update(cx, |m, _| {
-                                    m.copy_text(&text, "译文已复制");
-                                    if !m.bubble.pinned {
-                                        m.request_hide();
-                                    }
-                                    m.request_ui_refresh();
-                                });
-                            }
+                        if self.model.update(cx, |model, _| {
+                            copy_selected_card(model, &mut self.selected_card)
+                        }) {
                             window.prevent_default();
                             cx.stop_propagation();
                             cx.notify();
@@ -1454,8 +1485,6 @@ impl Panel {
     }
 }
 
-const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1200);
-
 fn copy_check(cx: &App) -> Icon {
     Icon::empty()
         .path("icons/check.svg")
@@ -1463,40 +1492,13 @@ fn copy_check(cx: &App) -> Icon {
 }
 
 fn copy_action(
-    panel: WeakEntity<Panel>,
+    model: &Entity<GlosynApp>,
     id: String,
-    copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    copy: impl Fn(&mut GlosynApp, &str) -> bool + 'static,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    move |event, window, cx| {
-        let _ = panel.update(cx, |panel, cx| {
-            let previous = panel
-                .model
-                .read(cx)
-                .notice
-                .as_ref()
-                .map(|notice| notice.expires);
-            copy(event, window, cx);
-            if panel
-                .model
-                .read(cx)
-                .notice
-                .as_ref()
-                .is_some_and(|notice| !notice.error && previous != Some(notice.expires))
-            {
-                panel.mark_copy_feedback(id.clone(), cx);
-            } else if panel.copy_feedback_until.remove(&id).is_some() {
-                cx.notify();
-            }
-        });
-    }
-}
-
-fn clear_copy_feedback(deadlines: &mut HashMap<String, Instant>, id: &str, until: Instant) -> bool {
-    if deadlines.get(id) != Some(&until) {
-        return false;
-    }
-    deadlines.remove(id);
-    true
+    action(model, move |model| {
+        copy(model, &id);
+    })
 }
 
 fn cheatsheet_shortcut(mode: Mode, key: &Keystroke, editing: bool) -> bool {
@@ -1576,6 +1578,59 @@ fn move_card_selection(current: Option<usize>, delta: isize, len: usize) -> Opti
             Some((index + delta).clamp(0, last as isize) as usize)
         }
     }
+}
+
+fn copy_selected_card(
+    model: &mut GlosynApp,
+    selected: &mut Option<crate::translate::Service>,
+) -> bool {
+    let Some(service) = *selected else {
+        return false;
+    };
+    if copy_result_card(model, bubble::card_anchor(model, service)) {
+        *selected = None;
+        if !model.bubble.pinned {
+            model.request_hide();
+        }
+    }
+    model.request_ui_refresh();
+    true
+}
+
+fn copy_result_card(model: &mut GlosynApp, service: crate::translate::Service) -> bool {
+    let text = if model.replacing() {
+        model.replacement_candidate_text(service).map(str::to_owned)
+    } else {
+        selected_card_copy_text(
+            &model.bubble.cards,
+            model.settings.merge_dictionary_cards,
+            service,
+        )
+        .map(|text| plain_text(&text))
+    };
+    let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
+        model.notify(model.unavailable_result().into(), false);
+        return false;
+    };
+    let button = match model.mode {
+        Mode::Bubble => Some(format!("copy-{}", service.name())),
+        Mode::Minimal
+            if model.minimal.ocr_text.is_none()
+                && bubble::primary_copy_service(model) == Some(service) =>
+        {
+            if !model.replacing() {
+                Some("minimal-copy".to_owned())
+            } else if model.replacement_bilingual() {
+                None
+            } else if model.replacement_copy_only() {
+                Some("confirm-replace".to_owned())
+            } else {
+                Some("replace-copy".to_owned())
+            }
+        }
+        _ => None,
+    };
+    model.copy_text(&text, button.as_deref())
 }
 
 fn selected_card_copy_text(
@@ -1681,7 +1736,7 @@ fn speak_primary(m: &mut GlosynApp) {
 
 /// Configured shortcuts take priority over built-in panel shortcuts.
 /// Returns `None` when the combo is not bound, so callers can fall back.
-fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
+pub(crate) fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
     let hk = &m.settings.hotkeys;
     let same = |s: Option<&str>| s.is_some_and(|s| crate::app::same_shortcut(s, combo));
     let pin = same(hk.active_combo(config::HK_APP_PIN));
@@ -1700,51 +1755,22 @@ fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
         return Some(true);
     }
 
-    if primary {
-        if m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
-            m.copy_ocr_text();
-            return Some(true);
-        }
-        let Some(text) = m.primary_text().map(str::to_owned) else {
-            m.notify(m.unavailable_result().into(), false);
-            return Some(true);
-        };
-        let text = if m.replacing() {
-            text
-        } else {
-            plain_text(&text)
-        };
-        m.copy_text(&text, "译文已复制");
+    if primary && m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
+        m.copy_ocr_text();
         return Some(true);
     }
-    if let Some(n) = numbered {
-        let card = m
-            .bubble
-            .cards
-            .iter()
-            .filter(|c| !c.is_suppressed())
-            .nth(n - 1)
-            .filter(|c| c.complete());
-        let text = card.and_then(|c| {
-            if m.replacing() {
-                m.replacement_candidate_text(c.service).map(str::to_owned)
-            } else {
-                Some(c.text.clone())
-            }
-        });
-        if let Some(text) = text {
-            let text = if m.replacing() {
-                text
-            } else {
-                plain_text(&text)
-            };
-            m.copy_text(&text, "译文已复制");
-        } else {
-            m.notify(m.unavailable_result().into(), false);
-        }
-        return Some(true);
+    let service = if primary {
+        bubble::primary_copy_service(m)
+    } else {
+        let index = numbered? - 1;
+        bubble::visible_card_services(m).get(index).copied()
+    };
+    if let Some(service) = service {
+        copy_result_card(m, service);
+    } else {
+        m.notify(m.unavailable_result().into(), false);
     }
-    None
+    Some(true)
 }
 
 fn combo_text(key: &Keystroke) -> Option<String> {
@@ -2127,22 +2153,6 @@ mod tests {
     use crate::translate::{DictionaryEntry, Service};
 
     #[test]
-    fn copy_feedback_expires_per_button_without_clearing_repeat_clicks() {
-        use super::{COPY_FEEDBACK_DURATION, Duration, HashMap, Instant, clear_copy_feedback};
-        let now = Instant::now();
-        let first = now + COPY_FEEDBACK_DURATION;
-        assert_eq!(first - now, Duration::from_millis(1200));
-        let latest = first + Duration::from_millis(500);
-        let mut deadlines =
-            HashMap::from([("source".to_owned(), latest), ("card".to_owned(), first)]);
-        assert!(!clear_copy_feedback(&mut deadlines, "source", first));
-        assert!(clear_copy_feedback(&mut deadlines, "card", first));
-        assert_eq!(deadlines.get("source"), Some(&latest));
-        assert!(clear_copy_feedback(&mut deadlines, "source", latest));
-        assert!(deadlines.is_empty());
-    }
-
-    #[test]
     fn question_mark_yields_to_text_input_and_modified_shortcuts() {
         use super::{Keystroke, Mode, cheatsheet_shortcut};
         for mode in [Mode::Bubble, Mode::Minimal, Mode::Settings] {
@@ -2350,6 +2360,84 @@ mod tests {
     }
 
     #[test]
+    fn copy_button_success_has_no_global_confirmation() {
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        let mut model = super::GlosynApp::for_test();
+        assert!(model.copy_text("retryIntervalMs", Some("source-name-camel")));
+        assert_eq!(clipboard.get_text().unwrap(), "retryIntervalMs");
+        assert!(model.copy_feedback_active("source-name-camel"));
+        assert!(model.notice.is_none() && model.copy_notice.is_none());
+        assert!(model.copy_text("retry-interval-ms", Some("source-name-kebab")));
+        assert!(model.copy_feedback_active("source-name-camel"));
+        assert!(model.copy_feedback_active("source-name-kebab"));
+        assert!(!crate::selection::with_busy_clipboard(|| {
+            model.copy_text("retryIntervalMs", Some("source-name-camel"))
+        }));
+        assert!(!model.copy_feedback_active("source-name-camel"));
+        assert!(model.copy_feedback_active("source-name-kebab"));
+        assert!(model.copy_notice.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn selected_card_enter_retries_failed_copy_before_clearing_selection_or_hiding() {
+        use super::{GlosynApp, Mode, copy_selected_card};
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        for pinned in [false, true] {
+            let mut model = GlosynApp::for_test();
+            clipboard.set_text("先前内容").unwrap();
+            model.bubble.pinned = pinned;
+            model.bubble.cards = vec![
+                card_with_text(Service::Google, "第一张"),
+                card_with_text(Service::OpenAI, "**第二张**"),
+            ];
+            let mut selected = Some(Service::OpenAI);
+            assert!(crate::selection::with_busy_clipboard(|| {
+                copy_selected_card(&mut model, &mut selected)
+            }));
+            assert_eq!(
+                (selected, model.mode),
+                (Some(Service::OpenAI), Mode::Bubble)
+            );
+            assert_eq!(clipboard.get_text().unwrap(), "先前内容");
+            assert!(!model.copy_feedback_active("copy-openai"));
+            let error = model.copy_notice.as_ref().unwrap();
+            assert!(error.error && error.text.contains("复制失败") && error.text.contains("重试"));
+
+            assert!(copy_selected_card(&mut model, &mut selected));
+            assert_eq!(selected, None);
+            assert_eq!(model.mode, if pinned { Mode::Bubble } else { Mode::Hidden });
+            assert_eq!(clipboard.get_text().unwrap(), "第二张");
+            assert!(model.copy_notice.is_none());
+            assert_eq!(model.copy_feedback_active("copy-openai"), pinned);
+        }
+    }
+
+    #[test]
+    fn retry_stays_on_the_selected_result_when_an_earlier_card_is_suppressed() {
+        use super::{GlosynApp, copy_selected_card};
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        let mut model = GlosynApp::for_test();
+        model.bubble.cards = vec![
+            crate::app::CardState::new(Service::Dictionary),
+            card_with_text(Service::Google, "已选译文"),
+            card_with_text(Service::OpenAI, "下一张"),
+        ];
+        let mut selected = super::bubble::visible_card_services(&model).get(1).copied();
+        assert!(crate::selection::with_busy_clipboard(|| {
+            copy_selected_card(&mut model, &mut selected)
+        }));
+        model.bubble.cards[0].finished = true;
+        assert!(copy_selected_card(&mut model, &mut selected));
+        assert_eq!(clipboard.get_text().unwrap(), "已选译文");
+    }
+
+    #[test]
     fn selected_card_copy_text_returns_completed_translation_or_dictionary_definition() {
         let mut cards = vec![
             card_with_text(Service::OpenAI, "**Hello** world"),
@@ -2391,6 +2479,81 @@ mod tests {
         let mut card = card_with_text(service, text);
         card.dictionary = Some(entry);
         card
+    }
+
+    #[test]
+    fn numbered_copy_follows_visible_cards_and_leaves_pending_slots_in_place() {
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        let mut model = super::GlosynApp::for_test();
+        model.settings.merge_dictionary_cards = true;
+        model.bubble.cards = vec![
+            dictionary_card(
+                Service::Dictionary,
+                "跑",
+                DictionaryEntry {
+                    headword: "run".into(),
+                    phonetic: "rʌn".into(),
+                    meanings: "跑".into(),
+                    ..Default::default()
+                },
+            ),
+            dictionary_card(
+                Service::YoudaoWeb,
+                "奔跑",
+                DictionaryEntry {
+                    headword: "run".into(),
+                    meanings: "奔跑".into(),
+                    ..Default::default()
+                },
+            ),
+            card_with_text(Service::Google, "**运行**"),
+        ];
+        let copy = |model: &mut super::GlosynApp, number| {
+            assert_eq!(
+                super::user_hotkey(model, &format!("Ctrl+{number}")),
+                Some(true)
+            );
+            arboard::Clipboard::new().unwrap().get_text().unwrap()
+        };
+        assert_eq!(copy(&mut model, 2), "运行");
+        assert_eq!(copy(&mut model, 1), "/rʌn/\n奔跑");
+        assert!(model.copy_feedback_active("copy-dictionary"));
+        assert!(model.copy_feedback_active("copy-google"));
+        assert!(model.copy_notice.is_none());
+        model.bubble.pinned = true;
+        for (index, service, expected) in [
+            (0, Service::Dictionary, "/rʌn/\n奔跑"),
+            (1, Service::Google, "运行"),
+        ] {
+            clipboard.set_text("旧值").unwrap();
+            assert!(super::copy_result_card(&mut model, service));
+            assert_eq!(clipboard.get_text().unwrap(), expected);
+            clipboard.set_text("旧值").unwrap();
+            let mut selected = super::bubble::visible_card_services(&model)
+                .get(index)
+                .copied();
+            assert!(super::copy_selected_card(&mut model, &mut selected));
+            assert_eq!(selected, None);
+            assert_eq!(clipboard.get_text().unwrap(), expected);
+        }
+        assert_eq!(super::user_hotkey(&mut model, "Ctrl+Shift+C"), Some(true));
+        assert_eq!(clipboard.get_text().unwrap(), "/rʌn/\n奔跑");
+        model.settings.merge_dictionary_cards = false;
+        assert_eq!(copy(&mut model, 1), "/rʌn/\n跑");
+        assert_eq!(copy(&mut model, 2), "奔跑");
+        assert_eq!(copy(&mut model, 3), "运行");
+        model.bubble.cards[1].streaming = true;
+        clipboard.set_text("保留").unwrap();
+        assert_eq!(copy(&mut model, 2), "保留");
+        let mut selected = Some(Service::YoudaoWeb);
+        assert!(super::copy_selected_card(&mut model, &mut selected));
+        assert_eq!(selected, Some(Service::YoudaoWeb));
+        assert_eq!(clipboard.get_text().unwrap(), "保留");
+        model.bubble.cards[1].streaming = false;
+        model.bubble.cards[1].text.clear();
+        assert_eq!(copy(&mut model, 2), "运行");
     }
 
     #[test]

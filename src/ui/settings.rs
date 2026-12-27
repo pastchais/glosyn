@@ -1708,6 +1708,9 @@ impl Panel {
                         )
                         .vertical_scrollbar(&scroll),
                 )
+                .when_some(model.read(cx).copy_notice.as_ref(), |body, message| {
+                    body.child(div().px_4().py_1().child(notice(message, cx)))
+                })
                 .children(
                     self.clipboard_recovery_controls(cx)
                         .map(|controls| controls.px_4().py_2()),
@@ -2370,11 +2373,11 @@ impl Panel {
                 .child(div().flex_1())
                 .when(!history.entries.is_empty(), |r| {
                     r.child(
-                        command("clear-unstarred", "清空未收藏")
-                            .disabled(history.unstarred_count() == 0)
-                            .on_click(action(&m, |m| {
-                                m.clear_unstarred_history();
-                            })),
+                        self.history_purge_button(
+                            command("clear-unstarred", "清空未收藏")
+                                .tooltip("清除未收藏历史及翻译缓存"),
+                            cx,
+                        ),
                     )
                 })
                 .child(switch(
@@ -2384,7 +2387,11 @@ impl Panel {
                     d.history_enabled,
                     |d, v| d.history_enabled = v,
                 ));
-            learning_rows.push(history_row);
+            learning_rows.push(
+                v_flex()
+                    .child(history_row)
+                    .children(self.history_purge_status(cx)),
+            );
         }
         if search_hit(query, "data.disk_cache") {
             let cache_switch = instant_switch(
@@ -3337,12 +3344,12 @@ impl Panel {
                 )
             })
             .when(!dictionary || customized, |r| {
-                r.child(
-                    command(format!("copy-{label}"), "复制")
-                        .on_click(action(&self.model, move |m| {
-                            m.copy_text(&path, "目录已复制")
-                        })),
-                )
+                r.child(self.copy_label_button(
+                    format!("copy-{label}"),
+                    "复制",
+                    move |model, button| model.copy_text(&path, Some(button)),
+                    cx,
+                ))
             })
             .child(
                 command(format!("open-{label}"), "打开")
@@ -4395,9 +4402,13 @@ impl Panel {
             .child(style::logo(m.read(cx).dark, 50.))
             .child(title("Glosyn").text_size(rems(1.46)))
             .child(
-                command("version", version.clone())
-                    .tooltip("复制版本信息")
-                    .on_click(action(&m, move |m| m.copy_text(&version, "版本信息已复制"))),
+                self.copy_label_button(
+                    "version".into(),
+                    version.clone(),
+                    move |model, button| model.copy_text(&version, Some(button)),
+                    cx,
+                )
+                .tooltip("复制版本信息"),
             );
         let preset = config::UPDATE_MIRROR_PRESETS
             .iter()
@@ -4647,27 +4658,30 @@ impl Panel {
                 } else {
                     info.asset_name.clone()
                 };
-                card =
-                    card.child(
-                        row()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family("Consolas")
-                                    .child(format!("{asset_label} · sha256:{short_hash}…")),
+                card = card.child(
+                    row()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family("Consolas")
+                                .child(format!("{asset_label} · sha256:{short_hash}…")),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            self.copy_label_button(
+                                "copy-release-sha".into(),
+                                "复制校验值",
+                                move |model, button| model.copy_text(&full_hash, Some(button)),
+                                cx,
                             )
-                            .child(div().flex_1())
-                            .child(command("copy-release-sha", "复制校验值").ghost().on_click(
-                                action(&m, move |m| {
-                                    m.copy_text(&full_hash, "SHA-256 校验值已复制")
-                                }),
-                            )),
-                    );
+                            .ghost(),
+                        ),
+                );
             }
             release_notes_card = Some(card);
             let info = info.clone();
@@ -4771,8 +4785,12 @@ impl Panel {
                     "导出诊断报告",
                     row()
                         .child(
-                            command("copy-diag-summary", "复制摘要")
-                                .on_click(action(&m, GlosynApp::copy_diagnostics_summary)),
+                            self.copy_label_button(
+                                "copy-diag-summary".into(),
+                                "复制摘要",
+                                GlosynApp::copy_diagnostics_summary,
+                                cx,
+                            ),
                         )
                         .child(
                             command("export-diag", "导出诊断日志")

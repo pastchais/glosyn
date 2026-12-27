@@ -370,6 +370,14 @@ struct DictionaryPair<'a> {
 }
 
 impl DictionaryPair<'_> {
+    fn source(&self) -> &CardState {
+        if self.online.complete() {
+            self.online
+        } else {
+            self.offline
+        }
+    }
+
     fn covers_translation(&self, text: &str) -> bool {
         let text = text.trim();
         self.online.dictionary.is_some()
@@ -391,7 +399,7 @@ pub(super) fn merged_copy_text(cards: &[CardState], service: Service) -> Option<
         return None;
     }
     let pair = dictionary_pair(cards, true)?;
-    if pair.anchor != service || !(pair.online.complete() || pair.offline.complete()) {
+    if pair.anchor != service || !pair.source().complete() {
         return None;
     }
     let text = pair.entry.display_text();
@@ -490,20 +498,45 @@ fn combine_entries<'a>(
     entry
 }
 
-pub(super) fn visible_card_services(m: &GlosynApp) -> Vec<Service> {
-    let pair = dictionary_pair(&m.bubble.cards, m.settings.merge_dictionary_cards);
-    m.bubble
-        .cards
+fn visible_cards<'a>(
+    cards: &'a [CardState],
+    pair: Option<&'a DictionaryPair<'a>>,
+) -> impl Iterator<Item = (&'a CardState, Option<&'a DictionaryPair<'a>>)> + Clone {
+    cards
         .iter()
         .filter(|card| !card.is_suppressed())
-        .filter(|anchor| {
-            let merged = pair
-                .as_ref()
-                .filter(|_| matches!(anchor.service, Service::Dictionary | Service::YoudaoWeb));
-            !merged.is_some_and(|pair| pair.anchor != anchor.service)
+        .filter_map(move |anchor| {
+            let merged =
+                pair.filter(|_| matches!(anchor.service, Service::Dictionary | Service::YoudaoWeb));
+            merged
+                .is_none_or(|pair| pair.anchor == anchor.service)
+                .then_some((anchor, merged))
         })
-        .map(|card| card.service)
+}
+
+pub(super) fn visible_card_services(model: &GlosynApp) -> Vec<Service> {
+    let pair = dictionary_pair(
+        &model.bubble.cards,
+        model.settings.merge_dictionary_cards && !model.replacing(),
+    );
+    visible_cards(&model.bubble.cards, pair.as_ref())
+        .map(|(anchor, _)| anchor.service)
         .collect()
+}
+
+pub(super) fn card_anchor(model: &GlosynApp, service: Service) -> Service {
+    if matches!(service, Service::Dictionary | Service::YoudaoWeb)
+        && !model.replacing()
+        && let Some(pair) =
+            dictionary_pair(&model.bubble.cards, model.settings.merge_dictionary_cards)
+    {
+        return pair.anchor;
+    }
+    service
+}
+
+pub(super) fn primary_copy_service(model: &GlosynApp) -> Option<Service> {
+    Some(card_anchor(model, model.primary_card()?.service))
 }
 
 fn show_naming(app: &GlosynApp, text: &str) -> bool {
@@ -538,7 +571,6 @@ fn loading_lines(cx: &App) -> AnyElement {
 }
 
 fn history_row(
-    panel: &WeakEntity<Panel>,
     model: &Entity<GlosynApp>,
     store: &Arc<history::HistoryStore>,
     index: usize,
@@ -552,9 +584,8 @@ fn history_row(
         (m.settings.anki.enabled, m.anki_syncing)
     };
     let copy_id = format!("history-copy-{index}-{}", entry.timestamp);
-    let copied = panel
-        .read_with(cx, |panel, _| panel.copy_feedback_active(&copy_id))
-        .unwrap_or(false);
+    let copied = model.read(cx).copy_feedback_active(&copy_id);
+    let copy_store = Arc::clone(store);
     // Resolve actions against the row the user saw even if a newer snapshot reorders the list.
     let on_entry = |f: fn(&mut GlosynApp, &history::HistoryEntry)| {
         let store = Arc::clone(store);
@@ -613,13 +644,10 @@ fn history_row(
                 .when(copied, |button| {
                     button.icon(copy_check(cx)).accessibility_label("已复制")
                 })
-                .on_click(copy_action(
-                    panel.clone(),
-                    copy_id,
-                    on_entry(|model, entry| {
-                        model.copy_text(&plain_text(&entry.translation), "译文已复制");
-                    }),
-                )),
+                .on_click(copy_action(model, copy_id, move |model, id| {
+                    let entry = &copy_store.entries[index];
+                    model.copy_text(&plain_text(&entry.translation), Some(id))
+                })),
         )
         .when(anki_enabled && entry.starred, |r| {
             r.child(
@@ -896,18 +924,6 @@ impl Panel {
     }
 
     fn translation_notice(&self, note: &crate::app::Notice, cx: &App) -> AnyElement {
-        if note.undo_term.is_some() && !self.model.read(cx).local_only() {
-            return row()
-                .gap_1()
-                .child(notice(note, cx))
-                .child(
-                    command("undo-term", "撤销")
-                        .ghost()
-                        .px_1()
-                        .on_click(action(&self.model, GlosynApp::undo_result_term)),
-                )
-                .into_any_element();
-        }
         if note.error && repair_for(&note.text, None, self.model.read(cx)).is_some() {
             return self
                 .error_bar("notice", &note.text, None, None, cx)
@@ -919,6 +935,7 @@ impl Panel {
     fn result_copy_button(
         &self,
         id: &str,
+        service: Service,
         value: markdown::ResultText,
         show_markdown: bool,
         cx: &Context<Self>,
@@ -931,9 +948,7 @@ impl Panel {
                 self.copy_label_button(
                     markdown_id,
                     "MD",
-                    action(&self.model, move |app| {
-                        app.copy_text(&raw, "已复制 Markdown")
-                    }),
+                    move |app, button| app.copy_text(&raw, Some(button)),
                     cx,
                 )
                 .ghost()
@@ -942,11 +957,10 @@ impl Panel {
                 .tooltip("复制为 Markdown"),
             );
         }
-        let plain = value.plain();
         buttons.child(self.copy_feedback_button(
             id,
             tool(id.to_owned(), "copy", "复制纯文本"),
-            action(&self.model, move |app| app.copy_text(&plain, "译文已复制")),
+            move |app, _| copy_result_card(app, service),
             cx,
         ))
     }
@@ -955,7 +969,7 @@ impl Panel {
         self.copy_feedback_button(
             id,
             tool(id, "copy", "复制").disabled(text.is_empty()),
-            action(&self.model, move |app| app.copy_text(&text, "已复制")),
+            move |app, button| app.copy_text(&text, Some(button)),
             cx,
         )
     }
@@ -1150,10 +1164,13 @@ impl Panel {
                 ));
         }
         let copy_only = m.replacement_copy_only();
-        if let Some(value) = m.replacement_output_text()
-            && !copy_only
-        {
-            dock = dock.child(self.copy_button("replace-copy", value, cx));
+        if !copy_only && let Some(text) = m.replacement_text() {
+            dock = dock.child(self.copy_feedback_button(
+                "replace-copy",
+                tool("replace-copy", "copy", "复制").disabled(text.is_empty()),
+                GlosynApp::copy_replacement,
+                cx,
+            ));
         }
         if m.replacement_key().is_some() && !m.replacement_writing() {
             dock = dock.child(
@@ -1176,7 +1193,7 @@ impl Panel {
                 } else {
                     "复制译文  Enter"
                 },
-                accept,
+                GlosynApp::copy_replacement,
                 cx,
             )
         } else {
@@ -1871,7 +1888,7 @@ impl Panel {
                             self.copy_label_button(
                                 "ocr-copy".into(),
                                 "复制原文  Enter",
-                                action(&model, GlosynApp::copy_ocr_text),
+                                |app, _| app.copy_ocr_text(),
                                 cx,
                             )
                             .primary(),
@@ -1918,18 +1935,17 @@ impl Panel {
                                     self.copy_label_button(
                                         "minimal-source-copy".into(),
                                         "复制原文",
-                                        action(&model, |app| {
-                                            app.copy_text(&app.bubble.source.clone(), "已复制原文")
-                                        }),
+                                        |app, button| {
+                                            app.copy_text(&app.bubble.source.clone(), Some(button))
+                                        },
                                         cx,
                                     )
                                     .when(m.primary_card().is_none(), |button| button.primary()),
                                 )
                             },
                         )
-                        .when(m.primary_card().is_some(), |r| {
+                        .when_some(primary_copy_service(m), |r, service| {
                             if !derived.is_markdown() && !compare_open {
-                                let plain = derived.plain();
                                 let label = if m
                                     .primary_card()
                                     .is_some_and(|card| card.service == Service::Dictionary)
@@ -1942,15 +1958,19 @@ impl Panel {
                                     self.copy_label_button(
                                         "minimal-copy".into(),
                                         label,
-                                        action(&model, move |app| {
-                                            app.copy_text(&plain, "译文已复制")
-                                        }),
+                                        move |app, _| copy_result_card(app, service),
                                         cx,
                                     )
                                     .primary(),
                                 );
                             }
-                            r.child(self.result_copy_button("minimal-copy", derived, !crowd, cx))
+                            r.child(self.result_copy_button(
+                                "minimal-copy",
+                                service,
+                                derived,
+                                !crowd,
+                                cx,
+                            ))
                         })
                         .child(
                             tool("expand", "maximize-2", "展开完整面板  Tab")
@@ -2071,9 +2091,7 @@ impl Panel {
                     self.copy_label_button(
                         "source-copy".into(),
                         "复制原文",
-                        action(&model, |app| {
-                            app.copy_text(&app.bubble.source.clone(), "已复制原文")
-                        }),
+                        |app, button| app.copy_text(&app.bubble.source.clone(), Some(button)),
                         cx,
                     )
                 } else {
@@ -2312,7 +2330,14 @@ impl Panel {
             {
                 top = top.child(reminder);
             }
-            let visible = m.bubble.cards.iter().filter(|c| !c.is_suppressed());
+            let mut memo = self.merged_dictionary.borrow_mut();
+            let pair = cached_dictionary_pair(
+                &m.bubble.cards,
+                m.settings.merge_dictionary_cards && !m.replacing(),
+                Some(&mut memo),
+            );
+            let visible = visible_cards(&m.bubble.cards, pair.as_ref())
+                .map(|(anchor, merged)| merged.map_or(anchor, DictionaryPair::source));
             let count = visible.clone().count();
             let completed = visible.clone().filter(|c| c.complete()).count();
             let failed = visible.filter(|c| c.error.is_some()).count();
@@ -2321,7 +2346,11 @@ impl Panel {
                 content = content.child(style::paper(cx).p_3().child("正在识别截图文字…"));
             }
             if count > 0 || m.bubble.lexical.is_some() {
-                content = content.child(div().px(px(14.)).py_1().child(self.result_cards(w, cx)));
+                content = content.child(div().px(px(14.)).py_1().child(self.result_cards(
+                    pair.as_ref(),
+                    w,
+                    cx,
+                )));
                 if let Some(d) = &m.bubble.lexical
                     && !m.bubble.cards.iter().any(|c| c.dictionary.is_some())
                 {
@@ -2334,6 +2363,27 @@ impl Panel {
                 }
             } else if !m.bubble.dirty && !m.bubble.cards.is_empty() {
                 content = content.child(div().px_3().py_2().child(crate::app::NO_TRANSLATION));
+            }
+            if let Some(term) = m.pending_result_term() {
+                bottom = bottom.child(
+                    row()
+                        .px(px(14.))
+                        .py_1()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(cx.theme().success)
+                        .child(style::dot(cx.theme().success))
+                        .child("已记术语")
+                        .child(div().flex_1().min_w_0().truncate().child(term.to_owned()))
+                        .child(
+                            command("undo-term", "撤销")
+                                .ghost()
+                                .px_1()
+                                .flex_shrink_0()
+                                .accessibility_label("撤销本次记术语")
+                                .on_click(action(&model, GlosynApp::undo_result_term)),
+                        ),
+                );
             }
             if count > 1
                 || m.notice.is_some()
@@ -2381,6 +2431,9 @@ impl Panel {
                 bottom = bottom.child(status);
             }
             bottom = bottom.child(self.update_status(cx));
+        }
+        if let Some(message) = &model.read(cx).copy_notice {
+            bottom = bottom.child(div().px_3().py_1().child(notice(message, cx)));
         }
         if let Some(controls) = self.clipboard_recovery_controls(cx) {
             bottom = bottom.child(controls.px_3().py_1());
@@ -2922,18 +2975,16 @@ impl Panel {
         });
     }
 
-    fn result_cards(&self, window: &Window, cx: &Context<Self>) -> Div {
+    fn result_cards(
+        &self,
+        pair: Option<&DictionaryPair<'_>>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let model = self.model.clone();
         let m = model.read(cx);
         let mut content = v_flex().gap_2();
         let primary = m.primary_card().map(|c| c.service);
-        let keyboard_selected = self.selected_card_service(m);
-        let mut memo = self.merged_dictionary.borrow_mut();
-        let pair = cached_dictionary_pair(
-            &m.bubble.cards,
-            m.settings.merge_dictionary_cards,
-            Some(&mut memo),
-        );
         let multiple = m
             .bubble
             .cards
@@ -2941,17 +2992,9 @@ impl Panel {
             .filter(|c| !c.is_suppressed() && c.service != crate::translate::Service::Dictionary)
             .count()
             > 1;
-        for anchor in m.bubble.cards.iter().filter(|card| !card.is_suppressed()) {
-            let merged = pair
-                .as_ref()
-                .filter(|_| matches!(anchor.service, Service::Dictionary | Service::YoudaoWeb));
-            if merged.is_some_and(|pair| pair.anchor != anchor.service) {
-                continue;
-            }
+        for (anchor, merged) in visible_cards(&m.bubble.cards, pair) {
             let card = merged.map_or(anchor, |pair| pair.online);
-            let source = merged
-                .filter(|_| !card.complete())
-                .map_or(card, |pair| pair.offline);
+            let source = merged.map_or(anchor, DictionaryPair::source);
             let dictionary = merged
                 .map(|pair| pair.entry.as_ref())
                 .or(card.dictionary.as_ref());
@@ -2973,7 +3016,12 @@ impl Panel {
             let selected = primary == Some(svc);
             let speak_id = format!("speak-{}", source.service.name());
             let playing = crate::audio::is_playing(&speak_id);
-            let focused = keyboard_selected == Some(fold_service);
+            let focused = self.selected_card == Some(fold_service)
+                || (merged.is_some()
+                    && matches!(
+                        self.selected_card,
+                        Some(Service::Dictionary | Service::YoudaoWeb)
+                    ));
             let mut secondary = row()
                 .gap(px(2.))
                 .when(!playing && !focused && card.error.is_none(), |tools| {
@@ -3157,7 +3205,6 @@ impl Panel {
                 && let Some(value) = derived
             {
                 if !multiple && !value.is_markdown() {
-                    let plain = value.plain();
                     let label = if source.service == Service::Dictionary {
                         "复制释义"
                     } else {
@@ -3167,7 +3214,7 @@ impl Panel {
                         self.copy_label_button(
                             format!("copy-{id}"),
                             label,
-                            action(&model, move |app| app.copy_text(&plain, "译文已复制")),
+                            move |app, _| copy_result_card(app, fold_service),
                             cx,
                         )
                         .primary(),
@@ -3175,6 +3222,7 @@ impl Panel {
                 } else {
                     head = head.child(self.result_copy_button(
                         &format!("copy-{id}"),
+                        fold_service,
                         value.clone(),
                         true,
                         cx,
@@ -3363,7 +3411,6 @@ impl Panel {
                 );
         }
         let copy_id = "bilingual-copy-markdown";
-        let copy_button_id = copy_id.to_owned();
         let copy_panel = cx.weak_entity();
         header = header.child(
             command(copy_id, "复制 Markdown")
@@ -3372,32 +3419,20 @@ impl Panel {
                 .h(rems(1.65))
                 .px_1()
                 .tooltip("复制整篇双语 Markdown")
-                .when(self.copy_feedback_active(copy_id), |button| {
-                    button.icon(copy_check(cx)).accessibility_label("已复制")
-                })
+                .when(
+                    self.model.read(cx).copy_feedback_active(copy_id),
+                    |button| button.icon(copy_check(cx)).accessibility_label("已复制"),
+                )
                 .on_click(move |_, _, cx| {
-                    let _ =
-                        copy_panel.update(cx, |panel, cx| {
-                            let Some(markdown) = panel.bilingual.markdown() else {
-                                return;
-                            };
-                            let previous = panel
-                                .model
-                                .read(cx)
-                                .notice
-                                .as_ref()
-                                .map(|notice| notice.expires);
-                            panel.model.update(cx, |app, _| {
-                                app.copy_text(&markdown, "已复制双语 Markdown");
-                            });
-                            if panel.model.read(cx).notice.as_ref().is_some_and(|notice| {
-                                !notice.error && previous != Some(notice.expires)
-                            }) {
-                                panel.mark_copy_feedback(copy_button_id.clone(), cx);
-                            } else if panel.copy_feedback_until.remove(&copy_button_id).is_some() {
-                                cx.notify();
-                            }
+                    let _ = copy_panel.update(cx, |panel, cx| {
+                        let Some(markdown) = panel.bilingual.markdown() else {
+                            return;
+                        };
+                        panel.model.update(cx, |app, _| {
+                            app.copy_text(&markdown, Some(copy_id));
+                            app.request_ui_refresh();
                         });
+                    });
                 }),
         );
         let mut list = v_flex().gap_2();
@@ -4052,7 +4087,7 @@ impl Panel {
                 self.copy_label_button(
                     format!("{prefix}-form-{i}"),
                     format!("{label} · {val}"),
-                    action(&self.model, move |app| app.copy_text(&val, "词形已复制")),
+                    move |app, button| app.copy_text(&val, Some(button)),
                     cx,
                 )
                 .tooltip("复制词形"),
@@ -4193,12 +4228,14 @@ impl Panel {
                     .tooltip("导出 Anki TSV 词表")
                     .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
             )
-            .child(
-                tool("clear-history", "list-x", "清空未收藏历史").on_click(action(&model, |m| {
-                    m.clear_unstarred_history();
-                })),
-            );
-        let out = v_flex().gap_1().child(header);
+            .child(self.history_purge_button(
+                tool("clear-history", "list-x", "清除未收藏历史及翻译缓存"),
+                cx,
+            ));
+        let out = v_flex()
+            .gap_1()
+            .child(header)
+            .children(self.history_purge_status(cx));
         if let Some(session) = self.flashcard.as_ref() {
             return out.child(flashcard_view(model.read(cx), session, now, cx));
         }
@@ -4218,13 +4255,11 @@ impl Panel {
         let available = (max_height - 360. * ui_scale).max(row_height);
         let max_rows = (available / row_height).floor().max(1.) as usize;
         let rows = count.min(max_rows.clamp(1, 7));
-        let panel = cx.weak_entity();
         out.child(
             uniform_list("history-rows", count, move |range, _, cx| {
                 range
                     .map(|i| {
                         history_row(
-                            &panel,
                             &model,
                             &store,
                             indices[i],
@@ -4681,6 +4716,7 @@ impl Panel {
             }
             let preview = value.clone();
             let accessible = format!("{} · {value}", naming::label(&style));
+            let copied = app.copy_feedback_active(&id);
             items = items.child(
                 div()
                     .id(format!("{prefix}-preview-{style}"))
@@ -4696,13 +4732,11 @@ impl Panel {
                         self.copy_label_button(
                             id,
                             naming::label(&style),
-                            action(&self.model, move |app| {
-                                app.copy_text(&value, "已复制转换结果")
-                            }),
+                            move |app, button| app.copy_text(&value, Some(button)),
                             cx,
                         )
                         .track_focus(handle)
-                        .accessibility_label(accessible),
+                        .when(!copied, |button| button.accessibility_label(accessible)),
                     ),
             );
         }

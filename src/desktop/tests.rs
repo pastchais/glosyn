@@ -795,7 +795,7 @@ fn native_replacement_preview_and_direct_mode() {
             let verify = crate::selection::verify_clipboard_copy("仅供复制".into());
             press("enter", cx);
             wait_for(cx, "stale target copies instead", |cx| {
-                model.read(cx).notice.as_ref().is_some_and(|n| !n.error && n.text == "译文已复制")
+                model.read(cx).copy_feedback_active("confirm-replace")
             }).await;
             verify();
             assert_eq!(editor.text(), SAMPLE);
@@ -1158,7 +1158,7 @@ fn native_local_session_and_naming() {
             let verify = crate::selection::verify_clipboard_copy(definition);
             press("ctrl-shift-c", cx);
             wait_for(cx, "copy local definition", |cx| {
-                model.read(cx).notice.is_some()
+                model.read(cx).copy_feedback_active("minimal-copy")
             })
             .await;
             verify();
@@ -1285,12 +1285,27 @@ fn native_result_term_requires_confirmation() {
             );
             let saved = check_window(&model, Mode::Bubble, "term-saved", cx).await;
             assert!(requests.try_recv().is_err());
-            click(205., saved.height() as f32 / scale - 17.);
+            let verify = crate::selection::verify_clipboard_copy("机器学习".into());
+            press("ctrl-1", cx);
+            wait_for(cx, "copy while term undo stays available", |cx| {
+                let app = model.read(cx);
+                app.pending_result_term().is_some()
+                    && app.copy_feedback_active(&format!(
+                        "copy-{}",
+                        app.bubble.cards[0].service.name()
+                    ))
+            })
+            .await;
+            click(
+                saved.width() as f32 / scale - 32.,
+                saved.height() as f32 / scale - 16.,
+            );
             wait_for(cx, "undo result term", |app| {
                 model.read(app).settings.glossary.is_empty()
             })
             .await;
             assert!(crate::config::load().unwrap().glossary.is_empty());
+            verify();
             model.update(cx, |app, _| {
                 app.notice = None;
                 app.request_ui_refresh();
@@ -1397,7 +1412,7 @@ fn native_bilingual_reading_and_copy() {
             let verify = crate::selection::verify_clipboard_copy("**原文**\n\nOpen the folder.\n\n**译文**\n\n开启目录。\n\n---\n\n**原文**\n\nSave the file.\n\n**译文**\n\n保存文件。".into());
             click(407., 232.);
             wait_for(cx, "copy both paragraphs", |cx| {
-                model.read(cx).notice.as_ref().is_some_and(|note| note.text == "已复制双语 Markdown")
+                model.read(cx).copy_feedback_active("bilingual-copy-markdown")
             }).await;
             verify();
             model.update(cx, |app, _| {
@@ -1963,7 +1978,6 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
             text: "译文已复制".into(),
             error: false,
             expires: Instant::now() + Duration::from_secs(30),
-            undo_term: None,
         });
         m.request_ui_refresh();
     });
@@ -1996,11 +2010,7 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     let verify = crate::selection::verify_clipboard_copy("我们会在周五发布更新。".into());
     press("ctrl-shift-c", cx);
     wait_for(cx, "copy selected translation as plain text", |cx| {
-        model
-            .read(cx)
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.text == "译文已复制")
+        model.read(cx).copy_feedback_active("minimal-copy")
     })
     .await;
     verify();
@@ -2017,11 +2027,7 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     let verify = crate::selection::verify_clipboard_copy(original.into());
     press("enter", cx);
     wait_for(cx, "copy literal OCR text", |cx| {
-        model
-            .read(cx)
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.text == "已复制原文")
+        model.read(cx).copy_feedback_active("ocr-copy")
     })
     .await;
     verify();
@@ -2065,11 +2071,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
         crate::selection::verify_clipboard_copy(crate::naming::format(identifier, "kebab"));
     click(294., 65.);
     wait_for(cx, "copy full identifier with the last shortcut", |cx| {
-        model
-            .read(cx)
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.text == "已复制转换结果")
+        model.read(cx).copy_feedback_active("minimal-name-kebab")
     })
     .await;
     verify();
@@ -2085,11 +2087,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     let verify = crate::selection::verify_clipboard_copy("retryIntervalMs".into());
     click(98., 152.);
     wait_for(cx, "copy camel case in the full panel", |cx| {
-        model
-            .read(cx)
-            .notice
-            .as_ref()
-            .is_some_and(|n| n.text == "已复制转换结果")
+        model.read(cx).copy_feedback_active("source-name-camel")
     })
     .await;
     verify();
@@ -2436,17 +2434,13 @@ fn native_panels_and_tray_lifecycle() {
                     pointer(WM_LBUTTONDOWN, 1, 485., 158.);
                     pointer(WM_LBUTTONUP, 0, 485., 158.);
                     wait_for(cx, "copy version feedback", |cx| {
-                        model
-                            .read(cx)
-                            .notice
-                            .as_ref()
-                            .is_some_and(|n| n.text == "版本信息已复制" && !n.error)
+                        model.read(cx).copy_feedback_active("version")
                     })
                     .await;
                     verify();
                     check_window(&model, Mode::Settings, "version-copied", cx).await;
                     wait_for(cx, "copy feedback expires", |cx| {
-                        model.read(cx).notice.is_none()
+                        !model.read(cx).copy_feedback_active("version")
                     })
                     .await;
                 }

@@ -1166,12 +1166,17 @@ impl GlosynApp {
 
     pub fn accept_replacement(&mut self) {
         if self.replacement_copy_only() {
-            if let Some(text) = self.replacement_output_text() {
-                self.copy_text(&text, "译文已复制");
-            }
+            self.copy_replacement("confirm-replace");
         } else {
             self.confirm_replacement();
         }
+    }
+
+    pub(crate) fn copy_replacement(&mut self, button: &str) -> bool {
+        let Some(text) = self.replacement_output_text() else {
+            return false;
+        };
+        self.copy_text(&text, Some(button))
     }
 
     pub(super) fn poll_replacement(&mut self) {
@@ -2053,6 +2058,26 @@ mod tests {
         assert!(!direct);
         assert_eq!(text, corrected);
         assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn numbered_copy_uses_the_protected_edited_candidate_without_writing_back() {
+        let Some(mut clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        let mut app = preview_for("Read [docs](https://example.org).", None);
+        complete(
+            &mut app,
+            Service::Google,
+            "阅读[文档](https://example.org)。",
+        );
+        let edited = "查看[文档](https://example.org)。";
+        app.edit_replacement(app.replacement_key().unwrap(), edited.into());
+        assert_eq!(crate::ui::user_hotkey(&mut app, "Ctrl+1"), Some(true));
+        assert_eq!(clipboard.get_text().unwrap(), edited);
+        assert!(app.replacement_copy_only() && !app.replacement_writing());
+        assert!(app.copy_feedback_active("confirm-replace"));
+        assert!(app.copy_notice.is_none());
     }
 
     #[test]
