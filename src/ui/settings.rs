@@ -829,6 +829,16 @@ fn group(heading: impl IntoElement, rows: impl IntoIterator<Item = Div>, cx: &Ap
         .child(card)
 }
 
+const UI_SCALE_PRESETS: &[(&str, f32)] =
+    &[("125%", 1.25), ("110%", 1.10), ("100%", 1.), ("90%", 0.90)];
+
+fn ui_scale_label(scale: f32) -> String {
+    if UI_SCALE_PRESETS.iter().any(|&(_, value)| value == scale) {
+        return "界面字号缩放".into();
+    }
+    format!("界面字号缩放（当前 {:.0}%）", scale * 100.)
+}
+
 fn segments<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: &[(&'static str, T)],
@@ -1729,14 +1739,6 @@ impl Panel {
             |s, v| s.dark_mode = v,
             cx,
         );
-        let scale = segments(
-            "scale",
-            &[("125%", 1.22), ("110%", 1.10), ("100%", 1.), ("90%", 0.92)],
-            d.ui_scale,
-            &m,
-            |s, v| s.ui_scale = v,
-            cx,
-        );
         let material = segments(
             "backdrop",
             &[
@@ -1927,7 +1929,15 @@ impl Panel {
             appearance_rows.push(setting("外观主题", theme));
         }
         if search_hit(query, "appearance.scale") {
-            appearance_rows.push(setting("界面字号缩放", scale));
+            let scale = segments(
+                "scale",
+                UI_SCALE_PRESETS,
+                d.ui_scale,
+                &m,
+                |settings, value| settings.ui_scale = value,
+                cx,
+            );
+            appearance_rows.push(setting(&ui_scale_label(d.ui_scale), scale));
         }
         if search_hit(query, "appearance.backdrop") {
             appearance_rows.push(material_row);
@@ -4908,6 +4918,16 @@ mod tests {
     use crate::{app::SettingsTab, config, translate::Service};
     use gpui_kit::{ScrollHandle, point, px};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn scale_presets_match_their_labels_and_show_existing_custom_values() {
+        for &(label, scale) in super::UI_SCALE_PRESETS {
+            assert_eq!(label, format!("{:.0}%", scale * 100.));
+            assert_eq!(super::ui_scale_label(scale), "界面字号缩放");
+        }
+        assert_eq!(super::ui_scale_label(1.22), "界面字号缩放（当前 122%）");
+        assert_eq!(super::ui_scale_label(0.92), "界面字号缩放（当前 92%）");
+    }
 
     #[test]
     fn settings_sidebar_groups_six_scenarios_and_bottom_entries() {
