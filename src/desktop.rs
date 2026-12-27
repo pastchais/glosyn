@@ -61,38 +61,6 @@ fn host_idle_deadline(
 }
 
 #[cfg(test)]
-mod pin_tests {
-    use super::{Duration, Instant, host_idle_deadline};
-
-    #[test]
-    fn last_pin_restarts_a_full_hidden_host_grace_period() {
-        let grace = Duration::from_secs(60);
-        let start = Instant::now();
-        let mut since = Some(start);
-        let later = start + grace * 3;
-        assert_eq!(
-            host_idle_deadline(&mut since, true, true, later, grace),
-            None
-        );
-        assert_eq!(since, None);
-        let closed = later + grace;
-        assert_eq!(
-            host_idle_deadline(&mut since, true, false, closed, grace),
-            Some(closed + grace)
-        );
-        assert_eq!(
-            host_idle_deadline(&mut since, true, false, closed + grace, grace),
-            Some(closed + grace)
-        );
-        assert_eq!(
-            host_idle_deadline(&mut since, false, false, closed + grace, grace),
-            None
-        );
-        assert_eq!(since, None);
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn set_warm_window_grace_for_tests(grace: Duration) {
     TEST_WARM_WINDOW_GRACE_MS.store(
         grace.as_millis().min(u64::MAX as u128) as u64,
@@ -750,4 +718,36 @@ pub(crate) fn open_panel(
     .map_err(|e| e.to_string())?;
     place_window(model, cx);
     Ok(handle)
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::{Duration, Instant, host_idle_deadline};
+
+    #[test]
+    fn last_pin_restarts_a_full_hidden_host_grace_period() {
+        let grace = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut since = Some(start);
+        let later = start + grace * 3;
+        assert_eq!(
+            host_idle_deadline(&mut since, true, true, later, grace),
+            None
+        );
+        assert_eq!(since, None);
+        let closed = later + grace;
+        assert_eq!(
+            host_idle_deadline(&mut since, true, false, closed, grace),
+            Some(closed + grace)
+        );
+        assert_eq!(
+            host_idle_deadline(&mut since, true, false, closed + grace, grace),
+            Some(closed + grace)
+        );
+        assert_eq!(
+            host_idle_deadline(&mut since, false, false, closed + grace, grace),
+            None
+        );
+        assert_eq!(since, None);
+    }
 }
