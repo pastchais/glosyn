@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    app::{ModelList, SettingsTab, SettingsUi, TestState},
+    app::{ModelList, SettingsTab, SettingsTarget, SettingsUi, TestState},
     config::{
         self, AppSceneRule, BackdropStyle, CustomLlmStyle, LoginMode, ReplacementPolicy, Settings,
         UpdatePolicy,
@@ -49,8 +49,23 @@ fn service_reorder_stays_on_draft(m: &GlosynApp, service: Option<&str>) -> bool 
     let draft_diverged = m.settings_ui.as_ref().is_some_and(|ui| {
         ui.draft.services.custom != m.settings.services.custom
             || ui.draft.services.order != m.settings.services.order
+            || ui.draft.services.enabled != m.settings.services.enabled
     });
     draft_diverged || service.is_some_and(|name| m.settings.services.resolve(name).is_none())
+}
+fn service_model(services: &config::ServiceSettings, service: Service) -> Option<&String> {
+    match service {
+        Service::IndexTranslate => Some(&services.index_translate.model),
+        Service::SiliconFlow => Some(&services.siliconflow.model),
+        Service::Zhipu => Some(&services.zhipu.model),
+        Service::OpenAI => Some(&services.openai.model),
+        Service::Custom(id) => services
+            .custom
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| &item.api.model),
+        _ => None,
+    }
 }
 
 fn connection_status(test: &TestState, cx: &App) -> (&'static str, Hsla) {
@@ -811,13 +826,53 @@ fn hotkey_binding_matches(
     matches_setting_query(query, &haystack)
 }
 
+fn draft_dot() -> Div {
+    style::dot(rgb(0xf59e0b).into())
+}
+
+fn draft_label(label: &str, changed: bool) -> Div {
+    row()
+        .gap_2()
+        .child(label.to_owned())
+        .when(changed, |row| row.child(draft_dot()))
+}
+
+fn shortcut_differs(
+    current: &config::HotkeySettings,
+    other: &config::HotkeySettings,
+    id: &str,
+) -> bool {
+    current.raw_combo(id) != other.raw_combo(id) || current.is_enabled(id) != other.is_enabled(id)
+}
+
+fn reset_shortcut_group(ui: &mut SettingsUi, ids: &[&str]) {
+    let defaults = config::HotkeySettings::default();
+    for id in ids {
+        if let Some(combo) = ui.draft.hotkeys.raw_combo_mut(id) {
+            defaults.raw_combo(id).clone_into(combo);
+            ui.draft.hotkeys.set_enabled(id, defaults.is_enabled(id));
+        }
+    }
+    ui.recording = None;
+    ui.error = None;
+}
+
 fn setting(label: &str, control: impl IntoElement) -> Div {
+    draft_setting(label, false, control)
+}
+
+fn draft_setting(label: &str, changed: bool, control: impl IntoElement) -> Div {
     row()
         .flex_wrap()
         .justify_between()
         .min_h(px(48.))
         .py(px(10.))
-        .child(div().flex_1().min_w(rems(7.)).child(label.to_owned()))
+        .child(
+            div()
+                .flex_1()
+                .min_w(rems(7.))
+                .child(draft_label(label, changed)),
+        )
         .child(control)
 }
 
@@ -1093,6 +1148,107 @@ const CUSTOM_SERVICE_PRESETS: &[(&str, &str, &str, &str, bool)] = &[
     ("自定义 OpenAI 兼容", "自定义服务", "", "", false),
 ];
 
+fn add_preset(app: &mut GlosynApp, name: &str, endpoint: &str, model: &str, fetch: bool) {
+    let Some(ui) = &mut app.settings_ui else {
+        return;
+    };
+    let service = ui.draft.services.add_custom_preset(name, endpoint, model);
+    ui.locate(SettingsTarget::Service(service));
+    if fetch {
+        app.fetch_models(service);
+    }
+}
+
+fn missing_service_field(ui: &SettingsUi, service: Service) -> Option<String> {
+    let list = &ui.draft.services;
+    let has_key = |key: &str| {
+        (ui.configured.contains(key) && !ui.cleared.contains(key))
+            || ui
+                .creds
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty())
+    };
+    if let Service::Custom(uuid) = service {
+        let custom = list.custom.iter().find(|item| item.id == uuid)?;
+        let id = service.name();
+        if custom.name.trim().is_empty() {
+            return Some(format!("{id}-名称"));
+        }
+        let Ok(endpoint) = custom.api.endpoint() else {
+            return Some(format!("{id}-接口地址"));
+        };
+        if custom.api.model.trim().is_empty() {
+            return Some(format!("{id}-模型"));
+        }
+        if matches!(
+            endpoint.host_str(),
+            Some("api.deepseek.com" | "openrouter.ai")
+        ) && !has_key(&id)
+        {
+            return Some(format!("secret-{id}"));
+        }
+    }
+    if service == Service::OpenAI && list.openai.endpoint().is_err() {
+        return Some(format!("{}-接口地址", service.name()));
+    }
+    service
+        .required_keys()
+        .iter()
+        .find(|key| !has_key(key))
+        .map(|key| format!("secret-{key}"))
+}
+
+fn service_draft_changed(ui: &SettingsUi, saved: &Settings, service: Service) -> bool {
+    let id = service.name();
+    let draft = &ui.draft.services;
+    let active = &saved.services;
+    let edited = |key: &str| {
+        ui.cleared.contains(key)
+            || ui
+                .creds
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty())
+    };
+    if ui.draft.service_enabled(&id) != saved.service_enabled(&id)
+        || service.required_keys().iter().any(|key| edited(key))
+    {
+        return true;
+    }
+    match service {
+        Service::Custom(uuid) => {
+            edited(&id)
+                || draft.custom.iter().find(|item| item.id == uuid)
+                    != active.custom.iter().find(|item| item.id == uuid)
+        }
+        Service::OpenAI => draft.openai != active.openai,
+        Service::IndexTranslate => draft.index_translate != active.index_translate,
+        Service::SiliconFlow => draft.siliconflow != active.siliconflow,
+        Service::Zhipu => draft.zhipu != active.zhipu,
+        Service::Azure => edited(crate::keys::AZURE_REGION),
+        Service::YoudaoWeb => {
+            edited(crate::keys::YOUDAO_WEB_KEY) || edited(crate::keys::YOUDAO_WEB_DICT_KEY)
+        }
+        _ => false,
+    }
+}
+
+fn toggle_engine(app: &mut GlosynApp, service: Service) {
+    let Some(ui) = &mut app.settings_ui else {
+        return;
+    };
+    let id = service.name();
+    if !ui.draft.service_enabled(&id) && missing_service_field(ui, service).is_some() {
+        ui.locate(SettingsTarget::Service(service));
+    } else if service_draft_changed(ui, &app.settings, service) {
+        toggle_name(&mut ui.draft.services.enabled, &id);
+    } else {
+        with_undo(app, |settings| {
+            toggle_name(&mut settings.services.enabled, &id)
+        });
+    }
+    app.request_ui_refresh();
+}
+
 fn preset_catalog_id(name: &str) -> &'static str {
     match name {
         "DeepSeek" => "engines.deepseek",
@@ -1121,12 +1277,14 @@ fn zone_heading(title: &'static str, hint: &'static str, count: usize, cx: &App)
                 .child(count.to_string()),
         )
         .child(div().flex_1())
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(hint),
-        )
+        .when(!hint.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+        })
 }
 
 thread_local! {
@@ -1196,8 +1354,8 @@ fn undo_last_instant(model: &mut GlosynApp) {
 
 fn clear_translation_cache(model: &mut GlosynApp) {
     match model.clear_translation_cache() {
-        Ok(()) => model.notify("已清空本地翻译缓存".into(), false),
-        Err(err) => model.notify(err, true),
+        Ok(()) => model.notify("已清除翻译缓存".into(), false),
+        Err(err) => model.notify(format!("内存缓存已清除，磁盘缓存清除失败：{err}"), true),
     }
 }
 
@@ -1279,7 +1437,7 @@ impl Panel {
                 .justify_end()
                 .gap_2()
                 .child(
-                    command("discard", "放弃更改")
+                    command("discard", "放弃草稿")
                         .danger()
                         .outline()
                         .flex_shrink_0()
@@ -1338,6 +1496,36 @@ impl Panel {
         if scenario.is_general_scenario() {
             self.settings_scenario = scenario;
         }
+    }
+
+    fn target_row(
+        &self,
+        row: Div,
+        target: SettingsTarget,
+        ui: &SettingsUi,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = format!("setting-{target:?}");
+        let focus = self.control_focus(id.clone(), cx);
+        let mut row = row.id(id).track_focus(&focus).tab_stop(false);
+        if ui.target == Some(target) {
+            let slot = ScrollSlot::Scenario(self.current_general_scenario());
+            let anchor = ScrollAnchor::for_handle(self.settings_scroll[&slot].clone());
+            anchor.scroll_to(window, cx);
+            row = row.anchor_scroll(Some(anchor));
+            if target == SettingsTarget::AnkiEndpoint {
+                self.fields["anki-endpoint"]
+                    .0
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            } else {
+                focus.focus(window, cx);
+            }
+        }
+        div().child(row.when(focus.contains_focused(window, cx), |row| {
+            row.rounded(px(6.)).bg(cx.theme().accent)
+        }))
     }
 
     #[cfg(test)]
@@ -1552,6 +1740,23 @@ impl Panel {
         let Some(s) = model.read(cx).settings_ui.clone() else {
             return div();
         };
+        if let Some(target) = s.target {
+            match target {
+                SettingsTarget::LanguagePair => self.set_general_scenario(Scenario::Appearance),
+                SettingsTarget::Vocabulary
+                | SettingsTarget::Anki
+                | SettingsTarget::AnkiEndpoint => {
+                    self.set_general_scenario(Scenario::Data);
+                }
+                SettingsTarget::Service(_) | SettingsTarget::Hotkeys => {}
+            }
+            model.update(cx, |app, _| {
+                if let Some(ui) = &mut app.settings_ui {
+                    ui.target = None;
+                }
+            });
+            self.clear_search(window, cx);
+        }
         let scale = model.read(cx).active_ui_scale();
         let narrow = window.viewport_size().width < px(610. * scale);
         let general_scenario = self.current_general_scenario();
@@ -1693,45 +1898,22 @@ impl Panel {
         };
         let changed = s.has_unsaved_changes();
         let undo_ready = undo_last_instant_available(&model.read(cx).settings);
-        let latest_test = s.tests.iter().max_by_key(|(_, test)| test.request_id);
-        let status = if let Some(error) = &s.error {
-            div().text_color(cx.theme().danger).child(error.clone())
-        } else if let Some(n) = &model.read(cx).notice {
-            div().child(notice(n, cx))
-        } else if changed {
-            row()
-                .min_w_0()
-                .flex_wrap()
-                .gap_2()
-                .child(style::dot(rgb(0xf59e0b).into()))
-                .child("有未保存的草稿变更")
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("编辑完密钥、自定义服务、存储路径或术语后点击「保存设置」"),
-                )
-        } else if s.tab == SettingsTab::Services
-            && let Some((service, test)) = latest_test
-        {
-            let (label, color) = connection_status(test, cx);
-            row().min_w_0().gap_2().child(style::dot(color)).child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("{label} · {}", service.label(&s.draft.services))),
+        let message = model.read(cx).notice.as_ref();
+        let status = v_flex()
+            .min_w_0()
+            .gap_1()
+            .when(changed, |status| status.child(draft_label("待保存", true)))
+            .when(
+                !changed && s.manual_save && s.saved_at.is_some() && message.is_none(),
+                |status| status.child(row().child(style::dot(cx.theme().success)).child("已保存")),
             )
-        } else {
-            row().gap_2().child(style::dot(cx.theme().success)).child(
-                if s.saved_at.is_some() && s.manual_save {
-                    "已保存"
-                } else if s.saved_at.is_some() {
-                    "已自动保存"
-                } else {
-                    "更改即自动保存"
-                },
-            )
-        };
+            .when_some(s.error.as_ref(), |status, error| {
+                status.child(div().text_color(cx.theme().danger).child(error.clone()))
+            })
+            .when_some(
+                message.filter(|message| s.error.as_ref() != Some(&message.text)),
+                |status, message| status.child(notice(message, cx)),
+            );
         let footer_button = |id, label| command(id, label).flex_shrink_0().h(rems(2.15)).px_3();
         let actions = row()
             .flex_wrap()
@@ -1740,14 +1922,14 @@ impl Panel {
             .max_w_full()
             .when(undo_ready, |r| {
                 r.child(
-                    footer_button("undo-last-change", "撤销上次改动")
+                    footer_button("undo-last-change", "撤销上次即时更改")
                         .on_click(action(&model, undo_last_instant)),
                 )
             })
             .child(footer_button("cancel", "关闭").on_click(action(&model, GlosynApp::close_panel)))
             .when(changed, |r| {
                 r.child(
-                    footer_button("save", "保存设置")
+                    footer_button("save", "保存更改")
                         .primary()
                         .on_click(action(&model, GlosynApp::save_settings)),
                 )
@@ -1849,7 +2031,7 @@ impl Panel {
     fn appearance_scenario(
         &mut self,
         s: &SettingsUi,
-        _w: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         query: &str,
     ) -> (Div, usize) {
@@ -2140,7 +2322,13 @@ impl Panel {
                         })),
                     ))
             };
-            popup_rows.push(direction);
+            popup_rows.push(self.target_row(
+                direction,
+                SettingsTarget::LanguagePair,
+                s,
+                window,
+                cx,
+            ));
         }
         let senses = segments(
             "senses",
@@ -2273,7 +2461,10 @@ impl Panel {
                 v_flex()
                     .py_2()
                     .gap_1()
-                    .child("划词免打扰应用名单")
+                    .child(draft_label(
+                        "划词免打扰应用名单",
+                        d.hotkeys.excluded_apps != m.read(cx).settings.hotkeys.excluded_apps,
+                    ))
                     .child(excluded),
             );
         }
@@ -2448,7 +2639,11 @@ impl Panel {
         );
         let mut term_rows = Vec::new();
         if search_hit(query, "developer.style") {
-            term_rows.push(setting("默认翻译风格", profile));
+            term_rows.push(draft_setting(
+                "默认翻译风格",
+                d.llm_profile != m.read(cx).settings.llm_profile,
+                profile,
+            ));
         }
         if search_hit(query, "developer.custom_styles") {
             term_rows.push(self.custom_styles_editor(d, w, cx));
@@ -2470,7 +2665,10 @@ impl Panel {
                 v_flex()
                     .py_2()
                     .gap_1()
-                    .child("自定义术语表")
+                    .child(draft_label(
+                        "自定义术语表",
+                        d.glossary != m.read(cx).settings.glossary,
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -2504,24 +2702,29 @@ impl Panel {
         let mut body = page();
         let mut shown = 0usize;
         let mut learning_rows = Vec::new();
+        let history_enabled = m.read(cx).settings.history_enabled;
         if search_hit(query, "data.history") {
             let history = &m.read(cx).history;
             let history_row = row()
                 .min_h(px(48.))
-                .child("保存本地查询历史")
+                .flex_wrap()
+                .child(draft_label(
+                    "保存本地查询历史",
+                    history_enabled != d.history_enabled,
+                ))
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "记录 {} / 生词 {}",
+                            "记录 {} · 收藏 {}",
                             history.entries.len(),
                             history.starred_count()
                         )),
                 )
                 .child(div().flex_1())
-                .when(!history.entries.is_empty(), |r| {
-                    r.child(
+                .when(history.unstarred_count() > 0, |row| {
+                    row.child(
                         self.history_purge_button(
                             command("clear-unstarred", "清空未收藏")
                                 .tooltip("清除未收藏历史及翻译缓存"),
@@ -2539,47 +2742,64 @@ impl Panel {
             learning_rows.push(
                 v_flex()
                     .child(history_row)
+                    .when(history_enabled, |body| {
+                        body.child(
+                            div()
+                                .pb_2()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if d.history_enabled {
+                                    "关闭并保存后会清除内存和磁盘翻译缓存，保留历史和收藏。"
+                                } else {
+                                    "保存后清除内存和磁盘翻译缓存。重新开启仅恢复记录功能。"
+                                }),
+                        )
+                    })
                     .children(self.history_purge_status(cx)),
             );
         }
         if search_hit(query, "data.disk_cache") {
+            let can_persist = history_enabled && d.history_enabled;
             let cache_switch = instant_switch(
                 &m,
                 "disk-cache-enabled",
-                "本地持久化翻译缓存（译文落盘）",
-                d.disk_cache_active(),
-                |s, v| s.disk_cache_enabled = v,
+                "将翻译缓存保存到磁盘",
+                can_persist && d.disk_cache_enabled,
+                |settings, enabled| settings.disk_cache_enabled = enabled,
             )
-            .disabled(!d.history_enabled);
+            .disabled(!can_persist);
+            let clear = self.cleanup_button(
+                command("clear-disk-cache", "清除翻译缓存")
+                    .ghost()
+                    .disabled(m.read(cx).local_only()),
+                "清除翻译缓存？",
+                "清除内存和磁盘中的翻译缓存，保留全部历史、收藏和复习进度。".into(),
+                "清除翻译缓存".into(),
+                clear_translation_cache,
+            );
             learning_rows.push(
                 v_flex()
                     .child(setting(
-                        "本地持久化翻译缓存（译文落盘）",
-                        row()
-                            .gap_2()
-                            .child(
-                                command("clear-disk-cache", "清空")
-                                    .ghost()
-                                    .tooltip("删除已落盘的翻译缓存文件")
-                                    .on_click(action(&m, clear_translation_cache)),
-                            )
-                            .child(cache_switch),
+                        "将翻译缓存保存到磁盘",
+                        row().gap_2().child(clear).child(cache_switch),
                     ))
-                    .child(
-                        div()
-                            .pb_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if d.history_enabled {
-                                "开启后译文会写入本地磁盘缓存文件（translate-cache.bin），命中时可跳过重复请求；关闭后不再读写磁盘缓存。"
-                            } else {
-                                "需先开启「保存本地查询历史」。历史关闭时不会写入磁盘缓存，此选项已禁用。"
-                            }),
-                    ),
+                    .when(!can_persist || d.disk_cache_enabled, |body| {
+                        body.child(
+                            div()
+                                .pb_2()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if !can_persist {
+                                    "需先开启并保存本地查询历史。"
+                                } else {
+                                    "关闭会清除内存和磁盘翻译缓存。撤销只恢复开关。"
+                                }),
+                        )
+                    }),
             );
         }
         if search_hit(query, "data.context_vocab") {
-            learning_rows.push(
+            learning_rows.push(self.target_row(
                 v_flex()
                     .child(instant_toggle(
                         &m,
@@ -2594,16 +2814,17 @@ impl Panel {
                             .text_color(cx.theme().muted_foreground)
                             .child("开启后在生词本中启用 FSRS 闪卡抽查、高频查词提醒与语境原句展示；关闭时保持简洁词表。"),
                     ),
-            );
+                SettingsTarget::Vocabulary, s, w, cx,
+            ));
         }
         if search_hit(query, "data.anki") {
             let mut anki_section = v_flex()
-                .child(instant_toggle(
+                .child(self.target_row(instant_toggle(
                     &m,
                     "接入本地 Anki（AnkiConnect）",
                     d.anki.enabled,
                     |s, v| s.anki.enabled = v,
-                ))
+                ), SettingsTarget::Anki, s, w, cx))
                 .child(
                     div()
                         .pb_2()
@@ -2660,6 +2881,19 @@ impl Panel {
                         }
                     },
                 );
+                let endpoint_row = self.target_row(
+                    row()
+                        .gap_2()
+                        .child(div().w(px(76.)).text_xs().child(draft_label(
+                            "接口地址",
+                            d.anki.endpoint != m.read(cx).settings.anki.endpoint,
+                        )))
+                        .child(div().flex_1().child(endpoint_input)),
+                    SettingsTarget::AnkiEndpoint,
+                    s,
+                    w,
+                    cx,
+                );
                 let app = m.read(cx);
                 let anki_testing = app.anki_testing;
                 let connection = app
@@ -2685,23 +2919,25 @@ impl Panel {
                         .mb_2()
                         .rounded(px(8.))
                         .bg(cx.theme().muted)
+                        .child(endpoint_row)
                         .child(
                             row()
                                 .gap_2()
-                                .child(div().w(px(76.)).text_xs().child("接口地址"))
-                                .child(div().flex_1().child(endpoint_input)),
-                        )
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(div().w(px(76.)).text_xs().child("牌组 / 模板"))
+                                .child(div().w(px(76.)).text_xs().child(draft_label(
+                                    "牌组 / 模板",
+                                    d.anki.deck != app.settings.anki.deck
+                                        || d.anki.model != app.settings.anki.model,
+                                )))
                                 .child(div().flex_1().child(deck_input))
                                 .child(div().flex_1().child(model_input)),
                         )
                         .child(
                             row()
                                 .gap_2()
-                                .child(div().w(px(76.)).text_xs().child("卡片标签"))
+                                .child(div().w(px(76.)).text_xs().child(draft_label(
+                                    "卡片标签",
+                                    d.anki.tags != app.settings.anki.tags,
+                                )))
                                 .child(div().flex_1().child(tags_input))
                                 .child(
                                     command(
@@ -2881,12 +3117,19 @@ impl Panel {
             row()
                 .items_center()
                 .child(
-                    v_flex().flex_1().min_w_0().child("自定义快捷风格").child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("最多 4 个，保存后显示在浮窗风格栏并支持 Alt+6..9 快捷切换"),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(draft_label(
+                            "自定义快捷风格",
+                            d.custom_styles != m.read(cx).settings.custom_styles,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("最多 4 个，保存后显示在浮窗风格栏并支持 Alt+6..9 快捷切换"),
+                        ),
                 )
                 .child(
                     command("add-custom-style", "+ 添加风格")
@@ -3447,11 +3690,24 @@ impl Panel {
             }
             rows.push(body);
         }
-        group("应用场景与偏好", rows, cx)
+        group(
+            draft_label(
+                "应用场景与偏好",
+                d.app_scene_rules != m.read(cx).settings.app_scene_rules,
+            ),
+            rows,
+            cx,
+        )
     }
 
     fn storage_row(&self, s: &SettingsUi, dictionary: bool, cx: &App) -> Div {
         let paths = &s.storage_draft;
+        let normalized = paths.normalized();
+        let changed = if dictionary {
+            normalized.dictionary_dir != s.original_storage.dictionary_dir
+        } else {
+            normalized.data_dir != s.original_storage.data_dir
+        };
         let (label, current, customized) = if dictionary {
             (
                 "本地词库目录",
@@ -3538,13 +3794,17 @@ impl Panel {
             .flex_wrap()
             .gap_2()
             .child(
-                v_flex().flex_1().min_w(rems(8.)).child(label).child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(detail),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_w(rems(8.))
+                    .child(draft_label(label, changed))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail),
+                    ),
             )
             .child(controls.ml_auto())
     }
@@ -3632,18 +3892,8 @@ impl Panel {
                                     let model = menu_model.clone();
                                     menu = menu.item(PopupMenuItem::new(label).on_click(action(
                                         &model,
-                                        move |m| {
-                                            let Some(s) = &mut m.settings_ui else { return };
-                                            let svc = s.draft.services.add_custom_preset(
-                                                name,
-                                                base_url,
-                                                preset_model,
-                                            );
-                                            s.expanded = Some(svc);
-                                            s.scroll_to_service = Some(svc);
-                                            if fetch {
-                                                m.fetch_models(svc);
-                                            }
+                                        move |app| {
+                                            add_preset(app, name, base_url, preset_model, fetch)
                                         },
                                     )));
                                 }
@@ -3684,27 +3934,15 @@ impl Panel {
             let Some(svc) = list.resolve(name) else {
                 continue;
             };
-            let keys = svc.required_keys();
-            let configured = keys.iter().all(|k| {
-                (s.configured.contains(*k) && !s.cleared.contains(*k))
-                    || s.creds.get(*k).is_some_and(|v| !v.trim().is_empty())
-            });
+            let missing = missing_service_field(s, svc);
+            let needs_config = missing.is_some();
+            let changed = service_draft_changed(s, &model.read(cx).settings, svc);
             let status = match svc {
-                Service::Custom(uuid) => {
-                    if list.custom.iter().find(|s| s.id == uuid).is_some_and(|s| {
-                        !s.name.trim().is_empty()
-                            && !s.api.model.trim().is_empty()
-                            && s.api.endpoint().is_ok()
-                    }) {
-                        "OpenAI 兼容"
-                    } else {
-                        "待配置"
-                    }
-                }
+                _ if needs_config => "待配置",
+                Service::Custom(_) => "OpenAI 兼容",
                 Service::Dictionary => "本地离线",
-                _ if keys.is_empty() => "免密钥",
-                _ if configured => "已配置",
-                _ => "需配置",
+                _ if svc.required_keys().is_empty() => "免密钥",
+                _ => "已配置",
             };
             let label = svc.label(list);
             let on = list.enabled.contains(name);
@@ -3739,10 +3977,6 @@ impl Panel {
                 })
             };
             let local_offline = svc == Service::Dictionary;
-            let needs_config = match svc {
-                Service::Custom(_) => status == "待配置",
-                _ => !local_offline && !keys.is_empty() && !configured,
-            };
             let tone = service_tone(on, local_offline, needs_config);
             let tone_color = service_tone_color(tone, cx);
             let test = s.tests.get(&svc);
@@ -3765,9 +3999,9 @@ impl Panel {
                 Some(t) if !t.running => cx.theme().danger,
                 _ => tone_color,
             };
-            let latency_text = latency_for(svc)
-                .map(|d| format!("上次延迟 {} ms", d.as_millis().max(1)))
-                .unwrap_or_else(|| "上次延迟 —".into());
+            let latency = test
+                .filter(|test| !test.running && test.ok)
+                .and_then(|_| latency_for(svc));
             let mut card = style::surface(cx)
                 .id(format!("service-{id}"))
                 .relative()
@@ -3776,15 +4010,10 @@ impl Panel {
                 .px(px(15.))
                 .py_1()
                 .gap_1();
-            if s.scroll_to_service == Some(svc) {
+            if s.target == Some(SettingsTarget::Service(svc)) {
                 let anchor = ScrollAnchor::for_handle(scroll.clone());
                 anchor.scroll_to(w, cx);
                 card = card.anchor_scroll(Some(anchor));
-                self.model.update(cx, |m, _| {
-                    if let Some(s) = &mut m.settings_ui {
-                        s.scroll_to_service = None;
-                    }
-                });
             }
             let bilibili_badge = (svc == Service::IndexTranslate).then(|| {
                 let active = Service::IndexTranslate.model_name(&list.index_translate.model);
@@ -3815,27 +4044,25 @@ impl Panel {
                         .child(Icon::empty().path("icons/grip-vertical.svg"))
                         .on_drag(drag, |v, _, _, cx| cx.new(|_| v.clone())),
                 )
-                .child(
-                    Switch::new(format!("enable-{id}"))
-                        .accessibility_label(svc.label(list).to_owned())
-                        .checked(on)
-                        .on_click({
-                            let key = id.clone();
-                            let model = model.clone();
-                            move |_, _, cx| {
-                                model.update(cx, |m, _| {
-                                    if m.settings.services.resolve(&key).is_some() {
-                                        with_undo(m, |s| {
-                                            toggle_name(&mut s.services.enabled, &key)
-                                        });
-                                    } else if let Some(s) = &mut m.settings_ui {
-                                        toggle_name(&mut s.draft.services.enabled, &key);
-                                        m.request_ui_refresh();
-                                    }
-                                });
-                            }
-                        }),
-                )
+                .when(on, |line| {
+                    let model = model.clone();
+                    line.child(
+                        Switch::new(format!("enable-{id}"))
+                            .accessibility_label(format!("启用{}", svc.label(list)))
+                            .checked(true)
+                            .on_click(move |_, _, cx| {
+                                model.update(cx, |app, _| toggle_engine(app, svc));
+                            }),
+                    )
+                })
+                .when(!on, |line| {
+                    let label = if needs_config { "配置" } else { "启用" };
+                    line.child(
+                        command(format!("enable-{id}"), label)
+                            .accessibility_label(format!("{label}{}", svc.label(list)))
+                            .on_click(action(&model, move |app| toggle_engine(app, svc))),
+                    )
+                })
                 .child(
                     command(format!("expand-{id}"), svc.label(list).to_owned())
                         .ghost()
@@ -3852,23 +4079,36 @@ impl Panel {
                         .flex_shrink_0()
                         .gap_1()
                         .child(style::dot(health_color))
-                        .child(
-                            div()
-                                .text_xs()
-                                .px_1()
-                                .rounded(px(4.))
-                                .bg(cx.theme().secondary)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(status),
-                        ),
+                        .when(changed, |status| status.child(draft_dot()))
+                        .when(needs_config && on, |row| {
+                            row.child(
+                                command(format!("configure-{id}"), "配置")
+                                    .accessibility_label(format!("配置{}", svc.label(list)))
+                                    .on_click(edit(&model, move |ui| {
+                                        ui.locate(SettingsTarget::Service(svc))
+                                    })),
+                            )
+                        })
+                        .when(!needs_config, |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().secondary)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(status),
+                            )
+                        }),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(latency_text),
-                )
+                .when_some(latency, |line, elapsed| {
+                    line.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} ms", elapsed.as_millis().max(1))),
+                    )
+                })
                 .when_some(bilibili_badge, |line, badge| {
                     line.child(
                         div()
@@ -3946,12 +4186,21 @@ impl Panel {
                 }
                 continue;
             }
+            let saved = &s.original().services;
+            let saved_custom = saved
+                .custom
+                .iter()
+                .find(|item| Service::Custom(item.id) == svc);
             if let Service::Custom(uuid) = svc
                 && let Some(custom) = list.custom.iter().find(|c| c.id == uuid)
             {
                 card = card.child(self.service_field(
                     &id,
-                    ("名称", "名称"),
+                    (
+                        "名称",
+                        "名称",
+                        saved_custom.map(|item| &item.name) != Some(&custom.name),
+                    ),
                     custom.name.clone(),
                     w,
                     cx,
@@ -3970,7 +4219,14 @@ impl Panel {
             if let Some(api) = api {
                 card = card.child(self.service_field(
                     &id,
-                    ("接口地址", "接口地址"),
+                    (
+                        "接口地址",
+                        "接口地址",
+                        match svc {
+                            Service::OpenAI => saved.openai.base_url != api.base_url,
+                            _ => saved_custom.is_none_or(|item| item.api.base_url != api.base_url),
+                        },
+                    ),
                     api.base_url.clone(),
                     w,
                     cx,
@@ -3984,12 +4240,7 @@ impl Panel {
                     },
                 ));
             }
-            let model_name = match svc {
-                Service::IndexTranslate => Some(&list.index_translate.model),
-                Service::SiliconFlow => Some(&list.siliconflow.model),
-                Service::Zhipu => Some(&list.zhipu.model),
-                _ => api.map(|a| &a.model),
-            };
+            let model_name = service_model(list, svc);
             if svc == Service::IndexTranslate {
                 let effective = Service::IndexTranslate.model_name(&list.index_translate.model);
                 let mut presets = row().flex_wrap().gap_1();
@@ -4027,6 +4278,7 @@ impl Panel {
                         } else {
                             svc.model_name("")
                         },
+                        service_model(saved, svc) != Some(value),
                     ),
                     value.clone(),
                     w,
@@ -4136,8 +4388,15 @@ impl Panel {
                         }
                     },
                 );
-                card =
-                    card.child(title(key_label(&key))).child(
+                card = card
+                    .child(draft_label(
+                        key_label(&key),
+                        s.cleared.contains(&key)
+                            || s.creds
+                                .get(&key)
+                                .is_some_and(|value| !value.trim().is_empty()),
+                    ))
+                    .child(
                         row()
                             .child(div().flex_1().child(input))
                             .child(
@@ -4206,6 +4465,12 @@ impl Panel {
                             .child(test.message.clone()),
                     )
                 });
+            if s.target == Some(SettingsTarget::Service(svc))
+                && let Some(key) = missing.as_ref()
+                && let Some((input, _, _)) = self.fields.get(key)
+            {
+                input.focus_handle(cx).focus(w, cx);
+            }
             let target = drop_target(card.pb_2()).into_any_element();
             if on {
                 enabled_cards.push(target);
@@ -4227,10 +4492,10 @@ impl Panel {
                 continue;
             }
             shown += 1;
-            let badge = if name == "自定义服务" {
+            let badge = if fetch && !preset_model.is_empty() {
                 "添加"
             } else {
-                "一键接入"
+                "配置"
             };
             let endpoint = if base_url.is_empty() {
                 "接口地址待填写".to_owned()
@@ -4263,22 +4528,10 @@ impl Panel {
                         ),
                 )
                 .child(
-                    command(format!("preset-add-{catalog_id}"), badge).on_click(action(
-                        &model,
-                        move |m| {
-                            let Some(s) = &mut m.settings_ui else { return };
-                            let svc =
-                                s.draft
-                                    .services
-                                    .add_custom_preset(name, base_url, preset_model);
-                            s.expanded = Some(svc);
-                            s.scroll_to_service = Some(svc);
-                            if fetch {
-                                m.fetch_models(svc);
-                            }
-                            m.request_ui_refresh();
-                        },
-                    )),
+                    command(format!("preset-add-{catalog_id}"), badge)
+                        .on_click(action(&model, move |app| {
+                            add_preset(app, name, base_url, preset_model, fetch)
+                        })),
                 );
             preset_cards.push(card.into_any_element());
         }
@@ -4286,7 +4539,11 @@ impl Panel {
             let count = enabled_cards.len();
             body = body.child(zone_heading(
                 "已启用",
-                "开关即时生效 · 拖动调整优先级 · 密钥与接口修改点击「保存设置」生效",
+                if list.order != model.read(cx).settings.services.order {
+                    "顺序待保存"
+                } else {
+                    ""
+                },
                 count,
                 cx,
             ));
@@ -4305,12 +4562,7 @@ impl Panel {
         }
         if !available_cards.is_empty() || !preset_cards.is_empty() {
             let count = available_cards.len() + preset_cards.len();
-            body = body.child(zone_heading(
-                "可用引擎库",
-                "一键接入预设或启用内置引擎；密钥、自定义接口与目录修改需保存确认",
-                count,
-                cx,
-            ));
+            body = body.child(zone_heading("可用引擎库", "", count, cx));
             for card in available_cards.into_iter().chain(preset_cards) {
                 body = body.child(card);
             }
@@ -4324,7 +4576,7 @@ impl Panel {
     fn service_field(
         &mut self,
         id: &str,
-        (label, hint): (&'static str, &'static str),
+        (label, hint, changed): (&'static str, &'static str, bool),
         value: String,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -4343,7 +4595,7 @@ impl Panel {
             },
         );
         row()
-            .child(div().w(px(90.)).child(label))
+            .child(div().w(px(90.)).child(draft_label(label, changed)))
             .child(div().flex_1().child(input))
     }
 
@@ -4351,53 +4603,67 @@ impl Panel {
         let m = self.model.clone();
         let hk = &s.draft.hotkeys;
         let searching = !query.trim().is_empty();
+        let issues = crate::app::hotkey_issues(hk);
         let binding = |id: &'static str, label: &'static str| {
-            setting(
-                label,
-                row()
-                    .child(
-                        command(
-                            id,
-                            if s.recording.as_deref() == Some(id) {
-                                "等待按键…"
-                            } else if hk.raw_combo(id).is_empty() {
-                                "未设置"
-                            } else {
-                                hk.raw_combo(id)
-                            }
-                            .to_string(),
-                        )
-                        .w(px(150.))
-                        .selected(s.recording.as_deref() == Some(id))
-                        .on_click(edit(&m, move |s| s.recording = Some(id.into()))),
-                    )
-                    .child(switch(
-                        &m,
-                        format!("enabled-{id}"),
-                        label,
-                        hk.is_enabled(id),
-                        move |d, on| d.hotkeys.set_enabled(id, on),
-                    )),
-            )
-        };
-        let defaults = config::HotkeySettings::default();
-        let is_default = config::KNOWN_HOTKEY_IDS.iter().all(|id| {
-            hk.raw_combo(id) == defaults.raw_combo(id)
-                && hk.is_enabled(id) == defaults.is_enabled(id)
-        });
-        let heading = row().child("全局快捷键").child(div().flex_1()).child(
-            command("reset-keys", "恢复默认")
-                .disabled(is_default)
-                .on_click(edit(&m, move |s| {
-                    for id in config::KNOWN_HOTKEY_IDS {
-                        if let Some(v) = s.draft.hotkeys.raw_combo_mut(id) {
-                            *v = defaults.raw_combo(id).into();
+            let changed = shortcut_differs(hk, &m.read(cx).settings.hotkeys, id);
+            let controls = row()
+                .child(
+                    command(
+                        id,
+                        if s.recording.as_deref() == Some(id) {
+                            "等待按键…"
+                        } else if hk.raw_combo(id).is_empty() {
+                            "未设置"
+                        } else {
+                            hk.raw_combo(id)
                         }
-                        s.draft.hotkeys.set_enabled(id, defaults.is_enabled(id));
-                    }
-                    s.recording = None;
-                })),
-        );
+                        .to_string(),
+                    )
+                    .w(px(150.))
+                    .selected(s.recording.as_deref() == Some(id))
+                    .on_click(edit(&m, move |s| s.recording = Some(id.into()))),
+                )
+                .child(switch(
+                    &m,
+                    format!("enabled-{id}"),
+                    label,
+                    hk.is_enabled(id),
+                    move |d, on| d.hotkeys.set_enabled(id, on),
+                ));
+            v_flex()
+                .child(
+                    row()
+                        .min_h(px(48.))
+                        .flex_wrap()
+                        .justify_between()
+                        .child(draft_label(label, changed))
+                        .child(controls),
+                )
+                .when_some(issues.get(id), |row, issue| {
+                    row.child(
+                        div()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(issue.clone()),
+                    )
+                })
+        };
+        let heading = |scope: &'static str, entries: &[(&'static str, &'static str)]| {
+            let ids: Vec<_> = entries.iter().map(|&(id, _)| id).collect();
+            let defaults = config::HotkeySettings::default();
+            let changed = ids.iter().any(|id| shortcut_differs(hk, &defaults, id));
+            row()
+                .child(format!("{scope}快捷键"))
+                .child(div().flex_1())
+                .when(!searching, |row| {
+                    row.child(
+                        command(format!("reset-{scope}"), format!("重置{scope}快捷键"))
+                            .disabled(!changed)
+                            .on_click(edit(&m, move |ui| reset_shortcut_group(ui, &ids))),
+                    )
+                })
+        };
         let global: Vec<(&'static str, &'static str)> = crate::app::GLOBAL_SHORTCUTS
             .iter()
             .filter(|&&(id, label, _)| {
@@ -4432,7 +4698,7 @@ impl Panel {
         if !global.is_empty() {
             shown += 1;
             body = body.child(group(
-                heading,
+                heading("全局", &global),
                 global.iter().map(|&(id, label)| binding(id, label)),
                 cx,
             ));
@@ -4440,7 +4706,7 @@ impl Panel {
         if !panel.is_empty() {
             shown += 1;
             body = body.child(group(
-                "浮窗快捷键",
+                heading("浮窗", &panel),
                 panel.iter().map(|&(id, label)| binding(id, label)),
                 cx,
             ));
@@ -4574,7 +4840,11 @@ impl Panel {
                 u.include_prerelease,
                 |settings, enabled| settings.update.include_prerelease = enabled,
             ));
-            rows.push(setting("下载加速镜像", mirror));
+            rows.push(draft_setting(
+                "下载加速镜像",
+                u.mirror != m.read(cx).settings.update.mirror,
+                mirror,
+            ));
         }
         if advanced && preset.is_none() {
             rows.push(div().py_2().child(self.field(
@@ -5037,6 +5307,192 @@ mod tests {
     use crate::{app::SettingsTab, config, translate::Service};
     use gpui_kit::{ScrollHandle, point, px};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn immediate_undo_and_path_copy_leave_secret_and_glossary_drafts_until_save() {
+        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
+            return;
+        };
+        let mut app = crate::app::GlosynApp::for_test();
+        app.open_settings();
+        let original = app.settings.dark_mode;
+        super::with_undo(&mut app, |state| state.dark_mode = Some(true));
+        let ui = app.settings_ui.as_mut().unwrap();
+        assert!(!ui.has_unsaved_changes());
+        ui.creds
+            .insert(crate::keys::OPENAI_KEY.into(), "test-credential".into());
+        ui.draft.glossary = "desk = 书桌".into();
+        super::undo_last_instant(&mut app);
+        assert_eq!(app.settings.dark_mode, original);
+        assert!(app.copy_text("sample-path", Some("copy-path")));
+        assert_eq!(clipboard.get_text().unwrap(), "sample-path");
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert!(ui.has_unsaved_changes());
+        assert_eq!(ui.creds[crate::keys::OPENAI_KEY], "test-credential");
+        assert_eq!(ui.draft.glossary, "desk = 书桌");
+        assert!(app.settings.glossary.is_empty());
+        app.save_settings();
+        assert_eq!(config::load().unwrap().glossary, "desk = 书桌");
+        assert!(!app.settings_ui.as_ref().unwrap().has_unsaved_changes());
+    }
+
+    #[test]
+    fn resetting_global_shortcuts_only_updates_its_draft_group() {
+        let mut app = crate::app::GlosynApp::for_test();
+        app.settings.hotkeys.set_enabled(config::HK_OCR, false);
+        app.settings.hotkeys.panel = "Ctrl+Alt+Shift+F6".into();
+        let saved = app.settings.hotkeys.clone();
+        app.open_settings();
+        let ui = app.settings_ui.as_mut().unwrap();
+        ui.draft.hotkeys.app.pin = "Ctrl+Alt+M".into();
+        ui.draft.hotkeys.set_enabled(config::HK_APP_HISTORY, false);
+        let global: Vec<_> = crate::app::GLOBAL_SHORTCUTS
+            .iter()
+            .map(|&(id, _, _)| id)
+            .collect();
+        super::reset_shortcut_group(ui, &global);
+        assert!(ui.draft.hotkeys.is_enabled(config::HK_OCR));
+        assert_eq!(
+            ui.draft.hotkeys.panel,
+            config::HotkeySettings::default().panel
+        );
+        assert_eq!(ui.draft.hotkeys.app.pin, "Ctrl+Alt+M");
+        assert!(!ui.draft.hotkeys.is_enabled(config::HK_APP_HISTORY));
+        assert!(ui.has_unsaved_changes());
+        assert_eq!(app.settings.hotkeys, saved);
+        app.close_settings();
+        assert_eq!(app.settings.hotkeys, saved);
+        assert!(!config::settings_path().exists());
+    }
+
+    #[test]
+    fn engine_missing_fields_and_keyless_enable_follow_the_active_configuration() {
+        use super::{SettingsTarget, missing_service_field, toggle_engine};
+        let mut app = crate::app::GlosynApp::for_test();
+        app.open_settings();
+        toggle_engine(&mut app, Service::Google);
+        assert!(app.settings.service_enabled("google"));
+        assert!(!app.settings_ui.as_ref().unwrap().has_unsaved_changes());
+        assert!(config::load().unwrap().service_enabled("google"));
+        toggle_engine(&mut app, Service::Baidu);
+        let ui = app.settings_ui.as_mut().unwrap();
+        assert_eq!(ui.target, Some(SettingsTarget::Service(Service::Baidu)));
+        assert_eq!(
+            missing_service_field(ui, Service::Baidu).as_deref(),
+            Some("secret-baidu-appid")
+        );
+        assert!(!ui.draft.service_enabled("baidu"));
+        ui.creds
+            .insert(crate::keys::BAIDU_APPID.into(), "sample".into());
+        assert_eq!(
+            missing_service_field(ui, Service::Baidu).as_deref(),
+            Some("secret-baidu-key")
+        );
+        ui.creds
+            .insert(crate::keys::BAIDU_KEY.into(), "test-only".into());
+        toggle_engine(&mut app, Service::Baidu);
+        assert!(!app.settings.service_enabled("baidu"));
+        assert!(
+            app.settings_ui
+                .as_ref()
+                .unwrap()
+                .draft
+                .service_enabled("baidu")
+        );
+        app.save_settings();
+        assert!(app.settings.service_enabled("baidu"));
+        assert!(!app.settings_ui.as_ref().unwrap().has_unsaved_changes());
+    }
+
+    #[test]
+    fn engine_toggle_undo_keeps_new_service_draft_without_reenabling_the_engine() {
+        let mut app = crate::app::GlosynApp::for_test();
+        app.open_settings();
+        super::add_preset(&mut app, "Example", "http://localhost:1/v1", "demo", false);
+        let draft = app.settings_ui.as_ref().unwrap().draft.clone();
+        for service in [Service::Google, Service::Dictionary] {
+            let id = service.name();
+            let saved = app.settings.service_enabled(&id);
+            super::toggle_engine(&mut app, service);
+            assert_ne!(app.settings.service_enabled(&id), saved);
+            super::undo_last_instant(&mut app);
+            assert_eq!(app.settings.service_enabled(&id), saved);
+            let ui = app.settings_ui.as_ref().unwrap();
+            assert_eq!(ui.draft.services.enabled, draft.services.enabled);
+            assert_eq!(ui.draft.services.custom, draft.services.custom);
+        }
+        app.save_settings();
+        assert_eq!(app.settings.services.enabled, draft.services.enabled);
+    }
+
+    #[test]
+    fn engine_reorder_tracks_unsaved_services_and_preserves_unrelated_drafts_on_undo() {
+        use super::{reorder_service, service_reorder_stays_on_draft, undo_last_instant};
+        let mut app = crate::app::GlosynApp::for_test();
+        app.open_settings();
+        let initial = app.settings.services.order.clone();
+        reorder_service(&mut app, "dictionary", 0);
+        assert_eq!(
+            app.settings.services.active().next(),
+            Some(Service::Dictionary)
+        );
+        assert_eq!(
+            app.settings.services.order,
+            config::load().unwrap().services.order
+        );
+        app.settings_ui.as_mut().unwrap().draft.glossary = "one = 一".into();
+        undo_last_instant(&mut app);
+        assert_eq!(app.settings.services.order, initial);
+        let ui = app.settings_ui.as_mut().unwrap();
+        assert_eq!(ui.draft.glossary, "one = 一");
+        let service =
+            ui.draft
+                .services
+                .add_custom_preset("Example", "http://localhost:1/v1", "example");
+        assert!(service_reorder_stays_on_draft(&app, Some(&service.name())));
+        reorder_service(&mut app, &service.name(), 0);
+        assert_eq!(app.settings.services.order, initial);
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.services.active().next(), Some(service));
+        assert!(ui.has_unsaved_changes());
+        app.save_settings();
+        assert_eq!(app.settings.services.active().next(), Some(service));
+        assert_eq!(
+            config::load().unwrap().services.order,
+            app.settings.services.order
+        );
+        assert!(!service_reorder_stays_on_draft(&app, None));
+    }
+
+    #[test]
+    fn engine_model_edit_invalidates_the_previous_test_without_saving() {
+        let mut app = crate::app::GlosynApp::for_test();
+        app.open_settings();
+        super::add_preset(&mut app, "Example", "", "", false);
+        let ui = app.settings_ui.as_mut().unwrap();
+        let service = ui.expanded.unwrap();
+        assert_eq!(
+            super::missing_service_field(ui, service),
+            Some(format!("{}-接口地址", service.name()))
+        );
+        ui.draft.services.custom[0].api.base_url = "http://localhost:1/v1".into();
+        assert_eq!(
+            super::missing_service_field(ui, service),
+            Some(format!("{}-模型", service.name()))
+        );
+        ui.tests.insert(
+            service,
+            super::TestState {
+                request_id: 1,
+                running: false,
+                ok: true,
+                message: "连接成功".into(),
+            },
+        );
+        super::set_service_model(ui, service, "other");
+        assert!(ui.tests.is_empty() && ui.has_unsaved_changes());
+        assert!(app.settings.services.custom.is_empty());
+    }
 
     #[test]
     fn scale_presets_match_their_labels_and_show_existing_custom_values() {

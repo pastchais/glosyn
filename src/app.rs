@@ -131,6 +131,16 @@ pub enum SettingsTab {
     About,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsTarget {
+    LanguagePair,
+    Vocabulary,
+    Anki,
+    AnkiEndpoint,
+    Service(Service),
+    Hotkeys,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     Panel,
@@ -397,7 +407,7 @@ pub struct SettingsUi {
     pub creds: HashMap<String, String>,
     pub cleared: HashSet<String>,
     pub expanded: Option<Service>,
-    pub scroll_to_service: Option<Service>,
+    pub(crate) target: Option<SettingsTarget>,
     pub tests: HashMap<Service, TestState>,
     pub model_lists: HashMap<Service, ModelList>,
     pub error: Option<String>,
@@ -406,7 +416,6 @@ pub struct SettingsUi {
     pub saved_at: Option<Instant>,
     /// `true` after an explicit Save, `false` after an instant toggle.
     pub manual_save: bool,
-    pub hold_hotkeys: bool,
     pub proxy_status: String,
     pub ocr_languages: Vec<(String, String)>,
     pub confirm_discard: bool,
@@ -414,6 +423,19 @@ pub struct SettingsUi {
 }
 
 impl SettingsUi {
+    pub(crate) fn locate(&mut self, target: SettingsTarget) {
+        self.target = Some(target);
+        self.recording = None;
+        self.tab = match target {
+            SettingsTarget::Service(service) => {
+                self.expanded = Some(service);
+                SettingsTab::Services
+            }
+            SettingsTarget::Hotkeys => SettingsTab::Hotkeys,
+            _ => SettingsTab::General,
+        };
+    }
+
     pub(crate) fn invalidate_service_connection(&mut self, service: Service) {
         self.tests.remove(&service);
         self.model_lists.remove(&service);
@@ -432,7 +454,7 @@ impl SettingsUi {
             creds: HashMap::new(),
             cleared: HashSet::new(),
             expanded: None,
-            scroll_to_service: None,
+            target: None,
             tests: HashMap::new(),
             model_lists: HashMap::new(),
             error: None,
@@ -440,12 +462,15 @@ impl SettingsUi {
             configured: credentials.configured(),
             saved_at: None,
             manual_save: false,
-            hold_hotkeys: false,
             proxy_status: crate::ui::settings_proxy_status(),
             ocr_languages: ocr_language_options(),
             confirm_discard: false,
             visible_secrets: HashSet::new(),
         }
+    }
+
+    pub(crate) fn original(&self) -> &Settings {
+        &self.original_draft
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
@@ -555,6 +580,13 @@ struct TermUndo {
     draft: Option<(Arc<()>, String, usize)>,
 }
 
+struct DeletedHistory {
+    index: usize,
+    entry: Arc<HistoryEntry>,
+    path: std::path::PathBuf,
+    expires: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryPurgeScope {
     pub remove: usize,
@@ -595,6 +627,13 @@ pub(crate) struct DrainDirty {
 
 pub enum HistoryTaskOutcome {
     Edited,
+    Deleted {
+        index: usize,
+        entry: Arc<HistoryEntry>,
+        path: std::path::PathBuf,
+        cleanup: Result<(), String>,
+    },
+    Restored(Result<(), String>),
     Starred(bool),
     Exported(std::path::PathBuf),
     Exit,
@@ -757,6 +796,7 @@ pub struct GlosynApp {
     deferred_flashcard_reviews: Vec<(String, String, ReviewGrade)>,
     history_busy: bool,
     pub(crate) history_purge: Option<HistoryPurge>,
+    deleted_history: Option<DeletedHistory>,
     history_exit_ready: bool,
     history_exit_requested: bool,
     close_settings_after_save: bool,
@@ -1058,6 +1098,7 @@ impl GlosynApp {
             deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
             history_purge: None,
+            deleted_history: None,
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
@@ -1324,6 +1365,7 @@ impl GlosynApp {
             deferred_flashcard_reviews: Vec::new(),
             history_busy: false,
             history_purge: None,
+            deleted_history: None,
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
@@ -1803,7 +1845,6 @@ impl GlosynApp {
             && let Some(ui) = &mut self.settings_ui
         {
             ui.recording = None;
-            ui.hold_hotkeys = false;
             ui.confirm_discard = false;
             if !ui.has_unsaved_changes() {
                 self.settings_ui = None;
@@ -1890,28 +1931,39 @@ impl GlosynApp {
         }
     }
 
+    pub fn swappable_source(&self) -> Option<&str> {
+        if !self.can_resubmit_source() || self.bubble.composing || self.replacement_writing() {
+            return None;
+        }
+        let source = if self.bubble.source_lang == "auto" {
+            if self.bubble.source_mixed {
+                return None;
+            }
+            languages::canonical(&self.bubble.detected)
+        } else {
+            &self.bubble.source_lang
+        };
+        let target = &self.bubble.target_lang;
+        let languages = languages::list();
+        (languages.iter().any(|code| code == source)
+            && languages.contains(target)
+            && !languages::same_language(source, target))
+        .then_some(source)
+    }
+
     pub fn swap_languages(&mut self) -> bool {
-        let detected_canon = languages::canonical(&self.bubble.detected).to_owned();
-        let detected_swappable = self.bubble.source_lang == "auto"
-            && !detected_canon.is_empty()
-            && languages::list().iter().any(|l| l == &detected_canon);
-        let can_swap = self.bubble.source_lang != "auto" || detected_swappable;
-        if !can_swap || !self.prepare_translation_change() {
+        let Some(target) = self.swappable_source().map(str::to_owned) else {
+            return false;
+        };
+        if !self.prepare_translation_change() {
             return false;
         }
-        if self.bubble.source_lang == "auto" && detected_swappable {
-            self.bubble.source_lang = self.bubble.target_lang.clone();
-            self.bubble.target_lang = detected_canon;
-        } else {
-            std::mem::swap(&mut self.bubble.source_lang, &mut self.bubble.target_lang);
-        }
         self.bubble.target_lang_manual = true;
-        if self.can_resubmit_source() {
-            let text = self.bubble.source.clone();
-            let source = self.bubble.source_lang.clone();
-            let target = self.bubble.target_lang.clone();
-            self.start_translation(text, source, target);
-        }
+        self.start_translation(
+            self.bubble.source.clone(),
+            self.bubble.target_lang.clone(),
+            target,
+        );
         true
     }
 
@@ -3900,6 +3952,29 @@ impl GlosynApp {
         true
     }
 
+    fn matching_terms(
+        glossary: &str,
+        source: &str,
+    ) -> impl Iterator<Item = translate::GlossaryRule> + use<> {
+        let normalized = source.trim().to_lowercase();
+        translate::parse_glossary(glossary)
+            .into_iter()
+            .filter(move |entry| entry.source.to_lowercase() == normalized)
+    }
+
+    pub(crate) fn existing_term(&self, source: &str, target: &str) -> Option<String> {
+        let saved = Self::matching_terms(&self.settings.glossary, source)
+            .find(|entry| entry.target.as_deref().unwrap_or(&entry.source) != target.trim());
+        let existing = saved.or_else(|| {
+            Self::matching_terms(&self.settings_ui.as_ref()?.draft.glossary, source).next()
+        })?;
+        Some(format!(
+            "{} → {}",
+            existing.source,
+            existing.target.as_deref().unwrap_or(&existing.source)
+        ))
+    }
+
     pub(crate) fn save_result_term(
         &mut self,
         service: Service,
@@ -3944,14 +4019,8 @@ impl GlosynApp {
             self.notify("请去掉术语中的注释前缀或映射分隔符。".into(), true);
             return false;
         }
-        let normalized = source.to_lowercase();
-        let matches = |glossary: &str| {
-            translate::parse_glossary(glossary)
-                .into_iter()
-                .filter(|entry| entry.source.to_lowercase() == normalized)
-        };
         let mut duplicate = false;
-        for entry in matches(&self.settings.glossary) {
+        for entry in Self::matching_terms(&self.settings.glossary, source) {
             if entry.target.as_deref().unwrap_or(&entry.source) != target {
                 self.notify("该原词已有其他译法，请在设置的术语表中修改。".into(), true);
                 return false;
@@ -3962,11 +4031,11 @@ impl GlosynApp {
             self.notify("这条术语已保存，无需重复添加。".into(), false);
             return true;
         }
-        if self
-            .settings_ui
-            .as_ref()
-            .is_some_and(|ui| matches(&ui.draft.glossary).next().is_some())
-        {
+        if self.settings_ui.as_ref().is_some_and(|ui| {
+            Self::matching_terms(&ui.draft.glossary, source)
+                .next()
+                .is_some()
+        }) {
             self.notify("设置草稿已包含该原词，请先处理草稿。".into(), true);
             return false;
         }
@@ -5081,6 +5150,7 @@ impl GlosynApp {
             Ok(HistoryTaskOutcome::Edited)
         });
         if self.history_busy {
+            self.deleted_history = None;
             self.history_purge = Some(HistoryPurge::Running {
                 scope,
                 cache_error: self.clear_translation_cache().err(),
@@ -5118,6 +5188,52 @@ impl GlosynApp {
             Some(HistoryPurge::Finished(notice)) => Some(notice.expires),
             _ => None,
         }
+    }
+
+    pub(crate) fn delete_history_entry(&mut self, entry: &HistoryEntry) {
+        if self.local_only() {
+            return;
+        }
+        let source = entry.source.clone();
+        let target = entry.target_lang.clone();
+        let path = crate::history::history_path();
+        self.begin_history_task(move |history| {
+            let ((index, entry), cleanup) = Arc::make_mut(history)
+                .try_edit(&path, |store| store.take_entry(&source, &target))?;
+            Ok(HistoryTaskOutcome::Deleted {
+                index,
+                entry,
+                path,
+                cleanup,
+            })
+        });
+    }
+
+    pub(crate) fn pending_history_delete(&self) -> Option<&str> {
+        let deleted = self.deleted_history.as_ref()?;
+        (!self.local_only()
+            && Instant::now() < deleted.expires
+            && deleted.path == crate::history::history_path())
+        .then_some(&deleted.entry.source)
+    }
+
+    pub(crate) fn undo_history_delete(&mut self) {
+        if self.pending_history_delete().is_none() {
+            self.notify("撤销已过期或历史目录已切换。".into(), true);
+            return;
+        }
+        let deleted = self
+            .deleted_history
+            .as_ref()
+            .expect("checked history deletion");
+        let index = deleted.index;
+        let entry = deleted.entry.clone();
+        let path = deleted.path.clone();
+        self.begin_history_task(move |history| {
+            let ((), cleanup) = Arc::make_mut(history)
+                .try_edit(&path, |store| store.restore_entry(index, entry))?;
+            Ok(HistoryTaskOutcome::Restored(cleanup))
+        });
     }
 
     pub(crate) fn edit_history<T: Send + 'static>(
@@ -5340,6 +5456,28 @@ impl GlosynApp {
                     Ok(HistoryTaskOutcome::Exit) => (),
                     Ok(HistoryTaskOutcome::Settings) => {
                         close_settings = self.finish_settings_save();
+                    }
+                    Ok(HistoryTaskOutcome::Deleted {
+                        index,
+                        entry,
+                        path,
+                        cleanup,
+                    }) => {
+                        self.deleted_history = Some(DeletedHistory {
+                            index,
+                            entry,
+                            path,
+                            expires: Instant::now() + Duration::from_secs(5),
+                        });
+                        if let Err(error) = cleanup {
+                            self.notify(format!("记录已删除，清理历史日志失败：{error}"), true);
+                        }
+                    }
+                    Ok(HistoryTaskOutcome::Restored(cleanup)) => {
+                        self.deleted_history = None;
+                        if let Err(error) = cleanup {
+                            self.notify(format!("记录已恢复，清理历史日志失败：{error}"), true);
+                        }
                     }
                     Ok(HistoryTaskOutcome::Starred(starred)) => self.notify(
                         if starred {
@@ -5868,9 +6006,14 @@ impl GlosynApp {
     }
 
     pub(crate) fn copy_text(&mut self, text: &str, button: Option<&str>) -> bool {
-        if let Err(error) =
-            arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
-        {
+        let result = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(text))
+            .map_err(|error| error.to_string());
+        self.finish_copy(button, result)
+    }
+
+    fn finish_copy(&mut self, button: Option<&str>, result: Result<(), String>) -> bool {
+        if let Err(error) = result {
             if let Some(id) = button {
                 self.copied_until.remove(id);
             }
@@ -6287,8 +6430,9 @@ impl GlosynApp {
             }
             return;
         }
-        self.bubble.source = format!("{trigger} ");
-        self.bubble.dirty = true;
+        self.on_source_edited(format!("{trigger} "));
+        self.bubble.last_edit = None;
+        self.bubble.focus_composer = true;
     }
 
     fn run_slash_action(&mut self, action: crate::slash::SlashAction) {
@@ -6301,20 +6445,29 @@ impl GlosynApp {
             self.notify("本次仅本机，已暂停生词本与 Anki。".into(), false);
             return;
         }
+        let missing = match action {
+            crate::slash::SlashAction::Flash if !self.settings.context_vocab_enabled => {
+                Some(SettingsTarget::Vocabulary)
+            }
+            crate::slash::SlashAction::Anki if !self.settings.anki.enabled => {
+                Some(SettingsTarget::Anki)
+            }
+            _ => None,
+        };
+        self.bubble.last_edit = None;
+        if let Some(target) = missing {
+            self.open_settings();
+            if let Some(ui) = &mut self.settings_ui {
+                ui.locate(target);
+            }
+            return;
+        }
         self.bubble.source.clear();
         self.bubble.dirty = false;
         match action {
             crate::slash::SlashAction::Snip => self.begin_snip_with_mode(false),
             crate::slash::SlashAction::Ocr => self.begin_snip_with_mode(true),
             crate::slash::SlashAction::Flash => {
-                if !self.settings.context_vocab_enabled {
-                    self.open_settings();
-                    self.notify(
-                        "请先在「通用 → 本地存储与词库」中启用语境生词本".into(),
-                        false,
-                    );
-                    return;
-                }
                 self.ensure_history_loaded();
                 self.bubble.show_history = true;
                 self.bubble.history_starred_only = true;
@@ -6327,17 +6480,7 @@ impl GlosynApp {
                     self.bubble.pending_flashcard = true;
                 }
             }
-            crate::slash::SlashAction::Anki => {
-                if self.settings.anki.enabled {
-                    self.sync_vocabulary_anki();
-                } else {
-                    self.open_settings();
-                    self.notify(
-                        "请先在「通用 → 本地存储与词库」中启用本地 AnkiConnect".into(),
-                        false,
-                    );
-                }
-            }
+            crate::slash::SlashAction::Anki => self.sync_vocabulary_anki(),
             crate::slash::SlashAction::Settings => self.open_settings(),
             crate::slash::SlashAction::Clear => self.clear_bubble(),
         }
@@ -6954,9 +7097,7 @@ impl GlosynApp {
     pub fn open_settings_for_service(&mut self, service: Service) {
         self.open_settings();
         if let Some(ui) = &mut self.settings_ui {
-            ui.tab = SettingsTab::Services;
-            ui.expanded = Some(service);
-            ui.scroll_to_service = Some(service);
+            ui.locate(SettingsTarget::Service(service));
         }
     }
 
@@ -7053,7 +7194,7 @@ impl GlosynApp {
             if let Some(ui) = &mut self.settings_ui
                 && save.is_current(ui)
             {
-                ui.tab = SettingsTab::Hotkeys;
+                ui.locate(SettingsTarget::Hotkeys);
                 ui.error = Some(error.clone());
                 ui.saved_at = None;
             }
@@ -7097,7 +7238,7 @@ impl GlosynApp {
             && let Err(error) = pair.validate()
         {
             ui.error = Some(error);
-            ui.tab = SettingsTab::General;
+            ui.locate(SettingsTarget::LanguagePair);
             ui.saved_at = None;
             return;
         }
@@ -7105,22 +7246,19 @@ impl GlosynApp {
             && let Err(error) = crate::anki::validate_endpoint(&draft.anki.endpoint)
         {
             ui.error = Some(error);
-            ui.tab = SettingsTab::General;
+            ui.locate(SettingsTarget::AnkiEndpoint);
             ui.saved_at = None;
             return;
         }
         if let Err((service, err)) = draft.services.validate_models() {
             ui.error = Some(format!("{} · {err}", service.label(&draft.services)));
-            ui.tab = SettingsTab::Services;
-            ui.expanded = Some(service);
-            ui.scroll_to_service = Some(service);
+            ui.locate(SettingsTarget::Service(service));
             ui.saved_at = None;
             return;
         }
         if let Err(err) = validate_hotkeys(&draft) {
             ui.error = Some(err);
-            ui.tab = SettingsTab::Hotkeys;
-            ui.hold_hotkeys = true;
+            ui.locate(SettingsTarget::Hotkeys);
             ui.saved_at = None;
             return;
         }
@@ -7133,7 +7271,6 @@ impl GlosynApp {
                 .filter_map(|(id, _, _)| draft.hotkeys.active_combo(id).map(str::to_owned))
                 .collect();
             ui.recording = None;
-            ui.hold_hotkeys = false;
             ui.saved_at = None;
             match host.send_ui(UiToResident::PrepareHotkeys(combos)) {
                 Ok(()) => {
@@ -7208,9 +7345,7 @@ impl GlosynApp {
             keys.configure(&draft, true);
             if !keys.errors.is_empty() {
                 ui.error = Some(keys.errors.join(" / "));
-                ui.tab = SettingsTab::Hotkeys;
-                ui.hold_hotkeys = true;
-                keys.suspend();
+                ui.locate(SettingsTarget::Hotkeys);
                 ui.saved_at = None;
                 return;
             }
@@ -7245,7 +7380,6 @@ impl GlosynApp {
         }
         ui.error = None;
         ui.recording = None;
-        ui.hold_hotkeys = false;
         ui.manual_save = true;
         ui.confirm_discard = false;
         ui.cleared.clear();
@@ -7665,7 +7799,7 @@ impl GlosynApp {
         let recording = self
             .settings_ui
             .as_ref()
-            .is_some_and(|ui| ui.recording.is_some() || ui.hold_hotkeys);
+            .is_some_and(|ui| ui.recording.is_some());
         if recording != self.hotkey_recording {
             ui_dirty |= self.mode == Mode::Settings;
             self.hotkey_recording = recording;
@@ -7785,6 +7919,14 @@ impl GlosynApp {
             ui_dirty = true;
         }
         if self
+            .deleted_history
+            .as_ref()
+            .is_some_and(|deleted| Instant::now() >= deleted.expires)
+        {
+            self.deleted_history = None;
+            ui_dirty = true;
+        }
+        if self
             .term_undo
             .as_ref()
             .is_some_and(|undo| Instant::now() >= undo.expires)
@@ -7898,6 +8040,7 @@ impl GlosynApp {
             badge,
             self.notice.as_ref().map(|n| n.expires),
             self.term_undo.as_ref().map(|undo| undo.expires),
+            self.deleted_history.as_ref().map(|deleted| deleted.expires),
             self.purge_deadline(),
             self.copy_notice.as_ref().map(|notice| notice.expires),
             self.copied_until.values().copied().min(),
@@ -8189,39 +8332,53 @@ impl Hotkeys {
     }
 }
 
-fn validate_hotkey_group(
-    entries: &[(&str, Option<&str>)],
-    scope_label: &str,
-) -> Result<(), String> {
-    let mut seen: Vec<(Modifiers, Code, &str)> = Vec::new();
-    for &(label, opt_text) in entries {
-        let Some(text) = opt_text else {
-            // Disabled via toggle switch or left blank ("未设置"): valid!
+fn shortcut_labels() -> impl Iterator<Item = (&'static str, &'static str)> {
+    GLOBAL_SHORTCUTS
+        .iter()
+        .map(|&(id, label, _)| (id, label))
+        .chain(config::PANEL_SHORTCUTS.iter().copied())
+}
+
+pub(crate) fn hotkey_issues(hotkeys: &config::HotkeySettings) -> HashMap<&'static str, String> {
+    let mut issues = HashMap::new();
+    let mut assigned = HashMap::new();
+    for (id, label) in shortcut_labels() {
+        let Some(combo) = hotkeys.active_combo(id) else {
             continue;
         };
-        let text = text.trim();
-        if text.is_empty() {
+        let numbered = id == config::HK_APP_COPY_NUMBERED;
+        if numbered && hotkeys.numbered_copy(1).is_none() {
+            issues.insert(id, "按序号复制需使用修饰键和数字 1。".into());
             continue;
         }
-        let Some((modifiers, code)) = parse_hotkey(text) else {
-            return Err(format!("{scope_label}「{label}」的快捷键格式无效：{text}"));
+        let mut check = |text: &str| {
+            let Some((modifiers, code)) = parse_hotkey(text) else {
+                issues.insert(id, format!("快捷键格式无效：{text}"));
+                return;
+            };
+            if modifiers.is_empty() {
+                issues.insert(id, "至少需要一个修饰键（Ctrl / Alt / Shift / Win）".into());
+                return;
+            }
+            let (previous_id, previous_label) =
+                *assigned.entry((modifiers, code)).or_insert((id, label));
+            if previous_id != id {
+                issues
+                    .entry(id)
+                    .or_insert_with(|| format!("{text} 与「{previous_label}」冲突"));
+                issues
+                    .entry(previous_id)
+                    .or_insert_with(|| format!("{text} 与「{label}」冲突"));
+            }
         };
-        if modifiers.is_empty() {
-            return Err(format!(
-                "{scope_label}「{label}」至少需要包含一个修饰键（Ctrl / Alt / Shift / Win）"
-            ));
+        check(combo);
+        if numbered {
+            for text in (2..=9).filter_map(|number| hotkeys.numbered_copy(number)) {
+                check(&text);
+            }
         }
-        if let Some((_, _, previous)) = seen
-            .iter()
-            .find(|(mods, key, _)| *mods == modifiers && *key == code)
-        {
-            return Err(format!(
-                "{scope_label}「{label}」与「{previous}」的快捷键冲突"
-            ));
-        }
-        seen.push((modifiers, code, label));
     }
-    Ok(())
+    issues
 }
 
 fn global_hotkeys_changed(previous: &Settings, next: &Settings) -> bool {
@@ -8231,28 +8388,13 @@ fn global_hotkeys_changed(previous: &Settings, next: &Settings) -> bool {
 }
 
 fn validate_hotkeys(settings: &Settings) -> Result<(), String> {
-    let hk = &settings.hotkeys;
-    let mut entries: Vec<_> = GLOBAL_SHORTCUTS
-        .iter()
-        .map(|&(id, label, _)| (label, hk.active_combo(id)))
-        .collect();
-    entries.extend(
-        config::PANEL_SHORTCUTS
-            .iter()
-            .map(|&(id, label)| (label, hk.active_combo(id))),
-    );
-    if hk.active_combo(config::HK_APP_COPY_NUMBERED).is_some() && hk.numbered_copy(1).is_none() {
-        return Err("按序号复制需使用修饰键和数字 1。".into());
+    let issues = hotkey_issues(&settings.hotkeys);
+    for (id, label) in shortcut_labels() {
+        if let Some(issue) = issues.get(id) {
+            return Err(format!("「{label}」{issue}"));
+        }
     }
-    let numbers: Vec<_> = (2..=9)
-        .filter_map(|number| hk.numbered_copy(number))
-        .collect();
-    entries.extend(
-        numbers
-            .iter()
-            .map(|combo| ("按序号复制译文", Some(combo.as_str()))),
-    );
-    validate_hotkey_group(&entries, "")
+    Ok(())
 }
 
 pub(crate) fn same_shortcut(left: &str, right: &str) -> bool {
@@ -8973,6 +9115,19 @@ mod tests {
         assert_eq!(keys.registered.len(), original.len() + 1);
         keys.cancel_prepared();
         assert_eq!(keys.registered, original);
+        app.open_settings();
+        app.settings_ui.as_mut().unwrap().draft.hotkeys.panel = occupied.hotkeys.panel.clone();
+        app.save_settings();
+        app.drain_events();
+        let keys = app.hotkeys.as_ref().unwrap();
+        assert!(!keys.suspended);
+        assert_eq!(keys.registered, original);
+        assert_eq!(keys.effective[&panel], "Ctrl+Alt+Shift+F11");
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert!(ui.error.as_ref().unwrap().contains("占用"));
+        assert_eq!(ui.draft.hotkeys.panel, occupied.hotkeys.panel);
+        assert_eq!(app.settings.hotkeys.panel, "Ctrl+Alt+Shift+F11");
+        app.close_settings();
         app.settings = occupied;
         app.rebuild_hotkeys();
         assert!(!app.hotkey_errors.is_empty());
@@ -9349,10 +9504,16 @@ mod tests {
         let mut app = GlosynApp::for_test();
         app.bubble.source_lang = "auto".into();
         app.bubble.target_lang = "zh-HANS".into();
+        app.bubble.source = "hello".into();
+        app.runtime = Some(tokio::runtime::Runtime::new().unwrap());
+        app.settings.history_enabled = false;
+        app.settings.services.enabled = vec![Service::Dictionary.name()];
         app.bubble.detected = "en".into();
+        let next = app.next_run_id;
         assert!(app.swap_languages());
         assert_eq!(app.bubble.source_lang, "zh-HANS");
         assert_eq!(app.bubble.target_lang, "en");
+        assert_eq!(app.next_run_id, next + 1);
     }
 
     #[test]
@@ -9365,6 +9526,30 @@ mod tests {
     fn rejects_hotkey_without_modifier() {
         let settings = with_hotkeys("A", "Ctrl+Alt+D", "Ctrl+Alt+S", "Ctrl+Alt+F");
         assert!(validate_hotkeys(&settings).is_err());
+    }
+
+    #[test]
+    fn shortcut_conflicts_name_both_actions_and_every_numbered_slot() {
+        let mut settings = Settings::default();
+        for number in 1..=9 {
+            settings.hotkeys.panel = format!("Control+{number}");
+            let issues = hotkey_issues(&settings.hotkeys);
+            assert!(issues[config::HK_PANEL].contains("按序号复制译文"));
+            assert!(issues[config::HK_APP_COPY_NUMBERED].contains("打开翻译面板"));
+            assert!(validate_hotkeys(&settings).is_err());
+        }
+        settings
+            .hotkeys
+            .set_enabled(config::HK_APP_COPY_NUMBERED, false);
+        assert!(hotkey_issues(&settings.hotkeys).is_empty());
+        settings.hotkeys.panel = settings.hotkeys.app.pin.clone();
+        assert!(hotkey_issues(&settings.hotkeys)[config::HK_PANEL].contains("固定浮窗"));
+        settings.hotkeys.set_enabled(config::HK_PANEL, false);
+        settings.hotkeys.app.copy_numbered = "Ctrl+6".into();
+        settings
+            .hotkeys
+            .set_enabled(config::HK_APP_COPY_NUMBERED, true);
+        assert!(hotkey_issues(&settings.hotkeys)[config::HK_APP_COPY_NUMBERED].contains("数字 1"));
     }
 
     #[test]
@@ -9626,6 +9811,14 @@ mod tests {
         app.settings_ui = Some(ui);
         let before = app.settings.glossary.clone();
         assert!(app.save_result_term(service, run_id, "viewport", "视口"));
+        assert_eq!(
+            app.existing_term("viewport", "窗口").as_deref(),
+            Some("Viewport → 视口")
+        );
+        assert_eq!(
+            app.existing_term("api", "其他").as_deref(),
+            Some("API → 接口")
+        );
         for (source, target) in [
             ("viewport", "窗口"),
             ("gpu", "显卡"),
@@ -9882,6 +10075,7 @@ mod tests {
     #[test]
     fn pause_selection_is_runtime_only_and_updates_trigger_config() {
         let mut app = GlosynApp::for_test();
+        app.settings.pin_follow_selection = true;
         let saved = app.settings.clone();
         assert!(!app.selection_paused);
         assert!(!app.trigger_config().paused);
@@ -9890,10 +10084,15 @@ mod tests {
         assert!(app.selection_paused);
         assert!(app.trigger_config().paused);
         assert_eq!(app.settings, saved);
+        let paused = app.tray_menu_state.lock().unwrap().clone();
+        assert!(paused.selection_paused && paused.pin_follow_selection);
 
         app.toggle_pause_selection();
         assert!(!app.selection_paused);
         assert!(!app.trigger_config().paused);
+        let resumed = app.tray_menu_state.lock().unwrap().clone();
+        assert!(!resumed.selection_paused && resumed.pin_follow_selection);
+        assert_eq!(app.settings, saved);
     }
 
     #[test]

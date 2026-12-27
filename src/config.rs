@@ -1503,11 +1503,20 @@ impl Settings {
                 *target = before.clone();
             }
         }
-        revert(
-            &mut self.services.enabled,
-            &before.services.enabled,
-            &after.services.enabled,
-        );
+        if before.services.enabled != after.services.enabled {
+            self.services
+                .enabled
+                .retain(|id| before.service_enabled(id) || !after.service_enabled(id));
+            for (index, id) in before.services.enabled.iter().enumerate() {
+                if !after.service_enabled(id)
+                    && !self.service_enabled(id)
+                    && self.services.resolve(id).is_some()
+                {
+                    let insertion = index.min(self.services.enabled.len());
+                    self.services.enabled.insert(insertion, id.clone());
+                }
+            }
+        }
         revert(
             &mut self.services.order,
             &before.services.order,

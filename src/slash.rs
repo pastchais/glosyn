@@ -364,9 +364,6 @@ pub fn suggestions(raw: &str, cfg: &Settings, limit: usize) -> Vec<SlashSuggesti
         if out.len() >= limit {
             return out;
         }
-        if item.trigger == "/flash" && !cfg.context_vocab_enabled {
-            continue;
-        }
         let body = item.trigger.trim_start_matches('/');
         if needle.is_empty() || body.starts_with(needle.as_str()) {
             out.push(SlashSuggestion {

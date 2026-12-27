@@ -24,10 +24,18 @@ pub struct AnkiSyncSummary {
 
 impl AnkiSyncSummary {
     pub fn status_message(&self) -> String {
-        format!(
-            "Anki 处理 {} 张卡片（新增 {} 张，重复 {} 张，更新 {} 张，未确认 {} 张）",
-            self.total, self.added, self.skipped, self.updated, self.unconfirmed
-        )
+        let counts = format!(
+            "Anki 处理 {} 张卡片（新增 {} 张，重复 {} 张，更新 {} 张）",
+            self.total, self.added, self.skipped, self.updated
+        );
+        if self.unconfirmed > 0 {
+            format!(
+                "未确认 {} 张，请先在 Anki 核对。\n{counts}",
+                self.unconfirmed
+            )
+        } else {
+            format!("{counts} · 未确认 0 张")
+        }
     }
 }
 
@@ -1203,7 +1211,10 @@ mod tests {
         assert!(message.contains("新增 2 张"), "{message}");
         assert!(message.contains("重复 3 张"), "{message}");
         assert!(message.contains("更新 4 张"), "{message}");
-        assert!(message.contains("未确认 5 张"), "{message}");
+        assert_eq!(
+            message.lines().next(),
+            Some("未确认 5 张，请先在 Anki 核对。")
+        );
     }
 
     #[tokio::test]

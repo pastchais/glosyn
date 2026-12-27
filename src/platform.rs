@@ -2714,6 +2714,39 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             TRAY_CMD_TRANSLATE_CLIPBOARD as usize,
             PCWSTR(clipboard_text.as_ptr()),
         );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let minimal_flags = if state.minimal_default {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            minimal_flags,
+            TRAY_CMD_TOGGLE_MINIMAL as usize,
+            PCWSTR(minimal_text.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            menu,
+            if state.selection_paused {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
+            PCWSTR(pause_text.as_ptr()),
+        );
+        let pin_follow_flags = if state.pin_follow_selection {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            pin_follow_flags,
+            TRAY_CMD_TOGGLE_PIN_FOLLOW as usize,
+            PCWSTR(pin_follow_text.as_ptr()),
+        );
         let local_flags = if state.local_only {
             MF_STRING | MF_CHECKED
         } else if state.local_blocked {
@@ -2748,36 +2781,6 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             let warn_text = to_wide(&format!("快捷键：{warning}"));
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(warn_text.as_ptr()));
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let minimal_flags = if state.minimal_default {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            minimal_flags,
-            TRAY_CMD_TOGGLE_MINIMAL as usize,
-            PCWSTR(minimal_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
-            PCWSTR(pause_text.as_ptr()),
-        );
-        let pin_follow_flags = if state.pin_follow_selection {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            pin_follow_flags,
-            TRAY_CMD_TOGGLE_PIN_FOLLOW as usize,
-            PCWSTR(pin_follow_text.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING,

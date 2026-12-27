@@ -248,39 +248,32 @@ impl GlosynApp {
         Ok(())
     }
 
-    pub(crate) fn copy_snip_overlay(&mut self) {
+    pub(crate) fn copy_snip_overlay(&mut self, button: &str) -> bool {
         let Some(frame) = self.snip_overlay_image() else {
-            return;
+            return false;
         };
         let (left, top) = self.snip_origin();
         let scale = screen::monitor_at_point(left, top).map_or(1., |monitor| monitor.scale);
         let result = self
             .snip_copy_allowed()
             .and_then(|()| platform::copy_snip_image(platform::main_window(), frame, scale));
-        match result {
-            Ok(()) => self.notify("已复制叠字图".into(), false),
-            Err(error) => self.notify(error, true),
-        }
-        self.request_ui_refresh();
+        self.finish_copy(Some(button), result)
     }
 
-    pub(crate) fn copy_snip_translation(&mut self) {
+    pub(crate) fn copy_snip_translation(&mut self, button: &str) -> bool {
         let Some((_, text)) = self
             .snip
             .overlay
             .as_ref()
             .and_then(|overlay| overlay.preview.as_ref())
         else {
-            return;
+            return false;
         };
         let result = self
             .snip_copy_allowed()
-            .and_then(|()| selection::write_clipboard_text(platform::main_window(), text));
-        match result {
-            Ok(_) => self.notify("已复制译文".into(), false),
-            Err(error) => self.notify(error, true),
-        }
-        self.request_ui_refresh();
+            .and_then(|()| selection::write_clipboard_text(platform::main_window(), text))
+            .map(|_| ());
+        self.finish_copy(Some(button), result)
     }
 }
 
@@ -545,6 +538,35 @@ mod tests {
         assert!(!app.can_show_snip_overlay());
         app.poll_snip_overlay();
         assert!(app.snip.overlay.is_none());
+    }
+
+    #[test]
+    fn snip_overlay_copy_uses_distinct_clipboard_formats_and_button_feedback() {
+        let Some(mut clipboard) = selection::isolated_clipboard() else {
+            return;
+        };
+        let owner = platform::create_tray_popup_host();
+        assert_ne!(owner, 0);
+        platform::set_main_window(owner);
+        let mut app = overlay_app();
+        app.show_snip_overlay();
+        let event = app.event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.handle_app_event(event);
+        assert!(app.copy_snip_translation("text"));
+        assert_eq!(clipboard.get_text().unwrap(), "打开文件");
+        assert!(app.copy_feedback_active("text"));
+        assert!(!app.copy_feedback_active("image"));
+        assert!(app.copy_snip_overlay("image"));
+        assert!(selection::read_clipboard_image().unwrap().is_some());
+        assert!(clipboard.get_text().is_err());
+        assert!(app.copy_feedback_active("image"));
+        assert!(!selection::with_busy_clipboard(
+            || app.copy_snip_overlay("image")
+        ));
+        assert!(!app.copy_feedback_active("image"));
+        assert!(app.snip_overlay_image().is_some());
+        platform::set_main_window(0);
+        platform::destroy_window(owner);
     }
 
     #[test]

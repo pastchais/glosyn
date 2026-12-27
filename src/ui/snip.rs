@@ -174,6 +174,16 @@ fn release_action(start: Point<f32>, end: Point<f32>, shift: bool, adjusting: bo
     }
 }
 
+fn release_hint(release: Release, text_only: bool, local_only: bool) -> &'static str {
+    match release {
+        Release::Clear => "继续框选",
+        Release::Adjust => "松开微调",
+        Release::Submit if text_only => "松开仅提字",
+        Release::Submit if local_only => "松开查词",
+        Release::Submit => "松开翻译",
+    }
+}
+
 fn viewport_size(window: &Window) -> (f32, f32) {
     let viewport = window.viewport_size();
     (viewport.width.into(), viewport.height.into())
@@ -196,25 +206,56 @@ impl Panel {
         cx.notify();
     }
 
-    pub(super) fn snip_overlay(&self, photo: &Arc<RenderImage>, cx: &App) -> Div {
-        let toolbar = h_flex()
+    pub(super) fn snip_view_switch(&self, overlay: bool) -> Div {
+        h_flex()
             .h(px(40.))
             .px_2()
             .gap_1()
             .flex_shrink_0()
             .child(
-                command("snip-text", "返回文本卡")
-                    .tooltip("返回文本译文卡（Esc）")
-                    .on_click(action(&self.model, GlosynApp::return_to_snip_text)),
+                command("snip-text", "文本")
+                    .ghost()
+                    .selected(!overlay)
+                    .tooltip("文本译文卡  Esc")
+                    .when(overlay, |button| {
+                        button.on_click(action(&self.model, GlosynApp::return_to_snip_text))
+                    }),
+            )
+            .child(
+                command("snip-overlay", "叠字")
+                    .ghost()
+                    .selected(overlay)
+                    .tooltip("在截图原位显示译文  Alt+O")
+                    .when(!overlay, |button| {
+                        button.on_click(action(&self.model, GlosynApp::show_snip_overlay))
+                    }),
             )
             .child(drag_gap())
+    }
+
+    pub(super) fn snip_overlay(&self, photo: &Arc<RenderImage>, cx: &App) -> Div {
+        let model = self.model.read(cx);
+        let toolbar = self
+            .snip_view_switch(true)
             .child(
-                command("snip-copy-text", "复制译文")
-                    .on_click(action(&self.model, GlosynApp::copy_snip_translation)),
+                self.copy_feedback_button(
+                    "snip-copy-text",
+                    command("snip-copy-text", "复制译文")
+                        .icon(Icon::empty().path("icons/copy.svg"))
+                        .accessibility_label("复制译文文本"),
+                    GlosynApp::copy_snip_translation,
+                    cx,
+                ),
             )
             .child(
-                command("snip-copy-overlay", "复制叠字图")
-                    .on_click(action(&self.model, GlosynApp::copy_snip_overlay)),
+                self.copy_feedback_button(
+                    "snip-copy-overlay",
+                    command("snip-copy-overlay", "复制叠字图")
+                        .icon(Icon::empty().path("icons/image.svg"))
+                        .accessibility_label("复制叠字图片"),
+                    GlosynApp::copy_snip_overlay,
+                    cx,
+                ),
             );
         v_flex()
             .relative()
@@ -228,16 +269,19 @@ impl Panel {
                 ),
             )
             .child(toolbar)
-            .when_some(self.model.read(cx).notice.as_ref(), |view, message| {
-                view.child(
-                    div()
-                        .absolute()
-                        .bottom(px(44.))
-                        .left(px(8.))
-                        .right(px(8.))
-                        .child(style::paper(cx).px_2().py_1().child(notice(message, cx))),
-                )
-            })
+            .when_some(
+                model.copy_notice.as_ref().or(model.notice.as_ref()),
+                |view, message| {
+                    view.child(
+                        div()
+                            .absolute()
+                            .bottom(px(44.))
+                            .left(px(8.))
+                            .right(px(8.))
+                            .child(style::paper(cx).px_2().py_1().child(notice(message, cx))),
+                    )
+                },
+            )
     }
 
     pub(super) fn confirm_snip(&mut self, window: &Window, control: bool, cx: &mut Context<Self>) {
@@ -423,23 +467,13 @@ impl Panel {
             (pointer.x * scale).round() as i32,
             (pointer.y * scale).round() as i32
         );
-        let repeat = if m.last_snip_region.is_none() {
-            ""
+        let hint = if m.snip.text_only {
+            "框选仅提字 · Shift 微调"
         } else if m.local_only() {
-            "  ·  R 重选上次区域"
+            "框选查词 · Ctrl 仅提字 · Shift 微调"
         } else {
-            "  ·  R 重译上次区域"
+            "框选翻译 · Ctrl 仅提字 · Shift 微调"
         };
-        let mut hint = format!(
-            "{}{repeat}",
-            if m.snip.text_only {
-                "框选提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
-            } else if m.local_only() {
-                "框选查词  ·  Ctrl 仅提字  ·  Shift 微调  ·  Esc 取消"
-            } else {
-                "框选翻译  ·  Ctrl 仅提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
-            }
-        );
         let mut surface = div()
             .relative()
             .size_full()
@@ -479,23 +513,13 @@ impl Panel {
                 .map(|(_, _, width, height)| (width, height))
                 .unwrap_or_else(|| ((w * scale).round() as u32, (h * scale).round() as u32));
             caption = format!("{pixel_width} × {pixel_height} px");
-            hint = if adjusting {
-                if m.snip.text_only {
-                    "拖动边角微调或内部平移  ·  Enter / 双击提字  ·  Tab 切换模式  ·  右键或 Esc 重选"
-                } else if m.local_only() {
-                    "拖动调整选区  ·  Enter / 双击查词  ·  Ctrl 仅提字  ·  右键或 Esc 重选"
-                } else {
-                    "拖动边角微调或内部平移  ·  Enter / 双击翻译  ·  Ctrl 仅取字  ·  右键或 Esc 重选"
-                }
-            } else if w <= MIN_SIDE || h <= MIN_SIDE {
-                "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            } else if m.snip.text_only {
-                "松开仅提取文字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            } else if m.local_only() {
-                "松开查词  ·  Ctrl 仅提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
+            let badge = if adjusting {
+                caption.clone()
             } else {
-                "松开翻译  ·  Ctrl 仅取字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
-            }.into();
+                let release = release_action(a, b, window.modifiers().shift, false);
+                let hint = release_hint(release, m.snip.text_only, m.local_only());
+                format!("{hint} · {caption}")
+            };
             surface = surface
                 .child(shade().top_0().left_0().right_0().h(top))
                 .child(shade().left_0().right_0().top(bottom).bottom_0())
@@ -521,10 +545,10 @@ impl Panel {
                     };
                     hud()
                         .absolute()
-                        .left(px(a.x.min(b.x).clamp(0., (width - 110.).max(0.))))
+                        .left(px(a.x.min(b.x).clamp(0., (width - 195.).max(0.))))
                         .top(hud_top)
                         .px_2()
-                        .child(caption.clone())
+                        .child(badge)
                 });
             if adjusting {
                 let grip = match self.snip_edit {
@@ -586,77 +610,78 @@ impl Panel {
                             })
                             .child(label)
                     };
-                    surface = surface.child(
-                        hud()
-                            .id("snip-adjust-toolbar")
-                            .absolute()
-                            .left(px(bar_left))
-                            .top(px(bar_top))
-                            .flex()
-                            .flex_wrap()
-                            .max_w(px((width - 24.).max(1.)))
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(6.))
-                            .py(px(4.))
-                            .cursor_default()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                pill(
-                                    "snip-act-translate",
-                                    if m.snip.text_only {
-                                        "提字 (Enter)"
-                                    } else if m.local_only() {
-                                        "本机查词 (Enter)"
-                                    } else {
-                                        "翻译 (Enter)"
-                                    },
-                                    true,
+                    surface =
+                        surface.child(
+                            hud()
+                                .id("snip-adjust-toolbar")
+                                .absolute()
+                                .left(px(bar_left))
+                                .top(px(bar_top))
+                                .flex()
+                                .flex_wrap()
+                                .max_w(px((width - 24.).max(1.)))
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .cursor_default()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    pill(
+                                        "snip-act-translate",
+                                        if m.snip.text_only {
+                                            "提字 Enter"
+                                        } else if m.local_only() {
+                                            "查词 Enter"
+                                        } else {
+                                            "翻译 Enter"
+                                        },
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        |panel, _, window, cx| {
+                                            cx.stop_propagation();
+                                            panel.confirm_snip(window, false, cx);
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
+                                .when(!m.snip.text_only, |bar| {
+                                    bar.child(pill("snip-act-ocr", "仅提字", false).on_click(
+                                        cx.listener(|panel, _, window, cx| {
+                                            cx.stop_propagation();
+                                            panel.confirm_snip(window, true, cx);
+                                        }),
+                                    ))
+                                })
+                                .child(pill("snip-act-pin", "贴图 P", false).on_click(cx.listener(
                                     |panel, _, window, cx| {
                                         cx.stop_propagation();
-                                        panel.confirm_snip(window, false, cx);
+                                        panel.submit_snip(SnipAction::Pin, window, cx);
                                     },
-                                )),
-                            )
-                            .when(!m.snip.text_only, |bar| {
-                                bar.child(pill("snip-act-ocr", "仅提字", false).on_click(
+                                )))
+                                .child(pill("snip-act-copy", "复制图片 C", false).on_click(
                                     cx.listener(|panel, _, window, cx| {
                                         cx.stop_propagation();
-                                        panel.confirm_snip(window, true, cx);
+                                        panel.submit_snip(SnipAction::Copy, window, cx);
                                     }),
                                 ))
-                            })
-                            .child(pill("snip-act-pin", "贴图置顶 (P)", false).on_click(
-                                cx.listener(|panel, _, window, cx| {
-                                    cx.stop_propagation();
-                                    panel.submit_snip(SnipAction::Pin, window, cx);
-                                }),
-                            ))
-                            .child(pill("snip-act-copy", "复制图片 (C)", false).on_click(
-                                cx.listener(|panel, _, window, cx| {
-                                    cx.stop_propagation();
-                                    panel.submit_snip(SnipAction::Copy, window, cx);
-                                }),
-                            ))
-                            .child(pill("snip-act-reset", "重选", false).on_click(cx.listener(
-                                |panel, _, _, cx| {
-                                    cx.stop_propagation();
-                                    panel.reset_snip(cx);
-                                },
-                            )))
-                            .child(pill("snip-act-cancel", "取消", false).on_click(cx.listener(
-                                |panel, _, _, cx| {
-                                    cx.stop_propagation();
-                                    panel.model.update(cx, |model, _| {
-                                        model.cancel_snip();
-                                        model.wake.send();
-                                    });
-                                },
-                            ))),
-                    );
+                                .child(pill("snip-act-reset", "重选 Esc", false).on_click(
+                                    cx.listener(|panel, _, _, cx| {
+                                        cx.stop_propagation();
+                                        panel.reset_snip(cx);
+                                    }),
+                                ))
+                                .child(pill("snip-act-cancel", "取消", false).on_click(
+                                    cx.listener(|panel, _, _, cx| {
+                                        cx.stop_propagation();
+                                        panel.model.update(cx, |model, _| {
+                                            model.cancel_snip();
+                                            model.wake.send();
+                                        });
+                                    }),
+                                )),
+                        );
                 }
             }
         } else {
@@ -720,7 +745,7 @@ impl Panel {
         {
             surface = surface.child(magnifier);
         }
-        if !m.settings.ocr_hint_dismissed {
+        if !m.settings.ocr_hint_dismissed && m.snip.start.is_none() {
             surface = surface.child(
                 div()
                     .absolute()
@@ -737,7 +762,7 @@ impl Panel {
                             .items_center()
                             .gap_2()
                             .child(hint)
-                            .when(!m.local_only() && m.snip.start.is_none(), |bar| {
+                            .when(!m.local_only(), |bar| {
                                 bar.child(
                                     div()
                                         .id("dismiss-snip-hint")
@@ -766,8 +791,8 @@ impl Panel {
                     panel
                         .model
                         .update(cx, |model, _| model.snip.text_only = true);
-                    cx.notify();
                 }
+                cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -915,6 +940,17 @@ fn magnifier(
 #[cfg(test)]
 mod tests {
     use super::{Edge::*, Grip, Release, SnipDrag, crop_bounds, point, release_action};
+
+    #[test]
+    fn snip_hint_tracks_release_and_keeps_local_ocr_after_ctrl() {
+        use super::release_hint;
+        let release = |shift| release_action(point(0., 0.), point(100., 50.), shift, false);
+        assert_eq!(release_hint(release(false), false, false), "松开翻译");
+        assert_eq!(release_hint(release(true), true, false), "松开微调");
+        assert_eq!(release_hint(release(false), true, false), "松开仅提字");
+        assert_eq!(release_hint(release(false), false, true), "松开查词");
+        assert_eq!(release_hint(Release::Clear, true, true), "继续框选");
+    }
 
     #[test]
     fn pin_and_copy_are_plain_shortcuts_without_stealing_modified_keys() {

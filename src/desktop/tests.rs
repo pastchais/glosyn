@@ -1079,11 +1079,7 @@ fn native_snip_pin_and_overlay() {
             let toolbar = overlay.height() as f32 / scale - 20.;
             click(width - 56., toolbar);
             wait_for(cx, "copy overlay", |cx| {
-                model
-                    .read(cx)
-                    .notice
-                    .as_ref()
-                    .is_some_and(|note| note.text == "已复制叠字图")
+                model.read(cx).copy_feedback_active("snip-copy-overlay")
             })
             .await;
             let translated = crate::selection::read_clipboard_image().unwrap().unwrap();
@@ -1224,10 +1220,8 @@ fn native_local_session_and_naming() {
 }
 
 #[test]
-#[ignore = "opens the result card and term dialog with an isolated local translation service"]
-fn native_result_term_requires_confirmation() {
-    use gpui_kit::component::WindowExt;
-
+#[ignore = "opens the result card and inline term fields with an isolated local translation service"]
+fn native_result_term_inline_save_and_undo() {
     let _desktop = DESKTOP.lock().unwrap();
     let passed = Rc::new(Cell::new(false));
     let result = passed.clone();
@@ -1242,9 +1236,18 @@ fn native_result_term_requires_confirmation() {
         let model = cx.new(|_| app);
         drive(model.clone(), receiver, cx);
         cx.spawn(async move |cx| {
-            let dialog_open = |app: &mut gpui_kit::App| {
+            let editing_term = |app: &mut gpui_kit::App| {
                 app.windows()[0]
-                    .update(app, |_, window, context| window.has_active_dialog(context))
+                    .update(app, |_, window, cx| {
+                        let root = window.root::<gpui_kit::base::Root>().flatten().unwrap();
+                        let panel = root
+                            .read(cx)
+                            .view()
+                            .clone()
+                            .downcast::<crate::ui::Panel>()
+                            .unwrap();
+                        panel.read(cx).editing_term()
+                    })
                     .unwrap()
             };
             wait_for(cx, "translated term", |app| {
@@ -1263,19 +1266,19 @@ fn native_result_term_requires_confirmation() {
                 )
             };
             click_term();
-            wait_for(cx, "term dialog opens", dialog_open).await;
-            check_window(&model, Mode::Bubble, "term-confirmation", cx).await;
+            wait_for(cx, "term editor opens", editing_term).await;
+            check_window(&model, Mode::Bubble, "term-inline", cx).await;
             press("escape", cx);
-            wait_for(cx, "term dialog cancels", |app| !dialog_open(app)).await;
+            wait_for(cx, "term editor cancels", |app| !editing_term(app)).await;
             assert!(model.read_with(cx, |app, _| app.settings.glossary.is_empty()));
             click_term();
-            wait_for(cx, "term dialog reopens", dialog_open).await;
+            wait_for(cx, "term editor reopens", editing_term).await;
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
             press("enter", cx);
             wait_for(cx, "term saved", |app| {
-                !dialog_open(app)
+                !editing_term(app)
                     && model.read(app).settings.glossary == "machine learning = 机器学习"
             })
             .await;
@@ -1323,11 +1326,11 @@ fn native_result_term_requires_confirmation() {
             })
             .await;
             click_term();
-            wait_for(cx, "term dialog with selection", dialog_open).await;
+            wait_for(cx, "term editor with selection", editing_term).await;
             check_window(&model, Mode::Bubble, "term-partial", cx).await;
             press("enter", cx);
             wait_for(cx, "partial translation requires source term", |app| {
-                dialog_open(app)
+                editing_term(app)
                     && model
                         .read(app)
                         .notice
@@ -1337,7 +1340,7 @@ fn native_result_term_requires_confirmation() {
             .await;
             assert!(crate::config::load().unwrap().glossary.is_empty());
             press("escape", cx);
-            wait_for(cx, "discard partial term", |app| !dialog_open(app)).await;
+            wait_for(cx, "discard partial term", |app| !editing_term(app)).await;
             model.update(cx, |app, _| {
                 let card = app.primary_card().unwrap();
                 assert!(app.save_result_term(
@@ -2814,6 +2817,158 @@ fn native_badge_context_menu() {
             .unwrap();
     }
     assert_eq!(selected.unwrap(), Some(platform::BadgeAction::Translate));
+}
+
+pub(crate) fn run_hidden_panel(
+    setup: impl FnOnce(&mut GlosynApp) + 'static,
+    check: impl FnOnce(
+        Entity<GlosynApp>,
+        Entity<crate::ui::Panel>,
+        gpui_kit::AnyWindowHandle,
+        &mut gpui_kit::App,
+    ) + 'static,
+) {
+    use gpui_kit::{WindowKind, WindowOptions, px};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application()
+        .with_windowing(super::WindowingRequest::Windowed(
+            super::GraphicalEnvironment::detect(),
+        ))
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let model = cx.new(|_| {
+                let mut app = GlosynApp::for_test();
+                setup(&mut app);
+                app
+            });
+            let options = WindowOptions {
+                kind: WindowKind::PopUp,
+                titlebar: None,
+                is_resizable: false,
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let (handle, panel) = gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| crate::ui::Panel::new(model.clone(), window, cx))
+            })
+            .unwrap();
+            let (hwnd, scale) = handle
+                .update(cx, |_, window, _| {
+                    let RawWindowHandle::Win32(raw) = window.window_handle().unwrap().as_raw()
+                    else {
+                        panic!("expected a Windows test panel");
+                    };
+                    (raw.hwnd.get(), window.scale_factor())
+                })
+                .unwrap();
+            platform::place_window(hwnd, 0, 0, (780. * scale) as i32, (620. * scale) as i32);
+            handle
+                .update(cx, |_, window, app| {
+                    window.bounds_changed(app);
+                    assert!(window.viewport_size().width > px(0.));
+                    assert!(window.viewport_size().height > px(0.));
+                })
+                .unwrap();
+            check(model, panel, handle, cx);
+            result.set(true);
+            cx.quit();
+        });
+    assert!(passed.get(), "hidden GPUI panel did not complete");
+}
+
+#[test]
+#[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+fn isolated_settings_error_reveals_anki_endpoint_after_filtered_save() {
+    use gpui_kit::Focusable;
+    run_hidden_panel(
+        |app| {
+            app.open_settings();
+            let ui = app.settings_ui.as_mut().unwrap();
+            ui.tab = SettingsTab::Hotkeys;
+            ui.draft.anki.enabled = true;
+            ui.draft.anki.endpoint = "https://invalid.example/".into();
+            ui.draft.anki.deck = "Test deck".into();
+        },
+        |model, panel, handle, cx| {
+            let search = handle
+                .update(cx, |_, window, app| {
+                    window.draw(app).clear(app);
+                    let input = panel.read(app).settings_search_for_test();
+                    input.focus_handle(app).focus(window, app);
+                    input.update(app, |state, cx| state.set_value("快捷键", window, cx));
+                    window.refresh();
+                    window.draw(app).clear(app);
+                    input
+                })
+                .unwrap();
+            assert_eq!(search.read(cx).value(), "快捷键");
+            handle
+                .update(cx, |_, window, app| {
+                    window.dispatch_keystroke(Keystroke::parse("ctrl-s").unwrap(), app);
+                    window.refresh();
+                    window.draw(app).clear(app);
+                    let ui = model.read(app).settings_ui.as_ref().unwrap();
+                    assert!(ui.error.is_some());
+                    assert_eq!(ui.draft.anki.deck, "Test deck");
+                    assert!(search.read(app).value().is_empty());
+                    let input = panel.read(app).settings_field_for_test("anki-endpoint");
+                    assert!(input.focus_handle(app).is_focused(window));
+                    let viewport = panel
+                        .read(app)
+                        .settings_scroll_handle(SettingsTab::General)
+                        .bounds();
+                    let field = input.read(app).input_bounds();
+                    assert!(
+                        field.size.width > gpui_kit::px(0.)
+                            && field.size.height > gpui_kit::px(0.)
+                            && field.top() >= viewport.top()
+                            && field.bottom() <= viewport.bottom()
+                            && field.left() >= viewport.left()
+                            && field.right() <= viewport.right(),
+                        "field={field:?} viewport={viewport:?}"
+                    );
+                    input.update(app, |editor, cx| {
+                        let length = editor.value().encode_utf16().count();
+                        editor.replace_text_in_range(
+                            Some(0..length),
+                            "http://127.0.0.1:8765",
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            handle
+                .update(cx, |_, window, app| {
+                    window.dispatch_keystroke(Keystroke::parse("ctrl-s").unwrap(), app);
+                    window.refresh();
+                    window.draw(app).clear(app);
+                    let state = model.read(app);
+                    let ui = state.settings_ui.as_ref().unwrap();
+                    assert!(ui.error.is_none() && !ui.has_unsaved_changes());
+                    assert_eq!(state.settings.anki.deck, "Test deck");
+                    assert_eq!(state.settings.anki.endpoint, "http://127.0.0.1:8765");
+                    assert!(!state.anki_syncing && !state.anki_testing);
+                })
+                .unwrap();
+            model.update(cx, |state, _| {
+                state.open_settings_for_service(Service::Baidu)
+            });
+            handle
+                .update(cx, |_, window, app| {
+                    window.refresh();
+                    window.draw(app).clear(app);
+                    let input = panel
+                        .read(app)
+                        .settings_field_for_test("secret-baidu-appid");
+                    assert!(input.focus_handle(app).is_focused(window));
+                })
+                .unwrap();
+        },
+    );
 }
 
 #[test]

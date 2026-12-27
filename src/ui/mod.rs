@@ -48,11 +48,12 @@ pub struct Panel {
     mini_drag_from_bar: bool,
     show_cheatsheet: bool,
     style_bar_expanded: bool,
-    naming_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    control_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     snip_edit: snip::SnipEdit,
     focus: FocusHandle,
     composer: Option<Entity<TextareaState>>,
     replacement_editor: Option<ReplacementEditor>,
+    term_editor: Option<bubble::TermEditor>,
     compare_run: Option<u64>,
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
@@ -226,6 +227,11 @@ impl Panel {
     }
 
     #[cfg(test)]
+    pub(crate) fn settings_field_for_test(&self, key: &str) -> Entity<InputState> {
+        self.fields[key].0.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn replacement_editor_for_test(&self) -> Option<Entity<TextareaState>> {
         self.replacement_editor
             .as_ref()
@@ -394,11 +400,12 @@ impl Panel {
             mini_drag_from_bar: false,
             show_cheatsheet: false,
             style_bar_expanded: false,
-            naming_focus: Default::default(),
+            control_focus: Default::default(),
             snip_edit: snip::SnipEdit::default(),
             focus,
             composer,
             replacement_editor: None,
+            term_editor: None,
             compare_run: None,
             fields: HashMap::new(),
             textareas: HashMap::new(),
@@ -854,54 +861,71 @@ impl Panel {
     }
 
     fn history_purge_button(&self, button: Button, cx: &App) -> Button {
+        let Some(scope) = self.model.read(cx).history_purge_scope() else {
+            return button.disabled(true);
+        };
+        self.cleanup_button(
+            button,
+            "清除未收藏历史及翻译缓存？",
+            scope.confirmation(),
+            format!("清除 {} 条及缓存", scope.remove),
+            move |app| app.clear_unstarred_history(scope),
+        )
+    }
+
+    fn cleanup_button(
+        &self,
+        button: Button,
+        title: &'static str,
+        description: String,
+        label: String,
+        cleanup: impl Fn(&mut GlosynApp) + Copy + 'static,
+    ) -> Button {
         let model = self.model.clone();
-        let scope = model.read(cx).history_purge_scope();
-        button
-            .disabled(scope.is_none())
-            .on_click(move |_, window, cx| {
-                let Some(scope) = scope else { return };
-                if window.has_active_dialog(cx) {
-                    return;
-                }
+        button.on_click(move |_, window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let model = model.clone();
+            let description = description.clone();
+            let label = label.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
                 let model = model.clone();
-                window.open_dialog(cx, move |dialog, _, _| {
-                    let model = model.clone();
-                    let confirm = move |cx: &mut App| {
-                        model.update(cx, |app, _| {
-                            app.clear_unstarred_history(scope);
-                            app.request_ui_refresh();
-                        });
-                    };
-                    let click = confirm.clone();
-                    let buttons = row()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            command("purge-cancel", "取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            command("purge-confirm", format!("清除 {} 条及缓存", scope.remove))
-                                .danger()
-                                .on_click(move |_, window, cx| {
-                                    click(cx);
-                                    window.close_dialog(cx);
-                                }),
-                        );
-                    dialog
-                        .centered()
-                        .w(px(356.))
-                        .close_button(false)
-                        .title("清除未收藏历史及翻译缓存？")
-                        .content(move |content, _, _| content.text_sm().child(scope.confirmation()))
-                        .footer(buttons)
-                        .on_ok(move |_, _, cx| {
-                            confirm(cx);
-                            true
-                        })
-                });
-            })
+                let description = description.clone();
+                let confirm = move |cx: &mut App| {
+                    model.update(cx, |app, _| {
+                        cleanup(app);
+                        app.request_ui_refresh();
+                    });
+                };
+                let click = confirm.clone();
+                let buttons = row()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        command("purge-cancel", "取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(command("purge-confirm", label.clone()).danger().on_click(
+                        move |_, window, cx| {
+                            click(cx);
+                            window.close_dialog(cx);
+                        },
+                    ));
+                dialog
+                    .centered()
+                    .w(px(356.))
+                    .close_button(false)
+                    .title(title)
+                    .content(move |content, _, _| content.text_sm().child(description.clone()))
+                    .footer(buttons)
+                    .on_ok(move |_, _, cx| {
+                        confirm(cx);
+                        true
+                    })
+            });
+        })
     }
 
     fn history_purge_status(&self, cx: &App) -> Option<Div> {
@@ -1047,9 +1071,7 @@ impl Panel {
         if key == "tab" {
             let item = &items[self.slash_index.min(items.len() - 1)];
             self.model.update(cx, |model, _| {
-                model.on_source_edited(format!("{} ", item.trigger));
-                model.bubble.last_edit = None;
-                model.bubble.focus_composer = true;
+                model.apply_slash_suggestion(&item.trigger, true);
                 model.request_ui_refresh();
             });
             self.slash_index = 0;
@@ -1071,6 +1093,8 @@ impl Panel {
             if key.key == "escape" || (key.modifiers.alt && key.key.eq_ignore_ascii_case("o")) {
                 self.model
                     .update(cx, |model, _| model.return_to_snip_text());
+            } else if matches!(key.key.as_str(), "tab" | "enter" | "space") {
+                return;
             }
             window.prevent_default();
             cx.stop_propagation();
@@ -1186,6 +1210,11 @@ impl Panel {
             return;
         }
         if key.key == "escape" && cx.stop_active_drag(window) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.term_key(key, window, cx) {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1375,13 +1404,14 @@ impl Panel {
                         v.clear();
                     }
                     s.recording = None;
+                    s.error = None;
                 } else if let Some(combo) = combo {
                     if let Some(v) = s.draft.hotkeys.raw_combo_mut(&id) {
                         *v = combo;
                     }
                     s.draft.hotkeys.set_enabled(&id, true);
                     s.recording = None;
-                    s.hold_hotkeys = false;
+                    s.error = None;
                 }
                 m.request_ui_refresh();
                 return true;
@@ -1934,7 +1964,7 @@ fn favorite(id: impl Into<ElementId>, starred: bool, cx: &App) -> Button {
         id,
         starred,
         ("star", "收藏至生词本"),
-        ("star-filled", "从生词本移除"),
+        ("star-filled", "取消收藏"),
         cx,
     )
 }

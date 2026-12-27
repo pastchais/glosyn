@@ -1295,12 +1295,20 @@ impl HistoryStore {
         path: &Path,
         change: impl FnOnce(&mut Self) -> T,
     ) -> Result<T, String> {
+        let (result, cleanup) = self.try_edit(path, |store| Ok(change(store)))?;
+        cleanup.map(|()| result)
+    }
+
+    pub(crate) fn try_edit<T>(
+        &mut self,
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Result<(), String>), String> {
         let mut next = self.snapshot(path)?;
-        let result = change(&mut next);
+        let result = change(&mut next)?;
         next.write_snapshot(path)?;
         *self = next;
-        remove_wal_file(&wal_path_for(path))?;
-        Ok(result)
+        Ok((result, remove_wal_file(&wal_path_for(path))))
     }
 
     /// Atomically rewrite the full base snapshot and remove any incremental WAL.
@@ -1742,17 +1750,42 @@ impl HistoryStore {
         false
     }
 
-    /// Remove a single entry matching `(source, target_lang)`.
+    #[cfg(test)]
     pub fn remove(&mut self, source: &str, target_lang: &str) -> bool {
-        let s = source.trim();
-        let before = self.entries.len();
-        self.entries
-            .retain(|e| !same_lookup_key(&e.source, &e.target_lang, s, target_lang));
-        let changed = self.entries.len() != before;
-        if changed {
-            self.invalidate_index();
+        self.take_entry(source, target_lang).is_ok()
+    }
+
+    pub(crate) fn take_entry(
+        &mut self,
+        source: &str,
+        target_lang: &str,
+    ) -> Result<(usize, Arc<HistoryEntry>), String> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| {
+                same_lookup_key(&entry.source, &entry.target_lang, source, target_lang)
+            })
+            .ok_or("该记录已移除，请刷新历史。")?;
+        let entry = self.entries.remove(index);
+        self.invalidate_index();
+        Ok((index, entry))
+    }
+
+    pub(crate) fn restore_entry(
+        &mut self,
+        index: usize,
+        entry: Arc<HistoryEntry>,
+    ) -> Result<(), String> {
+        if self.lookup(&entry.source, &entry.target_lang).is_some() {
+            return Err("已有同一词条，请核对当前记录。".into());
         }
-        changed
+        if !entry.starred && self.unstarred_count() >= MAX_UNSTARRED {
+            return Err("历史已满，请先腾出一条记录的位置。".into());
+        }
+        self.entries.insert(index.min(self.entries.len()), entry);
+        self.invalidate_index();
+        Ok(())
     }
 
     pub fn starred_count(&self) -> usize {

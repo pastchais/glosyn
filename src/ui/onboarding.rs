@@ -97,21 +97,6 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
             .child(
                 row()
                     .flex_wrap()
-                    .child(title("翻译方向"))
-                    .child(div().flex_1())
-                    .child(
-                        command("onboarding-dismiss", "不再提示")
-                            .ghost()
-                            .on_click(action(model, |app| {
-                                app.apply_instant_setting(|settings| {
-                                    settings.onboarding_dismissed = true
-                                });
-                            })),
-                    ),
-            )
-            .child(
-                row()
-                    .flex_wrap()
                     .items_end()
                     .gap_2()
                     .child(language_select(
@@ -120,7 +105,7 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
                         &pair.native,
                         true,
                     ))
-                    .child(div().pb_2().child("↔"))
+                    .child(div().pb_2().child("⇄"))
                     .child(language_select(
                         "onboarding-foreign",
                         "常用外语",
@@ -143,21 +128,19 @@ pub(super) fn empty_state_guide(model: &Entity<GlosynApp>, m: &GlosynApp, cx: &A
                 row()
                     .flex_wrap()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(rems(10.))
-                            .text_size(rems(13. / 14.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if configured {
-                                "母语译为常用外语，其他语言译为母语。"
-                            } else {
-                                "确认后按这组语言自动切换方向。"
-                            }),
-                    )
-                    .child(
                         command("onboarding-example", format!("试查 {EXAMPLE_QUERY}"))
                             .tooltip("用当前启用的服务查询示例词")
                             .on_click(action(model, run_example_translation)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        command("onboarding-dismiss", "不再提示")
+                            .ghost()
+                            .on_click(action(model, |app| {
+                                app.apply_instant_setting(|settings| {
+                                    settings.onboarding_dismissed = true
+                                });
+                            })),
                     ),
             ),
     )

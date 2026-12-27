@@ -291,6 +291,37 @@ fn flashcard_command_loads_existing_history_only_on_normal_use() {
 }
 
 #[test]
+fn disabled_learning_commands_target_their_switch_without_automatic_sync() {
+    for (command, target) in [
+        ("/flash", SettingsTarget::Vocabulary),
+        ("/anki", SettingsTarget::Anki),
+    ] {
+        let mut app = GlosynApp::for_test();
+        app.on_source_edited(command.into());
+        app.submit();
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(app.mode, Mode::Settings);
+        assert_eq!(ui.target, Some(target));
+        assert!(!ui.draft.context_vocab_enabled && !ui.draft.anki.enabled);
+        app.apply_instant_setting(|settings| match target {
+            SettingsTarget::Vocabulary => settings.context_vocab_enabled = true,
+            SettingsTarget::Anki => settings.anki.enabled = true,
+            _ => unreachable!(),
+        });
+        app.close_settings();
+        app.drain_events();
+        assert_eq!(app.mode, Mode::Bubble);
+        assert_eq!(app.bubble.source, command);
+        assert!(app.pending_translation().is_none());
+        assert!(!app.anki_syncing && !app.anki_testing && !app.bubble.pending_flashcard);
+        assert_ne!(
+            app.settings.context_vocab_enabled,
+            app.settings.anki.enabled
+        );
+    }
+}
+
+#[test]
 fn local_session_covers_ocr_retries_and_cancels_late_capture() {
     let mut app = GlosynApp::for_test();
     app.set_local_session(Some(uuid::Uuid::new_v4()));
@@ -508,6 +539,31 @@ fn minimal_cache_hit_defers_uncached_services_until_the_panel_expands() {
     app.expand_minimal_to_bubble();
     assert!(app.translation_handles.contains_key(&Service::Google));
     assert!(!app.has_deferred_services());
+}
+
+#[test]
+fn selected_minimal_translation_survives_compare_expand_and_collapse() {
+    let mut app = offline_app();
+    app.mode = Mode::Minimal;
+    app.minimal.pinned = true;
+    app.bubble.source = "hello".into();
+    for (service, translation) in [(Service::Google, "你好"), (Service::IndexTranslate, "您好")]
+    {
+        let mut card = CardState::new(service);
+        card.text = translation.into();
+        card.finished = true;
+        app.bubble.cards.push(card);
+    }
+    let next = app.next_run_id;
+    app.choose_primary(Service::IndexTranslate);
+    app.expand_minimal_to_bubble();
+    assert!(app.bubble.pinned);
+    assert_eq!(app.primary_text(), Some("您好"));
+    app.collapse_bubble_to_minimal();
+    assert!(app.minimal.pinned);
+    assert_eq!(app.minimal_text(), "您好");
+    assert_eq!(app.next_run_id, next);
+    assert!(app.translation_handles.is_empty());
 }
 
 fn minimal_hedge_app(services: &[Service], history: bool) -> GlosynApp {
@@ -3720,6 +3776,53 @@ fn language_preferences_survive_upgrade_and_control_translation_and_retry() {
 }
 
 #[test]
+fn composer_direction_rejects_empty_mixed_and_unknown_swaps() {
+    let mut app = offline_app();
+    app.settings.language_pair = Some(languages::LanguagePair {
+        native: "fr".into(),
+        foreign: "ja".into(),
+    });
+    app.show_bubble(None);
+    assert!(app.bubble.focus_composer);
+    app.set_source_language("fr");
+    assert!(!app.swap_languages());
+    app.set_source_language("auto");
+    for source in ["12345", "fix 这个 bug"] {
+        app.on_source_edited(source.into());
+        app.submit();
+        assert!(!app.swap_languages());
+    }
+    app.on_source_edited(
+        "La langue française est parlée dans de nombreuses régions du monde.".into(),
+    );
+    app.submit();
+    assert_eq!(app.bubble.detected, "fr");
+    assert_eq!(app.bubble.target_lang, "ja");
+    app.on_source_edited("hello".into());
+    app.submit();
+    assert_eq!(app.bubble.target_lang, "fr");
+    app.set_target_language("de");
+    app.bubble.detected = "de".into();
+    assert!(!app.maybe_reroute_same_language());
+    assert_eq!(app.bubble.target_lang, "de");
+}
+
+#[test]
+fn composer_suggestion_completion_cancels_debounce_and_never_runs_actions() {
+    let mut app = offline_app();
+    app.settings.auto_translate_ms = 250;
+    app.on_source_edited("/anki".into());
+    app.bubble.last_edit = Some(Instant::now() - Duration::from_secs(2));
+    app.drain_events();
+    assert!(!app.anki_syncing && app.settings_ui.is_none());
+    app.on_source_edited("/te".into());
+    app.apply_slash_suggestion("/tech", true);
+    assert_eq!(app.bubble.source, "/tech ");
+    assert!(app.pending_translation().is_none());
+    assert!(app.bubble.focus_composer);
+}
+
+#[test]
 fn automatic_submission_obeys_delay_ime_and_manual_override() {
     let mut app = offline_app();
     app.on_source_edited("hello".into());
@@ -3914,6 +4017,46 @@ fn typed_preview_keeps_a_history_deletion_when_the_debounce_expires() {
             .entries
             .is_empty()
     );
+}
+
+#[test]
+fn ready_result_is_copyable_while_only_the_slow_and_failed_cards_change() {
+    let Some(mut clipboard) = selection::isolated_clipboard() else {
+        return;
+    };
+    let mut app = offline_app();
+    app.settings.services.enabled.clear();
+    let [fast, slow, failed] = std::array::from_fn(|_| app.settings.services.add_custom());
+    app.bubble.source = "three engines".into();
+    app.bubble.cards = vec![
+        CardState::new(fast),
+        CardState::new(slow),
+        CardState::new(failed),
+    ];
+    app.bubble.cards[0].text = "即时结果".into();
+    app.bubble.cards[0].finished = true;
+    app.bubble.cards[1].streaming = true;
+    app.bubble.cards[2].error = Some("超时".into());
+    app.bubble.cards[2].finished = true;
+    let copy = app
+        .settings
+        .hotkeys
+        .active_combo(config::HK_APP_COPY_PRIMARY)
+        .unwrap()
+        .to_owned();
+    assert_eq!(crate::ui::user_hotkey(&mut app, &copy), Some(true));
+    assert_eq!(clipboard.get_text().unwrap(), "即时结果");
+    app.stop_card(slow);
+    assert!(app.bubble.cards.iter().all(CardState::is_terminal));
+    let next = app.next_run_id;
+    app.retry_card(failed);
+    assert_eq!(app.next_run_id, next + 1);
+    assert_eq!(app.bubble.cards[2].run_id, next);
+    assert!(app.bubble.cards[2].streaming);
+    assert_eq!(app.bubble.cards[1].error.as_deref(), Some("已停止生成"));
+    assert_eq!(app.primary_text(), Some("即时结果"));
+    assert_eq!(app.bubble.cards[0].run_id, 0);
+    assert_eq!(app.bubble.cards[1].run_id, 0);
 }
 
 #[test]
@@ -5092,6 +5235,121 @@ fn purge_fixture() -> GlosynApp {
 }
 
 #[test]
+fn cache_cleanup_and_history_draft_keep_history_and_stars() {
+    let mut app = purge_fixture();
+    let history = crate::history::history_path();
+    let before = std::fs::read(&history).unwrap();
+    let cache = config::translation_cache_path();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.history_enabled = false;
+    assert!(cache.exists() && !app.translation_cache.is_empty());
+    app.close_settings();
+    assert!(cache.exists() && app.settings.history_enabled);
+    app.clear_translation_cache().unwrap();
+    assert_eq!(app.history.starred_count(), 2);
+    assert_eq!(std::fs::read(&history).unwrap(), before);
+    assert!(!cache.exists() && app.translation_cache.is_empty());
+
+    let mut app = purge_fixture();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().draft.history_enabled = false;
+    app.save_settings();
+    assert!(!app.settings.history_enabled);
+    assert!(!cache.exists() && app.translation_cache.is_empty());
+    assert_eq!(app.history.entries.len(), 5);
+    assert_eq!(app.history.starred_count(), 2);
+    app.settings_ui.as_mut().unwrap().draft.history_enabled = true;
+    app.save_settings();
+    assert!(app.settings.history_enabled && app.settings.disk_cache_enabled);
+    assert!(!cache.exists() && app.translation_cache.is_empty());
+}
+
+#[test]
+fn history_delete_undo_restores_the_complete_record_after_copy() {
+    let Some(mut clipboard) = selection::isolated_clipboard() else {
+        return;
+    };
+    let mut app = purge_fixture();
+    let path = crate::history::history_path();
+    let store = Arc::make_mut(&mut app.history);
+    let entry = Arc::make_mut(&mut store.entries[3]);
+    entry.source_app = "sample.exe".into();
+    entry.context_sentence = "A sample sentence.".into();
+    entry.review_count = 8;
+    entry.stability = 12.5;
+    entry.next_review_at = 9999;
+    store.save_to(&path).unwrap();
+    let before = serde_json::to_value(&store.entries).unwrap();
+    let words = [store.entries[0].clone(), store.entries[3].clone()];
+    let next = app.next_run_id;
+    for word in words {
+        app.delete_history_entry(&word);
+        assert!(app.pending_history_delete().is_none());
+        complete_history_task(&mut app);
+        assert_eq!(app.pending_history_delete(), Some(word.source.as_str()));
+        assert_eq!(app.history.entries.len(), 4);
+        assert!(app.copy_text("another result", Some("history-copy")));
+        app.undo_history_delete();
+        complete_history_task(&mut app);
+        assert!(app.pending_history_delete().is_none());
+        let reopened = HistoryStore::try_load_from(&path).unwrap();
+        assert_eq!(serde_json::to_value(&reopened.entries).unwrap(), before);
+        assert_eq!(clipboard.get_text().unwrap(), "another result");
+        assert_eq!(app.next_run_id, next);
+    }
+}
+
+#[test]
+fn history_delete_failure_and_undo_never_overwrite_a_new_lookup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut app = purge_fixture();
+    let path = crate::history::history_path();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let entry = app.history.entries[0].clone();
+    app.delete_history_entry(&entry);
+    complete_history_task(&mut app);
+    assert!(app.notice.as_ref().unwrap().error);
+    assert!(app.pending_history_delete().is_none());
+    assert_eq!(app.history.entries.len(), 5);
+    drop(lock);
+    app.delete_history_entry(&entry);
+    complete_history_task(&mut app);
+    let mut newer = entry.as_ref().clone();
+    newer.translation = "新的查询".into();
+    Arc::make_mut(&mut app.history)
+        .edit(&path, |store| store.record(newer))
+        .unwrap();
+    app.undo_history_delete();
+    complete_history_task(&mut app);
+    assert!(app.notice.as_ref().unwrap().text.contains("同一词条"));
+    assert_eq!(app.history.entries.len(), 5);
+    assert_eq!(app.history.entries[0].translation, "新的查询");
+    app.deleted_history.as_mut().unwrap().expires = Instant::now();
+    app.drain_events();
+    assert!(app.pending_history_delete().is_none());
+}
+
+#[test]
+fn offline_vocabulary_export_has_no_anki_dependency() {
+    let mut app = purge_fixture();
+    app.settings.anki.enabled = false;
+    app.export_vocabulary_anki();
+    complete_history_task(&mut app);
+    let tsv = std::fs::read_to_string(crate::history::vocabulary_anki_export_path()).unwrap();
+    assert!(tsv.contains("alpha") && tsv.contains("beta") && !tsv.contains("gamma"));
+    assert!(!app.anki_testing && !app.anki_syncing && app.anki_status.is_none());
+    assert!(app.runtime.is_none());
+}
+
+#[test]
 fn purge_request_uses_all_history_and_cancel_preserves_both_caches() {
     let mut app = purge_fixture();
     assert_eq!(
@@ -5722,6 +5980,7 @@ fn anki_disabled_starts_no_requests_and_unconfirmed_writes_are_not_successes() {
     let (success, message) = app.anki_status.as_ref().unwrap();
     assert!(!success && app.notice.as_ref().unwrap().error);
     assert!(message.contains("未确认 1 张") && !message.contains("已同步"));
+    assert!(message.contains("先在 Anki 核对"));
 }
 
 #[test]

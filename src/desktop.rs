@@ -8,6 +8,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::run_hidden_panel;
 
 use crate::{
     app::{GlosynApp, Mode, position_bubble},
@@ -187,6 +189,9 @@ fn drive_with_ready(
                         }
                         let root = window.root::<gpui_kit::base::Root>().flatten()?;
                         let panel = root.read(cx).view().clone().downcast::<Panel>().ok()?;
+                        if panel.read(cx).editing_term() {
+                            return Some("请先保存或取消当前术语。");
+                        }
                         panel.read(cx).has_bilingual_work(cx).then_some("双语调整只保留在当前视图，请先复制需要的内容并关闭双语对照。")
                     }).ok().flatten()
                 });

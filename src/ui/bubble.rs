@@ -21,6 +21,15 @@ use std::{
     sync::Weak,
 };
 
+pub(super) struct TermEditor {
+    service: Service,
+    run_id: u64,
+    original: Entity<InputState>,
+    translated: Entity<InputState>,
+    existing: Option<String>,
+    revealed: bool,
+}
+
 #[derive(Default)]
 pub(super) struct BilingualView {
     open: Cell<bool>,
@@ -651,32 +660,63 @@ fn history_row(
         )
         .when(anki_enabled && entry.starred, |r| {
             r.child(
-                command(("anki-send", index), "Anki")
+                command(("anki-send", index), "发送")
                     .ghost()
                     .disabled(anki_syncing)
+                    .accessibility_label("发送此条到 Anki")
                     .tooltip("发送该词条到本机 Anki")
                     .on_click(on_entry(|m, e| m.send_entry_to_anki(e.clone()))),
             )
-            .child(
-                command(("anki-update", index), "更新")
-                    .ghost()
-                    .disabled(anki_syncing)
-                    .tooltip("核对词头、语言和模板后更新唯一匹配的释义；独立例句和音标只补空白")
-                    .on_click(on_entry(|m, e| m.update_entry_in_anki(e.clone()))),
-            )
         })
         .child(
-            favorite(("star", index), entry.starred, cx).on_click(on_entry(|m, e| {
-                let e = e.clone();
-                m.edit_history(move |h| h.toggle_star(&e.source, &e.target_lang, None));
-            })),
+            favorite(("star", index), entry.starred, cx)
+                .when(
+                    entry.starred && model.read(cx).bubble.history_starred_only,
+                    |button| button.label("取消收藏").accessibility_label("取消收藏"),
+                )
+                .on_click(on_entry(|app, entry| {
+                    let entry = entry.clone();
+                    app.edit_history(move |store| {
+                        store.toggle_star(&entry.source, &entry.target_lang, None)
+                    });
+                })),
         )
-        .child(
-            tool(("remove", index), "trash", "删除记录").on_click(on_entry(|m, e| {
-                let e = e.clone();
-                m.edit_history(move |h| h.remove(&e.source, &e.target_lang));
-            })),
-        )
+        .when(!entry.starred, |row| {
+            row.child(
+                tool(("remove", index), "trash", "删除记录")
+                    .on_click(on_entry(GlosynApp::delete_history_entry)),
+            )
+        })
+        .when(entry.starred, |row| {
+            let model = model.clone();
+            let entry = entry.clone();
+            row.child(
+                tool(("entry-more", index), "ellipsis", "更多操作").dropdown_menu(
+                    move |menu, _, _| {
+                        let entry = entry.clone();
+                        let menu = if anki_enabled {
+                            let update = entry.clone();
+                            menu.item(
+                                PopupMenuItem::new("更新已有卡")
+                                    .disabled(anki_syncing)
+                                    .on_click(action(&model, move |app| {
+                                        app.update_entry_in_anki((*update).clone())
+                                    })),
+                            )
+                            .separator()
+                        } else {
+                            menu
+                        };
+                        menu.item(
+                            PopupMenuItem::new("删除记录及学习数据")
+                                .on_click(action(&model, move |app| {
+                                    app.delete_history_entry(&entry)
+                                })),
+                        )
+                    },
+                ),
+            )
+        })
 }
 
 fn source_app_label(source_app: &str) -> String {
@@ -1060,7 +1100,7 @@ impl Panel {
             .selected(expanded)
             .flex_shrink_0()
             .tooltip(if m.replacing() {
-                "展开对比其他已启用翻译引擎的结果，点击任意译文可设为首选"
+                "展开对照，用「设为首选」切换译法"
             } else {
                 "展开对照，按 ← / → 或在底栏滚动切换译文"
             })
@@ -1115,7 +1155,23 @@ impl Panel {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(style::dot(style::service_color(service)))
-                            .child(service.label(&m.settings.services).to_owned()),
+                            .child(service.label(&m.settings.services).to_owned())
+                            .child(div().flex_1())
+                            .when(card.complete(), |head| {
+                                head.child(
+                                    command(format!("alt-primary-{}", service.name()), "设为首选")
+                                        .ghost()
+                                        .px_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.compare_run = None;
+                                            this.model.update(cx, |app, _| {
+                                                app.choose_primary(service);
+                                                app.request_ui_refresh();
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     );
                 if let Some(err) = failed {
                     item = item.child(self.error_bar(
@@ -1129,21 +1185,13 @@ impl Panel {
                     item = if preview.is_empty() && !card.is_terminal() {
                         item.child(loading_lines(cx))
                     } else {
-                        item.child(div().text_sm().line_height(relative(1.62)).child(preview))
+                        item.child(
+                            div()
+                                .text_sm()
+                                .line_height(relative(1.62))
+                                .child(text(format!("alt-text-{}", service.name()), preview)),
+                        )
                     };
-                }
-                if card.complete() {
-                    item = item
-                        .cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.compare_run = None;
-                            this.model.update(cx, |app, _| {
-                                app.choose_primary(service);
-                                app.request_ui_refresh();
-                            });
-                            cx.notify();
-                        }));
                 }
                 list = list.child(item);
             }
@@ -1262,6 +1310,18 @@ impl Panel {
     pub(super) fn translation(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let model = self.model.clone();
         let m = model.read(cx);
+        if self.term_editor.as_ref().is_some_and(|editor| {
+            m.local_only()
+                || m.replacing()
+                || m.bubble.dirty
+                || !m.bubble.cards.iter().any(|card| {
+                    card.service == editor.service
+                        && card.run_id == editor.run_id
+                        && card.complete()
+                })
+        }) {
+            self.term_editor = None;
+        }
         let mode = self.mode;
         let compact = mode == Mode::Minimal;
         let comparing = self
@@ -1942,8 +2002,7 @@ impl Panel {
                             .primary(),
                         );
                 } else {
-                    let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some()
-                        || m.can_show_snip_overlay();
+                    let crowd = compare_open && m.minimal.pinned && m.last_snip_region.is_some();
                     dock = dock
                         .when_some(inline_notice.filter(|_| !compare_open), |r, n| {
                             r.child(notice(n, cx))
@@ -2051,16 +2110,6 @@ impl Panel {
                                 .on_click(action(&model, GlosynApp::repeat_last_snip)),
                         )
                     })
-                    .when(m.can_show_snip_overlay(), |row| {
-                        row.child(
-                            command("snip-overlay-mini", "叠字")
-                                .ghost()
-                                .px_1()
-                                .text_xs()
-                                .tooltip("在截图原位显示译文  Alt+O")
-                                .on_click(action(&model, GlosynApp::show_snip_overlay)),
-                        )
-                    })
                     .when(!word_card, |dock| {
                         dock.child(
                             pin(m.minimal.pinned, cx)
@@ -2149,15 +2198,6 @@ impl Panel {
                     .child(copy_source)
                     .when(!m.local_only() && !m.bubble.from_ocr, |r| {
                         r.child(star(&model, m, cx))
-                    })
-                    .when(m.can_show_snip_overlay(), |row| {
-                        row.child(
-                            command("snip-overlay", "原位叠字")
-                                .ghost()
-                                .px_1()
-                                .tooltip("在截图原位显示译文  Alt+O")
-                                .on_click(action(&model, GlosynApp::show_snip_overlay)),
-                        )
                     })
                     .when(
                         !m.bubble.from_ocr && m.bubble.source.chars().count() > 100,
@@ -2385,11 +2425,10 @@ impl Panel {
                 Some(&mut memo),
             );
             let visible = visible_cards(&m.bubble.cards, pair.as_ref())
-                .map(|(anchor, merged)| merged.map_or(anchor, DictionaryPair::source));
+                .map(|(anchor, merged)| merged.map_or(anchor, |pair| pair.online));
             let count = visible.clone().count();
-            let completed = visible.clone().filter(|c| c.complete()).count();
-            let failed = visible.filter(|c| c.error.is_some()).count();
-            let pending = count - completed - failed;
+            let finished = visible.filter(|card| card.is_terminal()).count();
+            let show_progress = count > 1 && finished < count;
             if m.bubble.recognizing {
                 content = content.child(style::paper(cx).p_3().child("正在识别截图文字…"));
             }
@@ -2433,7 +2472,7 @@ impl Panel {
                         ),
                 );
             }
-            if count > 1
+            if show_progress
                 || m.notice.is_some()
                 || (has_text && m.last_snip_region.is_some())
                 || (m.bubble.pinned && count > 0)
@@ -2449,13 +2488,8 @@ impl Panel {
                 status = status
                     .flex_wrap()
                     .child(div().flex_1())
-                    .when(count > 1, |status| {
-                        status
-                            .child(format!("完成 {completed}/{count}"))
-                            .when(pending > 0, |status| {
-                                status.child(format!("处理中 {pending}"))
-                            })
-                            .when(failed > 0, |status| status.child(format!("失败 {failed}")))
+                    .when(show_progress, |status| {
+                        status.child(format!("进度 {finished}/{count}"))
                     });
                 if m.bubble.pinned && count > 0 {
                     status = status.child(follow_button(
@@ -2485,6 +2519,9 @@ impl Panel {
         }
         if let Some(controls) = self.clipboard_recovery_controls(cx) {
             bottom = bottom.child(controls.px_3().py_1());
+        }
+        if model.read(cx).can_show_snip_overlay() {
+            bottom = bottom.child(self.snip_view_switch(false));
         }
         // Measure intrinsic content independently of the viewport. Only the result region scrolls.
         let sizes = std::rc::Rc::new(std::cell::Cell::new([0.; 3]));
@@ -2612,16 +2649,34 @@ impl Panel {
                 .map(|l| (l.clone(), languages::name(&l).to_owned()))
                 .collect()
         };
-        let source = if m.bubble.source_lang == "auto" {
-            if m.bubble.source_mixed {
-                "自动（混合）".to_owned()
-            } else if m.bubble.detected.is_empty() {
-                "自动检测".to_owned()
-            } else {
-                format!("自动（{}）", languages::short_name(&m.bubble.detected))
-            }
+        let automatic = m.bubble.source_lang == "auto";
+        let source = if !automatic {
+            languages::short_name(&m.bubble.source_lang)
+        } else if m.bubble.source_mixed {
+            "混合"
+        } else if m.bubble.detected.is_empty() {
+            "自动检测"
         } else {
-            languages::short_name(&m.bubble.source_lang).to_owned()
+            languages::short_name(&m.bubble.detected)
+        };
+        let swappable = m.swappable_source().is_some();
+        let swap_label = if swappable {
+            "交换语言"
+        } else if m.bubble.local_ocr {
+            "仅提字模式"
+        } else if !m.bubble.source.trim().is_empty()
+            && languages::same_language(
+                if automatic {
+                    &m.bubble.detected
+                } else {
+                    &m.bubble.source_lang
+                },
+                &m.bubble.target_lang,
+            )
+        {
+            "请选择不同的目标语"
+        } else {
+            "识别原文后可交换"
         };
         let route = row()
             .gap_0()
@@ -2629,15 +2684,31 @@ impl Panel {
             .flex_shrink_0()
             .items_center()
             .child(choice(
-                command("source-language", source).min_w(rems(4.8)).px_1(),
+                command("source-language", source)
+                    .min_w(rems(3.6))
+                    .px_1()
+                    .when(automatic, |button| {
+                        button.tooltip("自动检测 · 选择原文语言")
+                    }),
                 opts(true),
                 m.bubble.source_lang.clone(),
                 model,
                 GlosynApp::set_source_language,
             ))
             .child(
-                tool("swap", "arrow-left-right", "交换语言").on_click(action(model, |m| {
-                    m.swap_languages();
+                tool(
+                    "swap",
+                    if automatic {
+                        "arrow-right"
+                    } else {
+                        "arrow-left-right"
+                    },
+                    swap_label,
+                )
+                .accessibility_label(swap_label)
+                .disabled(!swappable)
+                .on_click(action(model, |app| {
+                    app.swap_languages();
                 })),
             )
             .child(choice(
@@ -2903,14 +2974,15 @@ impl Panel {
             })
     }
 
-    fn open_term_dialog(
-        &self,
+    fn edit_term(
+        &mut self,
         service: Service,
         run_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if window.has_active_dialog(cx) {
+        if self.term_editor.is_some() {
+            self.focus_term(window, cx);
             return;
         }
         let selected = TextSelection::selected_text(window, cx);
@@ -2942,85 +3014,140 @@ impl Panel {
         };
         let target = prefill(if partial { selected } else { &plain }, 160);
         TextSelection::clear(window, cx);
-        let original = cx.new(|ctx| InputState::new(window, ctx).default_value(source));
-        let translated = cx.new(|ctx| InputState::new(window, ctx).default_value(target));
-        let error = Rc::new(RefCell::new(None));
-        let save = {
-            let original = original.clone();
-            let translated = translated.clone();
-            let error = error.clone();
-            move |window: &mut Window, cx: &mut App| {
-                if composing(&original, window, cx) || composing(&translated, window, cx) {
-                    return false;
-                }
-                let source = original.read(cx).value().to_string();
-                let target = translated.read(cx).value().to_string();
-                model.update(cx, |app, _| {
-                    let saved = app.save_result_term(service, run_id, &source, &target);
-                    if !saved {
-                        *error.borrow_mut() = app.notice.as_ref().map(|notice| notice.text.clone());
-                    }
-                    app.request_ui_refresh();
-                    saved
-                })
-            }
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let original = original.clone();
-            let translated = translated.clone();
-            let error = error.clone();
-            let confirm = save.clone();
-            let enter = save.clone();
-            let buttons = row()
-                .w_full()
-                .justify_end()
-                .gap_2()
-                .child(
-                    command("term-cancel", "取消")
-                        .ghost()
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                )
-                .child(command("term-confirm", "保存术语").primary().on_click(
-                    move |_, window, cx| {
-                        if confirm(window, cx) {
-                            window.close_dialog(cx);
-                        }
-                    },
-                ));
-            dialog
-                .centered()
-                .w(px(356.))
-                .title("记入术语表")
-                .content(move |content, _, cx| {
-                    let field = |label: &'static str, input: &Entity<InputState>| {
-                        row().gap_2().child(label).child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(input).small().w_full()),
-                        )
-                    };
-                    let hint = div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("保存在本机。仅命中时随原文发给支持术语表的模型。");
-                    content.child(
-                        v_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(field("原词", &original))
-                            .child(field("译法", &translated))
-                            .child(hint)
-                            .when_some(error.borrow().clone(), |body, message| {
-                                body.child(
-                                    div().text_xs().text_color(cx.theme().danger).child(message),
-                                )
-                            }),
-                    )
-                })
-                .footer(buttons)
-                .on_ok(move |_, window, cx| enter(window, cx))
+        self.term_editor = Some(TermEditor {
+            service,
+            run_id,
+            original: cx.new(|ctx| {
+                InputState::new(window, ctx)
+                    .placeholder("原词")
+                    .default_value(source)
+            }),
+            translated: cx.new(|ctx| {
+                InputState::new(window, ctx)
+                    .placeholder("译法")
+                    .default_value(target)
+            }),
+            existing: None,
+            revealed: false,
         });
+        self.focus_term(window, cx);
+        self.model.read(cx).wake.send();
+        cx.notify();
+    }
+
+    pub(crate) fn editing_term(&self) -> bool {
+        self.term_editor.is_some()
+    }
+
+    fn focus_term(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.term_editor {
+            let input = if editor.original.read(cx).value().is_empty() {
+                &editor.original
+            } else {
+                &editor.translated
+            };
+            input.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn term_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = &self.term_editor else {
+            return false;
+        };
+        let focused = editor.original.focus_handle(cx).is_focused(window)
+            || editor.translated.focus_handle(cx).is_focused(window);
+        if key.modifiers != Modifiers::default()
+            || !(key.key == "escape" || (focused && key.key == "enter"))
+        {
+            return false;
+        }
+        if !composing(&editor.original, window, cx) && !composing(&editor.translated, window, cx) {
+            self.finish_term(key.key == "enter", window, cx);
+        }
+        true
+    }
+
+    fn finish_term(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.term_editor else {
+            return;
+        };
+        if save {
+            if composing(&editor.original, window, cx) || composing(&editor.translated, window, cx)
+            {
+                return;
+            }
+            let source = editor.original.read(cx).value().to_string();
+            let target = editor.translated.read(cx).value().to_string();
+            let saved = self.model.update(cx, |app, _| {
+                let saved = app.save_result_term(editor.service, editor.run_id, &source, &target);
+                app.request_ui_refresh();
+                saved
+            });
+            if !saved {
+                editor.existing = self.model.read(cx).existing_term(&source, &target);
+                editor.revealed = false;
+                cx.notify();
+                return;
+            }
+        }
+        self.term_editor = None;
+        self.focus.focus(window, cx);
+        self.model.read(cx).wake.send();
+        cx.notify();
+    }
+
+    fn term_fields(&self, editor: &TermEditor, cx: &Context<Self>) -> Div {
+        let field = |input: &Entity<InputState>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).small().w_full())
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                row()
+                    .child(field(&editor.original))
+                    .child("→")
+                    .child(field(&editor.translated))
+                    .child(
+                        command("term-confirm", "保存")
+                            .primary()
+                            .accessibility_label("保存术语")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.finish_term(true, window, cx)
+                            })),
+                    )
+                    .child(tool("term-cancel", "x", "取消记术语").on_click(
+                        cx.listener(|this, _, window, cx| this.finish_term(false, window, cx)),
+                    )),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("命中时，术语可能随原文发给支持术语表的模型。")
+                    .when_some(editor.existing.clone(), |row, existing| {
+                        if editor.revealed {
+                            row.child(div().text_color(cx.theme().foreground).child(existing))
+                        } else {
+                            row.child(command("term-existing", "查看已有译法").ghost().on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(editor) = &mut this.term_editor {
+                                        editor.revealed = true;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        }
+                    }),
+            )
     }
 
     fn result_cards(
@@ -3064,27 +3191,22 @@ impl Panel {
             let selected = primary == Some(svc);
             let speak_id = format!("speak-{}", source.service.name());
             let playing = crate::audio::is_playing(&speak_id);
-            let focused = self.selected_card == Some(fold_service)
+            let card_focus = self.control_focus(format!("card-{id}"), cx);
+            let focused = card_focus.contains_focused(window, cx)
+                || self.selected_card == Some(fold_service)
                 || (merged.is_some()
                     && matches!(
                         self.selected_card,
                         Some(Service::Dictionary | Service::YoudaoWeb)
                     ));
-            let mut secondary = row()
-                .gap(px(2.))
-                .when(!playing && !focused && card.error.is_none(), |tools| {
-                    tools
-                        .opacity(0.68)
-                        .group_hover("result-card", |style| style.opacity(1.))
-                })
-                .when(can_choose && !selected, |tools| {
-                    tools.child(
-                        command(format!("primary-{id}"), "设为首选")
-                            .ghost()
-                            .px_1()
-                            .on_click(panel_action(&model, UiAction::SetPrimary { service: svc })),
-                    )
-                });
+            let mut secondary =
+                row()
+                    .gap(px(2.))
+                    .when(!playing && !focused && card.error.is_none(), |tools| {
+                        tools
+                            .opacity(0.68)
+                            .group_hover("result-card", |style| style.opacity(1.))
+                    });
             let can_refine = card.complete() && svc.supports_polish() && !m.bubble.dirty;
             let refine_open = can_refine && self.expanded_refine == Some((svc, card.run_id));
             if !m.local_only()
@@ -3110,10 +3232,20 @@ impl Panel {
                                     "本次提示词命中了术语 · 点击记术语"
                                 },
                             )
+                            .selected(
+                                self.term_editor
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.service == service),
+                            )
+                            .disabled(
+                                self.term_editor
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.service != service),
+                            )
                             .when(hits > 0, |button| button.label(format!("术语 {hits}")))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.open_term_dialog(service, run_id, window, cx);
+                                    this.edit_term(service, run_id, window, cx);
                                 },
                             )),
                         ),
@@ -3189,7 +3321,12 @@ impl Panel {
                     tool(format!("stop-{id}"), "square", "停止")
                         .on_click(panel_action(&model, UiAction::Stop { service: svc })),
                 );
-            } else if svc != Service::SavedResult && !m.local_only() {
+            } else if svc != Service::SavedResult
+                && !m.local_only()
+                && (anchor.collapsed
+                    || card.error.is_none()
+                    || card.error.as_deref() == Some("已停止生成"))
+            {
                 let tip = if merged.is_some() {
                     "重试有道网页"
                 } else if card.has_refinement() {
@@ -3247,6 +3384,14 @@ impl Panel {
                             .child("首选"),
                     )
                 })
+                .when(can_choose && !selected, |head| {
+                    head.child(
+                        command(format!("primary-{id}"), "设为首选")
+                            .ghost()
+                            .px_1()
+                            .on_click(panel_action(&model, UiAction::SetPrimary { service: svc })),
+                    )
+                })
                 .child(div().flex_1())
                 .child(secondary);
             if source.complete()
@@ -3280,6 +3425,8 @@ impl Panel {
             let mut body = style::paper(cx)
                 .id(format!("result-card-{id}"))
                 .group("result-card")
+                .track_focus(&card_focus)
+                .tab_stop(false)
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.))
                 .when(focused, |card| {
@@ -3292,6 +3439,13 @@ impl Panel {
                 .pt(px(8.))
                 .pb(px(12.))
                 .child(head);
+            if let Some(editor) = self
+                .term_editor
+                .as_ref()
+                .filter(|editor| editor.service == source.service && editor.run_id == source.run_id)
+            {
+                body = body.child(self.term_fields(editor, cx));
+            }
             if !anchor.collapsed {
                 if let Some(pair) = merged
                     && let Some(error) = &pair.offline.error
@@ -3321,7 +3475,7 @@ impl Panel {
                 }
                 if can_bilingual
                     && let Some(value) = derived
-                    && let Some(section) = self.bilingual_panel(card, value, m, cx)
+                    && let Some(section) = self.bilingual_panel(card, value, m, window, cx)
                 {
                     body = body.child(section);
                 } else if !card.text.is_empty()
@@ -3387,6 +3541,7 @@ impl Panel {
         card: &CardState,
         value: &markdown::ResultText,
         m: &GlosynApp,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let service = card.service;
@@ -3422,7 +3577,11 @@ impl Panel {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{segment_count} 段 · 仅本地修改，不改原结果")),
+                    .child(if self.bilingual.changed.get() {
+                        format!("{segment_count} 段 · 对照稿已修改")
+                    } else {
+                        format!("{segment_count} 段")
+                    }),
             )
             .child(div().flex_1());
         if page.page_count > 1 {
@@ -3485,7 +3644,7 @@ impl Panel {
         );
         let mut list = v_flex().gap_2();
         for (offset, segment) in doc.segments[page.start..page.end].iter().enumerate() {
-            let index = page.start + offset;
+            let segment_focus = self.control_focus(format!("segment-{offset}"), cx);
             let seg_id = segment.id;
             let pending = self.bilingual.jobs.borrow().is_pending(seg_id);
             let error = self.bilingual.errors.borrow().get(&seg_id).cloned();
@@ -3500,11 +3659,15 @@ impl Panel {
             } else {
                 "微调该段译文"
             };
-            let mut actions = row().gap_1().items_center().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{:02}", index + 1)),
+            let emphasized =
+                refine_active || edit_active || segment_focus.contains_focused(window, cx);
+            let mut actions = row().gap_1().items_center().when(
+                !emphasized && !pending && error.is_none(),
+                |tools| {
+                    tools
+                        .opacity(0.)
+                        .group_hover("bilingual-segment", |style| style.opacity(1.))
+                },
             );
             if pending {
                 actions = actions.child(
@@ -3565,29 +3728,38 @@ impl Panel {
                     })),
             );
             let mut item = v_flex()
+                .id(format!("segment-{stamp}-{seg_id}"))
+                .group("bilingual-segment")
+                .track_focus(&segment_focus)
+                .tab_stop(false)
                 .gap_1()
                 .p_2()
                 .rounded(px(8.))
                 .bg(cx.theme().muted)
+                .when(emphasized, |item| item.bg(cx.theme().accent))
                 .child(actions)
                 .child(
                     div()
                         .text_sm()
                         .line_height(relative(1.5))
                         .text_color(cx.theme().muted_foreground)
-                        .child(if segment.source.is_empty() {
-                            "（无原文）".to_owned()
-                        } else {
-                            segment.source.clone()
-                        }),
+                        .child(text(
+                            format!("segment-source-{seg_id}"),
+                            if segment.source.is_empty() {
+                                "（无原文）".to_owned()
+                            } else {
+                                segment.source.clone()
+                            },
+                        )),
                 )
-                .child(div().text_sm().line_height(relative(1.6)).child(
+                .child(div().text_sm().line_height(relative(1.6)).child(text(
+                    format!("segment-target-{seg_id}"),
                     if segment.translation.is_empty() {
                         "（尚未翻译）".to_owned()
                     } else {
                         segment.translation.clone()
                     },
-                ));
+                )));
             if refine_active || edit_active {
                 let mode = if refine_active { "refine" } else { "edit" };
                 let field_key = format!("bilingual-{mode}-{stamp}-{seg_id}-{}", service.name());
@@ -3640,9 +3812,6 @@ impl Panel {
         }
         self.bilingual.page.set(page);
         let had_editing = self.bilingual.editing.get().is_some();
-        self.bilingual.editing.set(None);
-        self.fields
-            .retain(|name, _| !name.starts_with("bilingual-"));
         if had_editing {
             self.focus.focus(window, cx);
         }
@@ -4257,25 +4426,39 @@ impl Panel {
                         if anki_syncing {
                             "同步中…"
                         } else {
-                            "同步 Anki"
+                            "同步到 Anki"
                         },
                     )
                     .ghost()
                     .disabled(anki_syncing)
-                    .tooltip("通过本地 AnkiConnect 同步生词卡片到 Anki")
+                    .tooltip(format!(
+                        "同步全部 {} 条收藏到本机 Anki",
+                        self.history_list.starred_count
+                    ))
                     .on_click(action(&model, GlosynApp::sync_vocabulary_anki)),
                 )
             })
-            .child(
-                tool("export", "download", "导出生词本 (Markdown)")
-                    .on_click(action(&model, GlosynApp::export_vocabulary)),
-            )
-            .child(
-                command("export-anki", "Anki")
+            .child({
+                let model = model.clone();
+                command("export", "导出")
                     .ghost()
-                    .tooltip("导出 Anki TSV 词表")
-                    .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
-            )
+                    .tooltip(format!(
+                        "离线导出全部 {} 条收藏",
+                        self.history_list.starred_count
+                    ))
+                    .disabled(self.history_list.starred_count == 0)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        menu.item(
+                            PopupMenuItem::new("Markdown")
+                                .on_click(action(&model, GlosynApp::export_vocabulary)),
+                        )
+                        .item(
+                            PopupMenuItem::new("Anki TSV")
+                                .on_click(action(&model, GlosynApp::export_vocabulary_anki)),
+                        )
+                    })
+            })
             .child(self.history_purge_button(
                 tool("clear-history", "list-x", "清除未收藏历史及翻译缓存"),
                 cx,
@@ -4283,7 +4466,21 @@ impl Panel {
         let out = v_flex()
             .gap_1()
             .child(header)
-            .children(self.history_purge_status(cx));
+            .children(self.history_purge_status(cx))
+            .when_some(model.read(cx).pending_history_delete(), |list, source| {
+                list.child(
+                    row()
+                        .text_sm()
+                        .child("已删除")
+                        .child(div().min_w_0().flex_1().truncate().child(source.to_owned()))
+                        .child(
+                            command("undo-history-delete", "撤销")
+                                .ghost()
+                                .accessibility_label("撤销删除历史记录")
+                                .on_click(action(&model, GlosynApp::undo_history_delete)),
+                        ),
+                )
+            });
         if let Some(session) = self.flashcard.as_ref() {
             return out.child(flashcard_view(model.read(cx), session, now, cx));
         }
@@ -4538,24 +4735,27 @@ fn slash_commands_bar(
     if matches.is_empty() {
         return None;
     }
-    let mut bar = row().flex_wrap().gap_1().child(
-        div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("↑ ↓ 选择 · Tab 补全"),
-    );
+    let mut bar = row().flex_wrap().gap_1();
     for (idx, item) in matches.into_iter().enumerate() {
         let trigger = item.trigger;
         let takes_text = item.takes_text;
         let click_trigger = trigger.clone();
         bar = bar.child(
             command(format!("slash-{idx}"), format!("{trigger} {}", item.label))
+                .when(takes_text, |button| {
+                    button.child(div().text_xs().child("补全"))
+                })
+                .when(!takes_text, |button| {
+                    button
+                        .child(Icon::empty().path("icons/play.svg").size_3())
+                        .accessibility_label(format!("执行{}", item.label))
+                })
                 .ghost()
                 .selected(selected == idx)
                 .tooltip(if takes_text {
-                    format!("填入 {trigger} 并继续输入文本")
+                    format!("Tab 补全 {trigger} 并继续输入文本")
                 } else {
-                    format!("立即执行：{}", item.label)
+                    format!("执行{} · Tab 仅补全", item.label)
                 })
                 .on_click(action(model, move |m| {
                     m.apply_slash_suggestion(&click_trigger, takes_text);
@@ -4728,6 +4928,14 @@ fn scene_chip(model: &Entity<GlosynApp>, m: &GlosynApp, id: &str, cx: &App) -> O
 }
 
 impl Panel {
+    pub(super) fn control_focus(&self, id: String, cx: &App) -> FocusHandle {
+        self.control_focus
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     fn naming_buttons(
         &self,
         prefix: &str,
@@ -4741,12 +4949,9 @@ impl Panel {
             .flex_wrap()
             .child(div().text_xs().child("命名转换"));
         let mut focused = None;
-        let mut handles = self.naming_focus.borrow_mut();
         for (style, value) in naming::format_candidates(source, &app.settings.copy_formats) {
             let id = format!("{prefix}-name-{style}");
-            let handle = handles
-                .entry(id.clone())
-                .or_insert_with(|| cx.focus_handle());
+            let handle = self.control_focus(id.clone(), cx);
             if window.last_input_was_keyboard() && handle.is_focused(window) {
                 focused = Some(value.clone());
             }
@@ -4771,7 +4976,7 @@ impl Panel {
                             move |app, button| app.copy_text(&value, Some(button)),
                             cx,
                         )
-                        .track_focus(handle)
+                        .track_focus(&handle)
                         .when(!copied, |button| button.accessibility_label(accessible)),
                     ),
             );
@@ -4827,6 +5032,174 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_bubble_completes_commands_and_keeps_local_edits_on_their_card() {
+        use gpui_kit::{EntityInputHandler, Focusable, Keystroke};
+        crate::desktop::run_hidden_panel(
+            |app| {
+                app.settings.history_enabled = false;
+                app.settings.services.enabled = vec![Service::Dictionary.name()];
+                app.show_bubble(None);
+            },
+            |model, panel, handle, cx| {
+                handle
+                    .update(cx, |_, window, app| {
+                        window.draw(app).clear(app);
+                        let input = panel.read(app).composer_for_test();
+                        assert!(input.focus_handle(app).is_focused(window));
+                        input.update(app, |editor, cx| {
+                            editor.replace_text_in_range(None, "/ank", window, cx)
+                        });
+                    })
+                    .unwrap();
+                handle
+                    .update(cx, |_, window, app| {
+                        window.dispatch_keystroke(Keystroke::parse("tab").unwrap(), app);
+                        let state = model.read(app);
+                        assert_eq!(state.bubble.source, "/anki ");
+                        assert!(!state.anki_syncing && state.settings_ui.is_none());
+                        assert!(state.bubble.last_edit.is_none());
+                    })
+                    .unwrap();
+                model.update(cx, |state, cx| {
+                    state.bubble.source = "machine learning".into();
+                    state.bubble.dirty = false;
+                    state.bubble.focus_composer = false;
+                    let mut card = CardState::new(Service::Google);
+                    card.finished = true;
+                    card.run_id = 7;
+                    card.text = "机器学习".into();
+                    let mut other = CardState::new(Service::Baidu);
+                    other.finished = true;
+                    other.run_id = 7;
+                    other.text = "机器学习方法".into();
+                    state.bubble.cards = vec![card, other];
+                    state.choose_primary(Service::Baidu);
+                    cx.notify();
+                });
+                handle
+                    .update(cx, |_, window, app| {
+                        window.refresh();
+                        window.draw(app).clear(app);
+                        panel.update(app, |view, cx| {
+                            view.edit_term(Service::Google, 7, window, cx)
+                        });
+                        window.draw(app).clear(app);
+                        let fields = panel.read(app).term_editor.as_ref().unwrap();
+                        assert_eq!(fields.original.read(app).value(), "machine learning");
+                        assert_eq!(fields.translated.read(app).value(), "机器学习");
+                        assert!(fields.translated.focus_handle(app).is_focused(window));
+                        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), app);
+                        assert!(!panel.read(app).editing_term());
+                        assert_eq!(
+                            model.read(app).pending_result_term(),
+                            Some("machine learning = 机器学习")
+                        );
+                        panel.update(app, |view, cx| {
+                            view.edit_term(Service::Google, 7, window, cx)
+                        });
+                        window.draw(app).clear(app);
+                        let field = panel
+                            .read(app)
+                            .term_editor
+                            .as_ref()
+                            .unwrap()
+                            .translated
+                            .clone();
+                        field.update(app, |input, cx| input.set_value("不同译法", window, cx));
+                        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), app);
+                        let fields = panel.read(app).term_editor.as_ref().unwrap();
+                        assert_eq!(
+                            fields.existing.as_deref(),
+                            Some("machine learning → 机器学习")
+                        );
+                        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), app);
+                        assert!(!panel.read(app).editing_term());
+                        assert_eq!(
+                            model.read(app).settings.glossary,
+                            "machine learning = 机器学习"
+                        );
+                        window.dispatch_keystroke(Keystroke::parse("down").unwrap(), app);
+                        assert_eq!(panel.read(app).selected_card, Some(Service::Google));
+                        assert_eq!(
+                            super::primary_copy_service(model.read(app)),
+                            Some(Service::Baidu)
+                        );
+                        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), app);
+                        assert!(panel.read(app).selected_card.is_none());
+                    })
+                    .unwrap();
+
+                let paragraphs = (1..=26)
+                    .map(|number| format!("Paragraph {number}."))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let original = (1..=26)
+                    .map(|number| format!("第 {number} 段。"))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                model.update(cx, |state, cx| {
+                    state.undo_result_term();
+                    assert!(state.settings.glossary.is_empty());
+                    state.bubble.source = paragraphs;
+                    state.bubble.cards[0].text = original.clone();
+                    state.bubble.cards[0].run_id = 8;
+                    cx.notify();
+                });
+                let stamp = handle
+                    .update(cx, |_, window, app| {
+                        panel.update(app, |view, cx| {
+                            view.bilingual.toggle(8, Service::Google);
+                            cx.notify();
+                        });
+                        window.refresh();
+                        window.draw(app).clear(app);
+                        let stamp = panel.read(app).bilingual.stamp.get();
+                        panel.update(app, |view, cx| {
+                            view.toggle_bilingual_input_by_id(stamp, 1, false, window, cx)
+                        });
+                        window.draw(app).clear(app);
+                        let key = format!("bilingual-edit-{stamp}-1-google");
+                        let input = panel.read(app).fields[&key].0.clone();
+                        input.update(app, |editor, cx| {
+                            editor.set_value("第二段已改。", window, cx)
+                        });
+                        for page in [1, 0] {
+                            panel.update(app, |view, cx| {
+                                view.set_bilingual_page(stamp, page, window, cx)
+                            });
+                            window.refresh();
+                            window.draw(app).clear(app);
+                            assert_eq!(panel.read(app).bilingual.page.get(), page);
+                        }
+                        assert_eq!(input.read(app).value(), "第二段已改。");
+                        input.focus_handle(app).focus(window, app);
+                        window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), app);
+                        stamp
+                    })
+                    .unwrap();
+                panel.update(cx, |view, _| {
+                    assert_eq!(view.bilingual.editing.get(), None);
+                    let (key, segment) = view.bilingual.current_segment(stamp, 1).unwrap();
+                    assert_eq!(segment.translation, "第二段已改。");
+                    let request = view
+                        .bilingual
+                        .jobs
+                        .borrow_mut()
+                        .begin(&key, &segment)
+                        .unwrap();
+                    view.finish_bilingual_request(&request, Err("测试超时".into()), true);
+                    assert_eq!(view.bilingual.errors.borrow().len(), 1);
+                    assert_eq!(view.bilingual.errors.borrow()[&1], "测试超时");
+                    let document = view.bilingual.markdown().unwrap();
+                    assert!(document.contains("第二段已改。") && document.contains("第 26 段。"));
+                });
+                assert_eq!(model.read(cx).bubble.cards[0].text, original);
+            },
+        );
+    }
 
     #[test]
     fn bilingual_work_blocks_exit_only_until_the_view_is_closed() {
