@@ -633,7 +633,7 @@ fn history_row(
                 command(("anki-update", index), "更新")
                     .ghost()
                     .disabled(anki_syncing)
-                    .tooltip("仅当能唯一确认当前词条对应的 Anki 卡片时更新，不覆盖其他卡片")
+                    .tooltip("核对词头、语言和模板后更新唯一匹配的释义；独立例句和音标只补空白")
                     .on_click(on_entry(|m, e| m.update_entry_in_anki(e.clone()))),
             )
         })

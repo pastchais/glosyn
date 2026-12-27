@@ -2669,7 +2669,7 @@ impl Panel {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("牌组 {}", d.anki.effective_deck()))
                             .child(format!("模板 {}", d.anki.effective_model()))
-                            .child(format!("标签 {tags_label} + 语言和字段标识")),
+                            .child(format!("标签 {tags_label} + 词头、语言和字段标识")),
                     );
                 for (name, value) in preview_fields {
                     preview = preview.child(

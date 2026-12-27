@@ -5578,7 +5578,7 @@ fn anki_explicit_entry_update_reaches_confirmed_status_without_touching_other_ca
                     "modelName": "Basic",
                     "fields": fields,
                     "cards": [7],
-                    "tags": ["glosyn", crate::anki::note_binding(&HistoryEntry::default(),
+                    "tags": ["glosyn", crate::anki::note_binding(&HistoryEntry { source: "alpha".into(), ..Default::default() },
                         &["Front".into(), "Back".into(), "Example".into(), "Personal".into(), "IPA".into()])]
                 }]),
                 "cardsInfo" => serde_json::json!([{"cardId": 7, "note": 42, "deckName": "Glosyn"}]),

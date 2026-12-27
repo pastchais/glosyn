@@ -411,8 +411,13 @@ const BINDING_PREFIX: &str = "glosyn-v1-";
 
 pub(crate) fn note_binding(entry: &HistoryEntry, names: &[String]) -> String {
     use sha2::{Digest, Sha256};
-    let identity = serde_json::to_vec(&(entry.source_lang.trim(), entry.target_lang.trim(), names))
-        .expect("serializing strings");
+    let identity = serde_json::to_vec(&(
+        entry.source.trim(),
+        entry.source_lang.trim(),
+        entry.target_lang.trim(),
+        names,
+    ))
+    .expect("serializing strings");
     format!("{BINDING_PREFIX}{}", hex::encode(Sha256::digest(identity)))
 }
 
@@ -477,6 +482,12 @@ async fn sync_selected(
 ) -> Result<AnkiSyncSummary, String> {
     if selected.is_empty() {
         return Err("暂无可同步的词条。".into());
+    }
+    if selected
+        .iter()
+        .any(|entry| entry.source_lang.trim().is_empty() || entry.target_lang.trim().is_empty())
+    {
+        return Err("词条缺少语言标识，已取消制卡。".into());
     }
     let url = write_endpoint(cfg)?;
     let deck = cfg.effective_deck();
@@ -722,7 +733,9 @@ fn updated_fields(
         .iter()
         .map(|name| name.trim().to_ascii_lowercase())
         .collect();
-    if !is_meaning_field(&lower[meaning])
+    if !is_front_field(&lower[front])
+        || lower.iter().filter(|field| is_front_field(field)).count() != 1
+        || !is_meaning_field(&lower[meaning])
         || lower.iter().filter(|field| is_meaning_field(field)).count() != 1
         || lower.iter().filter(|field| is_context_field(field)).count() > 1
         || lower
@@ -747,23 +760,19 @@ fn updated_fields(
                 }
             }
             NoteField::Context
-                if !fields[name].is_empty()
+                if previous.trim().is_empty()
+                    && !fields[name].is_empty()
                     && matches!(
                         lower[index].as_str(),
                         "context" | "example" | "sentence" | "语境" | "例句"
-                    ) =>
-            {
-                ()
-            }
+                    ) => {}
             NoteField::Phonetic
-                if !fields[name].is_empty()
+                if previous.trim().is_empty()
+                    && !fields[name].is_empty()
                     && matches!(
                         lower[index].as_str(),
                         "phonetic" | "ipa" | "pronunciation" | "音标"
-                    ) =>
-            {
-                ()
-            }
+                    ) => {}
             _ => {
                 fields.remove(name);
             }
@@ -809,8 +818,11 @@ async fn update_entry_at(
         .collect();
     validate_note_field_names(&field_names)?;
     let binding = note_binding(entry, &field_names);
-    if entry.target_lang.trim().is_empty() || !matches_binding(note, &binding) {
-        return Err("缺少匹配的语言和字段标识，未更新。请在 Anki 中核对旧卡或模板。".into());
+    if entry.source_lang.trim().is_empty()
+        || entry.target_lang.trim().is_empty()
+        || !matches_binding(note, &binding)
+    {
+        return Err("词头、语言或字段标识不匹配，未更新。请在 Anki 中核对旧卡或模板。".into());
     }
     let planned = updated_fields(&existing_fields, entry, include_context)?;
     let cards = note
@@ -872,7 +884,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn basic_binding() -> String {
-        note_binding(&HistoryEntry::default(), &["Front".into(), "Back".into()])
+        note_binding(
+            &HistoryEntry {
+                source: "alpha".into(),
+                ..Default::default()
+            },
+            &["Front".into(), "Back".into()],
+        )
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Value {
@@ -1148,6 +1166,26 @@ mod tests {
             updated,
             BTreeMap::from([("中文释义".into(), "&lt;new&gt;".into())])
         );
+        let annotated = [
+            ("Front".into(), "alpha".into()),
+            ("Back".into(), "old".into()),
+            ("Example".into(), "用户例句".into()),
+            ("IPA".into(), "用户音标".into()),
+        ];
+        let with_pronunciation = HistoryEntry {
+            phonetic: "a".into(),
+            ..entry
+        };
+        assert_eq!(
+            updated_fields(&annotated, &with_pronunciation, true).unwrap(),
+            BTreeMap::from([("Back".into(), "&lt;new&gt;".into())])
+        );
+        let mut blank = annotated;
+        blank[2].1.clear();
+        blank[3].1.clear();
+        let filled = updated_fields(&blank, &with_pronunciation, true).unwrap();
+        assert_eq!(filled["Example"], "new context");
+        assert_eq!(filled["IPA"], "a");
     }
 
     #[test]
@@ -1172,12 +1210,15 @@ mod tests {
     async fn anki_update_uses_created_meaning_and_checks_language_and_case() {
         for case in [
             "language",
+            "source_language",
             "meaning",
             "legacy",
             "identifier",
+            "renamed",
             "order",
             "schema",
             "ambiguous",
+            "two_heads",
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let cfg = AnkiSettings {
@@ -1186,7 +1227,7 @@ mod tests {
                 ..Default::default()
             };
             let mut entry = HistoryEntry {
-                source: if case == "identifier" {
+                source: if matches!(case, "identifier" | "renamed") {
                     "userId"
                 } else {
                     "ring"
@@ -1198,6 +1239,7 @@ mod tests {
             let names = match case {
                 "meaning" | "legacy" => vec!["Front", "中文释义", "Back Extra"],
                 "ambiguous" => vec!["Front", "Back", "Meaning"],
+                "two_heads" => vec!["Front", "Back", "Word"],
                 _ => vec!["Front", "Back"],
             }
             .into_iter()
@@ -1229,6 +1271,7 @@ mod tests {
                             }
                             match case {
                                 "legacy" => note["tags"] = json!(["glosyn"]),
+                                "renamed" => note["fields"]["Front"]["value"] = json!("userid"),
                                 "order" => note["fields"]["Back"]["order"] = json!(0),
                                 "schema" => {
                                     note["fields"]["Extra"] = json!({"order":2,"value":"笔记"})
@@ -1262,7 +1305,10 @@ mod tests {
                 entry.target_lang = "ja".into();
                 entry.translation = "指輪".into();
             }
-            if case == "identifier" {
+            if case == "source_language" {
+                entry.source_lang = "en".into();
+            }
+            if matches!(case, "identifier" | "renamed") {
                 entry.source = "userid".into();
             }
             let result = update_single_entry(&cfg, &entry, false).await;
