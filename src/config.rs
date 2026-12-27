@@ -1780,21 +1780,32 @@ mod tests {
         fs::write(target.join("settings.json"), "original settings").unwrap();
         fs::write(target.join("history.json"), "{\"entries\":[]}").unwrap();
         let journal = target.join("history.json.wal");
-        let record =
+        let incomplete =
             r#"{"op":"put","entry":{"source":"pending","translation":"保留增量","starred":true}}"#;
-        fs::write(&journal, record).unwrap();
+        fs::write(&journal, incomplete).unwrap();
         let blocked = dir.path().join("bootstrap.json");
         fs::create_dir(&blocked).unwrap();
-        assert!(
+        let migrate = || {
             persist_migration(
                 &old,
                 &new,
                 &Settings::default(),
                 &crate::history::HistoryStore::default(),
-                &blocked
+                &blocked,
             )
-            .is_err()
-        );
+        };
+        assert!(migrate().is_err_and(|error| error.contains("历史增量日志")));
+        assert_eq!(fs::read_to_string(&journal).unwrap(), incomplete);
+        assert!(!target.join("vocabulary.md").exists());
+        let pending = crate::history::HistoryEntry {
+            source: "pending".into(),
+            translation: "保留增量".into(),
+            starred: true,
+            ..Default::default()
+        };
+        let record = serde_json::json!({"op":"put", "entry": pending}).to_string();
+        fs::write(&journal, &record).unwrap();
+        assert!(migrate().is_err_and(|error| error.contains("路径引导配置")));
         assert_eq!(
             fs::read_to_string(target.join("settings.json")).unwrap(),
             "original settings"
