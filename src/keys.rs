@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 pub const DEEPL_KEY: &str = "deepl-key";
 pub const OPENAI_KEY: &str = "openai-key";
@@ -46,10 +47,12 @@ fn all_names(services: &crate::config::ServiceSettings) -> impl Iterator<Item = 
     )
 }
 
+#[cfg(not(test))]
 fn entry(name: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new("glosyn", name).map_err(|e| format!("凭据库不可用: {e}"))
 }
 
+#[cfg(not(test))]
 fn read(name: &str) -> Result<Option<String>, String> {
     match entry(name)?.get_password() {
         Ok(value) => Ok(Some(value)),
@@ -58,6 +61,7 @@ fn read(name: &str) -> Result<Option<String>, String> {
     }
 }
 
+#[cfg(not(test))]
 fn set(name: &str, value: &str) -> Result<(), String> {
     let e = entry(name)?;
     if value.is_empty() {
@@ -70,6 +74,28 @@ fn set(name: &str, value: &str) -> Result<(), String> {
         e.set_password(value)
             .map_err(|err| format!("保存凭据失败: {err}"))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYS: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::default();
+}
+
+#[cfg(test)]
+fn read(name: &str) -> Result<Option<String>, String> {
+    Ok(TEST_KEYS.with_borrow(|keys| keys.get(name).cloned()))
+}
+
+#[cfg(test)]
+fn set(name: &str, value: &str) -> Result<(), String> {
+    TEST_KEYS.with_borrow_mut(|keys| {
+        if value.is_empty() {
+            keys.remove(name);
+        } else {
+            keys.insert(name.to_owned(), value.to_owned());
+        }
+    });
+    Ok(())
 }
 
 /// A failed settings save must not leave an existing service pointing at a replaced or deleted key.
@@ -109,45 +135,119 @@ pub fn save_with_edits(
 
 #[derive(Clone, Default)]
 pub struct Credentials {
-    values: HashMap<String, String>,
+    values: Arc<HashMap<String, OnceLock<Option<String>>>>,
 }
 
 impl Credentials {
     pub fn load(services: &crate::config::ServiceSettings) -> Self {
-        let mut values = HashMap::new();
-        for name in all_names(services) {
-            if let Ok(Some(value)) = read(&name) {
-                values.insert(name, value);
-            }
+        let values = all_names(services)
+            .map(|name| (name, OnceLock::new()))
+            .collect();
+        Self {
+            values: Arc::new(values),
         }
-        Self { values }
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .get(name)?
+            .get_or_init(|| match read(name) {
+                Ok(value) => value,
+                Err(error) => {
+                    crate::diagnostics::warn(
+                        crate::diagnostics::Category::System,
+                        "credential_read_failed",
+                        serde_json::json!({"reason": error}),
+                    );
+                    None
+                }
+            })
+            .as_deref()
     }
 
     pub fn configured(&self) -> HashSet<String> {
-        self.values.keys().cloned().collect()
+        self.values
+            .keys()
+            .filter(|name| self.value(name).is_some())
+            .cloned()
+            .collect()
     }
 
     pub fn with_edits(&self, edits: &HashMap<String, String>, cleared: &HashSet<String>) -> Self {
         let mut next = self.clone();
+        let values = Arc::make_mut(&mut next.values);
         for name in cleared {
-            next.values.remove(name);
+            values.remove(name);
         }
         for (name, value) in edits {
             if !value.trim().is_empty() {
-                next.values.insert(name.clone(), value.trim().to_owned());
+                values.insert(name.clone(), OnceLock::from(Some(value.trim().to_owned())));
             }
         }
         next
     }
 
     pub fn get(&self, name: &str) -> String {
-        self.values.get(name).cloned().unwrap_or_default()
+        self.value(name).unwrap_or_default().to_owned()
     }
 
     pub fn require(&self, names: &[&str]) -> Result<(), crate::translate::TranslateError> {
-        if names.iter().any(|n| self.get(n).trim().is_empty()) {
+        if names
+            .iter()
+            .any(|name| self.value(name).is_none_or(|value| value.trim().is_empty()))
+        {
             return Err(crate::translate::TranslateError::NotConfigured);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_preserve_unread_keys_and_roll_back_failed_settings_saves() {
+        let services = crate::config::ServiceSettings::default();
+        set(DEEPL_KEY, "original").unwrap();
+        let credentials = Credentials::load(&services);
+        let edits = HashMap::from([(OPENAI_KEY.to_owned(), "new".to_owned())]);
+        let cleared = HashSet::from([DEEPL_KEY.to_owned()]);
+        assert!(save_with_edits(&edits, &cleared, || Err("写入失败".to_owned())).is_err());
+        assert_eq!(
+            credentials.configured(),
+            HashSet::from([DEEPL_KEY.to_owned()])
+        );
+        assert_eq!(credentials.get(DEEPL_KEY), "original");
+        save_with_edits(&edits, &cleared, || Ok(())).unwrap();
+        let after = Credentials::load(&services);
+        assert_eq!(after.configured(), HashSet::from([OPENAI_KEY.to_owned()]));
+        assert_eq!(after.get(OPENAI_KEY), "new");
+        assert_eq!(credentials.get(DEEPL_KEY), "original");
+        set(OPENAI_KEY, "").unwrap();
+    }
+
+    #[test]
+    fn credentials_are_lazy_shared_and_isolated_from_draft_edits() {
+        let mut services = crate::config::ServiceSettings::default();
+        let custom = services.add_custom().name();
+        let credentials = Credentials::load(&services);
+        let copy = credentials.clone();
+        assert!(Arc::ptr_eq(&credentials.values, &copy.values));
+        assert!(credentials.values.values().all(|slot| slot.get().is_none()));
+        assert!(credentials.require(&[]).is_ok());
+        for (name, slot) in credentials.values.iter() {
+            slot.set((name == &custom).then(|| "previous".to_owned()))
+                .unwrap();
+        }
+        let draft = copy.with_edits(
+            &HashMap::from([(DEEPL_KEY.to_owned(), " changed ".to_owned())]),
+            &HashSet::from([custom.clone()]),
+        );
+        assert_eq!(credentials.configured(), HashSet::from([custom.clone()]));
+        assert_eq!(credentials.get(&custom), "previous");
+        assert_eq!(draft.configured(), HashSet::from([DEEPL_KEY.to_owned()]));
+        assert_eq!(draft.get(DEEPL_KEY), "changed");
+        assert!(draft.require(&[&custom]).is_err());
     }
 }

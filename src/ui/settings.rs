@@ -326,8 +326,8 @@ const SETTING_CATALOG: &[SettingEntry] = &[
     SettingEntry {
         id: "engines.hedged",
         scenario: Scenario::Engines,
-        label: "极简模式对冲竞速",
-        haystack: "极简模式对冲竞速 极简模式 极简 对冲 竞速 备选引擎 并行 900 ms 900ms 首字 hedge hedged race fallback minimal",
+        label: "等待过久时同时请求备用引擎",
+        haystack: "等待过久时同时请求备用引擎 极简模式对冲竞速 极简模式 极简 对冲 竞速 备选引擎 并行 900 ms 900ms 首字 费用 hedge hedged race fallback minimal",
     },
     SettingEntry {
         id: "engines.enabled",
@@ -1795,15 +1795,22 @@ impl Panel {
                             "显示中"
                         }),
                 )
-                .when(d.onboarding_dismissed, |r| {
-                    r.child(
-                        command("show-onboarding", "重新显示新手引导")
-                            .ghost()
-                            .on_click(action(&m, |m| {
-                                with_undo(m, |s| s.onboarding_dismissed = false)
-                            })),
-                    )
-                }),
+                .when(
+                    d.onboarding_dismissed || d.ocr_hint_dismissed || d.naming_hint_dismissed,
+                    |r| {
+                        r.child(
+                            command("show-onboarding", "重新显示新手引导")
+                                .ghost()
+                                .on_click(action(&m, |m| {
+                                    with_undo(m, |settings| {
+                                        settings.onboarding_dismissed = false;
+                                        settings.ocr_hint_dismissed = false;
+                                        settings.naming_hint_dismissed = false;
+                                    })
+                                })),
+                        )
+                    },
+                ),
         );
         let mut startup_rows = Vec::new();
         if search_hit(query, "appearance.open_at_login") {
@@ -1904,6 +1911,7 @@ impl Panel {
                         .when(state.can_auto_check(), |row| {
                             row.child(
                                 command("check-from-startup", "检查更新")
+                                    .disabled(m.read(cx).local_only())
                                     .on_click(action(&m, GlosynApp::check_updates)),
                             )
                         }),
@@ -3418,14 +3426,23 @@ impl Panel {
         }
         if search_hit(query, "engines.hedged") {
             shown += 1;
+            let label = "等待过久时同时请求备用引擎";
             body = body.child(group(
                 "翻译策略",
-                [instant_toggle(
-                    &model,
-                    "极简模式对冲竞速（900 ms 无首字时并行备选引擎）",
-                    s.draft.hedged_minimal_enabled,
-                    |s, v| s.hedged_minimal_enabled = v,
-                )],
+                [row().min_h(px(48.)).gap_2()
+                    .child(v_flex().flex_1().min_w_0()
+                        .child(label)
+                        .child(div()
+                            .text_size(rems(13. / 14.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("极简默认依次尝试。开启后，900 ms 无首字会再发原文，可能额外计费。")))
+                    .child(instant_switch(
+                        &model,
+                        label,
+                        label,
+                        s.draft.hedged_minimal_enabled,
+                        |settings, enabled| settings.hedged_minimal_enabled = enabled,
+                    ))],
                 cx,
             ));
         }
@@ -4407,16 +4424,40 @@ impl Panel {
                 }
             },
         );
-        let mut rows = vec![
-            instant_toggle(
+        let advanced = self.update_advanced
+            || !query.is_empty()
+            || matches!(m.read(cx).update_state, UpdateState::Failed { .. });
+        let mut rows = Vec::new();
+        if query.is_empty() && !matches!(m.read(cx).update_state, UpdateState::Failed { .. }) {
+            rows.push(
+                row().py_1().child(
+                    command(
+                        "update-advanced",
+                        if advanced {
+                            "收起高级选项"
+                        } else {
+                            "高级选项 · 预览版与镜像"
+                        },
+                    )
+                    .ghost()
+                    .aria_expanded(advanced)
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.update_advanced = !panel.update_advanced;
+                        cx.notify();
+                    })),
+                ),
+            );
+        }
+        if advanced {
+            rows.push(instant_toggle(
                 &m,
-                "接收预览版更新 (Pre-release)",
+                "接收预览版更新",
                 u.include_prerelease,
-                |s, v| s.update.include_prerelease = v,
-            ),
-            setting("下载加速镜像", mirror),
-        ];
-        if preset.is_none() {
+                |settings, enabled| settings.update.include_prerelease = enabled,
+            ));
+            rows.push(setting("下载加速镜像", mirror));
+        }
+        if advanced && preset.is_none() {
             rows.push(div().py_2().child(self.field(
                 "mirror".into(),
                 u.mirror.clone(),
@@ -4442,11 +4483,12 @@ impl Panel {
         let mut actions = row()
             .child(
                 command("check", "检查更新")
-                    .disabled(!state.can_auto_check())
+                    .disabled(m.read(cx).local_only() || !state.can_auto_check())
                     .on_click(action(&m, GlosynApp::check_updates)),
             )
             .child(
                 tool("releases", "external-link", "发布记录")
+                    .disabled(m.read(cx).local_only())
                     .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE_URL)),
             );
         let status = match &state {
@@ -4545,6 +4587,7 @@ impl Panel {
                 })
                 .child(
                     command("open-release-url", "完整页面")
+                        .disabled(m.read(cx).local_only())
                         .ghost()
                         .icon(Icon::empty().path("icons/external-link.svg"))
                         .on_click(move |_, _, cx| cx.open_url(&html_url)),
@@ -4559,6 +4602,7 @@ impl Panel {
                     .child(markdown::render_markdown_document(
                         "release-notes-md",
                         &info.notes,
+                        m.read(cx).local_only(),
                         cx,
                     ))
             } else {
@@ -4644,6 +4688,7 @@ impl Panel {
                 };
                 actions = actions.child(
                     command("download", label)
+                        .disabled(m.read(cx).local_only())
                         .on_click(action(&m, move |m| m.start_update_download(&info.tag))),
                 );
             }
@@ -4774,11 +4819,13 @@ impl Panel {
                 row()
                     .child(
                         command("project", "GitHub 项目")
+                            .disabled(m.read(cx).local_only())
                             .ghost()
                             .on_click(|_, _, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY"))),
                     )
                     .child(
                         command("release-page", "Releases 版本发布页")
+                            .disabled(m.read(cx).local_only())
                             .ghost()
                             .on_click(|_, _, cx| cx.open_url(updater::RELEASES_PAGE_URL)),
                     )

@@ -1859,13 +1859,15 @@ fn push_unique_forms(
 }
 
 pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
+    lookup_in(word, entries()?.as_ref())
+}
+
+fn lookup_in(word: &str, dictionary: &Dictionary) -> Result<DictionaryEntry, TranslateError> {
     let cleaned = clean_lookup_word(word).replace('’', "'");
     if cleaned.is_empty() {
         return Err(TranslateError::Skip);
     }
     let key = cleaned.to_ascii_lowercase();
-    let dictionary = entries()?;
-
     if let Some(exact) = dictionary.entry(&key) {
         let metadata = exact.metadata.cloned().unwrap_or_default();
         let mut word_forms = exact.exchange_forms.to_vec();
@@ -1900,9 +1902,9 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
             let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
             push_unique_forms(
                 &mut word_forms,
-                discover_offline_word_forms(target_for_rel, dictionary.as_ref()),
+                discover_offline_word_forms(target_for_rel, dictionary),
             );
-            let derivatives = discover_offline_derivatives(target_for_rel, dictionary.as_ref());
+            let derivatives = discover_offline_derivatives(target_for_rel, dictionary);
             return Ok(DictionaryEntry {
                 headword: cleaned,
                 base_lemma,
@@ -1920,9 +1922,9 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
         let target_for_rel = base_lemma.as_deref().unwrap_or(&key);
         push_unique_forms(
             &mut word_forms,
-            discover_offline_word_forms(target_for_rel, dictionary.as_ref()),
+            discover_offline_word_forms(target_for_rel, dictionary),
         );
-        let derivatives = discover_offline_derivatives(target_for_rel, dictionary.as_ref());
+        let derivatives = discover_offline_derivatives(target_for_rel, dictionary);
         return Ok(DictionaryEntry {
             headword: cleaned,
             base_lemma,
@@ -1951,9 +1953,9 @@ pub fn lookup(word: &str) -> Result<DictionaryEntry, TranslateError> {
             push_unique_forms(&mut word_forms, base_forms.iter().cloned());
             push_unique_forms(
                 &mut word_forms,
-                discover_offline_word_forms(&lemma, dictionary.as_ref()),
+                discover_offline_word_forms(&lemma, dictionary),
             );
-            let derivatives = discover_offline_derivatives(&lemma, dictionary.as_ref());
+            let derivatives = discover_offline_derivatives(&lemma, dictionary);
             return Ok(DictionaryEntry {
                 headword: cleaned,
                 base_lemma: Some(lemma),
@@ -2179,6 +2181,26 @@ pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, Transla
     Ok(entry)
 }
 
+fn allows_chinese_lookup(req: &Request) -> bool {
+    is_short_cjk_word_query(&req.text)
+        && req.target_lang == "en"
+        && (matches!(req.source_lang.as_str(), "" | "auto")
+            || crate::languages::canonical(&req.source_lang) == crate::languages::ZH_HANS)
+}
+
+pub(crate) fn lookup_embedded(req: &Request) -> Result<DictionaryEntry, TranslateError> {
+    if allows_english_lookup(req) {
+        let dictionary = Dictionary::embedded_default().map_err(TranslateError::Message)?;
+        return lookup_in(&req.text, &dictionary);
+    }
+    if allows_chinese_lookup(req) {
+        let dictionary = embedded().map_err(TranslateError::Message)?;
+        return embedded_reverse_entry(dictionary, clean_lookup_word(&req.text))
+            .ok_or(TranslateError::Skip);
+    }
+    Err(TranslateError::Skip)
+}
+
 pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError> {
     if allows_english_lookup(req) {
         let entry = lookup(&req.text)?;
@@ -2189,11 +2211,7 @@ pub fn translate(req: &Request) -> Result<super::ProviderResult, TranslateError>
             thinking: None,
         });
     }
-    if is_short_cjk_word_query(&req.text)
-        && req.target_lang == "en"
-        && (matches!(req.source_lang.as_str(), "" | "auto")
-            || crate::languages::canonical(&req.source_lang) == crate::languages::ZH_HANS)
-    {
+    if allows_chinese_lookup(req) {
         let entry = lookup_cjk_pos(&req.text)?.ok_or(TranslateError::Skip)?;
         return Ok(super::ProviderResult {
             text: entry.display_text(),

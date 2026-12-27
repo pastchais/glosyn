@@ -474,6 +474,10 @@ pub struct Settings {
     /// Dismiss the empty-state quick onboarding cards once the user has tried or closed them.
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    #[serde(default)]
+    pub ocr_hint_dismissed: bool,
+    #[serde(default)]
+    pub naming_hint_dismissed: bool,
     /// Optional context-aware vocabulary features (context sentences, FSRS flashcards, frequent lookup prompts).
     #[serde(default)]
     pub context_vocab_enabled: bool,
@@ -485,7 +489,7 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub disk_cache_enabled: bool,
     /// In minimal mode, run a hedged backup request when no token arrives in 900 ms.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hedged_minimal_enabled: bool,
     /// Collapse `<think>` reasoning blocks in LLM translation output.
     #[serde(default = "default_true")]
@@ -830,10 +834,12 @@ impl Default for Settings {
             backdrop_style: BackdropStyle::default(),
             merge_dictionary_cards: true,
             onboarding_dismissed: false,
+            ocr_hint_dismissed: false,
+            naming_hint_dismissed: false,
             context_vocab_enabled: false,
             anki: AnkiSettings::default(),
             disk_cache_enabled: true,
-            hedged_minimal_enabled: true,
+            hedged_minimal_enabled: false,
             collapse_llm_thinking: true,
         }
     }
@@ -1675,6 +1681,16 @@ impl Settings {
             &after.onboarding_dismissed,
         );
         revert(
+            &mut self.ocr_hint_dismissed,
+            &before.ocr_hint_dismissed,
+            &after.ocr_hint_dismissed,
+        );
+        revert(
+            &mut self.naming_hint_dismissed,
+            &before.naming_hint_dismissed,
+            &after.naming_hint_dismissed,
+        );
+        revert(
             &mut self.context_vocab_enabled,
             &before.context_vocab_enabled,
             &after.context_vocab_enabled,
@@ -2333,7 +2349,7 @@ mod tests {
         assert_eq!(loaded.glossary, "swapchain = 交换链");
         assert!(!loaded.context_vocab_enabled);
         assert!(loaded.disk_cache_enabled);
-        assert!(loaded.hedged_minimal_enabled);
+        assert!(!loaded.hedged_minimal_enabled);
         assert!(loaded.collapse_llm_thinking);
         assert!(!loaded.disk_cache_active());
 
@@ -2341,7 +2357,7 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         for key in [
             "\"diskCacheEnabled\": true",
-            "\"hedgedMinimalEnabled\": true",
+            "\"hedgedMinimalEnabled\": false",
             "\"collapseLlmThinking\": true",
         ] {
             assert!(
@@ -2357,20 +2373,20 @@ mod tests {
     fn wave_b1_switches_default_toggle_roundtrip_and_undo() {
         let defaults = Settings::default();
         assert!(defaults.disk_cache_enabled);
-        assert!(defaults.hedged_minimal_enabled);
+        assert!(!defaults.hedged_minimal_enabled);
         assert!(defaults.collapse_llm_thinking);
         assert!(defaults.disk_cache_active());
 
         let legacy: Settings = serde_json::from_str(r#"{"targetLanguage":"ja"}"#).unwrap();
         assert!(legacy.disk_cache_enabled);
-        assert!(legacy.hedged_minimal_enabled);
+        assert!(!legacy.hedged_minimal_enabled);
         assert!(legacy.collapse_llm_thinking);
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut toggled = Settings {
             disk_cache_enabled: false,
-            hedged_minimal_enabled: false,
+            hedged_minimal_enabled: true,
             collapse_llm_thinking: false,
             ..Settings::default()
         };
@@ -2378,7 +2394,7 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         for key in [
             "\"diskCacheEnabled\": false",
-            "\"hedgedMinimalEnabled\": false",
+            "\"hedgedMinimalEnabled\": true",
             "\"collapseLlmThinking\": false",
         ] {
             assert!(
@@ -2388,7 +2404,7 @@ mod tests {
         }
         let restored = load_from(&path).unwrap().unwrap();
         assert!(!restored.disk_cache_enabled);
-        assert!(!restored.hedged_minimal_enabled);
+        assert!(restored.hedged_minimal_enabled);
         assert!(!restored.collapse_llm_thinking);
         assert!(!restored.disk_cache_active());
 
@@ -2403,7 +2419,7 @@ mod tests {
         let before = Settings::default();
         let mut after = before.clone();
         after.disk_cache_enabled = false;
-        after.hedged_minimal_enabled = false;
+        after.hedged_minimal_enabled = true;
         after.collapse_llm_thinking = false;
         let mut current = after.clone();
         current.glossary = "draft untouched".into();
@@ -2432,7 +2448,7 @@ mod tests {
         after.dark_mode = Some(false);
         after.merge_dictionary_cards = false;
         after.disk_cache_enabled = false;
-        after.hedged_minimal_enabled = false;
+        after.hedged_minimal_enabled = true;
         after.collapse_llm_thinking = false;
         after.services.enabled.retain(|name| name != "dictionary");
         after.ui_scale = 1.10;
@@ -2455,7 +2471,7 @@ mod tests {
         assert_eq!(draft.dark_mode, before.dark_mode);
         assert!(draft.merge_dictionary_cards);
         assert!(draft.disk_cache_enabled);
-        assert!(draft.hedged_minimal_enabled);
+        assert!(!draft.hedged_minimal_enabled);
         assert!(draft.collapse_llm_thinking);
         assert_eq!(draft.services.enabled, before.services.enabled);
         assert_eq!(draft.ui_scale, 1.22, "manually edited draft field wins");

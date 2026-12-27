@@ -90,6 +90,8 @@ pub(crate) struct Session {
     not_before: Instant,
     seq: u64,
     manual: bool,
+    network_paused: bool,
+    resume_download: bool,
     cancel: Option<oneshot::Sender<()>>,
     staged: Option<(String, StagedUpdate)>,
     emit: Arc<dyn Fn(Event) + Send + Sync>,
@@ -148,14 +150,39 @@ impl Session {
             not_before: Instant::now() + FIRST_CHECK,
             seq: 0,
             manual: false,
+            network_paused: false,
+            resume_download: false,
             cancel: None,
             staged: None,
             emit: Arc::new(emit),
         }
     }
 
+    pub fn pause_network(&mut self, state: &mut UpdateState, paused: bool) -> bool {
+        if paused == self.network_paused {
+            return false;
+        }
+        self.network_paused = paused;
+        if !paused {
+            return std::mem::take(&mut self.resume_download) && self.auto_download(state);
+        }
+        if !matches!(
+            state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return false;
+        }
+        self.resume_download = !self.manual && matches!(state, UpdateState::Downloading { .. });
+        self.abort();
+        *state = state
+            .available_info()
+            .cloned()
+            .map_or(UpdateState::Idle, UpdateState::Available);
+        true
+    }
+
     pub fn delay(&self, state: &UpdateState) -> Option<Duration> {
-        if !self.settings.auto_check || !state.can_auto_check() {
+        if self.network_paused || !self.settings.auto_check || !state.can_auto_check() {
             return None;
         }
         let remaining = self
@@ -219,12 +246,19 @@ impl Session {
                 .map_or(UpdateState::Idle, UpdateState::Available);
             return true;
         }
-        if settings.policy() == UpdatePolicy::InstallOnExit
-            && previous.policy() != settings.policy()
+        previous.policy() != settings.policy() && self.auto_download(state)
+    }
+
+    fn auto_download(&mut self, state: &mut UpdateState) -> bool {
+        if self.settings.policy() == UpdatePolicy::InstallOnExit
             && let UpdateState::Available(info) = state
             && info.asset_url.is_some()
-            && info.tag != settings.skipped_version
+            && info.tag != self.settings.skipped_version
         {
+            if self.network_paused {
+                self.resume_download = true;
+                return false;
+            }
             let info = info.clone();
             self.start(state, Some(info), false);
             return true;
@@ -233,6 +267,9 @@ impl Session {
     }
 
     pub fn request(&mut self, state: &mut UpdateState, request: Request) -> Result<bool, String> {
+        if self.network_paused && matches!(request, Request::Check | Request::Download(_)) {
+            return Err("本次仅本机，结束后可检查或下载更新。".into());
+        }
         match request {
             Request::Check if state.can_auto_check() => self.start(state, None, true),
             Request::Download(tag) if !state.is_busy() => {
@@ -326,6 +363,7 @@ impl Session {
                 };
                 runtime.block_on(async {
                     tokio::select! {
+                        biased;
                         _ = stop => (),
                         event = work => emit(event),
                     }
@@ -365,13 +403,6 @@ impl Session {
                 self.record = Some(last);
                 *state = match result {
                     Ok(Some(info)) if self.manual || info.tag != self.settings.skipped_version => {
-                        if self.settings.policy() == UpdatePolicy::InstallOnExit
-                            && info.asset_url.is_some()
-                            && info.tag != self.settings.skipped_version
-                        {
-                            self.start(state, Some(info), false);
-                            return true;
-                        }
                         UpdateState::Available(info)
                     }
                     Ok(_) => UpdateState::UpToDate { checked_at },
@@ -381,6 +412,7 @@ impl Session {
                         staged: None,
                     },
                 };
+                self.auto_download(state);
             }
             Event::Progress { seq, progress } if seq == self.seq => {
                 let UpdateState::Downloading {
@@ -486,6 +518,87 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_session_suspends_automatic_and_manual_updates_and_rejects_late_results() {
+        crate::config::isolate_data_dir();
+        let mut session = Session::new(&UpdateSettings::default(), |_| panic!("unexpected event"));
+        session.expire_for_test();
+        let seq = session.seq;
+        let mut state = UpdateState::Checking;
+        assert!(session.pause_network(&mut state, true));
+        assert!(!session.tick(&mut state));
+        assert!(session.delay(&state).is_none());
+        assert!(session.request(&mut state, Request::Check).is_err());
+        assert!(!session.accept(
+            &mut state,
+            Event::Checked {
+                seq,
+                result: Ok(None)
+            }
+        ));
+        assert!(matches!(state, UpdateState::Idle));
+        assert!(!session.pause_network(&mut state, false));
+        assert_eq!(session.delay(&state), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn local_session_resumes_only_permitted_automatic_downloads() {
+        config::isolate_data_dir();
+        let mut info = crate::updater::parse_release_json(&serde_json::json!({
+            "tag_name": "v99.0.0",
+            "assets": [{"name": "glosyn.exe", "browser_download_url": "invalid://local-test"}]
+        }))
+        .unwrap();
+        info.inline_asset_sha256 = Some("0".repeat(64));
+        for (manual, policy, skipped, resume) in [
+            (false, UpdatePolicy::InstallOnExit, false, true),
+            (true, UpdatePolicy::InstallOnExit, false, false),
+            (false, UpdatePolicy::Notify, false, false),
+            (false, UpdatePolicy::Manual, false, false),
+            (false, UpdatePolicy::InstallOnExit, true, false),
+        ] {
+            let mut settings = UpdateSettings {
+                mirror: config::UPDATE_MIRROR_DIRECT.to_owned(),
+                ..UpdateSettings::default()
+            };
+            settings.set_policy(UpdatePolicy::InstallOnExit);
+            let mut session = Session::new(&settings, |_| {});
+            session.manual = manual;
+            let mut state = UpdateState::Downloading {
+                info: info.clone(),
+                progress: DownloadProgress::initial(None),
+            };
+            let seq = session.seq;
+            assert!(session.pause_network(&mut state, true));
+            assert_eq!(state, UpdateState::Available(info.clone()));
+            assert!(
+                session
+                    .request(&mut state, Request::Download(info.tag.clone()))
+                    .is_err()
+            );
+            settings.set_policy(policy);
+            if skipped {
+                settings.skipped_version.clone_from(&info.tag);
+            }
+            assert!(!session.reconfigure(&mut state, &settings));
+            assert_eq!(session.pause_network(&mut state, false), resume);
+            assert_eq!(matches!(state, UpdateState::Downloading { .. }), resume);
+            assert!(!session.pause_network(&mut state, false));
+            assert!(!session.accept(
+                &mut state,
+                Event::Staged {
+                    seq,
+                    result: Err("过期下载".into())
+                }
+            ));
+            assert_eq!(
+                session.request(&mut state, Request::Cancel).unwrap(),
+                resume
+            );
+            assert_eq!(state, UpdateState::Available(info.clone()));
+        }
+    }
 
     #[test]
     fn update_clock_handles_sleep_clock_reversal_and_capped_backoff() {

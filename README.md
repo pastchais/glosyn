@@ -92,6 +92,7 @@ flowchart LR
 - **Automatic direction**: Choose your native and preferred foreign languages during onboarding or in settings. Text in your native language is translated to the foreign language; other languages are translated to your native language.
 - **Pin & Follow**: Pin the translation bubble, then enable Follow in the bubble or tray to replace its contents as you select new text. Pausing automatic selection in the tray pauses follow capture too.
 - **Fast input**: Press `Ctrl+Alt+A` to type or paste. Auto-translate shows local cache and offline dictionary results before the online services finish.
+- **Local only for this session**: Before sending, enable **本次仅本机** in the tray and check the banner. Only the built-in English–Chinese dictionary, Windows OCR, local speech and text conversions are available. Glosyn skips online and custom services (including loopback), Anki, update checks and downloads. Session text stays out of history, the persistent cache and glossary. If sentence translation is unavailable, copy the original. Close the translation panel or choose **End and clear** to restore normal behavior for the next query. No private text is resubmitted. Already sent requests cannot be recalled, and explicit copies remain on the system clipboard.
 - **Bilingual reading**: Switch a multi-paragraph result to bilingual view. Retry or refine a single segment without resending the rest. Edits affect the bilingual copy only; copy the whole document as Markdown.
 
 ### 2. Screenshot OCR & Text-Only Extraction
@@ -101,7 +102,7 @@ flowchart LR
 - **Translated overlay**: Press `Alt+O` after screenshot translation to switch views. Copy the composite image or translation text. The overlay reuses the result and falls back to a text card if alignment is unreliable. Auto-overlay is optional in Screenshot & OCR settings.
 - **Text-Only Extraction (`Ctrl` + Drag)**: Hold **`Ctrl`** while dragging to extract text without triggering translation — press `Enter` to copy the recognized text directly, or edit it before translating.
 - **Clipboard Image OCR**: Paste an image with `Ctrl+V` in the bubble or choose the tray OCR action to recognize it locally and translate the extracted text.
-- **Repeat & Language**: While snipping, press `R` to repeat the last crop or `L` to cycle OCR languages. Choose the recognition language under **Settings → Screenshot & OCR**.
+- **Repeat & Language**: Press `R` to recapture the current contents of the last area. There is no continuous recording. Regular crop coordinates survive UI recycling until exit; local-only coordinates never reach the resident process. Re-enable local-only mode to query a local-only pin again. Press `L` to cycle OCR languages.
 - **Independent Minimal Mode**: Under **Settings → Screenshot & OCR**, set the default view for screenshots independently of selection translation. Press `Ctrl+Alt+F` to switch views.
 
 > [!NOTE]
@@ -110,11 +111,11 @@ flowchart LR
 ### 3. In-Place Translation & Replacement (`Ctrl+Alt+R`)
 
 1. Select text inside an editor, input box, or chat app and press **`Ctrl+Alt+R`**.
-2. In **Replacement Preview**, switch direction, compare services or edit the result (`Ctrl+Enter` to finish). Compatible services offer business email, friendly chat, GitHub Issue and concise reply tones. Bilingual write-back appends a separate paragraph with the original text; it is off for direct replacement and same-language polishing.
+2. Check the target app and original selection in the preview header. The initial direction follows your native and usual foreign languages. Switch direction, compare results or edit the translation (`Ctrl+Enter` to finish). Expand the tone and bilingual options to change tone or append the original in a new paragraph. Direct replacement and same-language polishing do not append it automatically.
 3. Press **`Enter`** to apply the replacement. Level-2 protected paste supports VS Code, WeChat, Feishu, Slack, Discord, and Firefox, including multi-line and partial selections. Glosyn verifies the target and selection before writing. `Win+V` is excluded from the paste path. If an app rule is set to preview or copy-only, that policy takes precedence.
 
 > [!TIP]
-> Enable **Direct Replacement** under **Settings → Selection & Replacement** to skip the preview only when the language direction is clear and Glosyn can verify the target selection.
+> **Format checks apply even to direct replacement.** Glosyn checks the content and counts of variables, format tokens (such as `{name}` and `%s`), numbers, HTTP(S) links and code spans. If they differ, edit the result or copy it instead. Reselect if the destination window, selection or original text changes. These checks do not guarantee rich-text formatting.
 
 ### 4. Dictionary Lookup & Vocabulary Export
 
@@ -123,12 +124,15 @@ flowchart LR
   - Numbered part-of-speech senses with expandable bilingual examples (default sense count is configurable);
   - **Clickable inflections** (one-click copy) and **word-family links** (click to look up).
 - Star entries to save them to your vocabulary. Lookup counts surface review reminders. Press **`Ctrl+H`** to browse history, copy plain text or Markdown (`MD`), export **`vocabulary.md`** or Anki-ready **`vocabulary-anki.tsv`**, and start the 30-second flashcard quiz.
+- Switching or successfully reloading an external dictionary invalidates its old lookup cache. A failed reload reports the problem and keeps the previous dictionary. On a failed first load, Glosyn warns you and uses the embedded dictionary.
 
 ### 5. Developer Utilities (Naming Cases · Styles · Glossaries)
 
-- **Identifier Splitting & Case Conversion**: Code identifiers like `getUserProfile` or `user_auth_token` are split automatically for translation (URLs are skipped). When translating phrases into English identifiers, horizontal naming pills (`camelCase`, `PascalCase`, `snake_case`, `CONSTANT_CASE`, `kebab-case`) appear at the bottom with hover preview and one-click copy.
+- **Case conversion**: Code identifiers and developer scenes show horizontal shortcuts in your chosen order. Hover or focus to preview; click to copy. Ordinary OCR sentences do not show them by default. Press `Alt+N` to show conversions for eligible phrases.
 - **Per-Panel Translation Styles**: Bilibili Index and LLM providers support quick style switching beside the input bar: **Standard**, **Technical** (keeps code symbols/CLI flags/API names intact), **Academic**, **Natural**, and **Explain** (translation followed by 2–4 concise notes on key terms or error semantics).
 - **Custom Styles & App Scenes**: Add up to four custom prompts and select styles with `Alt+1`–`Alt+9`. Per-app scene rules can choose a style, target language, comment/newline cleanup, and replacement policy. Built-in IDE, chat, PDF-reader, and browser-PDF scenes provide sensible starting presets.
+- **PDF line breaks**: With newline cleanup enabled, Glosyn rejoins wrapped prose and split English words while preserving paragraphs, lists, fenced code and link boundaries. This affects the translation request, not the original text available to copy.
+- **Save a glossary term**: Select a translated word on a full result card, click the book icon, enter the source term and confirm the translation. Short results can also be edited directly in the dialog. Undo from the confirmation notice. Subsequent results from glossary-aware engines show how many terms matched the prompt, not a guarantee that the model used them. Edit conflicts in Settings.
 - **On-Demand Custom Glossary**: Add rules under **Settings → Developer & Advanced → Translation Styles & Glossary** and save the settings. Glosyn injects only rules whose source terms appear in the current input:
 
 <details>
@@ -150,7 +154,8 @@ Windows Credential Manager
 ### 6. Settings & Release Notes
 
 - **Search and undo**: Press `Ctrl+K` or type `/` outside a text field. Adjust matching settings in place, reorder active services or undo the last change. Credentials, endpoints and storage paths still require explicit saving.
-- **Minimal mode**: Hedged translation is on by default. If the primary service has not produced text within 900 ms, an enabled alternative may receive the same text and incur additional usage. Search settings for “hedge” to turn it off.
+- **Startup & updates**: On the first Settings page, choose off, silent tray or open panel at Windows sign-in. Changes save immediately. After moving the executable, repair its path and check Windows startup permissions. Choose manual checks, notifications, or background download and installation on exit. Hiding a panel does not install an update. Failed verification blocks installation; finish pending work before retrying.
+- **Minimal mode**: New installs and configurations without an explicit preference try services sequentially; existing choices are kept. Search settings for “hedge” to allow a second enabled, configured engine to receive the same source after 900 ms without a response from the primary. This may incur additional usage. Full mode still queries enabled services in parallel.
 - **LLM Presets**: Add DeepSeek, local Ollama, LM Studio, or OpenRouter with a preset endpoint and model, then edit the fields as needed.
 - **What's New & Bubble Width**: Open What's New from Settings to review release notes. Drag the bubble edge to resize it.
 
@@ -205,6 +210,7 @@ Under **Settings → Translation Engines**, enable engines and prioritize them b
 | Copy result card 1–9 | `Ctrl+1` – `Ctrl+9` |
 | Pin panel / History & vocabulary | `Ctrl+P` / `Ctrl+H` |
 | Select a translation style | `Alt+1` – `Alt+9` |
+| Toggle case conversion for phrases | `Alt+N` |
 | Speak primary result / star current entry | `Alt+S` / `Ctrl+D` |
 | Repeat the last crop | `R` in the snipping overlay |
 | Cycle OCR language | `L` in the snipping overlay |

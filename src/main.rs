@@ -73,9 +73,9 @@ fn main() {
             platform::show_error("UI 子进程缺少有效命名管道参数。");
             return;
         };
-        let prewarm = arguments
+        let hidden = arguments
             .iter()
-            .any(|arg| arg == "--prewarm" || arg == "--hidden-prewarm");
+            .any(|arg| arg == "--hidden" || arg == "--prewarm" || arg == "--hidden-prewarm");
         let (settings, settings_existed) = match config::load_with_existed() {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -84,7 +84,7 @@ fn main() {
                 return;
             }
         };
-        if let Err(error) = desktop::run_ui_host(settings, settings_existed, &pipe_name, prewarm) {
+        if let Err(error) = desktop::run_ui_host(settings, settings_existed, &pipe_name, hidden) {
             platform::show_error(&error);
         }
         return;

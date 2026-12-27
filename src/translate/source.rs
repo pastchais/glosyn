@@ -29,11 +29,10 @@ pub fn prepare_with_protected(
     if cfg.strip_markdown {
         out = strip_markdown(&out);
     }
-    if cfg.auto_split {
+    if cfg.flatten_newlines && out.contains('\n') {
+        out = merge_hard_line_breaks(&out, cfg.auto_split, protected_terms);
+    } else if cfg.auto_split {
         out = split_identifiers(&out, protected_terms);
-    }
-    if cfg.flatten_newlines {
-        out = merge_hard_line_breaks(&out);
     }
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
@@ -93,66 +92,61 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-fn merge_paragraph(paragraph: &str, out: &mut String, merged: &mut String) {
-    merged.clear();
-    for line in paragraph.split('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+fn merge_hard_line_breaks(text: &str, auto_split: bool, protected_terms: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<Fence> = None;
+    let mut paragraph = false;
+    let mut preserve_break = false;
+    let mut previous = "";
+    for raw in text.split('\n') {
+        if let Some(active) = fence {
+            out.push('\n');
+            out.push_str(raw);
+            if active.closes(raw) {
+                fence = None;
+            }
             continue;
         }
-        if let Some(prev) = merged.chars().next_back()
-            && let Some(next) = trimmed.chars().next()
-        {
-            if prev == '-' && next.is_ascii_lowercase() {
-                // Rejoin hyphenated PDF line-wrap (`trans-\nlation` -> `translation`).
-                merged.pop();
-            } else if !(is_cjk(prev) && is_cjk(next)) {
-                merged.push(' ');
+        let line = raw.trim();
+        if line.is_empty() {
+            paragraph = true;
+            continue;
+        }
+        fence = Fence::open(raw);
+        let code = fence.is_some() || raw.starts_with("    ") || raw.starts_with('\t');
+        let block = code || line.starts_with('|') || heading_prefix_len(line).is_some();
+        let list = list_prefix_len(line).is_some() || line.starts_with(['•', '◦', '▪']);
+        if let Some(last) = out.chars().next_back() {
+            let first = line.chars().next().expect("nonempty line");
+            if paragraph {
+                out.push_str("\n\n");
+            } else if preserve_break || block || list {
+                out.push('\n');
+            } else if last == '-' && first.is_ascii_lowercase() && hyphenated_word(previous) {
+                out.pop();
+            } else if !(is_cjk(last) && is_cjk(first)) {
+                out.push(' ');
             }
         }
-        merged.push_str(trimmed);
-    }
-    if !merged.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
+        if code || list {
+            out.push_str(raw);
+        } else if auto_split {
+            append_identifiers(line, protected_terms, false, &mut out);
+        } else {
+            out.push_str(line);
         }
-        out.push_str(merged);
+        previous = line;
+        preserve_break = block;
+        paragraph = false;
     }
-}
-
-fn next_paragraph_break(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut search = from;
-    while search < bytes.len() {
-        if bytes[search] == b'\n' {
-            let mut end = search + 1;
-            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
-                end += 1;
-            }
-            if end < bytes.len() && bytes[end] == b'\n' {
-                end += 1;
-                while end < bytes.len() && bytes[end] == b'\n' {
-                    end += 1;
-                }
-                return Some((search, end));
-            }
-        }
-        search += 1;
-    }
-    None
-}
-
-fn merge_hard_line_breaks(text: &str) -> String {
-    // Split on `\n[ \t]*\n+` (paragraph breaks) without building regex matches.
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut merged = String::new();
-    let mut start = 0;
-    while let Some((break_start, break_end)) = next_paragraph_break(bytes, start) {
-        merge_paragraph(&text[start..break_start], &mut out, &mut merged);
-        start = break_end;
-    }
-    merge_paragraph(&text[start..], &mut out, &mut merged);
     out
+}
+
+fn hyphenated_word(line: &str) -> bool {
+    line.split_whitespace()
+        .next_back()
+        .and_then(|word| word.strip_suffix('-'))
+        .is_some_and(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphabetic()))
 }
 
 /// Heuristic for `lowerCamelCase` inside prose sentences (`getUserId`, `maxHeight`),
@@ -418,8 +412,18 @@ fn split_identifiers(text: &str, protected_terms: &[String]) -> String {
                     || clean.chars().skip(1).any(|c| c.is_ascii_uppercase()))
         });
 
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    append_identifiers(text, protected_terms, all_code_tokens, &mut out);
+    out
+}
+
+fn append_identifiers(
+    text: &str,
+    protected_terms: &[String],
+    all_code_tokens: bool,
+    out: &mut String,
+) {
+    let bytes = text.as_bytes();
     let mut copied = 0;
     let mut index = 0;
     while index < bytes.len() {
@@ -452,7 +456,6 @@ fn split_identifiers(text: &str, protected_terms: &[String]) -> String {
         };
     }
     out.push_str(&text[copied..]);
-    out
 }
 
 // Literal payloads are attached to offsets, never identified by their text.
@@ -1672,6 +1675,18 @@ mod tests {
             prepare("/* unterminated comment", &cfg),
             "/* unterminated comment"
         );
+    }
+
+    #[test]
+    fn pdf_wraps_preserve_structural_lines_code_and_links() {
+        let settings = IdentifierSettings {
+            flatten_newlines: true,
+            auto_split: true,
+            ..Default::default()
+        };
+        let source = "Read the docu-\nment.\n- First item\n- Second item\n1. One\n2. Two\n\n```rust\nlet user_id = 1;\n    nextStep();\n\n```\nSee https://example.org/not-\na-link\n\nNote -\ntext";
+        let expected = "Read the document.\n- First item\n- Second item\n1. One\n2. Two\n\n```rust\nlet user_id = 1;\n    nextStep();\n\n```\nSee https://example.org/not- a-link\n\nNote - text";
+        assert_eq!(prepare(source, &settings), expected);
     }
 
     #[test]

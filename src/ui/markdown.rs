@@ -886,6 +886,15 @@ fn inline_code_style(cx: &App) -> StyleRefinement {
         .bg(cx.theme().secondary)
 }
 
+fn selectable_plain(id: &str, text: SharedString) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .line_height(relative(1.6))
+        .child(SelectableText::new(SharedString::from(id.to_owned()), text))
+        .into_any_element()
+}
+
 /// Render a translation result: formatted Markdown when Markdown syntax is present,
 /// block-incremental while streaming to keep 60 Hz updates O(tail), and unified
 /// once completed for seamless cross-paragraph selection.
@@ -896,15 +905,7 @@ pub(super) fn render_result(
     cx: &App,
 ) -> AnyElement {
     if !text.is_markdown() {
-        return div()
-            .w_full()
-            .min_w_0()
-            .line_height(relative(1.6))
-            .child(SelectableText::new(
-                SharedString::from(id_prefix.to_owned()),
-                text.raw.clone(),
-            ))
-            .into_any_element();
+        return selectable_plain(id_prefix, text.raw.clone());
     }
     if streaming && !text.blocks.is_empty() {
         let style = result_text_view_style(cx);
@@ -973,7 +974,15 @@ fn markdown_view(id: String, text: SharedString, style: TextViewStyle, cx: &App)
 
 /// Render a standalone Markdown document (such as GitHub Release notes) using
 /// the same safe extensions and clickable-link behavior as translation cards.
-pub(super) fn render_markdown_document(id: &str, raw: &str, cx: &App) -> AnyElement {
+pub(super) fn render_markdown_document(
+    id: &str,
+    raw: &str,
+    local_only: bool,
+    cx: &App,
+) -> AnyElement {
+    if local_only {
+        return selectable_plain(id, raw.to_owned().into());
+    }
     let prepared: SharedString = prepare_for_render(raw).into();
     let mut style = result_text_view_style(cx);
     style.heading_base_font_size = cx.theme().font_size;

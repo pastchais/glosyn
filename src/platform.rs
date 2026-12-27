@@ -5,7 +5,64 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+#[cfg(not(test))]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOGIN: std::cell::RefCell<Option<winreg::RegValue>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn warm_graphics_driver() -> std::sync::mpsc::Sender<()> {
+    use windows::Win32::Graphics::{
+        Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_11_1,
+        },
+        Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+    };
+    let (until_window_ready, release) = std::sync::mpsc::channel();
+    let start = std::thread::Builder::new()
+        .name("graphics-warmup".into())
+        .spawn(move || {
+            let mut device = None;
+            let result = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[
+                        D3D_FEATURE_LEVEL_11_1,
+                        D3D_FEATURE_LEVEL_11_0,
+                        D3D_FEATURE_LEVEL_10_1,
+                    ]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+            };
+            if let Err(error) = result {
+                crate::diagnostics::warn(
+                    crate::diagnostics::Category::System,
+                    "graphics_warmup_failed",
+                    serde_json::json!({"reason": error.to_string()}),
+                );
+                return;
+            }
+            let _ = release.recv();
+            drop(device);
+        });
+    if let Err(error) = start {
+        crate::diagnostics::warn(
+            crate::diagnostics::Category::System,
+            "graphics_worker_failed",
+            serde_json::json!({"reason": error.to_string()}),
+        );
+    }
+    until_window_ready
+}
 
 fn login_command(
     mode: crate::config::LoginMode,
@@ -29,6 +86,20 @@ fn login_command(
     Ok(Some(command.to_reg_value()))
 }
 
+#[cfg(test)]
+fn test_login_copy(value: &Option<winreg::RegValue>) -> Option<winreg::RegValue> {
+    value.as_ref().map(|entry| winreg::RegValue {
+        bytes: entry.bytes.clone(),
+        vtype: entry.vtype.clone(),
+    })
+}
+
+#[cfg(test)]
+fn read_autostart() -> Result<Option<winreg::RegValue>, String> {
+    Ok(TEST_LOGIN.with_borrow(test_login_copy))
+}
+
+#[cfg(not(test))]
 fn read_autostart() -> Result<Option<winreg::RegValue>, String> {
     use winreg::{
         RegKey,
@@ -86,10 +157,6 @@ pub fn save_with_autostart(
     mode: Option<crate::config::LoginMode>,
     persist: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    use winreg::{
-        RegKey,
-        enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
-    };
     let Some(mode) = mode else {
         return persist();
     };
@@ -98,25 +165,38 @@ pub fn save_with_autostart(
     if previous == desired {
         return persist();
     }
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
-        .map_err(|error| format!("无法打开登录启动项：{error}"))?;
     commit_autostart(
         &previous,
         &desired,
-        |value| {
-            let result = match value {
-                Some(value) => key.set_raw_value("glosyn", value),
-                None => match key.delete_value("glosyn") {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    result => result,
-                },
-            };
-            result.map_err(|error| format!("无法更新登录启动项：{error}"))
-        },
+        write_autostart,
         verify_autostart,
         persist,
     )
+}
+
+#[cfg(test)]
+fn write_autostart(value: &Option<winreg::RegValue>) -> Result<(), String> {
+    TEST_LOGIN.set(test_login_copy(value));
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn write_autostart(value: &Option<winreg::RegValue>) -> Result<(), String> {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+    };
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .map_err(|error| format!("无法打开登录启动项：{error}"))?;
+    let result = match value {
+        Some(value) => key.set_raw_value("glosyn", value),
+        None => match key.delete_value("glosyn") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    };
+    result.map_err(|error| format!("无法更新登录启动项：{error}"))
 }
 
 /// Whether Windows apps should use their dark appearance.
@@ -2442,6 +2522,7 @@ pub enum TrayMenuAction {
     Settings,
     CheckUpdate,
     ToggleMinimal,
+    ToggleLocalOnly,
     TogglePauseSelection,
     TogglePinFollow,
     Quit,
@@ -2456,6 +2537,8 @@ pub struct TrayMenuState {
     pub update_label: Option<String>,
     pub warning: Option<String>,
     pub minimal_default: bool,
+    pub local_only: bool,
+    pub local_blocked: bool,
     pub selection_paused: bool,
     pub pin_follow_selection: bool,
 }
@@ -2470,6 +2553,7 @@ const TRAY_CMD_TRANSLATE_CLIPBOARD: u32 = 1007;
 const TRAY_CMD_TOGGLE_MINIMAL: u32 = 1008;
 const TRAY_CMD_TOGGLE_PAUSE_SELECTION: u32 = 1009;
 const TRAY_CMD_TOGGLE_PIN_FOLLOW: u32 = 1010;
+const TRAY_CMD_LOCAL_ONLY: u32 = 1011;
 
 fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
     match cmd as u32 {
@@ -2480,6 +2564,7 @@ fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
         TRAY_CMD_SETTINGS => Some(TrayMenuAction::Settings),
         TRAY_CMD_UPDATE => Some(TrayMenuAction::CheckUpdate),
         TRAY_CMD_TOGGLE_MINIMAL => Some(TrayMenuAction::ToggleMinimal),
+        TRAY_CMD_LOCAL_ONLY => Some(TrayMenuAction::ToggleLocalOnly),
         TRAY_CMD_TOGGLE_PAUSE_SELECTION => Some(TrayMenuAction::TogglePauseSelection),
         TRAY_CMD_TOGGLE_PIN_FOLLOW => Some(TrayMenuAction::TogglePinFollow),
         TRAY_CMD_QUIT => Some(TrayMenuAction::Quit),
@@ -2556,6 +2641,13 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
         let sel_text = with_hk("划词翻译", &state.selection_hotkey);
         let ocr_text = with_hk("截图翻译", &state.ocr_hotkey);
         let clipboard_text = to_wide("翻译剪贴板");
+        let local_text = to_wide(if state.local_only {
+            "结束仅本机并清空本次内容"
+        } else if state.local_blocked {
+            "本次仅本机（请先完成当前操作）"
+        } else {
+            "本次仅本机（下次查词或截图）"
+        });
         let settings_text = to_wide("偏好设置…");
         let update_text = to_wide(state.update_label.as_deref().unwrap_or("检查更新…"));
         let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
@@ -2591,6 +2683,19 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
             MF_STRING,
             TRAY_CMD_TRANSLATE_CLIPBOARD as usize,
             PCWSTR(clipboard_text.as_ptr()),
+        );
+        let local_flags = if state.local_only {
+            MF_STRING | MF_CHECKED
+        } else if state.local_blocked {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            local_flags,
+            TRAY_CMD_LOCAL_ONLY as usize,
+            PCWSTR(local_text.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -2848,6 +2953,21 @@ mod tests {
                 pixel[0] <= pixel[3] && pixel[1] <= pixel[3] && pixel[2] <= pixel[3]
             }));
         }
+    }
+
+    #[test]
+    fn autostart_test_backend_is_isolated_and_rolls_back_failed_saves() {
+        use crate::config::LoginMode;
+        check_autostart(LoginMode::Off).unwrap();
+        save_with_autostart(Some(LoginMode::Tray), || Ok(())).unwrap();
+        check_autostart(LoginMode::Tray).unwrap();
+        std::thread::spawn(|| check_autostart(LoginMode::Off).unwrap())
+            .join()
+            .unwrap();
+        assert!(save_with_autostart(Some(LoginMode::Panel), || Err("failed".into())).is_err());
+        check_autostart(LoginMode::Tray).unwrap();
+        save_with_autostart(Some(LoginMode::Off), || Ok(())).unwrap();
+        check_autostart(LoginMode::Off).unwrap();
     }
 
     #[test]

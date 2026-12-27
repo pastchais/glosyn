@@ -118,12 +118,20 @@ enum RegistrationChange {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct ResidentInput {
     selection_paused: bool,
+    local_session: Option<uuid::Uuid>,
+    local_blocked: bool,
     pinned: bool,
     recording: bool,
     pending_config: bool,
 }
 
 impl ResidentInput {
+    fn end_local_session(&mut self, id: uuid::Uuid) {
+        if self.local_session == Some(id) {
+            self.local_session = None;
+        }
+    }
+
     fn record(&mut self, recording: bool) -> Option<RegistrationChange> {
         if self.recording == recording {
             return None;
@@ -342,6 +350,9 @@ pub fn run(
                     TrayMenuAction::Settings => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
                     TrayMenuAction::CheckUpdate => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettingsAbout)?,
                     TrayMenuAction::ToggleMinimal => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::ToggleMinimal)?,
+                    TrayMenuAction::ToggleLocalOnly => {
+                        input.local_session = input.local_session.is_none().then(uuid::Uuid::new_v4);
+                    }
                     TrayMenuAction::TogglePauseSelection => {
                         input.selection_paused = !input.selection_paused;
                         send_ui(&ui_host, ResidentToUi::SelectionPaused(input.selection_paused))?;
@@ -391,19 +402,20 @@ pub fn run(
                         }
                     };
                     if let Some(command) = dispatch_badge_action(
-                        action, active.selection, tray_popup, settings.online_pronunciation, &audio_wake,
+                        action, active.selection, tray_popup, settings.online_pronunciation, input.local_session.is_some(), &audio_wake,
                     ) {
                         enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
                     }
                 }
                 Ok(Event::BadgeHover) => {
-                    if badge.is_some() && platform::badge_hover_active() && ui_host.is_none() {
+                    if input.local_session.is_none() && badge.is_some() && platform::badge_hover_active() && ui_host.is_none() {
                         let (command, prewarm) = badge_hover_start();
                         start_ui_host(&mut ui_host, &job, &event_tx, command, prewarm)?;
                     }
                 }
                 Ok(Event::Connected(connection)) => {
                     let connection = Arc::new(connection);
+                    connection.send_resident(ResidentToUi::LocalSession(input.local_session))?;
                     if let Some(host) = &mut ui_host { host.connection = Some(connection.clone()); }
                     let reader_tx = event_tx.clone();
                     std::thread::spawn(move || {
@@ -451,7 +463,9 @@ pub fn run(
                     UiToResident::CancelHotkeys => hotkeys.cancel_prepared(),
                     UiToResident::RememberSnip(region) => last_snip = Some(region),
                     UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
-                    UiToResident::TraySync { pinned, pin_follow, minimal, dark } => {
+                    UiToResident::EndLocalSession(id) => input.end_local_session(id),
+                    UiToResident::TraySync { pinned, pin_follow, minimal, dark, local_blocked } => {
+                        input.local_blocked = local_blocked;
                         input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
                         settings.pin_follow_selection = pin_follow;
                         settings.minimal_translation = minimal;
@@ -479,6 +493,7 @@ pub fn run(
                 },
                 Ok(Event::Disconnected) => {
                     hotkeys.cancel_prepared();
+                    input.local_blocked = false;
                     registration = input.host_hidden();
                     if let Some(mut host) = ui_host.take() {
                         if !host.expected_exit {
@@ -521,6 +536,17 @@ pub fn run(
                     event_tx.send(Event::Wakeup(action));
                 }
             },
+        }
+        if previous_input.local_session != input.local_session {
+            audio::stop(None);
+            dismiss_badge(&mut badge, &trigger_handle);
+            if previous_input.local_session.is_some()
+                && let Some(host) = &mut ui_host
+            {
+                host.pending.retain(|command| !command.carries_query());
+            }
+            changed |= updates.pause_network(&mut update_state, input.local_session.is_some());
+            send_ui(&ui_host, ResidentToUi::LocalSession(input.local_session))?;
         }
         if let Some(request) = update_request {
             let installing = matches!(request, session::Request::Install { .. });
@@ -627,17 +653,23 @@ pub(crate) fn dispatch_badge_action(
     selection: BadgeSelection,
     owner: isize,
     online: bool,
+    local_only: bool,
     wake: &Wake,
 ) -> Option<ResidentToUi> {
     if !selection.is_current() {
         return None;
+    }
+    if local_only && action == BadgeAction::Lookup {
+        return Some(ResidentToUi::TranslateBadge(selection));
     }
     if let Some(command) = badge_ui_command(action, &selection) {
         return Some(command);
     }
     let wake = wake.clone();
     std::thread::spawn(move || {
-        if let Err(error) = local_badge_action(action, selection, owner, online, wake) {
+        if let Err(error) =
+            local_badge_action(action, selection, owner, online && !local_only, wake)
+        {
             platform::show_error(&error);
         }
     });
@@ -798,7 +830,7 @@ fn enqueue_ui_command(
 
 fn send_ui(ui_host: &Option<UiHost>, command: ResidentToUi) -> Result<(), String> {
     if let Some(host) = ui_host
-        && host.ready
+        && (host.ready || matches!(command, ResidentToUi::LocalSession(_)))
         && !host.expected_exit
         && let Some(connection) = &host.connection
     {
@@ -877,7 +909,10 @@ fn start_ui_host(
         expected_exit: false,
         started_at: Instant::now(),
         accept_thread: Some((server, accept_thread)),
-        pending: VecDeque::from([command]),
+        pending: match command {
+            ResidentToUi::OpenPanel | ResidentToUi::OpenSettings => VecDeque::new(),
+            command => VecDeque::from([command]),
+        },
     });
     Ok(())
 }
@@ -918,6 +953,8 @@ fn build_tray_state(
         update_label,
         warning: hotkeys.errors.first().cloned(),
         minimal_default: settings.minimal_translation,
+        local_only: input.local_session.is_some(),
+        local_blocked: input.local_blocked,
         selection_paused: input.selection_paused,
         pin_follow_selection: settings.pin_follow_selection,
     }
@@ -1090,6 +1127,20 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_session_rejects_a_previous_panels_delayed_close() {
+        let first = uuid::Uuid::new_v4();
+        let next = uuid::Uuid::new_v4();
+        let mut input = ResidentInput {
+            local_session: Some(next),
+            ..Default::default()
+        };
+        input.end_local_session(first);
+        assert_eq!(input.local_session, Some(next));
+        input.end_local_session(next);
+        assert!(input.local_session.is_none());
+    }
 
     #[test]
     fn recording_releases_once_and_recovers_on_resume_or_host_loss() {

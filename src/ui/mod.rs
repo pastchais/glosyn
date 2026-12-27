@@ -39,6 +39,7 @@ pub struct Panel {
     mini_drag_from_bar: bool,
     show_cheatsheet: bool,
     style_bar_expanded: bool,
+    naming_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     copy_feedback_until: HashMap<String, Instant>,
     snip_edit: snip::SnipEdit,
     focus: FocusHandle,
@@ -50,6 +51,7 @@ pub struct Panel {
     expanded_senses: HashSet<String>,
     expanded_refine: Option<(crate::translate::Service, u64)>,
     expanded_release_notes: bool,
+    update_advanced: bool,
     expanded_custom_style: Option<uuid::Uuid>,
     expanded_scene_rule: Option<uuid::Uuid>,
     selected_card: Option<usize>,
@@ -369,6 +371,7 @@ impl Panel {
             mini_drag_from_bar: false,
             show_cheatsheet: false,
             style_bar_expanded: false,
+            naming_focus: Default::default(),
             copy_feedback_until: HashMap::new(),
             snip_edit: snip::SnipEdit::default(),
             focus,
@@ -380,6 +383,7 @@ impl Panel {
             expanded_senses: HashSet::new(),
             expanded_refine: None,
             expanded_release_notes: false,
+            update_advanced: false,
             expanded_custom_style: None,
             expanded_scene_rule: None,
             selected_card: None,
@@ -436,6 +440,10 @@ impl Panel {
         m: &GlosynApp,
         source: &str,
     ) -> (Vec<(String, String)>, Vec<String>) {
+        if m.local_only() {
+            self.suggestion_cache = None;
+            return (Vec::new(), Vec::new());
+        }
         let trimmed = source.trim();
         let loaded = self.dictionary_ready
             || m.minimal.dictionary.is_some()
@@ -1153,7 +1161,7 @@ impl Panel {
                     "flashcard",
                     plain_text(&text),
                     crate::audio::VoiceAccent::Auto,
-                    m.settings.online_pronunciation,
+                    m.online_pronunciation(),
                     m.wake.clone(),
                 );
             }
@@ -1410,6 +1418,13 @@ impl Panel {
                     m.set_temp_llm_profile(&profile);
                 } else if alt_only && key_is("o") && m.can_show_snip_overlay() {
                     m.show_snip_overlay();
+                } else if alt_only
+                    && key_is("n")
+                    && !m.replacing()
+                    && !m.settings.copy_formats.is_empty()
+                    && !m.bubble.source.is_empty()
+                {
+                    m.bubble.naming_requested = !m.bubble.naming_requested;
                 } else if alt_only && key_is("s") {
                     speak_primary(m);
                 } else if ctrl_only && key_is("d") {
@@ -1581,10 +1596,11 @@ fn selected_card_copy_text(
 }
 
 fn llm_style_available(m: &GlosynApp) -> bool {
-    m.settings
-        .services
-        .active()
-        .any(|service| service.supports_polish())
+    !m.local_only()
+        && m.settings
+            .services
+            .active()
+            .any(|service| service.supports_polish())
 }
 
 fn spoken_card_text(card: &crate::app::CardState) -> String {
@@ -1649,7 +1665,7 @@ fn speak_primary(m: &mut GlosynApp) {
         &id,
         text,
         crate::audio::VoiceAccent::Auto,
-        m.settings.online_pronunciation,
+        m.online_pronunciation(),
         m.wake.clone(),
     );
 }
@@ -1668,14 +1684,10 @@ fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
         return Some(true);
     }
     if history {
-        if m.replacement_writing() {
+        if m.local_only() || m.replacement_writing() {
             return Some(false);
         }
-        m.bubble.show_services = false;
-        if m.mode == Mode::Minimal {
-            m.expand_minimal_to_bubble();
-        }
-        m.bubble.show_history = !m.bubble.show_history;
+        m.toggle_history();
         return Some(true);
     }
 
@@ -1893,7 +1905,7 @@ fn speak_button(
 ) -> Button {
     let text = text.into();
     let wake = m.wake.clone();
-    let online = m.settings.online_pronunciation;
+    let online = m.online_pronunciation();
     let playing = crate::audio::is_playing(&id);
     tool(
         id.clone(),

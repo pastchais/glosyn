@@ -151,6 +151,7 @@ impl Panel {
             let version = state.version.clone();
             let from = state.from_version.clone();
             let notes = state.notes.clone();
+            let local_only = m.local_only();
             let scroll = scroll.clone();
             let title_row = row()
                 .min_w_0()
@@ -173,6 +174,7 @@ impl Panel {
                 .child(div().flex_1().min_w_0().child(close_hint(cx)))
                 .child(
                     command("whats-new-dialog-github", "GitHub 发布记录")
+                        .disabled(m.local_only())
                         .ghost()
                         .flex_shrink_0()
                         .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),
@@ -223,6 +225,7 @@ impl Panel {
                             .child(markdown::render_markdown_document(
                                 "whats-new-dialog-notes",
                                 &notes,
+                                local_only,
                                 cx,
                             )),
                     )
@@ -293,6 +296,7 @@ impl Panel {
                             .child(markdown::render_markdown_document(
                                 "whats-new-notes",
                                 &notes,
+                                m.local_only(),
                                 cx,
                             )),
                     )
@@ -311,6 +315,7 @@ impl Panel {
                     .child(div().flex_1().min_w_0().child(close_hint(cx)))
                     .child(
                         command("whats-new-github", "GitHub 发布记录")
+                            .disabled(m.local_only())
                             .ghost()
                             .flex_shrink_0()
                             .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL)),

@@ -32,6 +32,8 @@ use crate::updater::session::{
     self, Event as UpdateEvent, InstallIntent, Request as UpdateRequest,
 };
 
+mod local;
+pub(crate) use local::LOCAL_LOOKUP_MISS;
 mod replacement;
 mod snip;
 
@@ -162,6 +164,7 @@ pub struct CardState {
     reverse_lookup_pending: bool,
     pub service: Service,
     pub run_id: u64,
+    pub glossary_matches: usize,
     pub text: String,
     pub streaming: bool,
     pub error: Option<String>,
@@ -184,6 +187,7 @@ impl CardState {
             refinement: None,
             service,
             run_id: 0,
+            glossary_matches: 0,
             text: String::new(),
             streaming: false,
             error: None,
@@ -256,6 +260,8 @@ pub struct BubbleState {
     pub focus_composer: bool,
     pub recognizing: bool,
     pub local_ocr: bool,
+    pub from_ocr: bool,
+    pub naming_requested: bool,
     pub lexical: Option<translate::DictionaryEntry>,
     /// Temporary translation style override for the active Bubble session (`None` uses Settings default).
     pub llm_profile_override: Option<String>,
@@ -302,7 +308,6 @@ pub struct MinimalState {
     pub pinned: bool,
     pub dictionary: Option<translate::DictionaryEntry>,
     pub service: Option<Service>,
-    pub elapsed: Option<Duration>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,6 +507,12 @@ pub struct Notice {
     pub text: String,
     pub error: bool,
     pub expires: Instant,
+    pub(crate) undo_term: Option<Box<TermUndo>>,
+}
+
+pub(crate) struct TermUndo {
+    saved: (String, usize),
+    draft: Option<(Arc<()>, String, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -585,10 +596,14 @@ pub enum AppEvent {
     Update(UpdateEvent),
     WindowProbeFinished(Result<String, String>),
     AnkiTested {
+        generation: u64,
         endpoint: String,
         result: Result<crate::anki::AnkiConnectionInfo, String>,
     },
-    AnkiSynced(Result<crate::anki::AnkiSyncSummary, String>),
+    AnkiSynced {
+        generation: u64,
+        result: Result<crate::anki::AnkiSyncSummary, String>,
+    },
     Wakeup {
         open_settings: bool,
     },
@@ -596,6 +611,7 @@ pub enum AppEvent {
         menu: bool,
     },
     ResidentCommand(ResidentToUi),
+    LocalCommand(uuid::Uuid, ResidentToUi),
 }
 
 enum TrayEvent {
@@ -720,10 +736,15 @@ pub struct GlosynApp {
     pub quitting: bool,
     translation_handles: HashMap<Service, tokio::task::JoinHandle<()>>,
     lexical_handle: Option<tokio::task::JoinHandle<()>>,
+    prewarm_handle: Option<tokio::task::JoinHandle<()>>,
+    auxiliary_requests: Vec<tokio::task::JoinHandle<()>>,
+    local_session: Option<uuid::Uuid>,
+    history_before_local: Option<Box<HistoryEntry>>,
     updates: Option<session::Session>,
     pub(crate) panel_blocker: Option<&'static str>,
     pub probe_running: bool,
     pub probe_status: Option<String>,
+    anki_generation: u64,
     pub anki_testing: bool,
     pub anki_syncing: bool,
     pub anki_status: Option<(bool, String)>,
@@ -739,6 +760,7 @@ pub struct GlosynApp {
     pub selection_paused: bool,
     pub whats_new: Option<WhatsNewState>,
     pub last_snip_region: Option<LastSnipRegion>,
+    previous_snip_region: Option<LastSnipRegion>,
     ocr_prefer_minimal: Option<bool>,
     ocr_from_clipboard: bool,
     ocr_languages_cache: std::cell::RefCell<Option<Vec<(String, String)>>>,
@@ -767,14 +789,6 @@ fn build_app_runtime() -> Option<tokio::runtime::Runtime> {
         .ok()
 }
 
-fn initial_history(hidden: bool) -> (HistoryStore, bool) {
-    if hidden {
-        (HistoryStore::default(), false)
-    } else {
-        (HistoryStore::load(), true)
-    }
-}
-
 impl GlosynApp {
     pub(crate) fn ensure_history_loaded(&mut self) {
         if self.history_loaded {
@@ -796,14 +810,16 @@ impl GlosynApp {
         settings: Settings,
         settings_existed: bool,
         connection: Arc<PipeConnection>,
-        prewarm: bool,
+        hidden: bool,
+        local_session: Option<uuid::Uuid>,
     ) -> Self {
-        Self::new_inner(
-            wake,
-            settings,
-            settings_existed,
-            Some((connection, prewarm)),
-        )
+        let mut app = Self::new_inner(wake, settings, settings_existed, Some((connection, hidden)));
+        app.set_local_session(local_session);
+        app.listen_to_resident();
+        if app.mode == Mode::Bubble {
+            app.show_bubble(None);
+        }
+        app
     }
 
     fn new_inner(
@@ -823,17 +839,11 @@ impl GlosynApp {
             }),
         );
         let credentials = Credentials::load(&settings.services);
-        let prewarm = ui_host.as_ref().is_some_and(|(_, prewarm)| *prewarm);
-        let hidden =
-            std::env::args().any(|arg| arg == "--hidden" || arg == "--hidden-prewarm") || prewarm;
-        let (history, history_loaded) = initial_history(hidden);
+        let hidden = ui_host.as_ref().map_or_else(
+            || std::env::args_os().any(|arg| arg == "--hidden" || arg == "--hidden-prewarm"),
+            |(_, hidden)| *hidden,
+        );
         let start_settings = std::env::args().any(|arg| arg == "--settings");
-        // Defer spawning Tokio worker threads when starting hidden in the tray
-        // so background idle memory and OS thread count stay minimal.
-        let runtime = (!hidden).then(build_app_runtime).flatten();
-        if let Some(rt) = &runtime {
-            audio::set_runtime_handle(rt.handle().clone());
-        }
         let (run_tx, run_rx) = unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
         let (tray_tx, tray_rx) = crossbeam_unbounded();
@@ -955,8 +965,8 @@ impl GlosynApp {
         let mut app = Self {
             settings,
             credentials,
-            history: Arc::new(history),
-            history_loaded,
+            history: Arc::default(),
+            history_loaded: false,
             history_dirty: false,
             history_writer: None,
             deferred_flashcard_reviews: Vec::new(),
@@ -988,7 +998,7 @@ impl GlosynApp {
             dark,
             hotkey_errors,
             autostart_error,
-            runtime,
+            runtime: None,
             lazy_runtime: true,
             wake,
             ui_host: ui_host.map(|(connection, _)| connection),
@@ -1025,10 +1035,15 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
+            prewarm_handle: None,
+            auxiliary_requests: Vec::new(),
+            local_session: None,
+            history_before_local: None,
             updates,
             panel_blocker: None,
             probe_running: false,
             probe_status: None,
+            anki_generation: 0,
             anki_testing: false,
             anki_syncing: false,
             anki_status: None,
@@ -1043,6 +1058,7 @@ impl GlosynApp {
             selection_paused: false,
             whats_new: None,
             last_snip_region: None,
+            previous_snip_region: None,
             ocr_prefer_minimal: None,
             ocr_from_clipboard: false,
             ocr_languages_cache: std::cell::RefCell::new(None),
@@ -1050,24 +1066,19 @@ impl GlosynApp {
         app.bubble.target_lang = app.settings.reading_language().into();
         app.bubble.focus_composer = !hidden && !start_settings;
         app.bootstrap_release_notes(settings_existed, hidden, start_settings);
-        if let Some(err) = app.history.load_error() {
-            app.notify(err.to_owned(), true);
-        } else if let Some(error) = &app.autostart_error {
+        if let Some(error) = &app.autostart_error {
             app.notify(error.clone(), true);
         } else if let Some(warning) = app.hotkey_errors.first() {
             app.notify(warning.clone(), true);
         }
         if start_settings {
+            app.ensure_history_loaded();
             let ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Hidden);
             let languages = ui.ocr_languages.clone();
             *app.ocr_languages_cache.borrow_mut() = Some(languages);
             app.settings_ui = Some(ui);
         }
         app.install_badge_click_handler();
-        if prewarm {
-            app.prewarm_engines();
-        }
-        app.listen_to_resident();
         app
     }
 
@@ -1085,12 +1096,20 @@ impl GlosynApp {
         }
         let event_tx = self.event_tx.clone();
         let wake = self.wake.clone();
+        let mut session = self.local_session;
         std::thread::spawn(move || {
             while let Ok((Some(mut command), _)) = connection.receive() {
                 if let Some(selection) = command.selection_mut() {
                     selection.local_foreground_epoch = trigger::foreground_epoch();
                 }
-                if event_tx.send(AppEvent::ResidentCommand(command)).is_err() {
+                if let ResidentToUi::LocalSession(next) = &command {
+                    session = *next;
+                }
+                let event = match session {
+                    Some(id) if command.carries_query() => AppEvent::LocalCommand(id, command),
+                    _ => AppEvent::ResidentCommand(command),
+                };
+                if event_tx.send(event).is_err() {
                     break;
                 }
                 wake.send();
@@ -1133,6 +1152,14 @@ impl GlosynApp {
     }
 
     pub(crate) fn prewarm_engines(&mut self) {
+        if self.local_only()
+            || self
+                .prewarm_handle
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
         let Some(service) = providers::prewarm_target(&self.settings, &self.credentials) else {
             return;
         };
@@ -1144,9 +1171,9 @@ impl GlosynApp {
         }
         let settings = self.settings.clone();
         let creds = self.credentials.clone();
-        runtime.spawn(async move {
+        self.prewarm_handle = Some(runtime.spawn(async move {
             providers::prewarm_engine(service, &settings, &creds).await;
-        });
+        }));
     }
 
     pub(crate) fn is_ui_host(&self) -> bool {
@@ -1270,10 +1297,15 @@ impl GlosynApp {
             quitting: false,
             translation_handles: HashMap::new(),
             lexical_handle: None,
+            prewarm_handle: None,
+            auxiliary_requests: Vec::new(),
+            local_session: None,
+            history_before_local: None,
             updates,
             panel_blocker: None,
             probe_running: false,
             probe_status: None,
+            anki_generation: 0,
             anki_testing: false,
             anki_syncing: false,
             anki_status: None,
@@ -1288,6 +1320,7 @@ impl GlosynApp {
             selection_paused: false,
             whats_new: None,
             last_snip_region: None,
+            previous_snip_region: None,
             ocr_prefer_minimal: None,
             ocr_from_clipboard: false,
             ocr_languages_cache: std::cell::RefCell::new(None),
@@ -1744,7 +1777,22 @@ impl GlosynApp {
         true
     }
 
+    pub(crate) fn toggle_history(&mut self) {
+        if self.local_only() || self.replacement_writing() {
+            return;
+        }
+        self.ensure_history_loaded();
+        self.bubble.show_services = false;
+        if self.mode == Mode::Minimal {
+            self.expand_minimal_to_bubble();
+        }
+        self.bubble.show_history = !self.bubble.show_history;
+    }
+
     pub fn load_history_entry(&mut self, entry: HistoryEntry) {
+        if self.local_only() {
+            return;
+        }
         self.ensure_history_loaded();
         if !self.abort_translations() {
             return;
@@ -1762,6 +1810,8 @@ impl GlosynApp {
         self.bubble.cards = vec![card];
         self.bubble.source = entry.source;
         self.bubble.local_ocr = false;
+        self.bubble.from_ocr = false;
+        self.bubble.naming_requested = false;
         self.bubble.detected.clear();
         self.bubble.source_mixed = langdetect::is_mixed_language(&self.bubble.source);
         self.bubble.auto_rerouted = false;
@@ -1788,6 +1838,10 @@ impl GlosynApp {
     }
 
     pub fn toggle_current_star(&mut self) {
+        if self.local_only() {
+            self.notify("本次仅本机，已暂停收藏。".into(), false);
+            return;
+        }
         self.ensure_history_loaded();
         let src = self.bubble.source.trim().to_owned();
         if src.is_empty() {
@@ -1968,6 +2022,7 @@ impl GlosynApp {
             selection,
             self.tray_popup_hwnd,
             self.settings.online_pronunciation,
+            self.local_only(),
             &self.wake,
         ) {
             self.handle_app_event(AppEvent::ResidentCommand(command));
@@ -2008,6 +2063,8 @@ impl GlosynApp {
         self.minimal = MinimalState::default();
         self.bubble.source.clear();
         self.bubble.local_ocr = false;
+        self.bubble.from_ocr = false;
+        self.bubble.naming_requested = false;
         self.bubble.cards.clear();
         self.bubble.lexical = None;
         self.bubble.dirty = false;
@@ -2030,6 +2087,8 @@ impl GlosynApp {
         }
         self.invalidate_capture();
         self.bubble.source = text;
+        self.bubble.naming_requested = false;
+        self.bubble.from_ocr = self.bubble.local_ocr;
         self.bubble.cards.clear();
         self.bubble.lexical = None;
         self.bubble.detected.clear();
@@ -2191,6 +2250,7 @@ impl GlosynApp {
             self.window_position = position_bubble(w, self.bubble_height.clamp(110.0, max_h));
             self.set_mode(Mode::Bubble);
         } else {
+            self.end_local_session();
             self.set_mode(Mode::Hidden);
         }
     }
@@ -2341,7 +2401,9 @@ impl GlosynApp {
             anchor_logical: (anchor_logical.x, anchor_logical.y),
             text_only: self.snip.text_only,
         };
-        self.send_resident(UiToResident::RememberSnip(region.clone()));
+        if !self.local_only() {
+            self.send_resident(UiToResident::RememberSnip(region.clone()));
+        }
         self.last_snip_region = Some(region);
     }
 
@@ -2577,10 +2639,7 @@ impl GlosynApp {
         if !matches!(mode, Mode::Bubble | Mode::Minimal) {
             self.clear_snip_overlay();
         }
-        if matches!(
-            mode,
-            Mode::Bubble | Mode::Minimal | Mode::Settings | Mode::WhatsNew
-        ) {
+        if mode == Mode::Settings {
             self.ensure_history_loaded();
         }
         self.bubble.composing = false;
@@ -2645,6 +2704,10 @@ impl GlosynApp {
         self.restore_focus = self.mode != Mode::Badge && !self.suppress_focus_restore_once;
         self.suppress_focus_restore_once = false;
         self.bubble.llm_profile_override = None;
+        if self.local_only() && matches!(self.mode, Mode::Bubble | Mode::Minimal) {
+            self.end_local_session();
+            return;
+        }
         self.set_mode(Mode::Hidden);
     }
 
@@ -2670,6 +2733,8 @@ impl GlosynApp {
             self.minimal = MinimalState::default();
             self.bubble.source = text;
             self.bubble.local_ocr = false;
+            self.bubble.from_ocr = false;
+            self.bubble.naming_requested = false;
             self.bubble.cards.clear();
             self.bubble_height = 156.0;
             if self.bubble.source.trim().is_empty() {
@@ -2704,6 +2769,7 @@ impl GlosynApp {
         if let Some(text) = self.minimal.ocr_text.take() {
             self.bubble.source = text;
             self.bubble.local_ocr = true;
+            self.bubble.from_ocr = true;
         }
         self.bubble.pinned = self.minimal.pinned;
         self.bubble.recognizing = self.minimal.recognizing;
@@ -2779,6 +2845,8 @@ impl GlosynApp {
         self.sync_system_theme();
         self.remember_foreground();
         self.refresh_active_scene();
+        self.bubble.from_ocr = false;
+        self.bubble.naming_requested = false;
         let in_place = std::mem::take(&mut self.snip.anchor_in_place);
         self.bubble.recognizing = false;
         self.minimal.recognizing = false;
@@ -2843,6 +2911,8 @@ impl GlosynApp {
         self.bubble.source_lang = "auto".into();
         self.bubble.target_lang_manual = false;
         self.bubble.source.clone_from(&trimmed);
+        self.bubble.from_ocr = false;
+        self.bubble.naming_requested = false;
         if self.mode == Mode::Minimal {
             self.minimal.pinned = true;
             self.minimal.loading = true;
@@ -3023,6 +3093,11 @@ impl GlosynApp {
         let resolved_target = self
             .settings
             .translation_target(direction, effective_requested);
+        if self.local_only() {
+            self.lookup_local(prepared, resolved_target, display_detected, source_mixed);
+            return;
+        }
+        self.ensure_history_loaded();
         if !preview {
             diagnostics::info(
                 diagnostics::Category::Translate,
@@ -3113,6 +3188,7 @@ impl GlosynApp {
                 }
             }
             card.run_id = run_id;
+            card.glossary_matches = service.glossary_matches(&req.text, &run_settings.glossary);
             card.streaming = true;
             card.started_at = Some(Instant::now());
             if force {
@@ -3160,6 +3236,7 @@ impl GlosynApp {
             {
                 let mut card = CardState::new(first);
                 card.run_id = run_id;
+                card.glossary_matches = first.glossary_matches(&req.text, &run_settings.glossary);
                 card.streaming = true;
                 card.started_at = Some(Instant::now());
                 card.query = Some(QueryKey::new(&req, first, &run_settings));
@@ -3319,6 +3396,9 @@ impl GlosynApp {
         segment: &translate::bilingual::BilingualSegment,
         operation: translate::bilingual::SegmentOperation,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<String, String>>> {
+        if !self.permit_network() {
+            return None;
+        }
         let runtime = match self.ensure_runtime() {
             Some(runtime) => runtime,
             None => {
@@ -3332,7 +3412,7 @@ impl GlosynApp {
         let key = key.clone();
         let segment = segment.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let result = translate::bilingual::run_segment_operation(
                 &settings,
                 &credentials,
@@ -3342,11 +3422,14 @@ impl GlosynApp {
             )
             .await;
             let _ = tx.send(result);
-        });
+        }));
         Some(rx)
     }
 
     pub fn refine_card(&mut self, service: Service, instruction: String) {
+        if !self.permit_network() {
+            return;
+        }
         let instruction = instruction.trim();
         if instruction.is_empty()
             || !service.supports_polish()
@@ -3437,6 +3520,7 @@ impl GlosynApp {
             previous.abort();
         }
         *card = CardState::new(service);
+        card.glossary_matches = service.glossary_matches(&request.source, &self.settings.glossary);
         card.refinement = Some(request);
         card.run_id = run_id;
         card.streaming = true;
@@ -3445,6 +3529,10 @@ impl GlosynApp {
     }
 
     pub fn retry_card(&mut self, service: Service) {
+        if self.local_only() {
+            self.submit();
+            return;
+        }
         if let Some(request) = self
             .bubble
             .cards
@@ -3512,6 +3600,7 @@ impl GlosynApp {
         self.next_run_id += 1;
         *card = CardState::new(service);
         card.run_id = run_id;
+        card.glossary_matches = service.glossary_matches(&req.text, &self.settings.glossary);
         card.streaming = true;
         card.started_at = Some(Instant::now());
         if let Some(handle) = previous_handle {
@@ -3645,6 +3734,10 @@ impl GlosynApp {
         source: &str,
         target: &str,
     ) -> bool {
+        if self.local_only() {
+            self.notify("本次仅本机，已暂停记术语。".into(), false);
+            return false;
+        }
         if self.mode != Mode::Bubble
             || self.bubble.dirty
             || self.replacing()
@@ -3704,6 +3797,12 @@ impl GlosynApp {
             self.notify("设置草稿已包含该原词，请先处理草稿。".into(), true);
             return false;
         }
+        let previous_len = self.settings.glossary.len();
+        let draft_len = self
+            .settings_ui
+            .as_ref()
+            .filter(|ui| ui.draft.glossary != self.settings.glossary)
+            .map(|ui| ui.draft.glossary.len());
         if !self.save_quick_setting(|settings| {
             if !settings.glossary.is_empty() && !settings.glossary.ends_with('\n') {
                 settings.glossary.push('\n');
@@ -3712,8 +3811,55 @@ impl GlosynApp {
         }) {
             return false;
         }
-        self.notify("已加入术语表，下次翻译时生效。".into(), false);
+        self.notify("已记术语，下次翻译时生效。".into(), false);
+        if let Some(notice) = &mut self.notice {
+            notice.undo_term = Some(Box::new(TermUndo {
+                saved: (self.settings.glossary.clone(), previous_len),
+                draft: self
+                    .settings_ui
+                    .as_ref()
+                    .zip(draft_len)
+                    .map(|(ui, len)| (ui.session.clone(), ui.draft.glossary.clone(), len)),
+            }));
+        }
         true
+    }
+
+    pub(crate) fn undo_result_term(&mut self) {
+        if self.local_only() {
+            return;
+        }
+        let Some(undo) = self
+            .notice
+            .as_mut()
+            .and_then(|notice| notice.undo_term.take())
+        else {
+            return;
+        };
+        let (draft, draft_len) = match (&self.settings_ui, &undo.draft) {
+            (Some(ui), Some((session, text, len))) if Arc::ptr_eq(&ui.session, session) => {
+                (text, *len)
+            }
+            _ => (&undo.saved.0, undo.saved.1),
+        };
+        if self.settings.glossary != undo.saved.0
+            || self.settings_ui.as_ref().is_some_and(|ui| {
+                ui.draft.glossary != *draft || ui.original_draft.glossary != undo.saved.0
+            })
+        {
+            self.notify("术语表已修改，请在设置中核对。".into(), true);
+            return;
+        }
+        if self.save_quick_setting(|settings| {
+            if settings.glossary == undo.saved.0 {
+                settings.glossary.truncate(undo.saved.1);
+            }
+        }) {
+            if let Some(ui) = &mut self.settings_ui {
+                ui.draft.glossary = draft[..draft_len].to_owned();
+            }
+            self.notify("已撤销本次记术语。".into(), false);
+        }
     }
 
     pub fn toggle_service_enabled(&mut self, name: &str) -> bool {
@@ -3755,15 +3901,19 @@ impl GlosynApp {
             self.notify(error, true);
             return false;
         }
-        self.clear_replacement_back_translation();
         self.active_run = None;
+        self.cancel_translation_tasks();
+        true
+    }
+
+    fn cancel_translation_tasks(&mut self) {
+        self.clear_replacement_back_translation();
         for (_, handle) in self.translation_handles.drain() {
             handle.abort();
         }
         if let Some(lex) = self.lexical_handle.take() {
             lex.abort();
         }
-        true
     }
 
     fn reject_translation(&mut self, message: String) {
@@ -3859,6 +4009,7 @@ impl GlosynApp {
         let query = QueryKey::new(&run.request, service, &run.settings);
         let mut card = CardState::new(service);
         card.run_id = run_id;
+        card.glossary_matches = service.glossary_matches(&run.request.text, &run.settings.glossary);
         card.streaming = true;
         card.started_at = Some(Instant::now());
         card.query = Some(query);
@@ -4141,6 +4292,9 @@ impl GlosynApp {
     }
 
     fn spawn_run_services(&mut self, services: Vec<Service>) {
+        if self.local_only() {
+            return;
+        }
         if services.is_empty() {
             return;
         }
@@ -4174,6 +4328,7 @@ impl GlosynApp {
             {
                 let mut card = CardState::new(service);
                 card.run_id = run_id;
+                card.glossary_matches = service.glossary_matches(&req.text, &settings.glossary);
                 card.query = Some(key);
                 let insert_at = self
                     .bubble
@@ -4217,6 +4372,7 @@ impl GlosynApp {
         for (service, key) in &misses {
             let mut card = CardState::new(*service);
             card.run_id = run_id;
+            card.glossary_matches = service.glossary_matches(&req.text, &settings.glossary);
             card.streaming = true;
             card.started_at = Some(Instant::now());
             card.query = Some(*key);
@@ -4346,28 +4502,28 @@ impl GlosynApp {
         }
     }
 
-    fn enqueue_history(&mut self) -> Result<(), String> {
-        self.ensure_history_loaded();
+    fn current_history_entry(&self) -> Option<HistoryEntry> {
         if !self.history_dirty || !self.settings.history_enabled || self.bubble.dirty {
+            return None;
+        }
+        let run = self.active_run.as_ref()?;
+        if run.history_removed || !run.settings.history_enabled {
+            return None;
+        }
+        self.current_entry(&run.source, &run.source_lang, &run.target_lang)
+    }
+
+    fn enqueue_history(&mut self) -> Result<(), String> {
+        if self.local_only() || (!self.history_dirty && self.history_before_local.is_none()) {
             return Ok(());
         }
         if self.history_busy {
             return Err("正在保存历史，请稍候。".into());
         }
-        let Some(run) = &self.active_run else {
-            self.history_dirty = false;
-            return Ok(());
-        };
-        if run.history_removed || !run.settings.history_enabled {
-            self.history_dirty = false;
-            return Ok(());
+        self.resume_previous_history()?;
+        if let Some(entry) = self.current_history_entry() {
+            self.ensure_history_writer()?.record(entry)?;
         }
-        let Some(entry) = self.current_entry(&run.source, &run.source_lang, &run.target_lang)
-        else {
-            self.history_dirty = false;
-            return Ok(());
-        };
-        self.ensure_history_writer()?.record(entry)?;
         self.history_dirty = false;
         Ok(())
     }
@@ -4477,6 +4633,10 @@ impl GlosynApp {
         if self.update_state.blocks_work() || self.history_busy {
             return false;
         }
+        if let Err(error) = self.resume_previous_history() {
+            self.show_update_error(error);
+            return false;
+        }
         if !self.abort_translations() {
             if !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings) {
                 self.show_bubble(None);
@@ -4529,7 +4689,7 @@ impl GlosynApp {
     }
 
     pub fn test_anki_connection(&mut self) {
-        if self.anki_testing || !self.visible_anki_settings().enabled {
+        if !self.permit_network() || self.anki_testing || !self.visible_anki_settings().enabled {
             return;
         }
         let Some(runtime) = self.ensure_runtime() else {
@@ -4542,17 +4702,22 @@ impl GlosynApp {
         self.anki_testing = true;
         self.anki_status = None;
         self.anki_connection = None;
+        let generation = self.anki_generation;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let result = crate::anki::test_connection(&endpoint, &model).await;
-            let _ = tx.send(AppEvent::AnkiTested { endpoint, result });
+            let _ = tx.send(AppEvent::AnkiTested {
+                generation,
+                endpoint,
+                result,
+            });
             wake.send();
-        });
+        }));
     }
 
     fn can_sync_anki(&mut self) -> bool {
-        if self.anki_syncing || !self.settings.anki.enabled {
+        if !self.permit_network() || self.anki_syncing || !self.settings.anki.enabled {
             return false;
         }
         if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
@@ -4575,14 +4740,15 @@ impl GlosynApp {
         let include_context = self.settings.context_vocab_enabled;
         let history = self.history.clone();
         self.anki_syncing = true;
+        let generation = self.anki_generation;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let entries = history.entries.iter().map(Arc::as_ref);
             let result = crate::anki::sync_entries(&cfg, entries, include_context).await;
-            let _ = tx.send(AppEvent::AnkiSynced(result));
+            let _ = tx.send(AppEvent::AnkiSynced { generation, result });
             wake.send();
-        });
+        }));
     }
 
     pub fn send_entry_to_anki(&mut self, entry: crate::history::HistoryEntry) {
@@ -4596,13 +4762,14 @@ impl GlosynApp {
         let cfg = self.settings.anki.clone();
         let include_context = self.settings.context_vocab_enabled;
         self.anki_syncing = true;
+        let generation = self.anki_generation;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let result = crate::anki::sync_single_entry(&cfg, &entry, include_context).await;
-            let _ = tx.send(AppEvent::AnkiSynced(result));
+            let _ = tx.send(AppEvent::AnkiSynced { generation, result });
             wake.send();
-        });
+        }));
     }
 
     pub fn update_entry_in_anki(&mut self, entry: crate::history::HistoryEntry) {
@@ -4616,13 +4783,14 @@ impl GlosynApp {
         let cfg = self.settings.anki.clone();
         let include_context = self.settings.context_vocab_enabled;
         self.anki_syncing = true;
+        let generation = self.anki_generation;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let result = crate::anki::update_single_entry(&cfg, &entry, include_context).await;
-            let _ = tx.send(AppEvent::AnkiSynced(result));
+            let _ = tx.send(AppEvent::AnkiSynced { generation, result });
             wake.send();
-        });
+        }));
     }
 
     fn ensure_translation_cache_loaded(&mut self) {
@@ -4679,7 +4847,10 @@ impl GlosynApp {
     }
 
     fn persist_translation_cache_on_exit(&mut self) {
-        if !self.settings.disk_cache_active() || !self.translation_cache.is_dirty() {
+        if self.local_only()
+            || !self.settings.disk_cache_active()
+            || !self.translation_cache.is_dirty()
+        {
             return;
         }
         let path = config::translation_cache_path();
@@ -4817,10 +4988,11 @@ impl GlosynApp {
             AppEvent::Update(_) => true,
             AppEvent::WindowProbeFinished(_) => self.probe_running,
             AppEvent::AnkiTested { .. } => self.anki_testing,
-            AppEvent::AnkiSynced(_) => self.anki_syncing,
+            AppEvent::AnkiSynced { .. } => self.anki_syncing,
             AppEvent::Wakeup { .. } => true,
             AppEvent::BadgeClicked { .. } => self.mode == Mode::Badge,
             AppEvent::ResidentCommand(_) => true,
+            AppEvent::LocalCommand(id, _) => self.local_session == Some(*id),
         }
     }
 
@@ -4833,6 +5005,7 @@ impl GlosynApp {
         if seq != self.capture_seq {
             return result;
         }
+        self.selection_cancel = None;
         let Some(badge) = self.badge_capture.take() else {
             return result;
         };
@@ -4853,7 +5026,7 @@ impl GlosynApp {
                 &event,
                 AppEvent::Wakeup { .. } | AppEvent::BadgeClicked { .. }
             ) || matches!(&event, AppEvent::ResidentCommand(command)
-                    if !matches!(command, ResidentToUi::UpdateState { .. } | ResidentToUi::SettingsError(_))))
+                    if !matches!(command, ResidentToUi::UpdateState { .. } | ResidentToUi::SettingsError(_) | ResidentToUi::LocalSession(_))))
         {
             return;
         }
@@ -5010,6 +5183,9 @@ impl GlosynApp {
                     Err(selection::CaptureError::Failed(err)) => {
                         self.show_selection_error(err, MinimalRetry::Selection);
                     }
+                    Err(selection::CaptureError::Cancelled) if self.mode == Mode::Hidden => {
+                        self.end_local_session();
+                    }
                     Err(selection::CaptureError::Cancelled) => (),
                 }
             }
@@ -5087,7 +5263,11 @@ impl GlosynApp {
                     }
                 }
             }
-            AppEvent::AnkiTested { endpoint, result } => {
+            AppEvent::AnkiTested { generation, .. } | AppEvent::AnkiSynced { generation, .. }
+                if generation != self.anki_generation || self.local_only() => {}
+            AppEvent::AnkiTested {
+                endpoint, result, ..
+            } => {
                 self.anki_testing = false;
                 let cfg = self.visible_anki_settings();
                 if !cfg.enabled || cfg.effective_endpoint() != endpoint {
@@ -5105,7 +5285,7 @@ impl GlosynApp {
                     }
                 }
             }
-            AppEvent::AnkiSynced(result) => {
+            AppEvent::AnkiSynced { result, .. } => {
                 self.anki_syncing = false;
                 match result {
                     Ok(summary) => {
@@ -5160,6 +5340,7 @@ impl GlosynApp {
                 };
                 match result {
                     Ok(text) if self.snip.text_only => {
+                        self.bubble.from_ocr = true;
                         self.snip.anchor_in_place = false;
                         self.minimal.loading = false;
                         if minimal {
@@ -5186,7 +5367,10 @@ impl GlosynApp {
                             }
                         }
                     }
-                    Ok(text) => self.open_with_text(text, minimal),
+                    Ok(text) => {
+                        self.open_with_text(text, minimal);
+                        self.bubble.from_ocr = true;
+                    }
                     Err(err) => {
                         self.snip.anchor_in_place = false;
                         if minimal {
@@ -5252,8 +5436,14 @@ impl GlosynApp {
                 }
             }
             AppEvent::BadgeClicked { menu } => self.handle_badge_click(menu),
+            AppEvent::LocalCommand(id, command) => {
+                if self.local_session == Some(id) {
+                    self.handle_app_event(AppEvent::ResidentCommand(command));
+                }
+            }
             AppEvent::ResidentCommand(command) => match command {
                 ResidentToUi::OpenPanel => self.show_bubble(None),
+                ResidentToUi::LocalSession(session) => self.set_local_session(session),
                 ResidentToUi::TogglePanel => self.toggle_panel_from_tray(),
                 ResidentToUi::OpenSettings => self.open_settings(),
                 ResidentToUi::OpenSettingsAbout => self.tray_update_action(),
@@ -5279,6 +5469,9 @@ impl GlosynApp {
                     self.handle_badge_selection(selection, true)
                 }
                 ResidentToUi::StartSnip => self.begin_snip(),
+                ResidentToUi::RestoreSnip(region) if self.local_only() => {
+                    self.previous_snip_region = Some(region);
+                }
                 ResidentToUi::RestoreSnip(region) => self.last_snip_region = Some(region),
                 ResidentToUi::TranslateClipboard => self.translate_clipboard(),
                 ResidentToUi::ToggleMinimal => self.toggle_minimal(),
@@ -5287,6 +5480,10 @@ impl GlosynApp {
                 }
                 ResidentToUi::FollowCapture { source_hwnd } => {
                     self.capture_follow_selection_from(source_hwnd)
+                }
+                ResidentToUi::DismissBadge if self.mode == Mode::Hidden => {
+                    self.request_hide();
+                    self.prewarm_engines();
                 }
                 ResidentToUi::DismissBadge => self.request_hide(),
                 ResidentToUi::TogglePinFollow => self.toggle_pin_follow_selection(),
@@ -5396,6 +5593,7 @@ impl GlosynApp {
             text,
             error,
             expires: Instant::now() + Duration::from_secs(5),
+            undo_term: None,
         });
     }
 
@@ -5406,6 +5604,7 @@ impl GlosynApp {
                     text: confirmation.to_owned(),
                     error: false,
                     expires: Instant::now() + Duration::from_secs(2),
+                    undo_term: None,
                 })
             }
             Err(error) => self.notify(format!("复制失败：{error}"), true),
@@ -5780,6 +5979,15 @@ impl GlosynApp {
     }
 
     fn run_slash_action(&mut self, action: crate::slash::SlashAction) {
+        if self.local_only()
+            && matches!(
+                action,
+                crate::slash::SlashAction::Flash | crate::slash::SlashAction::Anki
+            )
+        {
+            self.notify("本次仅本机，已暂停生词本与 Anki。".into(), false);
+            return;
+        }
         self.bubble.source.clear();
         self.bubble.dirty = false;
         match action {
@@ -5792,16 +6000,17 @@ impl GlosynApp {
                         "请先在「通用 → 本地存储与词库」中启用语境生词本".into(),
                         false,
                     );
-                } else if self.flashcard_deck(1).is_empty() {
-                    self.bubble.show_history = true;
-                    self.bubble.history_starred_only = true;
+                    return;
+                }
+                self.ensure_history_loaded();
+                self.bubble.show_history = true;
+                self.bubble.history_starred_only = true;
+                if self.flashcard_deck(1).is_empty() {
                     self.notify(
                         "生词本暂无收藏词条，先收藏词条后再开始闪卡抽查".into(),
                         false,
                     );
                 } else {
-                    self.bubble.show_history = true;
-                    self.bubble.history_starred_only = true;
                     self.bubble.pending_flashcard = true;
                 }
             }
@@ -6044,6 +6253,11 @@ impl GlosynApp {
     }
 
     fn request_update(&mut self, request: UpdateRequest) {
+        if matches!(request, UpdateRequest::Check | UpdateRequest::Download(_))
+            && !self.permit_network()
+        {
+            return;
+        }
         let installing = matches!(request, UpdateRequest::Install { .. });
         if installing {
             self.suspend_for_install(true);
@@ -6294,6 +6508,10 @@ impl GlosynApp {
             return;
         };
         if self.show_unfinished_work() {
+            return;
+        }
+        if let Err(error) = self.resume_previous_history() {
+            self.show_update_error(error);
             return;
         }
         if !self.abort_translations() {
@@ -6756,6 +6974,8 @@ impl GlosynApp {
                 self.selection_paused,
                 self.settings.pin_follow_selection,
             );
+            guard.local_only = self.local_only();
+            guard.local_blocked = self.local_session_blocker().is_some();
         }
         if let Some(tray) = &self._tray {
             let ver = env!("CARGO_PKG_VERSION");
@@ -6774,6 +6994,9 @@ impl GlosynApp {
     }
 
     pub fn fetch_models(&mut self, service: Service) {
+        if !self.permit_network() {
+            return;
+        }
         if self
             .settings_ui
             .as_ref()
@@ -6799,7 +7022,7 @@ impl GlosynApp {
         let creds = self.credentials.with_edits(&ui.creds, &ui.cleared);
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let result = providers::list_openai_models(service, &draft, &creds).await;
             let _ = tx.send(AppEvent::ModelsLoaded {
                 service,
@@ -6807,10 +7030,13 @@ impl GlosynApp {
                 result,
             });
             wake.send();
-        });
+        }));
     }
 
     pub fn test_service(&mut self, service: Service) {
+        if !self.permit_network() {
+            return;
+        }
         if self.settings_ui.is_none() {
             return;
         }
@@ -6838,7 +7064,7 @@ impl GlosynApp {
         let settings = ui.draft.clone();
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
-        runtime.spawn(async move {
+        self.track_request(runtime.spawn(async move {
             let req = Request {
                 text: "Hello".into(),
                 source_lang: "en".into(),
@@ -6860,7 +7086,7 @@ impl GlosynApp {
                 result,
             });
             wake_ctx.send();
-        });
+        }));
     }
 
     pub(crate) fn apply_hotkey(&mut self, action: HotkeyAction) {
@@ -6973,6 +7199,9 @@ impl GlosynApp {
                 }
                 platform::TrayMenuAction::TogglePauseSelection => {
                     self.toggle_pause_selection();
+                }
+                platform::TrayMenuAction::ToggleLocalOnly => {
+                    self.set_local_session((!self.local_only()).then(uuid::Uuid::new_v4));
                 }
                 platform::TrayMenuAction::TogglePinFollow => {
                     self.toggle_pin_follow_selection();
@@ -7202,8 +7431,10 @@ impl GlosynApp {
         let theme = previous_theme.0 != self.dark
             || previous_theme.1 != self.active_ui_scale()
             || previous_theme.2 != self.settings.backdrop_style;
+        let local_blocked = self.local_session_blocker().is_some();
         if let Some(connection) = &self.ui_host {
             let state = UiToResident::TraySync {
+                local_blocked,
                 pin_follow: self.settings.pin_follow_selection,
                 minimal: self.settings.minimal_translation,
                 pinned: self.pinned_for_follow(),
@@ -7214,6 +7445,8 @@ impl GlosynApp {
             {
                 self.last_tray_sync = Some(state);
             }
+        } else if let Ok(mut tray) = self.tray_menu_state.lock() {
+            tray.local_blocked = local_blocked;
         }
         DrainDirty {
             ui: ui_dirty
@@ -7257,7 +7490,8 @@ impl GlosynApp {
                 return Some((submit, TranslationIntent::Submit));
             }
         }
-        if self.active_run.is_none()
+        if !self.local_only()
+            && self.active_run.is_none()
             && Instant::now() < submit
             && (self.settings.history_enabled || self.settings.service_enabled("dictionary"))
         {
@@ -7778,6 +8012,8 @@ fn build_tray_menu_state(
         ocr_hotkey: resolve(HotkeyAction::Ocr),
         minimal_hotkey: resolve(HotkeyAction::Minimal),
         minimal_default,
+        local_only: false,
+        local_blocked: false,
         selection_paused,
         pin_follow_selection,
         update_label: tray_update_label(update_state),
@@ -7891,7 +8127,6 @@ impl MinimalState {
                 .find(|c| c.streaming && c.error.is_none() && !c.text.trim().is_empty())
         });
         self.service = best.map(|c| c.service);
-        self.elapsed = best.and_then(|c| c.elapsed);
         self.streaming = best.is_some_and(|c| c.streaming);
         self.error = None;
         self.loading = false;
@@ -8325,15 +8560,17 @@ mod tests {
             ..Default::default()
         });
         stored.save_to(&crate::history::history_path()).unwrap();
-        let (history, loaded) = initial_history(true);
-        app.history = Arc::new(history);
-        app.history_loaded = loaded;
+        app.history = Arc::default();
+        app.history_loaded = false;
 
+        app.show_bubble(None);
+        app.close_panel();
+        app.show_bubble(None);
         assert!(app.history.entries.is_empty());
         assert!(!app.history_loaded);
-        app.ensure_history_loaded();
+        app.toggle_history();
 
-        assert!(app.history_loaded);
+        assert!(app.history_loaded && app.bubble.show_history);
         assert_eq!(
             app.history
                 .lookup("lazy history", "zh-HANS")
@@ -8780,6 +9017,71 @@ mod tests {
         assert!(
             translate::matched_glossary_prompt("resize the viewport", &saved.glossary, true)
                 .contains("视口")
+        );
+        app.undo_result_term();
+        let saved = config::load().unwrap();
+        assert_eq!(saved.glossary, "# 保留注释\nAPI => 接口");
+        let ui = app.settings_ui.as_ref().unwrap();
+        assert_eq!(ui.draft.glossary, "# 保留注释\nAPI => 接口\ndraft = 草稿");
+        assert_eq!(ui.original_draft.glossary, saved.glossary);
+        assert_eq!(ui.draft.hotkeys.panel, "Alt+F13");
+    }
+
+    #[test]
+    fn result_term_undo_preserves_a_draft_differing_only_by_its_last_newline() {
+        for (saved, draft) in [
+            ("API = 接口", "API = 接口\n"),
+            ("API = 接口\n", "API = 接口"),
+        ] {
+            let mut app = refine_fixture();
+            let service = app.bubble.cards[0].service;
+            let run_id = app.bubble.cards[0].run_id;
+            app.settings.glossary = saved.to_owned();
+            let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+            ui.draft.glossary = draft.to_owned();
+            app.settings_ui = Some(ui);
+            assert!(app.save_result_term(service, run_id, "release", "发布"));
+            app.undo_result_term();
+            let ui = app.settings_ui.as_ref().unwrap();
+            assert_eq!(ui.draft.glossary, draft);
+            assert_eq!(ui.original_draft.glossary, saved);
+            assert_eq!(config::load().unwrap().glossary, saved);
+        }
+    }
+
+    #[test]
+    fn result_term_undo_never_discards_a_newer_draft_or_existing_newline() {
+        let mut app = refine_fixture();
+        let service = app.bubble.cards[0].service;
+        let run_id = app.bubble.cards[0].run_id;
+        app.settings.glossary = "API = 接口\n".into();
+        assert!(app.save_result_term(service, run_id, "release", "发布"));
+        let saved = config::load().unwrap();
+        assert_eq!(
+            service.glossary_matches("Release notes", &saved.glossary),
+            1
+        );
+        assert_eq!(service.glossary_matches("prerelease", &saved.glossary), 0);
+        assert_eq!(
+            Service::Google.glossary_matches("release", &saved.glossary),
+            0
+        );
+        app.undo_result_term();
+        assert_eq!(app.settings.glossary, "API = 接口\n");
+        assert!(app.save_result_term(service, run_id, "release", "发布"));
+        let mut ui = SettingsUi::new(&app.settings, &app.credentials, Mode::Bubble);
+        ui.draft.glossary.push_str("\ndraft = 草稿");
+        app.settings_ui = Some(ui);
+        app.undo_result_term();
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+        assert_eq!(config::load().unwrap().glossary, saved.glossary);
+        assert!(
+            app.settings_ui
+                .as_ref()
+                .unwrap()
+                .draft
+                .glossary
+                .ends_with("draft = 草稿")
         );
     }
 

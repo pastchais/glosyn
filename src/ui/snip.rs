@@ -423,17 +423,21 @@ impl Panel {
             (pointer.x * scale).round() as i32,
             (pointer.y * scale).round() as i32
         );
-        let repeat = if m.last_snip_region.is_some() {
-            "  ·  R 重译上次区域"
-        } else {
+        let repeat = if m.last_snip_region.is_none() {
             ""
+        } else if m.local_only() {
+            "  ·  R 重选上次区域"
+        } else {
+            "  ·  R 重译上次区域"
         };
         let mut hint = format!(
             "{}{repeat}",
             if m.snip.text_only {
-                "仅提取文字  ·  拖动框选  ·  Shift 松开微调  ·  Tab 切换模式  ·  右键或 Esc 取消"
+                "框选提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
+            } else if m.local_only() {
+                "框选查词  ·  Ctrl 仅提字  ·  Shift 微调  ·  Esc 取消"
             } else {
-                "拖动框选翻译  ·  Ctrl + 框选仅取字  ·  Shift 松开微调  ·  Tab 切换模式  ·  右键或 Esc 取消"
+                "框选翻译  ·  Ctrl 仅提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
             }
         );
         let mut surface = div()
@@ -478,6 +482,8 @@ impl Panel {
             hint = if adjusting {
                 if m.snip.text_only {
                     "拖动边角微调或内部平移  ·  Enter / 双击提字  ·  Tab 切换模式  ·  右键或 Esc 重选"
+                } else if m.local_only() {
+                    "拖动调整选区  ·  Enter / 双击查词  ·  Ctrl 仅提字  ·  右键或 Esc 重选"
                 } else {
                     "拖动边角微调或内部平移  ·  Enter / 双击翻译  ·  Ctrl 仅取字  ·  右键或 Esc 重选"
                 }
@@ -485,6 +491,8 @@ impl Panel {
                 "继续拖动扩大选区  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
             } else if m.snip.text_only {
                 "松开仅提取文字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
+            } else if m.local_only() {
+                "松开查词  ·  Ctrl 仅提字  ·  Shift 微调  ·  Tab 切换  ·  Esc 取消"
             } else {
                 "松开翻译  ·  Ctrl 仅取字  ·  按住 Shift 松开微调  ·  Tab 切换模式  ·  右键重选  ·  Esc 取消"
             }.into();
@@ -599,6 +607,8 @@ impl Panel {
                                     "snip-act-translate",
                                     if m.snip.text_only {
                                         "提字 (Enter)"
+                                    } else if m.local_only() {
+                                        "本机查词 (Enter)"
                                     } else {
                                         "翻译 (Enter)"
                                     },
@@ -676,6 +686,8 @@ impl Panel {
         let ocr_label = m.ocr_language_display();
         let top_badge = if let Some(error) = m.notice.as_ref().filter(|notice| notice.error) {
             error.text.clone()
+        } else if m.local_only() {
+            format!("本次仅本机  ·  {ocr_label}（L 切换）")
         } else if m.snip.text_only {
             format!("仅本机提字（不联网）  ·  OCR: {ocr_label}（L 切换）")
         } else {
@@ -708,16 +720,46 @@ impl Panel {
         {
             surface = surface.child(magnifier);
         }
-        surface = surface.child(
-            div()
-                .absolute()
-                .bottom(px(24.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(hud().px_3().py_1().child(hint)),
-        );
+        if !m.settings.ocr_hint_dismissed {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .bottom(px(24.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        hud()
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(hint)
+                            .when(!m.local_only() && m.snip.start.is_none(), |bar| {
+                                bar.child(
+                                    div()
+                                        .id("dismiss-snip-hint")
+                                        .cursor_pointer()
+                                        .text_color(accent)
+                                        .child("不再提示")
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(action(&self.model, |app| {
+                                            app.apply_instant_setting(|settings| {
+                                                settings.ocr_hint_dismissed = true
+                                            });
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+        }
         surface
             .on_modifiers_changed(cx.listener(|panel, event: &ModifiersChangedEvent, _, cx| {
                 if event.modifiers.control && !panel.model.read(cx).snip.text_only {

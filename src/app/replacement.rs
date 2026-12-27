@@ -38,8 +38,10 @@ impl ReplacementText {
 pub(super) struct Replacement {
     run_id: u64,
     target: Option<Target>,
+    application: Option<String>,
     suggested_pair: Option<languages::LanguagePair>,
     source_expanded: bool,
+    options_expanded: bool,
     // An identical in-flight query can be reused across runs. A per-service retry
     // gets a new event id even if the enclosing translation run stays the same.
     texts: HashMap<Service, ReplacementText>,
@@ -120,6 +122,14 @@ pub(crate) struct BackTranslation {
     pub error: Option<String>,
 }
 
+impl Drop for ToneState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl GlosynApp {
     pub(super) fn capture_replacement(&mut self) {
         self.capture_replacement_from(platform::foreground_window(), None);
@@ -160,6 +170,11 @@ impl GlosynApp {
         if captured.text.trim().is_empty() {
             return;
         }
+        if self.local_only() {
+            self.open_with_text(captured.text, true);
+            self.notify("本次仅本机，可复制查词结果，已暂停自动写回。".into(), false);
+            return;
+        }
         let suggested_pair = (self.settings.language_pair.is_none() && self.settings_ui.is_none())
             .then(|| languages::LanguagePair::suggested(&self.settings.target_language));
         let first_run = self.next_run_id;
@@ -171,9 +186,15 @@ impl GlosynApp {
         self.clear_replacement_back_translation();
         let previous = self.replacement.replace(Replacement {
             run_id: first_run,
+            application: captured
+                .target
+                .as_ref()
+                .and_then(Target::application_name)
+                .or_else(|| self.last_external_app_name()),
             target: captured.target,
             suggested_pair,
             source_expanded: false,
+            options_expanded: false,
             texts: HashMap::new(),
             direct: false,
             writing: false,
@@ -280,6 +301,18 @@ impl GlosynApp {
         self.replacement.as_ref().is_some_and(|r| r.source_expanded)
     }
 
+    pub(crate) fn replacement_options_expanded(&self) -> bool {
+        self.replacement
+            .as_ref()
+            .is_some_and(|preview| preview.options_expanded)
+    }
+
+    pub(crate) fn toggle_replacement_options(&mut self) {
+        if let Some(preview) = &mut self.replacement {
+            preview.options_expanded = !preview.options_expanded;
+        }
+    }
+
     pub fn toggle_replacement_source(&mut self) {
         if let Some(r) = &mut self.replacement {
             r.source_expanded = !r.source_expanded;
@@ -321,10 +354,8 @@ impl GlosynApp {
             Some(state.candidate) != candidate_now
                 || state.source_text != source_now
                 || state.target_lang != target_now
-        }) && let Some(mut state) = preview.tone.take()
-            && let Some(handle) = state.handle.take()
-        {
-            handle.abort();
+        }) {
+            preview.tone = None;
         }
         if preview.back_translation.is_some() && self.replacement_back_translation().is_none() {
             self.clear_replacement_back_translation();
@@ -380,11 +411,7 @@ impl GlosynApp {
                 service,
                 ReplacementText::new(task, &self.bubble.source, text),
             );
-            if let Some(mut state) = r.tone.take()
-                && let Some(handle) = state.handle.take()
-            {
-                handle.abort();
-            }
+            r.tone = None;
             self.clear_replacement_back_translation();
         }
     }
@@ -467,7 +494,10 @@ impl GlosynApp {
         slug: &str,
     ) -> Option<(u64, tokio::sync::oneshot::Receiver<Result<String, String>>)> {
         let tone = ReplacementTone::from_slug(slug)?;
-        if self.replacement_writing() || !self.translation_change_allowed() {
+        if !self.permit_network()
+            || self.replacement_writing()
+            || !self.translation_change_allowed()
+        {
             return None;
         }
         if !self
@@ -498,11 +528,7 @@ impl GlosynApp {
         if existing.as_ref().is_some_and(|(active, _)| *active == tone) {
             let base_text = existing.map(|(_, base)| base).unwrap_or_default();
             if let Some(preview) = self.replacement.as_mut() {
-                if let Some(mut state) = preview.tone.take()
-                    && let Some(handle) = state.handle.take()
-                {
-                    handle.abort();
-                }
+                preview.tone = None;
                 preview.texts.insert(
                     card_service,
                     ReplacementText::new(card_run_id, &source_text, base_text),
@@ -568,11 +594,6 @@ impl GlosynApp {
             let _ = tx.send(result);
         });
         let preview = self.replacement.as_mut()?;
-        if let Some(mut old) = preview.tone.take()
-            && let Some(old_handle) = old.handle.take()
-        {
-            old_handle.abort();
-        }
         if switching {
             preview.texts.insert(
                 card_service,
@@ -711,6 +732,9 @@ impl GlosynApp {
     }
 
     pub fn request_replacement_back_translation(&mut self) {
+        if !self.permit_network() {
+            return;
+        }
         if !self
             .current_replacement()
             .is_some_and(|preview| !preview.direct && !preview.writing)
@@ -1061,6 +1085,30 @@ impl GlosynApp {
         }
         if let Some(target) = self.alternate_replacement_target() {
             self.set_target_language(&target);
+        }
+    }
+
+    pub(crate) fn replacement_destination(&self) -> String {
+        let Some(preview) = &self.replacement else {
+            return String::new();
+        };
+        let target = preview.application.as_deref().unwrap_or("原窗口");
+        let name = std::path::Path::new(target)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(target);
+        let label = match name.to_ascii_lowercase().as_str() {
+            "notepad" => "记事本",
+            "code" => "VS Code",
+            "winword" => "Word",
+            "msedge" => "Edge",
+            "chrome" => "Chrome",
+            _ => name,
+        };
+        if preview.target.is_none() && !preview.writing {
+            format!("{label} · 仅复制")
+        } else {
+            format!("写回到 {label} 的原选区")
         }
     }
 
@@ -2047,6 +2095,25 @@ mod tests {
         assert!(!app.replacing());
         assert_eq!(app.mode, Mode::Hidden);
         assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn local_session_does_not_drop_a_preview_or_write_in_progress() {
+        let mut app = preview();
+        complete(&mut app, Service::Google, "再见");
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        assert!(!app.local_only());
+        assert!(app.can_replace());
+        let (_, text, _) = app.take_replacement_write().unwrap();
+        assert_eq!(text, "再见");
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        assert!(!app.local_only());
+        assert!(app.replacement_writing());
+        app.finish_replacement(Err("只读"));
+        assert_eq!(app.replacement_output_text().as_deref(), Some("再见"));
+        app.close_panel();
+        app.set_local_session(Some(uuid::Uuid::new_v4()));
+        assert!(app.local_only());
     }
 
     #[test]

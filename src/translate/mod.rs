@@ -924,6 +924,15 @@ impl Service {
             Self::IndexTranslate | Self::OpenAI | Self::SiliconFlow | Self::Zhipu | Self::Custom(_)
         )
     }
+
+    pub(crate) fn glossary_matches(self, text: &str, glossary: &str) -> usize {
+        if !self.supports_polish() {
+            return 0;
+        }
+        let mut count = 0;
+        for_matched_term(text, glossary, |_| count += 1);
+        count
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2114,20 +2123,17 @@ pub fn parse_glossary(raw: &str) -> Vec<GlossaryRule> {
     out
 }
 
-/// Build prompt instructions ONLY for glossary entries that actually appear in `text`.
-pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) -> String {
+fn for_matched_term(text: &str, raw_glossary: &str, mut visit: impl FnMut(&CompiledGlossaryRule)) {
     if raw_glossary.trim().is_empty() {
-        return String::new();
+        return;
     }
     let rules = compiled_glossary(raw_glossary);
     if rules.is_empty() {
-        return String::new();
+        return;
     }
     let lower_text = text.to_lowercase();
-    let mut mappings = Vec::new();
-    let mut keep_terms = Vec::new();
     for rule in rules.iter() {
-        if !lower_text
+        if lower_text
             .match_indices(&rule.lower_source)
             .any(|(i, matched)| {
                 !(rule.bounded_start && lower_text[..i].ends_with(is_glossary_word_char)
@@ -2135,13 +2141,18 @@ pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) ->
                         && lower_text[i + matched.len()..].starts_with(is_glossary_word_char))
             })
         {
-            continue;
-        }
-        match &rule.target {
-            Some(dst) => mappings.push(format!("`{}` -> `{}`", rule.source, dst)),
-            None => keep_terms.push(format!("`{}`", rule.source)),
+            visit(rule);
         }
     }
+}
+
+pub fn matched_glossary_prompt(text: &str, raw_glossary: &str, chinese: bool) -> String {
+    let mut mappings = Vec::new();
+    let mut keep_terms = Vec::new();
+    for_matched_term(text, raw_glossary, |rule| match &rule.target {
+        Some(dst) => mappings.push(format!("`{}` -> `{}`", rule.source, dst)),
+        None => keep_terms.push(format!("`{}`", rule.source)),
+    });
     if mappings.is_empty() && keep_terms.is_empty() {
         return String::new();
     }

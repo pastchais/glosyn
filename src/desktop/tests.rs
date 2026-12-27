@@ -521,15 +521,35 @@ async fn check_library_drag_scroll(model: &Entity<GlosynApp>, cx: &mut AsyncApp)
 }
 
 async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
+    use crate::config::LoginMode;
     use windows::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmGetWindowAttribute,
     };
     let hwnd = platform::main_window();
+    for (position, mode) in [(605., LoginMode::Tray), (690., LoginMode::Panel)] {
+        click(position, 114.);
+        wait_for(cx, "login preference applies immediately", |cx| {
+            model.read(cx).settings.login_mode == mode
+        })
+        .await;
+        platform::check_autostart(mode).unwrap();
+        check_window(
+            model,
+            Mode::Settings,
+            &format!("settings-login-{mode:?}"),
+            cx,
+        )
+        .await;
+    }
     for (x, dark) in [(660., false), (617., true)] {
-        pointer(WM_LBUTTONDOWN, 1, x, 114.);
-        pointer(WM_LBUTTONUP, 0, x, 114.);
+        pointer(WM_LBUTTONDOWN, 1, x, 323.);
+        pointer(WM_LBUTTONUP, 0, x, 323.);
         wait_for(cx, "live color scheme", |cx| model.read(cx).dark == dark).await;
         assert_eq!(platform::main_window(), hwnd);
+        assert_eq!(
+            model.read_with(cx, |app, _| app.settings.login_mode),
+            LoginMode::Panel
+        );
         let mut color = 0u32;
         // Win10 does not expose the per-window border color attribute.
         if unsafe {
@@ -545,6 +565,12 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
             assert_eq!(color, DWMWA_COLOR_NONE);
         }
     }
+    click(543., 114.);
+    wait_for(cx, "remove login preference", |cx| {
+        model.read(cx).settings.login_mode == LoginMode::Off
+    })
+    .await;
+    platform::check_autostart(LoginMode::Off).unwrap();
 }
 
 async fn check_settings_minimize(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
@@ -688,9 +714,12 @@ fn native_replacement_preview_and_direct_mode() {
             trigger();
             wait_for(cx, "short word requires preview", |cx| model.read(cx).can_replace()).await;
             check_window(&model, Mode::Minimal, "replacement-preview", cx).await;
-            click(63., 55.);
+            assert!(model.read_with(cx, |app, _| app.replacement_destination().contains("原选区")));
+            click(375., 26.);
+            check_window(&model, Mode::Minimal, "replacement-options", cx).await;
+            click(63., 79.);
             wait_for(cx, "business tone preview", |cx| model.read(cx).replacement_text() == Some("您好")).await;
-            click(380., 55.);
+            click(380., 79.);
             wait_for(cx, "bilingual write enabled", |cx| model.read(cx).replacement_bilingual()).await;
             check_window(&model, Mode::Minimal, "replacement-bilingual", cx).await;
             assert_eq!(editor.text(), SAMPLE);
@@ -1077,6 +1106,100 @@ fn native_snip_pin_and_overlay() {
 }
 
 #[test]
+#[ignore = "runs a native startup loop without opening the requested window"]
+fn native_missing_initial_panel_never_confirms_startup() {
+    let _desktop = DESKTOP.lock().unwrap();
+    let confirmed = Rc::new(Cell::new(false));
+    let result = confirmed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, receiver) = Wake::channel();
+        let mut app = GlosynApp::for_test();
+        app.wake = wake;
+        app.mode = Mode::Bubble;
+        let model = cx.new(|_| app);
+        super::drive_with_ready(model.clone(), receiver, cx, move || {
+            result.set(true);
+            Err("启动回调不应被调用".into())
+        });
+        model.update(cx, |app, _| app.request_hide());
+    });
+    assert!(!confirmed.get());
+}
+
+#[test]
+#[ignore = "opens the local-only panel and verifies the next ordinary query against loopback"]
+fn native_local_session_and_naming() {
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, receiver) = Wake::channel();
+        let mut app = GlosynApp::for_test();
+        app.wake = wake;
+        let requests = configure_local_replies(&mut app, &["普通查询"]);
+        app.settings.bubble_width = crate::config::MIN_BUBBLE_WIDTH;
+        app.show_bubble(Some(String::new()));
+        app.event_sender()
+            .send(crate::app::AppEvent::ResidentCommand(
+                crate::ipc::ResidentToUi::LocalSession(Some(uuid::Uuid::new_v4())),
+            ))
+            .unwrap();
+        let model = cx.new(|_| app);
+        drive(model.clone(), receiver, cx);
+        cx.spawn(async move |cx| {
+            wait_for(cx, "local mode enabled", |cx| model.read(cx).local_only()).await;
+            check_window(&model, Mode::Bubble, "local-empty", cx).await;
+            model.update(cx, |app, _| app.open_with_text("ephemeral".into(), true));
+            check_window(&model, Mode::Minimal, "local-word", cx).await;
+            let definition = model.read_with(cx, |app, _| app.primary_text().unwrap().to_owned());
+            assert!(definition.contains("短暂"));
+            let verify = crate::selection::verify_clipboard_copy(definition);
+            press("ctrl-shift-c", cx);
+            wait_for(cx, "copy local definition", |cx| {
+                model.read(cx).notice.is_some()
+            })
+            .await;
+            verify();
+            model.update(cx, |app, _| {
+                app.open_with_text("retry interval".into(), false)
+            });
+            check_window(&model, Mode::Bubble, "local-phrase", cx).await;
+            press("alt-n", cx);
+            wait_for(cx, "explicit naming", |cx| {
+                model.read(cx).bubble.naming_requested
+            })
+            .await;
+            check_window(&model, Mode::Bubble, "local-naming", cx).await;
+            assert!(requests.try_recv().is_err());
+            press("escape", cx);
+            wait_for(cx, "close and clear local panel", |cx| {
+                let app = model.read(cx);
+                app.mode == Mode::Hidden && !app.local_only() && app.bubble.source.is_empty()
+            })
+            .await;
+            model.update(cx, |app, _| {
+                app.open_with_text("ordinary query".into(), false)
+            });
+            wait_for(cx, "ordinary query", |cx| {
+                model.read(cx).primary_text() == Some("普通查询")
+            })
+            .await;
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request["messages"][1]["content"], "ordinary query");
+            model.update(cx, |app, _| {
+                app.quitting = true;
+                app.request_ui_refresh();
+            });
+            result.set(true);
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}
+
+#[test]
 #[ignore = "opens the result card and term dialog with an isolated local translation service"]
 fn native_result_term_requires_confirmation() {
     use gpui_kit::component::WindowExt;
@@ -1089,7 +1212,7 @@ fn native_result_term_requires_confirmation() {
         let (wake, receiver) = Wake::channel();
         let mut app = GlosynApp::for_test();
         app.wake = wake;
-        let requests = configure_local_replies(&mut app, &["机器学习"]);
+        let requests = configure_local_replies(&mut app, &["机器学习", "研究机器学习"]);
         app.settings.bubble_width = crate::config::MIN_BUBBLE_WIDTH;
         app.open_with_text("machine learning".into(), false);
         let model = cx.new(|_| app);
@@ -1111,8 +1234,8 @@ fn native_result_term_requires_confirmation() {
             assert!((frame.width() as f32 / scale - crate::config::MIN_BUBBLE_WIDTH).abs() < 2.);
             let click_term = || {
                 click(
-                    frame.width() as f32 / scale - 143.,
-                    frame.height() as f32 / scale - 89.,
+                    frame.width() as f32 / scale - 185.,
+                    frame.height() as f32 / scale - 56.,
                 )
             };
             click_term();
@@ -1136,7 +1259,72 @@ fn native_result_term_requires_confirmation() {
                 crate::config::load().unwrap().glossary,
                 "machine learning = 机器学习"
             );
+            let saved = check_window(&model, Mode::Bubble, "term-saved", cx).await;
             assert!(requests.try_recv().is_err());
+            click(205., saved.height() as f32 / scale - 17.);
+            wait_for(cx, "undo result term", |app| {
+                model.read(app).settings.glossary.is_empty()
+            })
+            .await;
+            assert!(crate::config::load().unwrap().glossary.is_empty());
+            model.update(cx, |app, _| {
+                app.notice = None;
+                app.request_ui_refresh();
+            });
+            check_window(&model, Mode::Bubble, "term-undo", cx).await;
+            pointer(WM_LBUTTONDOWN, 1, 29., 236.);
+            pointer(WM_MOUSEMOVE, 1, 64., 236.);
+            pointer(WM_LBUTTONUP, 0, 64., 236.);
+            wait_for(cx, "selected part of translated text", |app| {
+                app.windows()[0]
+                    .update(app, |_, window, context| {
+                        gpui_kit::base::TextSelection::selected_text(window, context) == "机器"
+                    })
+                    .unwrap()
+            })
+            .await;
+            click_term();
+            wait_for(cx, "term dialog with selection", dialog_open).await;
+            check_window(&model, Mode::Bubble, "term-partial", cx).await;
+            press("enter", cx);
+            wait_for(cx, "partial translation requires source term", |app| {
+                dialog_open(app)
+                    && model
+                        .read(app)
+                        .notice
+                        .as_ref()
+                        .is_some_and(|note| note.error)
+            })
+            .await;
+            assert!(crate::config::load().unwrap().glossary.is_empty());
+            press("escape", cx);
+            wait_for(cx, "discard partial term", |app| !dialog_open(app)).await;
+            model.update(cx, |app, _| {
+                let card = app.primary_card().unwrap();
+                assert!(app.save_result_term(
+                    card.service,
+                    card.run_id,
+                    "machine learning",
+                    "机器学习"
+                ));
+                app.open_with_text("study machine learning".into(), false);
+            });
+            wait_for(cx, "matching glossary on next query", |app| {
+                model.read(app).primary_text() == Some("研究机器学习")
+            })
+            .await;
+            let request = requests.try_recv().unwrap();
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("机器学习")
+            );
+            assert_eq!(
+                model.read_with(cx, |app, _| app.primary_card().unwrap().glossary_matches),
+                1
+            );
+            check_window(&model, Mode::Bubble, "term-match", cx).await;
             result.set(true);
             cx.update(|app| app.quit());
         })
@@ -1168,10 +1356,10 @@ fn native_bilingual_reading_and_copy() {
             let request = requests.try_recv().unwrap();
             assert!(request["messages"][1]["content"].as_str().unwrap().contains("Save the file."));
             let translated = check_window(&model, Mode::Bubble, "bilingual-original", cx).await;
-            click(320., 227.);
+            click(277., 197.);
             let bilingual = check_window(&model, Mode::Bubble, "bilingual-reading", cx).await;
             assert!(bilingual.height() > translated.height());
-            click(358., 299.);
+            click(358., 269.);
             wait_for(cx, "one segment sent", |_| match requests.try_recv() {
                 Ok(request) => {
                     let content = request["messages"][1]["content"].as_str().unwrap();
@@ -1183,7 +1371,7 @@ fn native_bilingual_reading_and_copy() {
             check_window(&model, Mode::Bubble, "bilingual-retranslated", cx).await;
             assert_eq!(model.read_with(cx, |app, _| app.primary_text().map(str::to_owned)).as_deref(), Some(original));
             let verify = crate::selection::verify_clipboard_copy("**原文**\n\nOpen the folder.\n\n**译文**\n\n开启目录。\n\n---\n\n**原文**\n\nSave the file.\n\n**译文**\n\n保存文件。".into());
-            click(407., 262.);
+            click(407., 232.);
             wait_for(cx, "copy both paragraphs", |cx| {
                 model.read(cx).notice.as_ref().is_some_and(|note| note.text == "已复制双语 Markdown")
             }).await;
@@ -1751,6 +1939,7 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
             text: "译文已复制".into(),
             error: false,
             expires: Instant::now() + Duration::from_secs(30),
+            undo_term: None,
         });
         m.request_ui_refresh();
     });
@@ -2075,12 +2264,19 @@ fn native_panels_and_tray_lifecycle() {
                     model.update(cx, |m, _| {
                         m.notice = None;
                         m.update_state = crate::updater::UpdateState::Installing;
+                        m.request_ui_refresh();
                     });
+                    check_window(&model, Mode::Bubble, "languages-installing", cx).await;
                     click(242., 27.);
-                    check_window(&model, Mode::Bubble, "languages-blocked-menu", cx).await;
                     press("down", cx);
                     press("down", cx);
                     press("enter", cx);
+                    check_window(&model, Mode::Bubble, "languages-blocked-menu", cx).await;
+                    model.update(cx, |m, _| {
+                        assert_eq!(m.bubble.target_lang, target);
+                        assert_eq!(m.bubble.cards[0].text, "中");
+                        m.set_target_language("pt");
+                    });
                     wait_for(cx, "blocked language picker preserves the result", |cx| {
                         model.read(cx).notice.as_ref().is_some_and(|n| n.error)
                     })
@@ -2093,7 +2289,9 @@ fn native_panels_and_tray_lifecycle() {
                     model.update(cx, |m, _| {
                         m.notice = None;
                         m.update_state = crate::updater::UpdateState::Idle;
+                        m.request_ui_refresh();
                     });
+                    check_window(&model, Mode::Bubble, "languages-unblocked", cx).await;
                     click(242., 27.);
                     check_window(&model, Mode::Bubble, "languages-retry-menu", cx).await;
                     press("down", cx);
@@ -2643,8 +2841,8 @@ fn native_settings_cross_page_search() {
             click(723., 141.);
             wait_for(cx, "toggle search result without navigating", |app| {
                 let state = model.read(app);
-                !state.settings.hedged_minimal_enabled
-                    && !state
+                state.settings.hedged_minimal_enabled
+                    && state
                         .settings_ui
                         .as_ref()
                         .unwrap()
@@ -2653,15 +2851,15 @@ fn native_settings_cross_page_search() {
                     && search.read(app).value() == "对冲竞速"
             })
             .await;
-            assert!(!saved().hedged_minimal_enabled);
+            assert!(saved().hedged_minimal_enabled);
             check_window(&model, Mode::Settings, "settings-search-saved", cx).await;
             click(663., 598.);
             wait_for(cx, "undo search result change", |app| {
-                model.read(app).settings.hedged_minimal_enabled
+                !model.read(app).settings.hedged_minimal_enabled
                     && search.read(app).value() == "对冲竞速"
             })
             .await;
-            assert!(saved().hedged_minimal_enabled);
+            assert!(!saved().hedged_minimal_enabled);
             check_window(&model, Mode::Settings, "settings-search-undone", cx).await;
             for (query, screen) in [
                 ("叠字", "settings-overlay"),

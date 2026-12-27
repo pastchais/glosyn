@@ -155,9 +155,11 @@ pub fn run_ui_host(
     settings: Settings,
     settings_existed: bool,
     pipe_name: &str,
-    prewarm: bool,
+    hidden: bool,
 ) -> Result<(), String> {
     let connection = Arc::new(crate::ipc::connect(pipe_name)?);
+    let local_session = connection.initial_local_session()?;
+    let driver = (!hidden).then(platform::warm_graphics_driver);
     application().run(move |cx| {
         gpui_kit::init(cx);
         let (wake, rx) = Wake::channel();
@@ -167,10 +169,12 @@ pub fn run_ui_host(
                 settings,
                 settings_existed,
                 connection.clone(),
-                prewarm,
+                hidden,
+                local_session,
             )
         });
         drive_with_ready(model, rx, cx, move || {
+            drop(driver);
             connection.send_ui(crate::ipc::UiToResident::Ready)
         });
     });
@@ -188,13 +192,16 @@ fn drive_with_ready(
     cx: &App,
     ready: impl FnOnce() -> Result<(), String> + 'static,
 ) {
-    let mut ready = Some(ready);
     model.read(cx).install_badge_click_handler();
-    let initial_hidden = {
-        let app = model.read(cx);
-        app.is_ui_host() && app.mode == Mode::Hidden
-    };
+    let requested_panel = model.read(cx).mode != Mode::Hidden;
+    let mut ready = Some(move || {
+        if requested_panel && platform::main_window() == 0 {
+            return Err("未创建请求的首个窗口，无法确认启动。".into());
+        }
+        ready()
+    });
     let is_ui_host = model.read(cx).is_ui_host();
+    let initial_hidden = is_ui_host && !requested_panel;
     cx.spawn(async move |cx| {
             let mut active: Option<(Mode, AnyWindowHandle)> = None;
             let mut revision = None;

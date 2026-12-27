@@ -74,6 +74,7 @@ fn zoom_origin(
 
 struct PinImage {
     model: Entity<GlosynApp>,
+    local_only: bool,
     frame: Arc<RenderImage>,
     focus: FocusHandle,
     hwnd: isize,
@@ -137,6 +138,7 @@ pub(super) fn open(
                 })
                 .detach();
                 PinImage {
+                    local_only: model.read(cx).local_only(),
                     model: model.clone(),
                     frame,
                     focus,
@@ -212,6 +214,9 @@ impl PinImage {
                 .read(cx)
                 .snip_copy_allowed()
                 .and_then(|()| platform::copy_snip_image(self.hwnd, &self.frame, self.scale)),
+            PinAction::Translate if self.local_only && !self.model.read(cx).local_only() => {
+                Err("此贴图来自仅本机截图。请先在托盘开启「本次仅本机」。".into())
+            }
             PinAction::Translate => platform::window_rect(self.hwnd)
                 .ok_or_else(|| "无法确定贴图位置。".to_owned())
                 .and_then(|bounds| {

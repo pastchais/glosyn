@@ -10,6 +10,304 @@ fn offline_app() -> GlosynApp {
     app
 }
 
+#[test]
+fn local_session_blocks_requests_and_writes_then_restores_the_next_query() {
+    let mut app = offline_app();
+    let runtime = app.runtime.as_ref().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    app.settings.services.enabled.clear();
+    let service = app.settings.services.add_custom();
+    app.settings.services.custom[0].api.base_url = format!("{endpoint}/v1");
+    app.settings.services.custom[0].api.model = "loopback".into();
+    app.settings.history_enabled = true;
+    app.settings.disk_cache_enabled = true;
+    app.settings.hedged_minimal_enabled = true;
+    app.settings.online_pronunciation = true;
+    app.settings.anki.enabled = true;
+    app.settings.anki.endpoint = endpoint;
+    let settings = app.settings.clone();
+    let history = crate::history::history_path();
+    let files = [
+        crate::history::wal_path_for(&history),
+        history,
+        config::translation_cache_path(),
+        config::settings_path(),
+    ];
+    let snapshot = || files.each_ref().map(|path| std::fs::read(path).ok());
+    let before = snapshot();
+    app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::LocalSession(Some(
+        uuid::Uuid::new_v4(),
+    ))));
+    app.mode = Mode::Minimal;
+    app.prewarm_engines();
+    app.start_translation("ephemeral".into(), "en".into(), "zh-HANS".into());
+    let result = app.primary_card().unwrap();
+    assert_eq!(result.service, Service::Dictionary);
+    assert!(result.text.contains("短暂"));
+    let run_id = result.run_id;
+    assert!(!app.online_pronunciation());
+    assert!(!app.has_deferred_services());
+    app.expand_minimal_to_bubble();
+    app.retry_card(service);
+    app.refine_card(service, "改写".into());
+    app.toggle_current_star();
+    assert!(!app.save_result_term(Service::Dictionary, run_id, "ephemeral", "短暂"));
+    app.test_anki_connection();
+    app.sync_vocabulary_anki();
+    app.check_updates();
+    assert!(matches!(app.update_state, UpdateState::Idle));
+    app.on_source_edited("private text".into());
+    app.submit();
+    assert!(
+        app.bubble.cards[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("本机词典")
+    );
+    assert!(app.active_run.is_none() && app.translation_handles.is_empty());
+    assert!(app.prewarm_handle.is_none() && app.lexical_handle.is_none());
+    assert!(!app.translation_cache_loaded && !app.translation_cache.is_dirty());
+    assert!(!app.anki_syncing && !app.anki_testing && !app.history_dirty);
+    app.persist_translation_cache_on_exit();
+    app.close_panel();
+    assert!(!app.local_only() && app.online_pronunciation());
+    assert!(app.bubble.source.is_empty() && app.bubble.cards.is_empty());
+    assert_eq!(app.settings, settings);
+    assert_eq!(snapshot(), before);
+    app.runtime.as_ref().unwrap().block_on(async {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    app.start_translation("ordinary query".into(), "en".into(), "zh-HANS".into());
+    app.runtime.as_ref().unwrap().block_on(async {
+        let (_, _, request) =
+            tokio::time::timeout(Duration::from_secs(4), receive_request(&listener))
+                .await
+                .unwrap();
+        assert_eq!(request["messages"][1]["content"], "ordinary query");
+    });
+}
+
+#[test]
+fn local_session_keeps_unsaved_normal_history_separate_from_local_results() {
+    let mut app = GlosynApp::for_test();
+    app.settings.history_enabled = true;
+    app.mode = Mode::Bubble;
+    app.active_run = Some(TranslationRun::fixture(42, "previous", "en", "zh-HANS"));
+    let mut card = CardState::new(Service::Google);
+    card.run_id = 42;
+    card.finished = true;
+    card.text = "之前".into();
+    app.bubble.cards.push(card);
+    app.history_dirty = true;
+    app.history_busy = true;
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    assert!(app.active_run.is_none() && app.bubble.cards.is_empty());
+    app.history_busy = false;
+    app.open_with_text("ephemeral".into(), false);
+    assert!(app.primary_text().unwrap().contains("短暂"));
+    assert!(app.history_writer.is_none());
+    app.close_panel();
+    app.flush_history().unwrap();
+    assert_eq!(app.history.entries.len(), 1);
+    assert_eq!(app.history.entries[0].source, "previous");
+    assert_eq!(app.history.entries[0].translation, "之前");
+}
+
+#[test]
+fn local_session_cancels_inflight_service_and_anki_network_tasks() {
+    let mut app = offline_app();
+    let runtime = app.runtime.as_ref().unwrap().handle().clone();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    app.settings.anki.enabled = true;
+    app.settings.anki.endpoint = endpoint.clone();
+    let service = app.settings.services.add_custom();
+    app.settings.services.custom[0].api.base_url = format!("{endpoint}/v1");
+    app.settings.services.custom[0].api.model = "loopback".into();
+    app.open_settings();
+    app.test_anki_connection();
+    app.test_service(service);
+    let mut sockets = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let first = receive_request(&listener).await.0;
+            let second = receive_request(&listener).await.0;
+            [first, second]
+        })
+        .await
+        .unwrap()
+    });
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    assert!(!app.anki_testing && !app.anki_syncing);
+    assert!(
+        !app.settings_ui
+            .as_ref()
+            .unwrap()
+            .tests
+            .values()
+            .any(|state| state.running)
+    );
+    runtime.block_on(async {
+        for socket in &mut sockets {
+            let mut buffer = [0u8; 1];
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer)).await;
+            assert!(matches!(result, Ok(Ok(0) | Err(_))));
+        }
+    });
+}
+
+#[test]
+fn local_session_does_not_discard_unfinished_bilingual_work() {
+    let mut app = offline_app();
+    app.open_with_text("ephemeral".into(), false);
+    let left = app.bubble.cards[0].run_id;
+    app.panel_blocker = Some("双语修改尚未复制。");
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    assert!(!app.local_only());
+    assert_eq!(app.bubble.cards[0].run_id, left);
+    assert!(app.notice.as_ref().unwrap().text.contains("双语修改"));
+    app.panel_blocker = None;
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    assert!(app.local_only());
+}
+
+#[test]
+fn local_session_rejects_cancelled_anki_completion_after_returning_online() {
+    let mut app = offline_app();
+    app.anki_syncing = true;
+    let generation = app.anki_generation;
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.end_local_session();
+    let previous = app.anki_status.clone();
+    app.anki_syncing = true;
+    app.anki_testing = true;
+    app.handle_app_event(AppEvent::AnkiSynced {
+        generation,
+        result: Err("过期状态".into()),
+    });
+    app.handle_app_event(AppEvent::AnkiTested {
+        generation,
+        endpoint: String::new(),
+        result: Err("过期测试".into()),
+    });
+    assert!(app.anki_syncing && app.anki_testing);
+    assert_eq!(app.anki_status, previous);
+}
+
+#[test]
+fn local_session_never_replays_queued_selection_into_an_ordinary_panel() {
+    let mut app = offline_app();
+    app.settings.pin_follow_selection = true;
+    let resident = app.attach_test_resident();
+    let receive = |app: &GlosynApp| app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let session = uuid::Uuid::new_v4();
+    resident
+        .send_resident(ResidentToUi::LocalSession(Some(session)))
+        .unwrap();
+    app.handle_app_event(receive(&app));
+    assert!(app.local_only());
+    let selection = |source: &str| ResidentToUi::FollowSelection {
+        text: source.into(),
+        source_hwnd: 0,
+    };
+    resident.send_resident(selection("private text")).unwrap();
+    let late = receive(&app);
+    app.end_local_session();
+    app.show_bubble(Some("ordinary".into()));
+    app.bubble.pinned = true;
+    assert!(app.pin_follow_active());
+    app.handle_app_event(late);
+    assert_eq!(app.bubble.source, "ordinary");
+    resident
+        .send_resident(ResidentToUi::LocalSession(None))
+        .unwrap();
+    app.handle_app_event(receive(&app));
+    resident.send_resident(selection("example")).unwrap();
+    app.handle_app_event(receive(&app));
+    assert_eq!(app.bubble.source, "example");
+}
+
+#[test]
+fn local_session_cancelled_selection_releases_private_capture_and_ends_session() {
+    let mut app = GlosynApp::for_test();
+    app.mode = Mode::Hidden;
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.selection_cancel = Some(selection::CaptureCancellation::default());
+    app.handle_app_event(AppEvent::Selection {
+        seq: app.capture_seq,
+        result: Err(selection::CaptureError::Cancelled),
+    });
+    assert!(app.selection_cancel.is_none());
+    assert!(!app.local_only());
+    assert!(app.unfinished_work().is_none());
+}
+
+#[test]
+fn local_session_clears_private_badge_in_single_process_mode() {
+    let mut app = GlosynApp::for_test();
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.mode = Mode::Badge;
+    app.badge.text = "private text".into();
+    app.end_local_session();
+    assert_eq!(app.mode, Mode::Hidden);
+    assert!(app.badge.text.is_empty());
+}
+
+#[test]
+fn flashcard_command_loads_existing_history_only_on_normal_use() {
+    let mut app = GlosynApp::for_test();
+    app.settings.context_vocab_enabled = true;
+    let mut stored = HistoryStore::default();
+    stored.record(HistoryEntry {
+        source: "ephemeral".into(),
+        target_lang: "zh-HANS".into(),
+        translation: "短暂".into(),
+        starred: true,
+        ..Default::default()
+    });
+    stored.save_to(&crate::history::history_path()).unwrap();
+    app.history_loaded = false;
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.run_slash_action(crate::slash::SlashAction::Flash);
+    assert!(!app.history_loaded && !app.bubble.pending_flashcard);
+    app.end_local_session();
+    app.show_bubble(None);
+    app.run_slash_action(crate::slash::SlashAction::Flash);
+    assert!(app.history_loaded && app.bubble.pending_flashcard);
+    assert_eq!(app.flashcard_deck(1)[0].source, "ephemeral");
+}
+
+#[test]
+fn local_session_covers_ocr_retries_and_cancels_late_capture() {
+    let mut app = GlosynApp::for_test();
+    app.set_local_session(Some(uuid::Uuid::new_v4()));
+    app.mode = Mode::Bubble;
+    app.snip.text_only = true;
+    let recognize = |seq| AppEvent::Ocr {
+        seq,
+        result: Ok("hello".into()),
+    };
+    app.handle_app_event(recognize(app.capture_seq));
+    assert!(app.bubble.local_ocr && app.local_only());
+    app.submit();
+    assert_eq!(app.primary_card().unwrap().service, Service::Dictionary);
+    app.hide_for_snip();
+    assert!(app.local_only());
+    app.snip.return_mode = Mode::Hidden;
+    let stale = app.capture_seq;
+    app.cancel_snip();
+    app.handle_app_event(recognize(stale));
+    assert!(!app.local_only());
+    assert!(app.bubble.source.is_empty() && app.minimal.ocr_text.is_none());
+    assert!(app.runtime.is_none());
+}
+
 fn test_cache_key(text: &str, service: Service, settings: &Settings) -> QueryKey {
     QueryKey::new(
         &Request {
@@ -4939,13 +5237,16 @@ fn anki_disabled_starts_no_requests_and_unconfirmed_writes_are_not_successes() {
     app.sync_vocabulary_anki();
     app.test_anki_connection();
     assert!(!app.anki_syncing && !app.anki_testing);
-    app.handle_app_event(AppEvent::AnkiSynced(Ok(crate::anki::AnkiSyncSummary {
-        total: 2,
-        added: 1,
-        skipped: 0,
-        updated: 0,
-        unconfirmed: 1,
-    })));
+    app.handle_app_event(AppEvent::AnkiSynced {
+        generation: app.anki_generation,
+        result: Ok(crate::anki::AnkiSyncSummary {
+            total: 2,
+            added: 1,
+            skipped: 0,
+            updated: 0,
+            unconfirmed: 1,
+        }),
+    });
     let (success, message) = app.anki_status.as_ref().unwrap();
     assert!(!success && app.notice.as_ref().unwrap().error);
     assert!(message.contains("未确认 1 张") && !message.contains("已同步"));

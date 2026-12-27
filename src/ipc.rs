@@ -87,6 +87,7 @@ pub enum ResidentToUi {
     HotkeysPrepared(Result<(), String>),
     AutostartError(String),
     SelectionPaused(bool),
+    LocalSession(Option<uuid::Uuid>),
     UpdateState {
         state: Box<crate::updater::UpdateState>,
         manual: bool,
@@ -96,6 +97,20 @@ pub enum ResidentToUi {
 }
 
 impl ResidentToUi {
+    pub(crate) fn carries_query(&self) -> bool {
+        matches!(
+            self,
+            Self::CaptureSelection(_)
+                | Self::ReplaceSelection(_)
+                | Self::TranslateBadge(_)
+                | Self::ReplaceBadge(_)
+                | Self::StartSnip
+                | Self::TranslateClipboard
+                | Self::FollowSelection { .. }
+                | Self::FollowCapture { .. }
+        )
+    }
+
     pub fn selection_mut(&mut self) -> Option<&mut BadgeSelection> {
         match self {
             Self::CaptureSelection(Some(selection))
@@ -118,7 +133,9 @@ pub enum UiToResident {
     CancelHotkeys,
     RememberSnip(crate::app::LastSnipRegion),
     SelectionPaused(bool),
+    EndLocalSession(uuid::Uuid),
     TraySync {
+        local_blocked: bool,
         pin_follow: bool,
         minimal: bool,
         pinned: bool,
@@ -249,6 +266,13 @@ impl PipeConnection {
 
     pub fn send_ui(&self, message: UiToResident) -> Result<(), String> {
         self.send(Message::Ui(message))
+    }
+
+    pub(crate) fn initial_local_session(&self) -> Result<Option<uuid::Uuid>, String> {
+        match self.receive()? {
+            (Some(ResidentToUi::LocalSession(session)), None) => Ok(session),
+            _ => Err("缺少常驻端的本机模式状态，已停止打开界面。".into()),
+        }
     }
 
     fn send(&self, message: Message) -> Result<(), String> {
@@ -713,6 +737,24 @@ mod tests {
                 .unwrap_or_else(|error| panic!("duplex IPC: {error}; finished: {completed:?}"));
             result.unwrap_or_else(|error| panic!("{side}: {error}"));
             completed.push(side);
+        }
+    }
+
+    #[test]
+    fn local_session_precedes_ui_work_and_rejects_missing_state() {
+        for session in [Some(uuid::Uuid::new_v4()), None] {
+            let name = test_pipe_name();
+            let server = PipeServer::new(&name).unwrap();
+            let client = connect(&name).unwrap();
+            let connection = server.accept().unwrap();
+            connection
+                .send_resident(ResidentToUi::LocalSession(session))
+                .unwrap();
+            connection
+                .send_resident(ResidentToUi::TranslateClipboard)
+                .unwrap();
+            assert_eq!(client.initial_local_session().unwrap(), session);
+            assert!(client.initial_local_session().is_err());
         }
     }
 

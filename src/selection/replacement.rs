@@ -498,6 +498,10 @@ impl Document {
 }
 
 impl Target {
+    pub(crate) fn application_name(&self) -> Option<String> {
+        platform::process_name_for_pid(self.pid)
+    }
+
     fn from_document(
         root: isize,
         pid: u32,
