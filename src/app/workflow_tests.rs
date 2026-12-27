@@ -2123,29 +2123,19 @@ fn flashcard_review_survives_a_background_history_edit_snapshot() {
 
 #[test]
 fn slow_history_save_keeps_exit_nonblocking_and_preserves_the_current_result() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.json");
     let mut app = GlosynApp::for_test();
     app.settings.history_enabled = true;
-    let (started, waiting) = std_mpsc::channel();
-    let (release, blocked) = std_mpsc::channel();
-    let first = AtomicBool::new(true);
-    let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
-        if first.swap(false, Ordering::Relaxed) {
-            started.send(()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-    })
-    .unwrap();
-    writer
-        .record(HistoryEntry {
+    let (writer, release) = HistoryWriter::hold_after_first_write(
+        path.clone(),
+        app.history.clone(),
+        HistoryEntry {
             source: "previous".into(),
             translation: "old".into(),
             ..Default::default()
-        })
-        .unwrap();
-    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        },
+    );
     app.history_writer = Some(writer);
     app.active_run = Some(TranslationRun::fixture(1, "current", "en", "zh-HANS"));
     let mut card = CardState::new(Service::Google);
@@ -2644,18 +2634,10 @@ proptest::proptest! {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
         let mut app = GlosynApp::for_test();
-        let (written, on_write) = std_mpsc::channel();
-        let (release, wait) = std_mpsc::channel();
-        // Hold the real writer after its first write, before the flush acknowledgement.
-        let blocked = std::sync::atomic::AtomicBool::new(true);
-        let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
-            if blocked.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                written.send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-        }).unwrap();
-        writer.record(HistoryEntry { source: "previous".into(), translation: "saved".into(), ..Default::default() }).unwrap();
-        on_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (writer, release) = HistoryWriter::hold_after_first_write(
+            path.clone(), app.history.clone(),
+            HistoryEntry { source: "previous".into(), translation: "saved".into(), ..Default::default() },
+        );
         app.history_writer = Some(writer);
         app.settings.history_enabled = true;
         app.active_run = Some(TranslationRun::fixture(1, &source, "en", "zh-HANS"));
@@ -3316,19 +3298,10 @@ proptest::proptest! {
         config::save(&app.settings).unwrap();
         let initial = std::fs::read(config::settings_path()).unwrap();
         let path = crate::history::history_path();
-        let (written, on_write) = std_mpsc::channel();
-        let (release, wait) = std_mpsc::channel();
-        let blocked = std::sync::atomic::AtomicBool::new(true);
-        let writer = HistoryWriter::new(path.clone(), app.history.clone(), move || {
-            if blocked.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                written.send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-        }).unwrap();
-        writer.record(HistoryEntry {
-            source: "pending".into(), translation: "saved".into(), ..Default::default()
-        }).unwrap();
-        on_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (writer, release) = HistoryWriter::hold_after_first_write(
+            path.clone(), app.history.clone(),
+            HistoryEntry { source: "pending".into(), translation: "saved".into(), ..Default::default() },
+        );
         app.history_writer = Some(writer);
         app.open_settings();
         let ui = app.settings_ui.as_mut().unwrap();

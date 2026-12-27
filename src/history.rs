@@ -795,6 +795,35 @@ impl HistoryWriter {
         Self::with_timings(path, current, wake, Timings::default())
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_after_first_write(
+        path: PathBuf,
+        current: Arc<HistoryStore>,
+        entry: HistoryEntry,
+    ) -> (Self, mpsc::Sender<()>) {
+        let (written, on_write) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let first = AtomicBool::new(true);
+        let writer = Self::with_timings(
+            path,
+            current,
+            move || {
+                if first.swap(false, Ordering::Relaxed) {
+                    written.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            },
+            Timings {
+                debounce: Duration::ZERO,
+                ..Timings::default()
+            },
+        )
+        .unwrap();
+        writer.record(entry).unwrap();
+        on_write.recv_timeout(Duration::from_secs(3)).unwrap();
+        (writer, release)
+    }
+
     fn with_timings(
         path: PathBuf,
         current: Arc<HistoryStore>,
