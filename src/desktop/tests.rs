@@ -2495,10 +2495,11 @@ fn native_panels_and_tray_lifecycle() {
             })
             .await;
             let warm_badge_hwnd = platform::main_window();
+            let badge_editor = TestEditor::new("warm badge hello world", false);
+            badge_editor.select(0, 10);
             let badge_pos = crate::screen::cursor_position().unwrap();
-            let badge_previous = platform::foreground_window();
             model.update(cx, |m, _| {
-                m.show_selection_badge("warm badge".into(), badge_pos, badge_previous);
+                m.show_selection_badge("warm badge".into(), badge_pos, badge_editor.root);
             });
             wait_for(cx, "warm window survives native badge", |cx| {
                 model.read(cx).mode == Mode::Badge
@@ -2554,10 +2555,12 @@ fn native_panels_and_tray_lifecycle() {
             })
             .await;
             super::set_warm_window_grace_for_tests(Duration::from_secs(60));
+            platform::focus_window(badge_editor.root);
+            wait_for(cx, "badge source regains focus", |_| badge_editor.focused()).await;
+            badge_editor.select(11, 16);
             let pos = crate::screen::cursor_position().unwrap();
-            let previous = platform::foreground_window();
             model.update(cx, |m, _| {
-                m.show_selection_badge("hello".into(), pos, previous)
+                m.show_selection_badge("hello".into(), pos, badge_editor.root)
             });
             wait_for(cx, "native badge without GPUI", |cx| {
                 model.read(cx).mode == Mode::Badge
@@ -2611,10 +2614,11 @@ fn native_panels_and_tray_lifecycle() {
                     .save(std::path::Path::new(&path).join("badge.png"))
                     .unwrap();
             }
-            assert_ne!(platform::main_window(), platform::foreground_window());
+            assert_eq!(platform::foreground_window(), badge_editor.root);
+            badge_editor.select(17, 22);
             model.update(cx, |m, _| {
                 let revision = m.window_revision;
-                m.show_selection_badge("world".into(), pos, previous);
+                m.show_selection_badge("world".into(), pos, badge_editor.root);
                 assert_eq!(m.window_revision, revision);
                 assert_eq!(m.badge.text, "world");
             });
