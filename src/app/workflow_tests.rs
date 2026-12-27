@@ -1811,6 +1811,165 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     }
 }
 
+fn finish_migration_lookup(app: &mut GlosynApp, source: &str) {
+    let mut card = CardState::new(Service::Google);
+    card.run_id = 42;
+    card.finished = true;
+    card.text = format!("译文 {source}");
+    app.active_run = Some(TranslationRun::fixture(42, source, "en", "zh-HANS"));
+    app.bubble.cards = vec![card];
+    app.history_dirty = true;
+    app.record_finished_history();
+}
+
+fn complete_history_task(app: &mut GlosynApp) {
+    while app.history_busy {
+        let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.handle_app_event(event);
+    }
+}
+
+fn migrate_with_delayed_hotkey_confirmation(existing_writer: bool, fail: bool) {
+    let mut app = GlosynApp::for_test();
+    app.settings.history_enabled = true;
+    app.settings.services.enabled.clear();
+    let resident = app.attach_test_resident();
+    let old = crate::history::history_path();
+    let target = tempfile::tempdir().unwrap();
+    let new = target.path().join("history.json");
+    if fail {
+        std::fs::write(&new, "{").unwrap();
+    }
+    config::save(&app.settings).unwrap();
+    if existing_writer {
+        finish_migration_lookup(&mut app, "before");
+    }
+    app.open_settings();
+    let editor = app.settings_ui.as_mut().unwrap();
+    editor.storage_draft.data_dir = target.path().display().to_string();
+    editor.draft.hotkeys.panel = "Alt+F7".into();
+    app.save_settings();
+    complete_history_task(&mut app);
+    assert!(matches!(
+        resident.receive().unwrap().1,
+        Some(UiToResident::PrepareHotkeys(_))
+    ));
+    finish_migration_lookup(&mut app, "during");
+    app.finish_hotkey_change(Ok(()));
+    complete_history_task(&mut app);
+    assert_eq!(app.settings_ui.as_ref().unwrap().error.is_some(), fail);
+    if fail {
+        assert!(matches!(
+            resident.receive().unwrap().1,
+            Some(UiToResident::CancelHotkeys)
+        ));
+        assert_eq!(std::fs::read(&new).unwrap(), b"{");
+    }
+    finish_migration_lookup(&mut app, "after");
+    app.flush_history().unwrap();
+    drop(app);
+    let restored = config::load().unwrap();
+    assert_eq!(
+        restored.hotkeys.panel,
+        if fail { "Ctrl+Alt+A" } else { "Alt+F7" }
+    );
+    assert_eq!(
+        &crate::history::history_path(),
+        if fail { &old } else { &new }
+    );
+    let history = HistoryStore::load();
+    assert_eq!(history.entries.len(), 2 + usize::from(existing_writer));
+    for word in ["during", "after"] {
+        assert_eq!(history.lookup(word, "zh-HANS").unwrap().lookup_count, 1);
+    }
+    if existing_writer {
+        assert!(history.lookup("before", "zh-HANS").is_some());
+    }
+    if !fail {
+        assert!(
+            HistoryStore::try_load_from(&old)
+                .unwrap()
+                .lookup("after", "zh-HANS")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn history_migration_includes_first_writer_created_during_hotkey_confirmation() {
+    migrate_with_delayed_hotkey_confirmation(false, false);
+}
+
+#[test]
+fn history_migration_rebinds_existing_writer_after_hotkey_confirmation() {
+    migrate_with_delayed_hotkey_confirmation(true, false);
+}
+
+#[test]
+fn history_migration_failure_releases_hotkeys_and_keeps_writing_old_directory() {
+    migrate_with_delayed_hotkey_confirmation(true, true);
+}
+
+#[test]
+fn history_migration_loads_unopened_history_before_moving_settings() {
+    let mut app = GlosynApp::for_test();
+    app.history_loaded = false;
+    let mut saved = HistoryStore::default();
+    saved.record(HistoryEntry {
+        source: "saved".into(),
+        translation: "保存".into(),
+        starred: true,
+        ..Default::default()
+    });
+    saved.save_to(&crate::history::history_path()).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    app.open_settings();
+    app.settings_ui.as_mut().unwrap().storage_draft.data_dir = target.path().display().to_string();
+    app.save_and_close_settings();
+    complete_history_task(&mut app);
+    assert!(app.settings_ui.is_none());
+    assert_eq!(config::data_dir(), target.path());
+    assert!(
+        HistoryStore::load()
+            .lookup("saved", "zh-HANS")
+            .unwrap()
+            .starred
+    );
+}
+
+#[test]
+fn history_migration_releases_hotkeys_when_the_final_flush_fails() {
+    let mut app = GlosynApp::for_test();
+    let resident = app.attach_test_resident();
+    app.settings.history_enabled = true;
+    config::save(&app.settings).unwrap();
+    let original = crate::history::history_path();
+    let target = tempfile::tempdir().unwrap();
+    app.open_settings();
+    let editor = app.settings_ui.as_mut().unwrap();
+    editor.draft.hotkeys.panel = "Alt+F7".into();
+    editor.storage_draft.data_dir = target.path().display().to_string();
+    app.save_and_close_settings();
+    assert!(matches!(
+        resident.receive().unwrap().1,
+        Some(UiToResident::PrepareHotkeys(_))
+    ));
+    std::fs::create_dir(&original).unwrap();
+    finish_migration_lookup(&mut app, "retry");
+    app.finish_hotkey_change(Ok(()));
+    complete_history_task(&mut app);
+    assert!(app.settings_ui.as_ref().unwrap().error.is_some());
+    assert!(matches!(
+        resident.receive().unwrap().1,
+        Some(UiToResident::CancelHotkeys)
+    ));
+    assert_eq!(crate::history::history_path(), original);
+    assert!(!target.path().join("settings.json").exists());
+    std::fs::remove_dir(&original).unwrap();
+    app.flush_history().unwrap();
+    assert!(HistoryStore::load().lookup("retry", "zh-HANS").is_some());
+}
+
 #[test]
 fn history_writes_once_for_completed_and_interrupted_runs() {
     use std::sync::atomic::{AtomicUsize, Ordering};

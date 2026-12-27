@@ -424,7 +424,15 @@ impl SettingsUi {
     }
 }
 
-pub struct SettingsSave {
+enum PendingSettings {
+    Hotkeys(Box<SettingsSave>),
+    History {
+        save: Box<SettingsSave>,
+        prepared: bool,
+    },
+}
+
+struct SettingsSave {
     session: Arc<()>,
     draft: Settings,
     storage: config::StoragePaths,
@@ -527,7 +535,7 @@ pub enum HistoryTaskOutcome {
     Starred(bool),
     Exported(std::path::PathBuf),
     Exit,
-    Settings(Box<SettingsSave>),
+    Settings,
 }
 pub enum AppEvent {
     HistoryFinished {
@@ -685,7 +693,7 @@ pub struct GlosynApp {
     history_exit_ready: bool,
     history_exit_requested: bool,
     close_settings_after_save: bool,
-    pending_hotkeys: Option<Box<SettingsSave>>,
+    pending_settings: Option<PendingSettings>,
     update_history_flush: Option<std_mpsc::Receiver<Result<(), String>>>,
     pub mode: Mode,
     pub badge: BadgeState,
@@ -974,7 +982,7 @@ impl GlosynApp {
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
-            pending_hotkeys: None,
+            pending_settings: None,
             update_history_flush: None,
             mode: if hidden {
                 Mode::Hidden
@@ -1242,7 +1250,7 @@ impl GlosynApp {
             history_exit_ready: false,
             history_exit_requested: false,
             close_settings_after_save: false,
-            pending_hotkeys: None,
+            pending_settings: None,
             update_history_flush: None,
             mode: Mode::Bubble,
             badge: BadgeState::default(),
@@ -5083,8 +5091,8 @@ impl GlosynApp {
                 let mut close_settings = false;
                 match result {
                     Ok(HistoryTaskOutcome::Exit) => (),
-                    Ok(HistoryTaskOutcome::Settings(save)) => {
-                        close_settings = self.finish_settings_save(&save);
+                    Ok(HistoryTaskOutcome::Settings) => {
+                        close_settings = self.finish_settings_save();
                     }
                     Ok(HistoryTaskOutcome::Starred(starred)) => self.notify(
                         if starred {
@@ -5100,6 +5108,14 @@ impl GlosynApp {
                     }
                     Ok(HistoryTaskOutcome::Edited) => (),
                     Err(error) => {
+                        if let Some(PendingSettings::History { prepared, .. }) =
+                            &self.pending_settings
+                        {
+                            if *prepared {
+                                self.send_resident(UiToResident::CancelHotkeys);
+                            }
+                            self.pending_settings = None;
+                        }
                         self.close_settings_after_save = false;
                         self.quitting = false;
                         if was_exiting
@@ -6435,7 +6451,9 @@ impl GlosynApp {
         {
             return Some("请等待翻译完成或取消翻译。");
         }
-        if self.pending_hotkeys.is_some() || self.hotkey_recording {
+        if matches!(self.pending_settings, Some(PendingSettings::Hotkeys(_)))
+            || self.hotkey_recording
+        {
             return Some("请等待快捷键保存完成。");
         }
         if self.history_busy || self.anki_syncing {
@@ -6674,40 +6692,33 @@ impl GlosynApp {
     }
 
     pub fn save_settings(&mut self) {
-        if self.pending_hotkeys.is_some() {
+        if self.pending_settings.is_some() {
             return;
         }
         if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
             self.notify("正在保存历史，请稍候。".into(), true);
             return;
         }
-        let Some(ui) = &self.settings_ui else {
-            return;
-        };
-        let needs_flush = ui.storage_draft.normalized() != ui.original_storage
-            || self.settings.history_enabled != ui.draft.history_enabled;
-        if needs_flush && (self.history_writer.is_some() || self.history_dirty) {
-            let save = Box::new(SettingsSave::new(ui));
-            self.begin_history_task(move |_| Ok(HistoryTaskOutcome::Settings(save)));
-        } else {
-            self.persist_settings(false);
-        }
+        self.prepare_settings_save();
     }
 
-    fn finish_settings_save(&mut self, save: &SettingsSave) -> bool {
-        let close = std::mem::take(&mut self.close_settings_after_save);
-        let Some(ui) = &self.settings_ui else {
+    fn finish_settings_save(&mut self) -> bool {
+        let Some(PendingSettings::History { save, prepared }) = self.pending_settings.take() else {
             return false;
         };
-        if !save.is_current(ui) {
+        let close = std::mem::take(&mut self.close_settings_after_save);
+        if self
+            .settings_ui
+            .as_ref()
+            .is_none_or(|ui| !save.is_current(ui))
+        {
+            if prepared {
+                self.send_resident(UiToResident::CancelHotkeys);
+            }
             self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
             return false;
         }
-        self.persist_settings(false);
-        if self.pending_hotkeys.is_some() {
-            self.close_settings_after_save = close;
-            return false;
-        }
+        self.commit_settings(prepared);
         close
             && self
                 .settings_ui
@@ -6716,7 +6727,10 @@ impl GlosynApp {
     }
 
     fn finish_hotkey_change(&mut self, result: Result<(), String>) {
-        let Some(save) = self.pending_hotkeys.take() else {
+        if !matches!(self.pending_settings, Some(PendingSettings::Hotkeys(_))) {
+            return;
+        }
+        let Some(PendingSettings::Hotkeys(save)) = self.pending_settings.take() else {
             return;
         };
         let close = std::mem::take(&mut self.close_settings_after_save);
@@ -6740,19 +6754,25 @@ impl GlosynApp {
             self.notify("设置草稿已更改，本次未保存，请重新保存。".into(), true);
             return;
         }
-        self.persist_settings(true);
-        if self
-            .settings_ui
-            .as_ref()
-            .is_none_or(|ui| ui.error.is_some())
-        {
+        if self.history_busy || self.history_exit_ready || self.update_state.blocks_work() {
             self.send_resident(UiToResident::CancelHotkeys);
-        } else if close {
+            self.notify("正在保存历史，请稍后重新保存设置。".into(), true);
+            return;
+        }
+        self.save_after_hotkeys(true);
+        if self.history_busy {
+            self.close_settings_after_save = close;
+        } else if close
+            && self
+                .settings_ui
+                .as_ref()
+                .is_some_and(|ui| ui.error.is_none() && !ui.has_unsaved_changes())
+        {
             self.close_settings();
         }
     }
 
-    fn persist_settings(&mut self, prepared: bool) {
+    fn prepare_settings_save(&mut self) {
         let Some(ui) = &mut self.settings_ui else {
             return;
         };
@@ -6790,19 +6810,7 @@ impl GlosynApp {
             return;
         }
 
-        let next_storage = ui.storage_draft.normalized();
-        let storage_changed = next_storage != ui.original_storage;
-        let old_dict_dir = config::dictionary_dir();
-        let old_cache_path = config::translation_cache_path();
-        let previous_settings = self.settings.clone();
-        let credentials_edited = !ui.creds.is_empty() || !ui.cleared.is_empty();
-        let mut migrated_history = None;
-
-        let global_keys_changed = GLOBAL_SHORTCUTS.iter().any(|(id, _, _)| {
-            self.settings.hotkeys.active_combo(id) != draft.hotkeys.active_combo(id)
-        });
-        if global_keys_changed
-            && !prepared
+        if global_hotkeys_changed(&self.settings, &draft)
             && let Some(host) = &self.ui_host
         {
             let combos = GLOBAL_SHORTCUTS
@@ -6813,11 +6821,66 @@ impl GlosynApp {
             ui.hold_hotkeys = false;
             ui.saved_at = None;
             match host.send_ui(UiToResident::PrepareHotkeys(combos)) {
-                Ok(()) => self.pending_hotkeys = Some(Box::new(SettingsSave::new(ui))),
+                Ok(()) => {
+                    self.pending_settings =
+                        Some(PendingSettings::Hotkeys(Box::new(SettingsSave::new(ui))))
+                }
                 Err(error) => ui.error = Some(format!("无法确认快捷键：{error}")),
             }
             return;
         }
+        self.save_after_hotkeys(false);
+    }
+
+    fn save_after_hotkeys(&mut self, prepared: bool) {
+        let Some(ui) = &self.settings_ui else {
+            return;
+        };
+        let storage_changed = ui.storage_draft.normalized() != ui.original_storage;
+        let needs_flush =
+            storage_changed || self.settings.history_enabled != ui.draft.history_enabled;
+        if needs_flush && (self.history_writer.is_some() || self.history_dirty) {
+            let save = Box::new(SettingsSave::new(ui));
+            self.begin_history_task(|_| Ok(HistoryTaskOutcome::Settings));
+            if self.history_busy {
+                self.pending_settings = Some(PendingSettings::History { save, prepared });
+            } else if prepared {
+                self.send_resident(UiToResident::CancelHotkeys);
+            }
+            return;
+        }
+        if storage_changed {
+            self.ensure_history_loaded();
+        }
+        self.commit_settings(prepared);
+    }
+
+    fn commit_settings(&mut self, prepared: bool) {
+        self.write_settings();
+        if prepared
+            && self
+                .settings_ui
+                .as_ref()
+                .is_none_or(|ui| ui.error.is_some())
+        {
+            self.send_resident(UiToResident::CancelHotkeys);
+        }
+    }
+
+    fn write_settings(&mut self) {
+        let Some(ui) = &mut self.settings_ui else {
+            return;
+        };
+        let mut draft = ui.draft.clone();
+        draft.normalize();
+        let next_storage = ui.storage_draft.normalized();
+        let storage_changed = next_storage != ui.original_storage;
+        let old_dict_dir = config::dictionary_dir();
+        let old_cache_path = config::translation_cache_path();
+        let previous_settings = self.settings.clone();
+        let credentials_edited = !ui.creds.is_empty() || !ui.cleared.is_empty();
+        let mut migrated_history = None;
+        let global_keys_changed = global_hotkeys_changed(&self.settings, &draft);
         if global_keys_changed && self.ui_host.is_none() {
             if self.hotkeys.is_none() {
                 self.hotkeys = build_hotkeys(&self.settings);
@@ -7809,6 +7872,12 @@ fn validate_hotkey_group(
         seen.push((modifiers, code, label));
     }
     Ok(())
+}
+
+fn global_hotkeys_changed(previous: &Settings, next: &Settings) -> bool {
+    GLOBAL_SHORTCUTS
+        .iter()
+        .any(|(id, _, _)| previous.hotkeys.active_combo(id) != next.hotkeys.active_combo(id))
 }
 
 fn validate_hotkeys(settings: &Settings) -> Result<(), String> {

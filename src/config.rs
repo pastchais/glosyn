@@ -951,16 +951,24 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Opt
     }
 }
 
-fn active_paths_slot() -> &'static RwLock<StoragePaths> {
+fn with_active_paths<T>(access: impl FnOnce(&RwLock<StoragePaths>) -> T) -> T {
+    #[cfg(test)]
+    if TEST_DATA_DIR.with(|dir| dir.get().is_some()) {
+        thread_local! {
+            static TEST_PATHS: RwLock<StoragePaths> = RwLock::new(StoragePaths::default());
+        }
+        return TEST_PATHS.with(access);
+    }
     static ACTIVE: OnceLock<RwLock<StoragePaths>> = OnceLock::new();
-    ACTIVE.get_or_init(|| RwLock::new(StoragePaths::default()))
+    access(ACTIVE.get_or_init(|| RwLock::new(StoragePaths::default())))
 }
 
 pub fn storage_paths() -> StoragePaths {
-    active_paths_slot()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    with_active_paths(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+fn set_storage_paths(paths: StoragePaths) {
+    with_active_paths(|slot| *slot.write().unwrap_or_else(|e| e.into_inner()) = paths);
 }
 
 pub fn data_dir() -> PathBuf {
@@ -1094,9 +1102,7 @@ pub fn save_migrated_settings(
     history: &crate::history::HistoryStore,
 ) -> Result<Option<crate::history::HistoryStore>, String> {
     let migrated = persist_migration(old, new, settings, history, &bootstrap_path())?;
-    *active_paths_slot()
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = new.clone();
+    set_storage_paths(new.clone());
     Ok(migrated)
 }
 
@@ -1166,9 +1172,7 @@ pub fn load_with_existed() -> Result<(Settings, bool), String> {
             ));
         }
     };
-    *active_paths_slot()
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = paths;
+    set_storage_paths(paths);
     Ok((settings, existed))
 }
 

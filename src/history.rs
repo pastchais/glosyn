@@ -190,7 +190,41 @@ struct WalRecord {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     base_revision: u64,
     op: WalOperation,
+    #[serde(deserialize_with = "deserialize_wal_entry")]
     entry: HistoryEntry,
+}
+
+fn deserialize_wal_entry<'de, Deserializer: serde::Deserializer<'de>>(
+    deserializer: Deserializer,
+) -> Result<HistoryEntry, Deserializer::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    for field in [
+        "timestamp",
+        "source",
+        "translation",
+        "lookupCount",
+        "reviewCount",
+        "mastery",
+        "lastReviewedAt",
+        "sourceLang",
+        "targetLang",
+        "service",
+        "starred",
+    ] {
+        if value.get(field).is_none() {
+            return Err(serde::de::Error::missing_field(field));
+        }
+    }
+    let entry: HistoryEntry = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+    if entry.source.trim().is_empty()
+        || entry.translation.trim().is_empty()
+        || entry.target_lang.trim().is_empty()
+    {
+        return Err(serde::de::Error::custom(
+            "历史增量日志缺少原文、译文或目标语言",
+        ));
+    }
+    Ok(entry)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1231,7 +1265,7 @@ impl HistoryStore {
             }
             let record = match serde_json::from_slice::<WalRecord>(line) {
                 Ok(record) => record,
-                Err(_) if !line.ends_with(b"\n") => break,
+                Err(error) if !line.ends_with(b"\n") && error.is_eof() => break,
                 Err(error) => {
                     return Err(format!("解析历史增量日志第 {} 行失败: {error}", index + 1));
                 }
@@ -1259,9 +1293,6 @@ impl HistoryStore {
     fn apply_wal_put(&mut self, mut entry: HistoryEntry) {
         entry.source = entry.source.trim().to_owned();
         entry.translation = entry.translation.trim().to_owned();
-        if entry.source.is_empty() || entry.translation.is_empty() {
-            return;
-        }
         let mut removed_positions = Vec::new();
         for (position, existing) in self.entries.iter().enumerate() {
             if same_lookup_key(
@@ -3870,6 +3901,46 @@ mod tests {
     }
 
     #[test]
+    fn wal_missing_entry_fields_never_overwrite_saved_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        let wal = wal_path_for(&path);
+        let snapshot =
+            r#"{"entries":[{"source":"cat","translation":"猫","starred":true,"reviewCount":6}]}"#;
+        fs::write(&path, snapshot).unwrap();
+        let saved = HistoryStore::try_load_from(&path).unwrap();
+        let cat = saved.lookup("cat", "zh-HANS").unwrap();
+        assert!(cat.starred && cat.review_count == 6 && cat.translation == "猫");
+        for op in ["review", "put"] {
+            let mut entry = serde_json::to_value(cat).unwrap();
+            for required in [
+                "translation",
+                "targetLang",
+                "source",
+                "timestamp",
+                "sourceLang",
+                "service",
+                "lookupCount",
+                "reviewCount",
+                "mastery",
+                "lastReviewedAt",
+                "starred",
+            ] {
+                let removed = entry.as_object_mut().unwrap().remove(required).unwrap();
+                let damaged = format!("{}\n", serde_json::json!({"op": op, "entry": entry}));
+                fs::write(&wal, &damaged).unwrap();
+                assert!(
+                    HistoryStore::try_load_from(&path).is_err(),
+                    "{op}: {required}"
+                );
+                assert_eq!(fs::read_to_string(&path).unwrap(), snapshot);
+                assert_eq!(fs::read_to_string(&wal).unwrap(), damaged);
+                entry[required] = removed;
+            }
+        }
+    }
+
+    #[test]
     fn corrupt_complete_wal_records_block_edits_without_overwriting_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.json");
@@ -3878,6 +3949,8 @@ mod tests {
         let original = fs::read(&path).unwrap();
         for damaged in [
             b"{invalid}\n".as_slice(),
+            b"{\"op\":\"review\",\"entry\":{\"source\":\"seed\"}}\n",
+            b"{\"op\":\"put\",\"entry\":{\"source\":\"seed\"}}",
             b"{\"op\":\"put\",\"base_revision\":2,\"entry\":{}}\n",
         ] {
             fs::write(&wal, damaged).unwrap();

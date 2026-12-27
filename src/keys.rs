@@ -79,10 +79,14 @@ fn set(name: &str, value: &str) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     static TEST_KEYS: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::default();
+    static FAIL_NEXT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 fn read(name: &str) -> Result<Option<String>, String> {
+    if FAIL_NEXT_READ.replace(false) {
+        return Err("凭据服务暂不可用".into());
+    }
     Ok(TEST_KEYS.with_borrow(|keys| keys.get(name).cloned()))
 }
 
@@ -149,20 +153,22 @@ impl Credentials {
     }
 
     fn value(&self, name: &str) -> Option<&str> {
-        self.values
-            .get(name)?
-            .get_or_init(|| match read(name) {
-                Ok(value) => value,
+        let slot = self.values.get(name)?;
+        if slot.get().is_none() {
+            match read(name) {
+                Ok(value) => {
+                    slot.get_or_init(|| value);
+                }
                 Err(error) => {
                     crate::diagnostics::warn(
                         crate::diagnostics::Category::System,
                         "credential_read_failed",
                         serde_json::json!({"reason": error}),
                     );
-                    None
                 }
-            })
-            .as_deref()
+            }
+        }
+        slot.get()?.as_deref()
     }
 
     pub fn configured(&self) -> HashSet<String> {
@@ -205,6 +211,19 @@ impl Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_retry_transient_errors_but_cache_confirmed_absence() {
+        set(DEEPL_KEY, "available").unwrap();
+        let credentials = Credentials::load(&Default::default());
+        let copy = credentials.clone();
+        FAIL_NEXT_READ.set(true);
+        assert!(credentials.require(&[DEEPL_KEY]).is_err());
+        assert_eq!(copy.get(DEEPL_KEY), "available");
+        assert_eq!(credentials.get(OPENAI_KEY), "");
+        set(OPENAI_KEY, "later").unwrap();
+        assert_eq!(copy.get(OPENAI_KEY), "");
+    }
 
     #[test]
     fn credentials_preserve_unread_keys_and_roll_back_failed_settings_saves() {
