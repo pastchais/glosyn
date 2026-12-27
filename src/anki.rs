@@ -228,15 +228,79 @@ fn is_front_field(lower: &str) -> bool {
 }
 
 fn is_meaning_field(lower: &str) -> bool {
-    lower.contains("back")
-        || lower.contains("meaning")
-        || lower.contains("translation")
-        || lower.contains("gloss")
-        || lower.contains("definition")
-        || lower == "def"
-        || lower.contains("释义")
-        || lower.contains("译文")
-        || lower.contains("翻译")
+    matches!(
+        lower,
+        "back" | "meaning" | "translation" | "gloss" | "definition" | "def" | "背面"
+    ) || lower.ends_with(" definition")
+        || lower.ends_with(" translation")
+        || lower.ends_with(" meaning")
+        || lower.ends_with(" gloss")
+        || lower.ends_with("释义")
+        || lower.ends_with("译文")
+        || lower.ends_with("翻译")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteField {
+    Front,
+    Meaning,
+    Phonetic,
+    Context,
+    Combined,
+    Unused,
+}
+
+fn field_roles(names: &[String]) -> Vec<NoteField> {
+    use NoteField::*;
+    let lower: Vec<_> = names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    if let [first, second] = lower.as_slice() {
+        if is_meaning_field(first)
+            && !is_front_field(first)
+            && is_front_field(second)
+            && !is_meaning_field(second)
+        {
+            return vec![Meaning, Front];
+        }
+        return vec![Front, Meaning];
+    }
+    if names.len() == 1 {
+        return vec![Combined];
+    }
+    let mut roles = vec![Unused; names.len()];
+    for (index, name) in lower.iter().enumerate() {
+        let role = if is_phonetic_field(name) {
+            Phonetic
+        } else if is_context_field(name) {
+            Context
+        } else if is_meaning_field(name) {
+            Meaning
+        } else if is_front_field(name) || index == 0 {
+            Front
+        } else {
+            continue;
+        };
+        if !roles.contains(&role) {
+            roles[index] = role;
+        }
+    }
+    if !roles.contains(&Meaning)
+        && let Some(index) = roles
+            .iter()
+            .enumerate()
+            .position(|(index, role)| {
+                *role == Unused
+                    && !is_phonetic_field(&lower[index])
+                    && !is_front_field(&lower[index])
+                    && !is_context_field(&lower[index])
+            })
+            .or_else(|| roles.iter().position(|role| *role == Context))
+    {
+        roles[index] = Meaning;
+    }
+    roles
 }
 
 fn build_note_fields(
@@ -244,159 +308,52 @@ fn build_note_fields(
     entry: &HistoryEntry,
     include_context: bool,
 ) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    let word = escape_html(entry.source.trim());
+    let roles = field_roles(field_names);
+    let mut word = escape_html(entry.source.trim());
     let phonetic = escape_html(entry.phonetic.trim());
-    let meaning = escape_html(entry.translation.trim());
+    let mut meaning = escape_html(entry.translation.trim());
     let context = if include_context {
         escape_html(entry.context_sentence.trim())
     } else {
         String::new()
     };
-
-    let front_html = if phonetic.is_empty() {
-        word.clone()
-    } else {
-        format!("{word}<br><small>/{phonetic}/</small>")
-    };
-    let back_html = if context.is_empty() {
-        meaning.clone()
-    } else {
-        format!("{meaning}<br><br><blockquote>{context}</blockquote>")
-    };
-
-    if field_names.len() >= 3 {
-        let has_phonetic_slot = field_names
-            .iter()
-            .any(|f| is_phonetic_field(&f.to_ascii_lowercase()));
-        let has_context_slot = field_names
-            .iter()
-            .any(|f| is_context_field(&f.to_ascii_lowercase()));
-        let mut assigned = vec![false; field_names.len()];
-        let mut assigned_front = false;
-        let mut assigned_meaning = false;
-
-        for (idx, name) in field_names.iter().enumerate() {
-            let lower = name.to_ascii_lowercase();
-            let value = if is_phonetic_field(&lower) {
-                assigned[idx] = true;
-                phonetic.clone()
-            } else if is_context_field(&lower) {
-                assigned[idx] = true;
-                context.clone()
-            } else if !assigned_front
-                && (is_front_field(&lower) || (idx == 0 && !is_meaning_field(&lower)))
-            {
-                assigned[idx] = true;
-                assigned_front = true;
-                if has_phonetic_slot {
-                    word.clone()
-                } else {
-                    front_html.clone()
-                }
-            } else if !assigned_meaning && is_meaning_field(&lower) {
-                assigned[idx] = true;
-                assigned_meaning = true;
-                if has_context_slot {
-                    meaning.clone()
-                } else {
-                    back_html.clone()
-                }
-            } else {
-                String::new()
-            };
-            fields.insert(name.clone(), value);
-        }
-
-        if !assigned_front
-            && let Some((idx, name)) = field_names
-                .iter()
-                .enumerate()
-                .find(|(idx, _)| !assigned[*idx])
-        {
-            assigned[idx] = true;
-            fields.insert(
-                name.clone(),
-                if has_phonetic_slot {
-                    word.clone()
-                } else {
-                    front_html.clone()
-                },
-            );
-        }
-        if !assigned_meaning
-            && let Some((idx, name)) = field_names
-                .iter()
-                .enumerate()
-                .find(|(idx, _)| !assigned[*idx])
-        {
-            assigned[idx] = true;
-            fields.insert(
-                name.clone(),
-                if has_context_slot {
-                    meaning.clone()
-                } else {
-                    back_html.clone()
-                },
-            );
-        } else if !assigned_meaning
-            && has_context_slot
-            && let Some(name) = field_names
-                .iter()
-                .find(|name| is_context_field(&name.to_ascii_lowercase()))
-        {
-            fields.insert(name.clone(), back_html.clone());
-        }
-    } else if let [first, second] = field_names {
-        let first_lower = first.to_ascii_lowercase();
-        let second_lower = second.to_ascii_lowercase();
-        let first_is_front = is_front_field(&first_lower);
-        let first_is_meaning = is_meaning_field(&first_lower);
-        let second_is_front = is_front_field(&second_lower);
-        let second_is_meaning = is_meaning_field(&second_lower);
-        if first_is_front && !first_is_meaning && second_is_meaning && !second_is_front {
-            fields.insert(first.clone(), front_html);
-            fields.insert(second.clone(), back_html);
-        } else if first_is_meaning && !first_is_front && second_is_front && !second_is_meaning {
-            fields.insert(first.clone(), back_html);
-            fields.insert(second.clone(), front_html);
-        } else {
-            fields.insert(first.clone(), front_html);
-            fields.insert(second.clone(), back_html);
-        }
-    } else if let Some(first) = field_names.first() {
-        fields.insert(first.clone(), format!("{front_html}<hr>{back_html}"));
+    if !phonetic.is_empty() && !roles.contains(&NoteField::Phonetic) {
+        word.push_str(&format!("<br><small>/{phonetic}/</small>"));
     }
-    fields
+    if !context.is_empty() && !roles.contains(&NoteField::Context) {
+        meaning.push_str(&format!("<br><br><blockquote>{context}</blockquote>"));
+    }
+    field_names
+        .iter()
+        .zip(roles)
+        .map(|(name, role)| {
+            let value = match role {
+                NoteField::Front => word.clone(),
+                NoteField::Meaning => meaning.clone(),
+                NoteField::Phonetic => phonetic.clone(),
+                NoteField::Context => context.clone(),
+                NoteField::Combined => format!("{word}<hr>{meaning}"),
+                NoteField::Unused => String::new(),
+            };
+            (name.clone(), value)
+        })
+        .collect()
 }
 
 fn validate_note_field_names(field_names: &[String]) -> Result<(), String> {
-    if field_names.len() < 3 {
-        return Ok(());
+    if field_names.is_empty()
+        || field_names
+            .iter()
+            .enumerate()
+            .any(|(index, name)| name.trim().is_empty() || field_names[..index].contains(name))
+    {
+        return Err("Anki 卡片模板含空白或重复字段。".into());
     }
-
-    let has_front_slot = field_names.iter().enumerate().any(|(index, name)| {
-        let lower = name.to_ascii_lowercase();
-        is_front_field(&lower)
-            || (index == 0
-                && !is_meaning_field(&lower)
-                && !is_phonetic_field(&lower)
-                && !is_context_field(&lower))
-    });
-    if !has_front_slot {
+    let roles = field_roles(field_names);
+    if !roles.contains(&NoteField::Front) && !roles.contains(&NoteField::Combined) {
         return Err("Anki 卡片模板缺少安全的词头字段，无法保留原文。".into());
     }
-
-    let has_meaning_slot = field_names.iter().enumerate().any(|(index, name)| {
-        let lower = name.to_ascii_lowercase();
-        is_meaning_field(&lower)
-            || is_context_field(&lower)
-            || (index > 0
-                && !is_front_field(&lower)
-                && !is_phonetic_field(&lower)
-                && !is_context_field(&lower))
-    });
-    if !has_meaning_slot {
+    if !roles.contains(&NoteField::Meaning) && !roles.contains(&NoteField::Combined) {
         return Err("Anki 卡片模板缺少安全的释义字段，无法保留译文。".into());
     }
     Ok(())
@@ -447,45 +404,27 @@ fn front_matches_source(value: &str, source: &str) -> bool {
         .and_then(|html| html.rsplit_once("<br><small>/"))
         .filter(|(_, phonetic)| !phonetic.is_empty() && !phonetic.contains(['<', '>']))
         .map_or(value, |(word, _)| word);
-    front.eq_ignore_ascii_case(&escape_html(source.trim()))
+    front == escape_html(source.trim())
 }
 
-fn front_field_name(field_names: &[String]) -> Option<String> {
-    if field_names.len() >= 3 {
-        if let Some(name) = field_names
-            .iter()
-            .find(|name| is_front_field(&name.to_ascii_lowercase()))
-        {
-            return Some(name.clone());
-        }
-        return field_names
-            .first()
-            .filter(|name| {
-                let lower = name.to_ascii_lowercase();
-                !is_meaning_field(&lower) && !is_phonetic_field(&lower) && !is_context_field(&lower)
-            })
-            .cloned();
-    }
-    if let [first, second] = field_names {
-        let first_lower = first.to_ascii_lowercase();
-        let second_lower = second.to_ascii_lowercase();
-        if is_front_field(&first_lower)
-            && !is_meaning_field(&first_lower)
-            && is_meaning_field(&second_lower)
-            && !is_front_field(&second_lower)
-        {
-            return Some(first.clone());
-        }
-        if is_meaning_field(&first_lower)
-            && !is_front_field(&first_lower)
-            && is_front_field(&second_lower)
-            && !is_meaning_field(&second_lower)
-        {
-            return Some(second.clone());
-        }
-        return Some(first.clone());
-    }
-    field_names.first().cloned()
+const BINDING_PREFIX: &str = "glosyn-v1-";
+
+pub(crate) fn note_binding(entry: &HistoryEntry, names: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::to_vec(&(entry.source_lang.trim(), entry.target_lang.trim(), names))
+        .expect("serializing strings");
+    format!("{BINDING_PREFIX}{}", hex::encode(Sha256::digest(identity)))
+}
+
+fn matches_binding(note: &Value, binding: &str) -> bool {
+    let Some(tags) = note["tags"].as_array() else {
+        return false;
+    };
+    let mut bindings = tags
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|tag| tag.to_ascii_lowercase().starts_with(BINDING_PREFIX));
+    bindings.next() == Some(binding) && bindings.next().is_none()
 }
 
 /// Ownership marker written on every note created by Glosyn. Updates require
@@ -501,7 +440,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
     let mut tags: Vec<String> = raw
         .split([',', ';', '，', '；', ' '])
         .map(str::trim)
-        .filter(|tag| !tag.is_empty())
+        .filter(|tag| !tag.is_empty() && !tag.to_ascii_lowercase().starts_with(BINDING_PREFIX))
         .map(str::to_owned)
         .collect();
     if !tags
@@ -542,7 +481,7 @@ async fn sync_selected(
     let url = write_endpoint(cfg)?;
     let deck = cfg.effective_deck();
     let model = cfg.effective_model();
-    let tags = effective_tags(&cfg.tags);
+    let custom_tags = effective_tags(&cfg.tags);
 
     let _ = invoke(&url, "createDeck", json!({ "deck": deck })).await?;
     let field_names = model_fields(&url, model).await?;
@@ -551,6 +490,8 @@ async fn sync_selected(
         .iter()
         .map(|entry| {
             let fields = build_note_fields(&field_names, entry, include_context);
+            let mut tags = custom_tags.clone();
+            tags.push(note_binding(entry, &field_names));
             json!({
                 "deckName": deck,
                 "modelName": model,
@@ -665,12 +606,13 @@ fn extract_note_fields(note: &Value) -> Result<Vec<(String, String)>, String> {
         .get("fields")
         .and_then(Value::as_object)
         .ok_or_else(|| "AnkiConnect 返回的卡片字段格式异常。".to_owned())?;
-    let mut entries: Vec<(i64, String, String)> = Vec::with_capacity(fields.len());
+    let mut entries: Vec<(usize, String, String)> = Vec::with_capacity(fields.len());
     for (name, value) in fields {
         let order = value
             .get("order")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
+            .and_then(Value::as_u64)
+            .and_then(|order| usize::try_from(order).ok())
+            .ok_or("无法确认 Anki 模板字段顺序，已取消更新。")?;
         let text = value
             .get("value")
             .and_then(Value::as_str)
@@ -678,6 +620,13 @@ fn extract_note_fields(note: &Value) -> Result<Vec<(String, String)>, String> {
         entries.push((order, name.clone(), text.to_owned()));
     }
     entries.sort_by_key(|(order, _, _)| *order);
+    if entries
+        .iter()
+        .enumerate()
+        .any(|(index, (order, _, _))| *order != index)
+    {
+        return Err("Anki 模板字段顺序不连续或重复，已取消更新。".into());
+    }
     Ok(entries
         .into_iter()
         .map(|(_, name, value)| (name, value))
@@ -756,39 +705,69 @@ fn updated_fields(
     entry: &HistoryEntry,
     include_context: bool,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut fields = BTreeMap::new();
-    let mut meaning = None;
-    let mut context = None;
-    let mut pronunciation = None;
-    for (name, value) in existing {
-        let slot = match name.trim().to_ascii_lowercase().as_str() {
-            "back" | "back extra" | "meaning" | "translation" | "gloss" | "definition" | "def"
-            | "释义" | "译文" | "翻译" | "背面" => &mut meaning,
-            "context" | "example" | "sentence" | "语境" | "例句" => &mut context,
-            "phonetic" | "ipa" | "pronunciation" | "音标" => &mut pronunciation,
-            _ => continue,
-        };
-        if slot.replace((name, value)).is_some() {
-            return Err("模板中存在多个相同用途的字段，无法安全更新。".into());
-        }
+    let names: Vec<_> = existing.iter().map(|(name, _)| name.clone()).collect();
+    let roles = field_roles(&names);
+    let front = roles
+        .iter()
+        .position(|role| *role == NoteField::Front)
+        .ok_or("无法确认所选 Anki 卡片的词头字段。")?;
+    if !front_matches_source(&existing[front].1, &entry.source) {
+        return Err("所选 Anki 卡片的词头与当前词条不一致，已取消更新。".into());
     }
-    let (name, old_value) = meaning.ok_or("无法确认模板中的释义字段，已取消更新。")?;
-    let mut translation = escape_html(entry.translation.trim());
-    if include_context && !entry.context_sentence.trim().is_empty() {
-        let sentence = escape_html(entry.context_sentence.trim());
-        if let Some((field, _)) = context {
-            fields.insert(field.clone(), sentence);
-        } else {
-            translation.push_str(&format!("<br><br><blockquote>{sentence}</blockquote>"));
-        }
-    } else if let Some(start) = old_value.find("<br><br><blockquote>") {
-        translation.push_str(&old_value[start..]);
-    }
-    fields.insert(name.clone(), translation);
-    if let Some((field, _)) = pronunciation
-        && !entry.phonetic.trim().is_empty()
+    let meaning = roles
+        .iter()
+        .position(|role| *role == NoteField::Meaning)
+        .ok_or("无法确认模板中的释义字段，已取消更新。")?;
+    let lower: Vec<_> = names
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    if !is_meaning_field(&lower[meaning])
+        || lower.iter().filter(|field| is_meaning_field(field)).count() != 1
+        || lower.iter().filter(|field| is_context_field(field)).count() > 1
+        || lower
+            .iter()
+            .filter(|field| is_phonetic_field(field))
+            .count()
+            > 1
     {
-        fields.insert(field.clone(), escape_html(entry.phonetic.trim()));
+        return Err("模板字段用途不明确，已取消更新。".into());
+    }
+    let mut fields = build_note_fields(&names, entry, include_context);
+    for (index, (name, previous)) in existing.iter().enumerate() {
+        match roles[index] {
+            NoteField::Meaning => {
+                if (!include_context || entry.context_sentence.trim().is_empty())
+                    && let Some(start) = previous.find("<br><br><blockquote>")
+                {
+                    fields
+                        .get_mut(name)
+                        .ok_or("缺少 Anki 释义字段。")?
+                        .push_str(&previous[start..]);
+                }
+            }
+            NoteField::Context
+                if !fields[name].is_empty()
+                    && matches!(
+                        lower[index].as_str(),
+                        "context" | "example" | "sentence" | "语境" | "例句"
+                    ) =>
+            {
+                ()
+            }
+            NoteField::Phonetic
+                if !fields[name].is_empty()
+                    && matches!(
+                        lower[index].as_str(),
+                        "phonetic" | "ipa" | "pronunciation" | "音标"
+                    ) =>
+            {
+                ()
+            }
+            _ => {
+                fields.remove(name);
+            }
+        }
     }
     Ok(fields)
 }
@@ -808,7 +787,7 @@ async fn update_entry_at(
     if source.is_empty() || translation.is_empty() {
         return Err("该词条缺少原文或译文，无法更新。".into());
     }
-    if !target.source.trim().eq_ignore_ascii_case(source) {
+    if target.source.trim() != source {
         return Err("所选 Anki 卡片与当前词条不一致，已取消更新。".into());
     }
     let deck = cfg.effective_deck();
@@ -829,18 +808,11 @@ async fn update_entry_at(
         .map(|(name, _)| name.clone())
         .collect();
     validate_note_field_names(&field_names)?;
-    let front_name = front_field_name(&field_names)
-        .ok_or_else(|| "无法确认所选 Anki 卡片的词头字段。".to_owned())?;
-    let existing_front = note["fields"][&front_name]["value"]
-        .as_str()
-        .ok_or_else(|| "所选 Anki 卡片缺少词头字段。".to_owned())?;
-    if !front_matches_source(existing_front, source) {
-        return Err("所选 Anki 卡片的词头与当前词条不一致，已取消更新。".into());
+    let binding = note_binding(entry, &field_names);
+    if entry.target_lang.trim().is_empty() || !matches_binding(note, &binding) {
+        return Err("缺少匹配的语言和字段标识，未更新。请在 Anki 中核对旧卡或模板。".into());
     }
     let planned = updated_fields(&existing_fields, entry, include_context)?;
-    if planned.contains_key(&front_name) {
-        return Err("无法安全区分模板的词头和释义字段，已取消更新。".into());
-    }
     let cards = note
         .get("cards")
         .and_then(Value::as_array)
@@ -872,10 +844,18 @@ async fn update_entry_at(
     let confirmed = unique_note(&verified, target.note_id).is_some_and(|reread| {
         reread["modelName"].as_str() == Some(model)
             && note_is_glosyn_owned(reread)
-            && existing_fields.iter().all(|(name, previous)| {
-                let expected = planned.get(name).unwrap_or(previous);
-                reread["fields"][name]["value"].as_str() == Some(expected.as_str())
-            })
+            && matches_binding(reread, &binding)
+            && reread["fields"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == existing_fields.len())
+            && existing_fields
+                .iter()
+                .enumerate()
+                .all(|(order, (name, previous))| {
+                    let expected = planned.get(name).unwrap_or(previous);
+                    reread["fields"][name]["order"].as_u64() == Some(order as u64)
+                        && reread["fields"][name]["value"].as_str() == Some(expected.as_str())
+                })
     });
     Ok(AnkiSyncSummary {
         added: 0,
@@ -890,6 +870,10 @@ async fn update_entry_at(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn basic_binding() -> String {
+        note_binding(&HistoryEntry::default(), &["Front".into(), "Back".into()])
+    }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Value {
         let mut raw = Vec::new();
@@ -1153,6 +1137,17 @@ mod tests {
         assert!(updated_fields(&fields, &entry, true).is_err());
         fields.retain(|(name, _)| name == "Feedback" || name == "Front");
         assert!(updated_fields(&fields, &entry, true).is_err());
+        let custom = [
+            ("Front".into(), "alpha".into()),
+            ("Back Extra".into(), "个人笔记".into()),
+            ("中文释义".into(), "旧释义".into()),
+            ("Example Notes".into(), "例句备注".into()),
+        ];
+        let updated = updated_fields(&custom, &entry, true).unwrap();
+        assert_eq!(
+            updated,
+            BTreeMap::from([("中文释义".into(), "&lt;new&gt;".into())])
+        );
     }
 
     #[test]
@@ -1171,6 +1166,120 @@ mod tests {
         assert!(message.contains("重复 3 张"), "{message}");
         assert!(message.contains("更新 4 张"), "{message}");
         assert!(message.contains("未确认 5 张"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn anki_update_uses_created_meaning_and_checks_language_and_case() {
+        for case in [
+            "language",
+            "meaning",
+            "legacy",
+            "identifier",
+            "order",
+            "schema",
+            "ambiguous",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = AnkiSettings {
+                enabled: true,
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                ..Default::default()
+            };
+            let mut entry = HistoryEntry {
+                source: if case == "identifier" {
+                    "userId"
+                } else {
+                    "ring"
+                }
+                .into(),
+                translation: "铃铛".into(),
+                ..Default::default()
+            };
+            let names = match case {
+                "meaning" | "legacy" => vec!["Front", "中文释义", "Back Extra"],
+                "ambiguous" => vec!["Front", "Back", "Meaning"],
+                _ => vec!["Front", "Back"],
+            }
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            let preview = preview_field_mapping("Basic", Some(&names), &entry, false);
+            assert_eq!(preview[1].1, "铃铛");
+            let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = writes.clone();
+            let server = tokio::spawn(async move {
+                let mut note = json!({"noteId":42,"modelName":"Basic","cards":[7],"fields":{}});
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = read_http_request(&mut socket).await;
+                    let result = match request["action"].as_str().unwrap() {
+                        "createDeck" => json!(1),
+                        "modelFieldNames" => json!(names),
+                        "canAddNotes" => json!([true]),
+                        "addNotes" => {
+                            let created = &request["params"]["notes"][0];
+                            note["tags"] = created["tags"].clone();
+                            for (order, name) in names.iter().enumerate() {
+                                let value = &created["fields"][name];
+                                assert_eq!(value, &preview[order].1);
+                                note["fields"][name] = json!({"order":order,"value":value});
+                            }
+                            if names.len() > 2 {
+                                note["fields"][&names[2]]["value"] = json!("用户笔记");
+                            }
+                            match case {
+                                "legacy" => note["tags"] = json!(["glosyn"]),
+                                "order" => note["fields"]["Back"]["order"] = json!(0),
+                                "schema" => {
+                                    note["fields"]["Extra"] = json!({"order":2,"value":"笔记"})
+                                }
+                                _ => (),
+                            }
+                            json!([42])
+                        }
+                        "findNotes" => json!([42]),
+                        "notesInfo" => json!([note]),
+                        "cardsInfo" => json!([{"cardId":7,"note":42,"deckName":"Glosyn"}]),
+                        "updateNoteFields" => {
+                            let fields = &request["params"]["note"]["fields"];
+                            observed.lock().unwrap().push(fields.clone());
+                            for (key, value) in fields.as_object().unwrap() {
+                                note["fields"][key]["value"] = value.clone();
+                            }
+                            Value::Null
+                        }
+                        other => panic!("unexpected {other}"),
+                    };
+                    write_json_response(&mut socket, result).await;
+                }
+            });
+            assert_eq!(
+                sync_single_entry(&cfg, &entry, false).await.unwrap().added,
+                1
+            );
+            entry.translation = "圆环".into();
+            if case == "language" {
+                entry.target_lang = "ja".into();
+                entry.translation = "指輪".into();
+            }
+            if case == "identifier" {
+                entry.source = "userid".into();
+            }
+            let result = update_single_entry(&cfg, &entry, false).await;
+            server.abort();
+            let writes = writes.lock().unwrap();
+            if case == "meaning" {
+                assert_eq!(result.unwrap().updated, 1);
+                assert_eq!(*writes, [json!({"中文释义":"圆环"})]);
+            } else {
+                assert!(writes.is_empty(), "{case}: {writes:?}");
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("字段") || error.contains("词头") || error.contains("标识"),
+                    "{case}: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1193,7 +1302,7 @@ mod tests {
                         "modelName": "Basic",
                         "fields": fields,
                         "cards": [7],
-                        "tags": ["glosyn"]
+                        "tags": ["glosyn", basic_binding()]
                     }]),
                     "cardsInfo" => json!([{"cardId": 7, "note": 42, "deckName": "Glosyn"}]),
                     "updateNoteFields" => {
@@ -1227,7 +1336,7 @@ mod tests {
         };
         let target = AnkiUpdateTarget {
             note_id: 42,
-            source: "ALPHA".into(),
+            source: "alpha".into(),
         };
         let summary = update_entry(&cfg, &entry, true, &target).await.unwrap();
         assert_eq!(
@@ -1282,7 +1391,7 @@ mod tests {
                     "Back": {"value": "old", "order": 1}
                 },
                 "cards": [7],
-                "tags": ["glosyn"]
+                "tags": ["glosyn", basic_binding()]
             })
         };
         let mut wrong_id = base_note("Basic", "alpha");
@@ -1443,7 +1552,7 @@ mod tests {
                             "Back": {"value": "stale", "order": 1}
                         },
                         "cards": [7],
-                        "tags": ["glosyn"]
+                        "tags": ["glosyn", basic_binding()]
                     }]),
                     "cardsInfo" => json!([{"cardId": 7, "note": 42, "deckName": "Glosyn"}]),
                     "updateNoteFields" => json!(null),
@@ -1511,7 +1620,7 @@ mod tests {
                                 "Back": {"value": back, "order": 1}
                             },
                             "cards": [7],
-                            "tags": ["glosyn"]
+                            "tags": ["glosyn", basic_binding()]
                         }])
                     }
                     "cardsInfo" => json!([{"cardId": 7, "note": 42, "deckName": "Glosyn"}]),
@@ -1718,7 +1827,7 @@ mod tests {
             actions,
             vec!["createDeck", "modelFieldNames", "canAddNotes", "addNotes"]
         );
-        assert_eq!(added_tags, vec!["glosyn", "vocab"]);
+        assert_eq!(added_tags, vec!["glosyn", "vocab", &basic_binding()]);
     }
 
     #[tokio::test]
