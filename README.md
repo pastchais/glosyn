@@ -58,14 +58,14 @@
 
 ## Quick Start
 
-1. Download the latest portable `glosyn.exe` from [GitHub Releases](https://github.com/pastchais/glosyn/releases).
+1. Download and extract the Windows x64 ZIP or download `glosyn.exe` directly from [GitHub Releases](https://github.com/pastchais/glosyn/releases). Both contain the same portable executable. Before upgrading, [back up your data](#upgrade-and-recovery).
 2. Run `glosyn.exe` to open the translation panel. Press `Ctrl+Alt+A` to bring it back after hiding it. **Bilibili Index** and **Offline ECDICT Dictionary** work out of the box with zero configuration (**Youdao Web** and **Google Translate** can also be enabled without API keys).
 3. Right-click the system tray icon (or run `glosyn.exe --settings`) to open **Preferences** and customize languages, shortcuts, and translation engines.
 
 Use `glosyn.exe --hidden` to start in the tray. Seeing two processes for the same executable is normal: one handles the tray and hotkeys, the other displays the UI. With windows hidden and all pins closed, the UI process exits after about 60 seconds of inactivity. For troubleshooting, quit from the tray and run `glosyn.exe --single-process` to use compatibility mode.
 
 > [!TIP]
-> Verify your download in PowerShell by comparing `Get-FileHash .\glosyn.exe` against `SHA256SUMS.txt` on the release page.
+> Run `Get-FileHash .\glosyn.exe -Algorithm SHA256` in PowerShell and compare the result with the `glosyn.exe` line in `SHA256SUMS.txt` for that release. The ZIP has its own line for verification before extraction.
 
 ## Usage Workflows
 
@@ -123,7 +123,7 @@ flowchart LR
   - UK/US IPA phonetics and audio playback (local Windows TTS by default; enable online Youdao pronunciation under **Settings → Appearance & Overlay**);
   - Numbered part-of-speech senses with expandable bilingual examples (default sense count is configurable);
   - **Clickable inflections** (one-click copy) and **word-family links** (click to look up).
-- Star entries to save them to your vocabulary. Lookup counts surface review reminders. Press **`Ctrl+H`** to browse history, copy plain text or Markdown (`MD`), export **`vocabulary.md`** or Anki-ready **`vocabulary-anki.tsv`**, and start the 30-second flashcard quiz.
+- Star entries to save them to your vocabulary. Press **`Ctrl+H`** to browse history, copy plain text or Markdown and export **`vocabulary.md`** or **`vocabulary-anki.tsv`**. Enable context vocabulary under Learning & Data for review reminders, example sentences and flashcards.
 - Switching or successfully reloading an external dictionary invalidates its old lookup cache. A failed reload reports the problem and keeps the previous dictionary. On a failed first load, Glosyn warns you and uses the embedded dictionary.
 
 ### 5. Developer Utilities (Naming Cases · Styles · Glossaries)
@@ -154,7 +154,10 @@ Windows Credential Manager
 ### 6. Settings & Release Notes
 
 - **Search and undo**: Press `Ctrl+K` or type `/` outside a text field. Adjust matching settings in place, reorder active services or undo the last change. Credentials, endpoints and storage paths still require explicit saving.
-- **Startup & updates**: On the first Settings page, choose off, silent tray or open panel at Windows sign-in. Changes save immediately. After moving the executable, repair its path and check Windows startup permissions. Choose manual checks, notifications, or background download and installation on exit. Hiding a panel does not install an update. Failed verification blocks installation; finish pending work before retrying.
+- **Windows sign-in** offers Off, Silent tray and Open translation panel under Appearance & Overlay → Startup & Updates. Changes save immediately. Existing automatic startup preferences use the silent tray. After moving the executable, launch it from the new location, select Repair startup path and check Windows Startup Apps.
+- **Update checks** are manual by default. Notify only checks for new versions. Download in background and install on exit keeps the download running when the panel closes or the UI process exits. An interrupted transfer can resume within the same task. Quitting Glosyn ends the transfer.
+- **Installing an update** requires a verified download. Choose Restart to update, or quit from the tray if you selected installation on exit. Glosyn stays closed after that installation. Use Restart to update if Windows requires administrator approval. Save drafts, close pinned images or finish replacements when prompted. Preview releases and mirrors are under Details & Advanced Options.
+- **Interface scaling** applies the percentage shown on each button. Existing 122% and 92% preferences remain active and display their actual value until you pick another size.
 - **Minimal mode**: New installs and configurations without an explicit preference try services sequentially; existing choices are kept. Search settings for “hedge” to allow a second enabled, configured engine to receive the same source after 900 ms without a response from the primary. This may incur additional usage. Full mode still queries enabled services in parallel.
 - **LLM Presets**: Add DeepSeek, local Ollama, LM Studio, or OpenRouter with a preset endpoint and model, then edit the fields as needed.
 - **What's New & Bubble Width**: Open What's New from Settings to review release notes. Drag the bubble edge to resize it.
@@ -226,9 +229,15 @@ Under **Settings → Translation Engines**, enable engines and prioritize them b
 - **Local-first**: Screenshot OCR, language detection, and default TTS run locally on Windows. Selection capture uses native controls and UI Automation first, backing up/restoring the clipboard when fallback is needed (with in-panel recovery if another app modifies the clipboard in the meantime).
 - **Secure credentials**: API keys are stored natively in **Windows Credential Manager** under `glosyn`, never in plaintext config files.
 - **Local storage**: The default folder is `%APPDATA%\glosyn\`. Learning & Data settings control history, storage paths and the local translation cache (`translate-cache.bin`), which is enabled with history by default and can be disabled or cleared separately.
-- **History backup and rollback**: Quit from the tray before backing up or restoring `history.json` and its matching `history.json.wal` (if present) as a pair. The previous v0.7.1 release does not read the journal. To roll back, use a pre-upgrade backup rather than letting the older version write to the new data folder.
 - **Context vocabulary and Anki**: Both are off by default and can be enabled independently. Export starred entries as TSV or send them to a local AnkiConnect instance. Test the connection to preview the selected model’s fields. Sync skips duplicates; only explicit single-entry updates write confirmed fields after checking for one matching note, tag, deck, model and headword. Check unconfirmed results in Anki.
 - **Verified updates & diagnostics**: Update checks are manual by default, supporting built-in mirrors, custom mirrors, or direct GitHub downloads with SHA-256 verification against official release metadata/checksums. Export diagnostic reports under **Settings → About & Diagnostics** when troubleshooting.
+
+### Upgrade and Recovery
+
+1. **Before upgrading**, quit from the tray and back up the executable and the entire data folder. If you use custom paths, include `%APPDATA%\glosyn\bootstrap.json` and your external dictionary folder. Windows Credential Manager stores API keys separately.
+2. **To restore v0.8 data**, exit all instances and restore `settings.json`, `history.json` and its matching `history.json.wal` (if present) from the same backup. If the backup contains only a snapshot, move any existing journal out of the destination folder first.
+3. **If a restart update fails**, Glosyn checks the file hashes and attempts to restore the previous executable. If the first manual launch fails after installation on exit, preserve the current program, data and any `glosyn.exe.glosyn-update.json` record and `glosyn.exe.glosyn-update-*.old` backup beside the executable.
+4. **To return to v0.7.1**, quit Glosyn and restore the program and data you backed up before upgrading. The v0.7.1 updater can leave an `.old` file without a recovery record. Verify its hash against that release’s checksum before copying it back as `glosyn.exe`, or download and verify a fresh copy. Never point v0.7.1 at a v0.8 data folder: it reads only the history snapshot and can lose journal entries.
 
 ## Build from Source
 
@@ -244,7 +253,7 @@ cargo test --locked
 
 Release binaries are written to `target\release\glosyn.exe`.
 
-- **Branches & CI**: `main` tracks stable releases, `dev` tracks active development. Both branches run automated Windows CI (format, Clippy, tests, preview `glosyn.exe` build). Pushing a `v*` tag builds and publishes `glosyn.exe` and `SHA256SUMS.txt` to GitHub Releases. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
+- **Branches & CI** use `main` for stable releases and `dev` for development. Both run Windows CI with formatting, Clippy, tests and a preview build. Pushing a `v*` tag matching the package version publishes `Glosyn-<tag>-windows-x64.zip`, `glosyn.exe` and `SHA256SUMS.txt`. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/release.yml](.github/workflows/release.yml).
 
 ## Acknowledgments & License
 
