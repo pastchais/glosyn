@@ -5459,7 +5459,9 @@ fn purge_reports_history_and_disk_cache_failures_independently_after_completion(
             notice.text
         );
         assert!(
-            notice.text.contains(if cache_locked {
+            notice.text.contains(if history_locked {
+                "未清除翻译缓存，因为历史清理未完成"
+            } else if cache_locked {
                 "磁盘翻译缓存清除失败"
             } else {
                 "已清除内存和磁盘翻译缓存"
@@ -5467,8 +5469,9 @@ fn purge_reports_history_and_disk_cache_failures_independently_after_completion(
             "{}",
             notice.text
         );
-        assert!(app.translation_cache.is_empty() && app.translation_cache_loaded);
-        assert_eq!(cache.exists(), cache_locked);
+        assert_eq!(app.translation_cache.is_empty(), !history_locked);
+        assert!(app.translation_cache_loaded || history_locked);
+        assert_eq!(cache.exists(), history_locked || cache_locked);
         let saved = HistoryStore::try_load_from(&history).unwrap();
         assert_eq!(saved.starred_count(), 2);
         assert_eq!(saved.unstarred_count(), if history_locked { 3 } else { 0 });
@@ -5504,6 +5507,56 @@ fn purge_rejects_stale_confirmation_and_busy_history_before_touching_cache() {
 }
 
 #[test]
+fn purge_flushes_history_queue_before_clearing_cache() {
+    let mut app = purge_fixture();
+    let history_path = crate::history::history_path();
+    let cache_path = config::translation_cache_path();
+    let cache_before = std::fs::read(&cache_path).unwrap();
+    let (writer, release) = HistoryWriter::hold_after_first_write(
+        history_path.clone(),
+        app.history.clone(),
+        HistoryEntry {
+            source: "queued-new-entry".into(),
+            target_lang: "zh-HANS".into(),
+            translation: "排队中的新记录".into(),
+            ..Default::default()
+        },
+    );
+    app.history_writer = Some(writer);
+
+    let confirmed_scope = app.history_purge_scope().unwrap();
+    assert_eq!(confirmed_scope.remove, 3);
+    assert_eq!(confirmed_scope.keep, 2);
+    app.clear_unstarred_history(confirmed_scope);
+    release.send(()).unwrap();
+    complete_history_task(&mut app);
+
+    assert_eq!(app.history.entries.len(), 6);
+    assert_eq!(app.history.starred_count(), 2);
+    assert_eq!(app.history.unstarred_count(), 4);
+    assert!(!app.translation_cache.is_empty());
+    assert_eq!(std::fs::read(&cache_path).unwrap(), cache_before);
+    let saved = HistoryStore::try_load_from(&history_path).unwrap();
+    assert_eq!(saved.entries.len(), 6);
+    assert!(matches!(
+        &app.history_purge,
+        Some(HistoryPurge::Finished(notice))
+            if notice.error && notice.text.contains("数量已变化")
+                && notice.text.contains("未清除翻译缓存")
+    ));
+
+    let refreshed_scope = app.history_purge_scope().unwrap();
+    assert_eq!(refreshed_scope.remove, 4);
+    assert_eq!(refreshed_scope.keep, 2);
+    app.clear_unstarred_history(refreshed_scope);
+    complete_history_task(&mut app);
+    assert_eq!(app.history.entries.len(), 2);
+    assert_eq!(app.history.starred_count(), 2);
+    assert!(app.translation_cache.is_empty());
+    assert!(!cache_path.exists());
+}
+
+#[test]
 fn clearing_history_removes_translation_cache_and_prevents_restore() {
     config::isolate_data_dir();
     let path = config::translation_cache_path();
@@ -5531,9 +5584,6 @@ fn clearing_history_removes_translation_cache_and_prevents_restore() {
         ..Default::default()
     });
     app.clear_unstarred_history(app.history_purge_scope().unwrap());
-    assert!(!path.exists());
-    assert!(app.translation_cache.is_empty());
-    assert!(app.translation_cache_loaded);
     let event = app.event_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(matches!(
         &event,
@@ -5543,6 +5593,9 @@ fn clearing_history_removes_translation_cache_and_prevents_restore() {
         }
     ));
     app.handle_app_event(event);
+    assert!(!path.exists());
+    assert!(app.translation_cache.is_empty());
+    assert!(app.translation_cache_loaded);
 
     start_dictionary_cache_query(&mut app, "hello");
     assert!(

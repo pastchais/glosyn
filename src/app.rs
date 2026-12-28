@@ -700,10 +700,7 @@ impl HistoryPurgeScope {
 }
 
 pub(crate) enum HistoryPurge {
-    Running {
-        scope: HistoryPurgeScope,
-        cache_error: Option<String>,
-    },
+    Running { scope: HistoryPurgeScope },
     Finished(Notice),
 }
 
@@ -5353,17 +5350,18 @@ impl GlosynApp {
         });
         if self.history_busy {
             self.deleted_history = None;
-            self.history_purge = Some(HistoryPurge::Running {
-                scope,
-                cache_error: self.clear_translation_cache().err(),
-            });
+            self.history_purge = Some(HistoryPurge::Running { scope });
         }
     }
 
     fn finish_history_purge(&mut self, history_error: Option<&str>) {
-        let Some(HistoryPurge::Running { scope, cache_error }) = &self.history_purge else {
+        let Some(HistoryPurge::Running { scope, .. }) = &self.history_purge else {
             return;
         };
+        let scope = *scope;
+        let cache_result = history_error
+            .is_none()
+            .then(|| self.clear_translation_cache());
         let history = match history_error {
             Some(error) if self.history.unstarred_count() == 0 => {
                 format!("已清除 {} 条未收藏历史。{error}", scope.remove)
@@ -5374,13 +5372,14 @@ impl GlosynApp {
                 scope.remove, scope.keep
             ),
         };
-        let cache = match cache_error {
-            Some(error) => format!("已清除内存缓存，磁盘翻译缓存清除失败：{error}"),
-            None => "已清除内存和磁盘翻译缓存".to_owned(),
+        let cache = match &cache_result {
+            Some(Err(error)) => format!("已清除内存缓存，磁盘翻译缓存清除失败：{error}"),
+            Some(Ok(())) => "已清除内存和磁盘翻译缓存".to_owned(),
+            None => "未清除翻译缓存，因为历史清理未完成".to_owned(),
         };
         self.history_purge = Some(HistoryPurge::Finished(Notice {
             text: format!("{history}\n{cache}"),
-            error: history_error.is_some() || cache_error.is_some(),
+            error: history_error.is_some() || cache_result.is_some_and(|result| result.is_err()),
             expires: Instant::now() + Duration::from_secs(5),
         }));
     }
