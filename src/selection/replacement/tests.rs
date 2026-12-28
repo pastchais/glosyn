@@ -217,6 +217,20 @@ fn replacement_input_guard_rejects_missing_or_changed_input_ticks() {
     assert!(!input_tick_matches(None, None));
 }
 
+#[test]
+fn accept_current_input_refreshes_a_stale_tick() {
+    let Some(current) = current_input_tick() else {
+        return;
+    };
+    let stale = current.wrapping_sub(1);
+    let mut target = Target::browser_for_test();
+    target.input_tick = Some(stale);
+    assert!(!target.input_is_unchanged());
+    assert!(target.accept_current_input());
+    assert_ne!(target.input_tick, Some(stale));
+    assert!(target.input_tick.is_some());
+}
+
 struct Fixture(Child);
 impl Drop for Fixture {
     fn drop(&mut self) {

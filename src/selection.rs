@@ -86,6 +86,55 @@ enum UiaQueryError {
     TimedOut,
 }
 
+#[derive(Clone, Default)]
+struct SelectionGuard {
+    protected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    unverified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    guarded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SelectionGuard {
+    fn mark_protected(&self) {
+        self.protected
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn mark_unverified(&self) {
+        self.unverified
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn mark_guarded(&self) {
+        self.guarded
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_protected(&self) -> bool {
+        self.protected.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_unverified(&self) -> bool {
+        self.unverified.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_guarded(&self) -> bool {
+        self.guarded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.is_protected() || self.is_unverified()
+    }
+}
+
+fn needs_password_guard(
+    passive: bool,
+    has_text: bool,
+    probe_ran: bool,
+    clipboard_blocked: bool,
+) -> bool {
+    !passive && !has_text && !probe_ran && !clipboard_blocked
+}
+
 impl UiaGate {
     fn query<T: Send + 'static>(
         self: &std::sync::Arc<Self>,
@@ -355,11 +404,13 @@ fn bounded_selection_query(
         .unwrap_or_default();
     static STRATEGIES: std::sync::LazyLock<CaptureStrategies> =
         std::sync::LazyLock::new(CaptureStrategies::default);
-    let protected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let worker_protected = protected.clone();
+    let guard = SelectionGuard::default();
+    let worker_guard = guard.clone();
     let uia_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_uia_failed = uia_failed.clone();
+    let probe_ran = std::cell::Cell::new(false);
     let text = STRATEGIES.capture(exe, Instant::now(), native, passive, || {
+        probe_ran.set(true);
         let token = cancelled.clone();
         let deadline = Instant::now()
             + if passive {
@@ -373,8 +424,9 @@ fn bounded_selection_query(
                 cursor,
                 focus_pid,
                 &token,
-                &worker_protected,
+                &worker_guard,
                 deadline,
+                false,
             )
         });
         if result.is_err() {
@@ -389,12 +441,39 @@ fn bounded_selection_query(
     if cancelled.is_cancelled() || !current() {
         return Ok(None);
     }
-    if protected.load(std::sync::atomic::Ordering::Acquire) {
+    let clipboard_blocked =
+        text.is_none() && exe.is_some_and(|exe| STRATEGIES.clipboard_blocked(exe, Instant::now()));
+    // Cached clipboard strategies skip the full probe, but must never bypass the
+    // password guard before a simulated Ctrl+C.
+    if needs_password_guard(passive, text.is_some(), probe_ran.get(), clipboard_blocked) {
+        let deadline = Instant::now() + UIA_TIMEOUT;
+        let token = cancelled.clone();
+        let worker_guard = guard.clone();
+        let result = uia_gate().query_until(cancelled, deadline, move || {
+            try_capture_via_uia(
+                target,
+                cursor,
+                focus_pid,
+                &token,
+                &worker_guard,
+                deadline,
+                true,
+            )
+        });
+        if result.is_err() {
+            uia_failed.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    if cancelled.is_cancelled() || !current() {
+        return Ok(None);
+    }
+    if guard.is_protected() {
         return Err(CaptureError::from("密码框不支持翻译。"));
     }
     if uia_failed.load(std::sync::atomic::Ordering::Acquire)
-        || (text.is_none()
-            && exe.is_some_and(|exe| STRATEGIES.clipboard_blocked(exe, Instant::now())))
+        || guard.is_blocked()
+        || clipboard_blocked
+        || (!passive && text.is_none() && !guard.is_guarded())
     {
         return Err(CaptureError::from(
             "无法确认目标输入状态，请手动复制后重试。",
@@ -553,16 +632,28 @@ fn password_state_allows_text_reading(is_password: Option<bool>) -> bool {
     is_password == Some(false)
 }
 
-fn selection_from_element(
-    elem: &IUIAutomationElement,
-    expired: &impl Fn() -> bool,
-    protected: &std::sync::atomic::AtomicBool,
-) -> Option<String> {
+fn guard_element_password_state(elem: &IUIAutomationElement, guard: &SelectionGuard) -> bool {
     let is_password = unsafe { elem.CurrentIsPassword() }
         .ok()
         .map(|password| password.as_bool());
-    if !password_state_allows_text_reading(is_password) {
-        protected.store(true, std::sync::atomic::Ordering::Release);
+    if password_state_allows_text_reading(is_password) {
+        guard.mark_guarded();
+        return true;
+    }
+    if is_password == Some(true) {
+        guard.mark_protected();
+    } else {
+        guard.mark_unverified();
+    }
+    false
+}
+
+fn selection_from_element(
+    elem: &IUIAutomationElement,
+    expired: &impl Fn() -> bool,
+    guard: &SelectionGuard,
+) -> Option<String> {
+    if !guard_element_password_state(elem, guard) {
         return None;
     }
     if let Ok(pattern) =
@@ -590,8 +681,9 @@ fn try_capture_via_uia(
     cursor: Option<(i32, i32)>,
     focus_pid: u32,
     cancelled: &CaptureCancellation,
-    protected: &std::sync::atomic::AtomicBool,
+    guard: &SelectionGuard,
     deadline: Instant,
+    guard_only: bool,
 ) -> Option<String> {
     let expired = || cancelled.is_cancelled() || Instant::now() >= deadline;
     if target == 0
@@ -609,7 +701,7 @@ fn try_capture_via_uia(
     }
     let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok()? };
     let Ok(walker) = (unsafe { uia.RawViewWalker() }) else {
-        protected.store(true, std::sync::atomic::Ordering::Release);
+        guard.mark_unverified();
         return None;
     };
     let collect_ancestors = |seed: IUIAutomationElement| -> Vec<IUIAutomationElement> {
@@ -632,20 +724,22 @@ fn try_capture_via_uia(
     };
 
     let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
-        protected.store(true, std::sync::atomic::Ordering::Release);
+        guard.mark_unverified();
         return None;
     };
     let candidates = collect_ancestors(focused);
-    let mut password_guarded = false;
     for element in &candidates {
-        if expired() || protected.load(std::sync::atomic::Ordering::Acquire) {
+        if expired() || guard.is_blocked() {
             return None;
         }
         if !uia_element_belongs_to_target(element, target, focus_pid, &expired) {
             continue;
         }
-        password_guarded = true;
-        if let Some(text) = selection_from_element(element, &expired, protected) {
+        if guard_only {
+            if !guard_element_password_state(element, guard) {
+                return None;
+            }
+        } else if let Some(text) = selection_from_element(element, &expired, guard) {
             return (!expired() && target == crate::platform::foreground_window()).then_some(text);
         }
     }
@@ -655,28 +749,35 @@ fn try_capture_via_uia(
     {
         let point_candidates = collect_ancestors(at_point);
         for element in &point_candidates {
-            if expired() || protected.load(std::sync::atomic::Ordering::Acquire) {
+            if expired() || guard.is_blocked() {
                 return None;
             }
             if !uia_element_belongs_to_target(element, target, focus_pid, &expired) {
-                protected.store(true, std::sync::atomic::Ordering::Release);
-                return None;
+                continue;
             }
-            password_guarded = true;
-            if let Some(text) = selection_from_element(element, &expired, protected) {
+            if guard_only {
+                if !guard_element_password_state(element, guard) {
+                    return None;
+                }
+            } else if let Some(text) = selection_from_element(element, &expired, guard) {
                 return (!expired() && target == crate::platform::foreground_window())
                     .then_some(text);
             }
         }
     }
-    if protected.load(std::sync::atomic::Ordering::Acquire) || !password_guarded {
-        protected.store(true, std::sync::atomic::Ordering::Release);
+    if guard.is_blocked() || !guard.is_guarded() {
         return None;
     }
     if !expired()
-        && let Some(text) = ia2::capture(target, focus_pid, cancelled, deadline, protected)
+        && let Some(text) = ia2::capture(
+            target,
+            focus_pid,
+            cancelled,
+            deadline,
+            guard.protected.as_ref(),
+        )
     {
-        return Some(text);
+        return (!guard_only).then_some(text);
     }
     None
 }
@@ -728,7 +829,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
         Duration::from_millis(500),
         move || {
             let started = Instant::now();
-            let protected = std::sync::atomic::AtomicBool::new(false);
+            let guard = SelectionGuard::default();
             let _com = ComGuard::init_mta()?;
             let uia: IUIAutomation =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
@@ -761,7 +862,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
                             .is_ok())
                     {
                         text_pattern_depth = Some(depth);
-                        if selection_from_element(&cur, &|| false, &protected).is_some() {
+                        if selection_from_element(&cur, &|| false, &guard).is_some() {
                             has_selection = true;
                         }
                     }
@@ -787,7 +888,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
             if !has_selection
                 && let Some((cx, cy)) = cursor
                 && let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
-                && selection_from_element(&elem, &|| false, &protected).is_some()
+                && selection_from_element(&elem, &|| false, &guard).is_some()
             {
                 has_selection = true;
             }
@@ -1298,33 +1399,115 @@ fn send_ctrl_c() -> u32 {
     send_ctrl_key(VK_C)
 }
 
+struct WincWindow {
+    started_at: Option<Instant>,
+}
+
+impl WincWindow {
+    const LIMIT: Duration = Duration::from_millis(450);
+
+    fn observe(&mut self, sent_at: Instant, now: Instant) -> bool {
+        let Some(started_at) = self.started_at else {
+            if now.saturating_duration_since(sent_at) >= Self::LIMIT {
+                return false;
+            }
+            self.started_at = Some(now);
+            return true;
+        };
+        now.saturating_duration_since(started_at) < Self::LIMIT
+    }
+}
+
+enum WincCopyStep {
+    Wait,
+    ReadText,
+    Reject,
+}
+
+struct WincCopyProbe {
+    stable: Option<(ClipboardStamp, Instant)>,
+}
+
+impl WincCopyProbe {
+    const STABLE_FOR: Duration = Duration::from_millis(40);
+
+    fn new() -> Self {
+        Self { stable: None }
+    }
+
+    fn observe(
+        &mut self,
+        first: ClipboardStamp,
+        stamp: ClipboardStamp,
+        now: Instant,
+    ) -> WincCopyStep {
+        if stamp.sequence == first.sequence {
+            return WincCopyStep::Wait;
+        }
+        if stamp.owner_pid != 0 {
+            return WincCopyStep::Reject;
+        }
+        match self.stable {
+            Some((previous, at)) if previous == stamp => {
+                if now.saturating_duration_since(at) < Self::STABLE_FOR {
+                    WincCopyStep::Wait
+                } else {
+                    WincCopyStep::ReadText
+                }
+            }
+            _ => {
+                self.stable = Some((stamp, now));
+                WincCopyStep::Wait
+            }
+        }
+    }
+}
+
+fn open_clipboard_stamp(deadline: Instant) -> Option<ClipboardStamp> {
+    while Instant::now() < deadline {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            let _open = OpenClipboardGuard;
+            return Some(ClipboardStamp::current());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
 fn confirm_winc_copy(
     first: ClipboardStamp,
     text: &str,
     current: impl Fn() -> bool,
 ) -> Option<ClipboardStamp> {
-    if !current() || ClipboardStamp::current() != first || send_ctrl_c() != 4 {
+    if !current()
+        || open_clipboard_stamp(Instant::now() + Duration::from_millis(40)) != Some(first)
+        || send_ctrl_c() != 4
+    {
         return None;
     }
     let deadline = Instant::now() + Duration::from_millis(350);
+    let mut probe = WincCopyProbe::new();
     while Instant::now() < deadline && current() {
         thread::sleep(Duration::from_millis(20));
-        let second = ClipboardStamp::current();
-        if second.sequence == first.sequence {
+        let stamp = open_clipboard_stamp(deadline)?;
+        match probe.observe(first, stamp, Instant::now()) {
+            WincCopyStep::Wait => continue,
+            WincCopyStep::Reject => return None,
+            WincCopyStep::ReadText => {}
+        }
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            continue;
+        };
+        let Ok(repeated) = clipboard.get_text() else {
+            continue;
+        };
+        drop(clipboard);
+        if !stamp.confirms_winc_copy(first, text, &repeated) {
             continue;
         }
-        if second.owner_pid != 0 {
-            return None;
+        if open_clipboard_stamp(deadline) == Some(stamp) && current() {
+            return Some(stamp);
         }
-        thread::sleep(Duration::from_millis(40));
-        if !current() || ClipboardStamp::current() != second {
-            return None;
-        }
-        let repeated = arboard::Clipboard::new().ok()?.get_text().ok()?;
-        return (second.confirms_winc_copy(first, text, &repeated)
-            && ClipboardStamp::current() == second
-            && current())
-        .then_some(second);
     }
     None
 }
@@ -1546,6 +1729,7 @@ pub fn capture_selected_text_detailed(
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut last_stamp: Option<ClipboardStamp> = None;
     let mut last_stamp_at: Option<Instant> = None;
+    let mut winc_window = WincWindow { started_at: None };
     let winc = target_exe
         .as_deref()
         .is_some_and(|exe| exe.eq_ignore_ascii_case("winc.exe"))
@@ -1616,9 +1800,8 @@ pub fn capture_selected_text_detailed(
         let verify_winc = winc
             && stamp.owner_pid == 0
             && failure.is_none()
-            && sent_at.elapsed() < Duration::from_millis(450)
-            && last_stamp.is_none_or(|previous| previous == stamp)
-            && current_winc();
+            && current_winc()
+            && winc_window.observe(sent_at, Instant::now());
         if !verify_winc && !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
             diagnostics::warn(
                 diagnostics::Category::Clipboard,
@@ -2298,6 +2481,93 @@ mod tests {
         assert!(!repeated.confirms_winc_copy(first, " ", " "));
         assert!(!unrelated.confirms_winc_copy(first, "fox", "fox"));
         assert!(!first.confirms_winc_copy(unrelated, "fox", "fox"));
+    }
+
+    #[test]
+    fn winc_window_starts_at_first_observed_ownerless_copy() {
+        let sent_at = Instant::now();
+        let mut window = WincWindow { started_at: None };
+        assert!(window.observe(sent_at, sent_at + Duration::from_millis(430)));
+        assert!(window.observe(sent_at, sent_at + Duration::from_millis(460)));
+        assert!(window.observe(sent_at, sent_at + Duration::from_millis(879)));
+        assert!(!window.observe(sent_at, sent_at + Duration::from_millis(881)));
+        let mut late = WincWindow { started_at: None };
+        assert!(!late.observe(sent_at, sent_at + Duration::from_millis(450)));
+    }
+
+    #[test]
+    fn winc_copy_probe_waits_for_sequence_growth_to_stabilize() {
+        let first = ClipboardStamp {
+            sequence: 10,
+            owner_pid: 0,
+        };
+        let grown = ClipboardStamp {
+            sequence: 11,
+            owner_pid: 0,
+        };
+        let final_stamp = ClipboardStamp {
+            sequence: 12,
+            owner_pid: 0,
+        };
+        let foreign = ClipboardStamp {
+            sequence: 13,
+            owner_pid: 9,
+        };
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut probe = WincCopyProbe::new();
+        assert!(matches!(
+            probe.observe(first, first, at(0)),
+            WincCopyStep::Wait
+        ));
+        assert!(matches!(
+            probe.observe(first, grown, at(10)),
+            WincCopyStep::Wait
+        ));
+        assert!(matches!(
+            probe.observe(first, final_stamp, at(30)),
+            WincCopyStep::Wait
+        ));
+        assert!(matches!(
+            probe.observe(first, final_stamp, at(60)),
+            WincCopyStep::Wait
+        ));
+        assert!(matches!(
+            probe.observe(first, final_stamp, at(70)),
+            WincCopyStep::ReadText
+        ));
+        assert!(matches!(
+            probe.observe(first, final_stamp, at(90)),
+            WincCopyStep::ReadText
+        ));
+        assert!(matches!(
+            probe.observe(first, foreign, at(100)),
+            WincCopyStep::Reject
+        ));
+    }
+
+    #[test]
+    fn selection_guard_distinguishes_password_and_unverified_states() {
+        let guard = SelectionGuard::default();
+        assert!(!guard.is_guarded() && !guard.is_blocked());
+        guard.mark_guarded();
+        assert!(guard.is_guarded() && !guard.is_blocked());
+        guard.mark_protected();
+        assert!(guard.is_protected() && guard.is_blocked());
+
+        let unverified = SelectionGuard::default();
+        unverified.mark_unverified();
+        assert!(unverified.is_unverified() && unverified.is_blocked());
+        assert!(!unverified.is_protected());
+    }
+
+    #[test]
+    fn cached_clipboard_strategy_still_requires_password_guard() {
+        assert!(needs_password_guard(false, false, false, false));
+        assert!(!needs_password_guard(true, false, false, false));
+        assert!(!needs_password_guard(false, true, false, false));
+        assert!(!needs_password_guard(false, false, true, false));
+        assert!(!needs_password_guard(false, false, false, true));
     }
 
     #[test]

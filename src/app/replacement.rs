@@ -1402,7 +1402,7 @@ impl GlosynApp {
             self.finish_replacement(Err("无法确认预览窗口，请复制译文。"));
             return;
         }
-        if preview != 0 && !target.accept_current_input() {
+        if !target.accept_current_input() {
             self.finish_replacement(Err("输入状态已变化，请重新选中后重试。"));
             return;
         }
