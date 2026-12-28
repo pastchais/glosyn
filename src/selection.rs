@@ -40,6 +40,7 @@ use windows::core::w;
 
 use crate::diagnostics;
 
+mod ia2;
 pub(crate) mod replacement;
 
 const VK_CONTROL: u16 = 0x11;
@@ -47,6 +48,7 @@ const VK_C: u16 = 0x43;
 const CF_BITMAP: u32 = 2;
 const UIA_MAX_ANCESTORS: usize = 48;
 const UIA_TIMEOUT: Duration = Duration::from_millis(350);
+const PASSIVE_UIA_TIMEOUT: Duration = Duration::from_millis(120);
 const STRATEGY_TTL: Duration = Duration::from_secs(10 * 60);
 const STRATEGY_CAPACITY: usize = 128;
 
@@ -163,7 +165,7 @@ fn uia_gate() -> &'static std::sync::Arc<UiaGate> {
 enum CaptureStrategy {
     NativeEdit,
     Uia { missed_once: bool },
-    ClipboardFallback,
+    ClipboardFallback { blocked: bool },
 }
 
 struct StrategyEntry {
@@ -178,6 +180,14 @@ struct CaptureStrategies {
 }
 
 impl CaptureStrategies {
+    fn clipboard_blocked(&self, exe: &str, now: Instant) -> bool {
+        let mut entries = self.entries.lock().expect("selection strategy cache");
+        matches!(
+            Self::lookup_locked(&mut entries, &normalized_executable_name(exe), now),
+            Some(CaptureStrategy::ClipboardFallback { blocked: true })
+        )
+    }
+
     #[cfg(test)]
     fn lookup(&self, exe: &str, now: Instant) -> Option<CaptureStrategy> {
         let mut entries = self.entries.lock().expect("selection strategy cache");
@@ -198,9 +208,9 @@ impl CaptureStrategies {
         entries.push_back(StrategyEntry {
             exe: exe.to_owned(),
             observed_at: now,
-            strategy: CaptureStrategy::ClipboardFallback,
+            strategy: CaptureStrategy::ClipboardFallback { blocked: false },
         });
-        Some(CaptureStrategy::ClipboardFallback)
+        Some(CaptureStrategy::ClipboardFallback { blocked: false })
     }
 
     fn lookup_locked(
@@ -212,7 +222,7 @@ impl CaptureStrategies {
         let entry = entries.remove(index)?;
         let strategy = if now.duration_since(entry.observed_at) < STRATEGY_TTL {
             entry.strategy
-        } else if entry.strategy == CaptureStrategy::ClipboardFallback {
+        } else if matches!(entry.strategy, CaptureStrategy::ClipboardFallback { .. }) {
             CaptureStrategy::Uia { missed_once: true }
         } else {
             return None;
@@ -226,13 +236,17 @@ impl CaptureStrategies {
         exe: Option<&str>,
         now: Instant,
         native: Option<String>,
+        passive: bool,
         probe: impl FnOnce() -> Result<Option<String>, UiaQueryError>,
     ) -> Option<String> {
+        if passive {
+            return native.or_else(|| probe().ok().flatten());
+        }
         let Some(exe) = exe.map(normalized_executable_name) else {
             return native.or_else(|| probe().ok().flatten());
         };
         let previous = self.lookup_or_seed(&exe, now);
-        if previous == Some(CaptureStrategy::ClipboardFallback) {
+        if matches!(previous, Some(CaptureStrategy::ClipboardFallback { .. })) {
             return native;
         }
         let missed_once = previous == Some(CaptureStrategy::Uia { missed_once: true });
@@ -245,8 +259,9 @@ impl CaptureStrategies {
             match probe() {
                 Ok(Some(text)) => (CaptureStrategy::Uia { missed_once: false }, Some(text)),
                 Ok(None) if !missed_once => (CaptureStrategy::Uia { missed_once: true }, None),
-                Ok(None) | Err(UiaQueryError::TimedOut) => {
-                    (CaptureStrategy::ClipboardFallback, None)
+                Ok(None) => (CaptureStrategy::ClipboardFallback { blocked: false }, None),
+                Err(UiaQueryError::TimedOut) => {
+                    (CaptureStrategy::ClipboardFallback { blocked: true }, None)
                 }
                 Err(UiaQueryError::Unavailable) => return None,
             }
@@ -285,6 +300,18 @@ fn known_clipboard_process(executable: &str) -> bool {
     )
 }
 
+fn simulated_copy_allowed(window_class: Option<&str>, control_class: Option<&str>) -> bool {
+    ![window_class, control_class]
+        .into_iter()
+        .flatten()
+        .any(|class| {
+            matches!(
+                class,
+                "ConsoleWindowClass" | "mintty" | "CASCADIA_HOSTING_WINDOW_CLASS"
+            )
+        })
+}
+
 fn normalized_executable_name(executable: &str) -> String {
     executable
         .rsplit(['\\', '/'])
@@ -299,32 +326,81 @@ fn bounded_uia_query(
     cursor: Option<(i32, i32)>,
     cancelled: &CaptureCancellation,
 ) -> Option<String> {
+    bounded_selection_query(target, exe, cursor, cancelled, false)
+        .ok()
+        .flatten()
+}
+
+fn bounded_selection_query(
+    target: isize,
+    exe: Option<&str>,
+    cursor: Option<(i32, i32)>,
+    cancelled: &CaptureCancellation,
+    passive: bool,
+) -> Result<Option<String>, CaptureError> {
     if cancelled.is_cancelled()
         || target == 0
         || target != crate::platform::foreground_window()
         || crate::platform::window_process_id(target) == std::process::id()
     {
-        return None;
+        return Ok(None);
     }
     let native = try_capture_via_native_edit(target);
     let current = || !cancelled.is_cancelled() && target == crate::platform::foreground_window();
     if !current() {
-        return None;
+        return Ok(None);
     }
+    let focus_pid = focused_control(target)
+        .map(crate::platform::window_process_id)
+        .unwrap_or_default();
     static STRATEGIES: std::sync::LazyLock<CaptureStrategies> =
         std::sync::LazyLock::new(CaptureStrategies::default);
-    STRATEGIES.capture(exe, Instant::now(), native, || {
+    let protected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_protected = protected.clone();
+    let uia_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_uia_failed = uia_failed.clone();
+    let text = STRATEGIES.capture(exe, Instant::now(), native, passive, || {
         let token = cancelled.clone();
-        let deadline = Instant::now() + UIA_TIMEOUT;
+        let deadline = Instant::now()
+            + if passive {
+                PASSIVE_UIA_TIMEOUT
+            } else {
+                UIA_TIMEOUT
+            };
         let result = uia_gate().query_until(cancelled, deadline, move || {
-            try_capture_via_uia(target, cursor, &token, deadline)
+            try_capture_via_uia(
+                target,
+                cursor,
+                focus_pid,
+                &token,
+                &worker_protected,
+                deadline,
+            )
         });
+        if result.is_err() {
+            worker_uia_failed.store(true, std::sync::atomic::Ordering::Release);
+        }
         if current() {
             result
         } else {
             Err(UiaQueryError::Unavailable)
         }
-    })
+    });
+    if cancelled.is_cancelled() || !current() {
+        return Ok(None);
+    }
+    if protected.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(CaptureError::from("密码框不支持翻译。"));
+    }
+    if uia_failed.load(std::sync::atomic::Ordering::Acquire)
+        || (text.is_none()
+            && exe.is_some_and(|exe| STRATEGIES.clipboard_blocked(exe, Instant::now())))
+    {
+        return Err(CaptureError::from(
+            "无法确认目标输入状态，请手动复制后重试。",
+        ));
+    }
+    Ok(text)
 }
 
 fn try_capture_via_native_edit(target: isize) -> Option<String> {
@@ -354,7 +430,7 @@ fn verified_uia_ancestors<T: Clone>(
         };
         element = next;
     }
-    vec![root]
+    Vec::new()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -473,10 +549,22 @@ fn read_text_ranges(
     join_selection_ranges(&parts)
 }
 
+fn password_state_allows_text_reading(is_password: Option<bool>) -> bool {
+    is_password == Some(false)
+}
+
 fn selection_from_element(
     elem: &IUIAutomationElement,
     expired: &impl Fn() -> bool,
+    protected: &std::sync::atomic::AtomicBool,
 ) -> Option<String> {
+    let is_password = unsafe { elem.CurrentIsPassword() }
+        .ok()
+        .map(|password| password.as_bool());
+    if !password_state_allows_text_reading(is_password) {
+        protected.store(true, std::sync::atomic::Ordering::Release);
+        return None;
+    }
     if let Ok(pattern) =
         unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         && let Ok(ranges) = unsafe { pattern.GetSelection() }
@@ -500,7 +588,9 @@ fn selection_from_element(
 fn try_capture_via_uia(
     target: isize,
     cursor: Option<(i32, i32)>,
+    focus_pid: u32,
     cancelled: &CaptureCancellation,
+    protected: &std::sync::atomic::AtomicBool,
     deadline: Instant,
 ) -> Option<String> {
     let expired = || cancelled.is_cancelled() || Instant::now() >= deadline;
@@ -518,43 +608,44 @@ fn try_capture_via_uia(
         return None;
     }
     let root = unsafe { uia.ElementFromHandle(HWND(target as *mut _)).ok()? };
-    let walker = unsafe { uia.RawViewWalker().ok() };
+    let Ok(walker) = (unsafe { uia.RawViewWalker() }) else {
+        protected.store(true, std::sync::atomic::Ordering::Release);
+        return None;
+    };
     let collect_ancestors = |seed: IUIAutomationElement| -> Vec<IUIAutomationElement> {
-        if let Some(walker) = walker.as_ref() {
-            verified_uia_ancestors(
-                root.clone(),
-                seed,
-                |element| {
-                    !expired()
-                        && unsafe { uia.CompareElements(element, &root) }
-                            .is_ok_and(|same| same.as_bool())
-                },
-                |element| {
-                    if expired() {
-                        None
-                    } else {
-                        unsafe { walker.GetParentElement(element).ok() }
-                    }
-                },
-            )
-        } else {
-            vec![root.clone()]
-        }
+        verified_uia_ancestors(
+            root.clone(),
+            seed,
+            |element| {
+                !expired()
+                    && unsafe { uia.CompareElements(element, &root) }
+                        .is_ok_and(|same| same.as_bool())
+            },
+            |element| {
+                if expired() {
+                    None
+                } else {
+                    unsafe { walker.GetParentElement(element).ok() }
+                }
+            },
+        )
     };
 
-    let candidates = if let Ok(element) = unsafe { uia.GetFocusedElement() } {
-        if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
-            return None;
-        }
-        collect_ancestors(element)
-    } else {
-        vec![root.clone()]
+    let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
+        protected.store(true, std::sync::atomic::Ordering::Release);
+        return None;
     };
+    let candidates = collect_ancestors(focused);
+    let mut password_guarded = false;
     for element in &candidates {
-        if expired() {
+        if expired() || protected.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        if let Some(text) = selection_from_element(element, &expired) {
+        if !uia_element_belongs_to_target(element, target, focus_pid, &expired) {
+            continue;
+        }
+        password_guarded = true;
+        if let Some(text) = selection_from_element(element, &expired, protected) {
             return (!expired() && target == crate::platform::foreground_window()).then_some(text);
         }
     }
@@ -562,21 +653,41 @@ fn try_capture_via_uia(
         && !expired()
         && let Ok(at_point) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
     {
-        if unsafe { at_point.CurrentIsPassword() }.ok()?.as_bool() {
-            return None;
-        }
         let point_candidates = collect_ancestors(at_point);
         for element in &point_candidates {
-            if expired() {
+            if expired() || protected.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
-            if let Some(text) = selection_from_element(element, &expired) {
+            if !uia_element_belongs_to_target(element, target, focus_pid, &expired) {
+                protected.store(true, std::sync::atomic::Ordering::Release);
+                return None;
+            }
+            password_guarded = true;
+            if let Some(text) = selection_from_element(element, &expired, protected) {
                 return (!expired() && target == crate::platform::foreground_window())
                     .then_some(text);
             }
         }
     }
+    if protected.load(std::sync::atomic::Ordering::Acquire) || !password_guarded {
+        protected.store(true, std::sync::atomic::Ordering::Release);
+        return None;
+    }
+    if !expired()
+        && let Some(text) = ia2::capture(target, focus_pid, cancelled, deadline, protected)
+    {
+        return Some(text);
+    }
     None
+}
+
+fn uia_element_belongs_to_target(
+    element: &IUIAutomationElement,
+    target: isize,
+    focus_pid: u32,
+    expired: &impl Fn() -> bool,
+) -> bool {
+    ia2::uia_element_belongs_to_target(element, target, focus_pid, expired)
 }
 
 /// Pure UIA/Win32 selection query used in integration tests: never
@@ -595,12 +706,15 @@ pub fn capture_via_uia_non_invasive(target: isize) -> Option<String> {
 /// Passive non-invasive selection query that also checks the UIA element under `cursor`.
 pub fn capture_via_uia_at_point(target: isize, cursor: (i32, i32)) -> Option<String> {
     let exe = crate::platform::process_executable_name(target);
-    bounded_uia_query(
+    bounded_selection_query(
         target,
         exe.as_deref(),
         Some(cursor),
         &CaptureCancellation::default(),
+        true,
     )
+    .ok()
+    .flatten()
 }
 
 /// Collect privacy-safe UIA & clipboard format metadata for compatibility diagnostics.
@@ -614,6 +728,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
         Duration::from_millis(500),
         move || {
             let started = Instant::now();
+            let protected = std::sync::atomic::AtomicBool::new(false);
             let _com = ComGuard::init_mta()?;
             let uia: IUIAutomation =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
@@ -646,7 +761,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
                             .is_ok())
                     {
                         text_pattern_depth = Some(depth);
-                        if selection_from_element(&cur, &|| false).is_some() {
+                        if selection_from_element(&cur, &|| false, &protected).is_some() {
                             has_selection = true;
                         }
                     }
@@ -672,7 +787,7 @@ pub(crate) fn probe_window_metadata(target: isize) -> serde_json::Value {
             if !has_selection
                 && let Some((cx, cy)) = cursor
                 && let Ok(elem) = unsafe { uia.ElementFromPoint(POINT { x: cx, y: cy }) }
-                && selection_from_element(&elem, &|| false).is_some()
+                && selection_from_element(&elem, &|| false, &protected).is_some()
             {
                 has_selection = true;
             }
@@ -1026,6 +1141,14 @@ impl ClipboardStamp {
     fn matches_capture_source(self, before: u32, target_pid: u32, focus_pid: u32) -> bool {
         self.belongs_to_capture(before, target_pid) || self.belongs_to_capture(before, focus_pid)
     }
+
+    fn confirms_winc_copy(self, first: Self, original: &str, repeated: &str) -> bool {
+        first.owner_pid == 0
+            && self.owner_pid == 0
+            && self.sequence != first.sequence
+            && !original.trim().is_empty()
+            && original == repeated
+    }
 }
 
 pub(crate) fn restore_clipboard(
@@ -1175,6 +1298,37 @@ fn send_ctrl_c() -> u32 {
     send_ctrl_key(VK_C)
 }
 
+fn confirm_winc_copy(
+    first: ClipboardStamp,
+    text: &str,
+    current: impl Fn() -> bool,
+) -> Option<ClipboardStamp> {
+    if !current() || ClipboardStamp::current() != first || send_ctrl_c() != 4 {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline && current() {
+        thread::sleep(Duration::from_millis(20));
+        let second = ClipboardStamp::current();
+        if second.sequence == first.sequence {
+            continue;
+        }
+        if second.owner_pid != 0 {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(40));
+        if !current() || ClipboardStamp::current() != second {
+            return None;
+        }
+        let repeated = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        return (second.confirms_winc_copy(first, text, &repeated)
+            && ClipboardStamp::current() == second
+            && current())
+        .then_some(second);
+    }
+    None
+}
+
 pub(crate) fn capture_for_follow(
     target: isize,
     clipboard_owner: isize,
@@ -1215,24 +1369,28 @@ pub fn capture_selected_text_detailed(
     let cursor = crate::screen::cursor_position();
     let target_exe = crate::platform::process_executable_name(target);
     let original_focus = focused_control(target);
-    if let Some(text) = bounded_uia_query(target, target_exe.as_deref(), cursor, cancelled) {
-        return if cancelled.is_cancelled() || foreground_changed() {
-            Err(CaptureError::Cancelled)
-        } else {
-            diagnostics::info(
-                diagnostics::Category::Selection,
-                "uia_capture_ok",
-                serde_json::json!({
-                    "exe": target_exe,
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
-                    "text": diagnostics::text_summary(&text),
-                }),
-            );
-            Ok(CaptureResult {
-                text,
-                warning: None,
-            })
-        };
+    match bounded_selection_query(target, target_exe.as_deref(), cursor, cancelled, false) {
+        Ok(Some(text)) => {
+            return if cancelled.is_cancelled() || foreground_changed() {
+                Err(CaptureError::Cancelled)
+            } else {
+                diagnostics::info(
+                    diagnostics::Category::Selection,
+                    "accessible_capture_ok",
+                    serde_json::json!({
+                        "exe": target_exe,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "text": diagnostics::text_summary(&text),
+                    }),
+                );
+                Ok(CaptureResult {
+                    text,
+                    warning: None,
+                })
+            };
+        }
+        Err(error) => return Err(error),
+        Ok(None) => {}
     }
 
     let target_pid = crate::platform::window_process_id(target);
@@ -1267,16 +1425,34 @@ pub fn capture_selected_text_detailed(
         }
         thread::sleep(Duration::from_millis(80));
         refocused = true;
-        if let Some(text) = bounded_uia_query(target, target_exe.as_deref(), cursor, cancelled) {
-            return if cancelled.is_cancelled() || foreground_changed() {
-                Err(CaptureError::Cancelled)
-            } else {
-                Ok(CaptureResult {
-                    text,
-                    warning: None,
-                })
-            };
+        match bounded_selection_query(target, target_exe.as_deref(), cursor, cancelled, false) {
+            Ok(Some(text)) => {
+                return if cancelled.is_cancelled() || foreground_changed() {
+                    Err(CaptureError::Cancelled)
+                } else {
+                    Ok(CaptureResult {
+                        text,
+                        warning: None,
+                    })
+                };
+            }
+            Err(error) => return Err(error),
+            Ok(None) => {}
         }
+    }
+
+    let focus_class = focused_control(target).and_then(crate::platform::window_class_name);
+    if !simulated_copy_allowed(target_class.as_deref(), focus_class.as_deref()) {
+        diagnostics::warn(
+            diagnostics::Category::Clipboard,
+            "simulated_copy_blocked_for_terminal",
+            serde_json::json!({
+                "exe": target_exe,
+                "class": target_class,
+                "control_class": focus_class,
+            }),
+        );
+        return Err("终端不支持安全的模拟复制，请手动复制后重试。".into());
     }
 
     // All external UIA calls finish (or time out) before entering clipboard ownership.
@@ -1341,6 +1517,7 @@ pub fn capture_selected_text_detailed(
     {
         return Err(CaptureError::Cancelled);
     }
+    let copy_epoch = crate::trigger::foreground_epoch();
     let sent = send_ctrl_c();
     diagnostics::info(
         diagnostics::Category::Clipboard,
@@ -1369,6 +1546,21 @@ pub fn capture_selected_text_detailed(
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut last_stamp: Option<ClipboardStamp> = None;
     let mut last_stamp_at: Option<Instant> = None;
+    let winc = target_exe
+        .as_deref()
+        .is_some_and(|exe| exe.eq_ignore_ascii_case("winc.exe"))
+        && target_class.as_deref() == Some("Window Class")
+        && target_integrity == crate::platform::IntegrityRelation::Accessible
+        && control == target
+        && original_focus == Some(control);
+    let current_winc = || {
+        !cancelled.is_cancelled()
+            && !keys_held()
+            && copy_epoch == crate::trigger::foreground_epoch()
+            && crate::platform::foreground_window() == target
+            && crate::platform::window_process_id(target) == target_pid
+            && focused_control(target) == Some(control)
+    };
     loop {
         thread::sleep(Duration::from_millis(20));
         if cancelled.is_cancelled() || crate::platform::foreground_window() != target {
@@ -1421,7 +1613,13 @@ pub fn capture_selected_text_detailed(
             );
             return Err(failure.unwrap_or_else(|| "未等到目标窗口完成复制。".into()));
         }
-        if !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
+        let verify_winc = winc
+            && stamp.owner_pid == 0
+            && failure.is_none()
+            && sent_at.elapsed() < Duration::from_millis(450)
+            && last_stamp.is_none_or(|previous| previous == stamp)
+            && current_winc();
+        if !verify_winc && !stamp.matches_capture_source(before_sequence, target_pid, focus_pid) {
             diagnostics::warn(
                 diagnostics::Category::Clipboard,
                 "clipboard_source_mismatch",
@@ -1461,6 +1659,17 @@ pub fn capture_selected_text_detailed(
                 || Instant::now() >= deadline;
             if !trimmed.is_empty() && settled && ClipboardStamp::current() == stamp {
                 drop(clipboard);
+                let stamp = if verify_winc {
+                    let Some(confirmed) = confirm_winc_copy(stamp, &text, current_winc) else {
+                        return Err(CaptureError::RecoveryRequired(keep_backup(
+                            backup,
+                            "无法复核 WinC 选区，已保留最新剪贴板内容。",
+                        )));
+                    };
+                    confirmed
+                } else {
+                    stamp
+                };
                 let restore_warning = match finish_copy(backup, stamp, own_window) {
                     Ok(()) => None,
                     Err(CaptureError::RecoveryRequired(msg)) => {
@@ -2069,6 +2278,29 @@ mod tests {
     }
 
     #[test]
+    fn winc_requires_two_distinct_ownerless_copies_of_the_exact_selection() {
+        let first = ClipboardStamp {
+            sequence: 12,
+            owner_pid: 0,
+        };
+        let repeated = ClipboardStamp {
+            sequence: 17,
+            owner_pid: 0,
+        };
+        let unrelated = ClipboardStamp {
+            owner_pid: 42,
+            ..repeated
+        };
+        assert!(repeated.confirms_winc_copy(first, "fox", "fox"));
+        assert!(!first.confirms_winc_copy(first, "fox", "fox"));
+        assert!(!repeated.confirms_winc_copy(first, "fox", " fox"));
+        assert!(!repeated.confirms_winc_copy(first, "fox", "dog"));
+        assert!(!repeated.confirms_winc_copy(first, " ", " "));
+        assert!(!unrelated.confirms_winc_copy(first, "fox", "fox"));
+        assert!(!first.confirms_winc_copy(unrelated, "fox", "fox"));
+    }
+
+    #[test]
     fn clipboard_restore_requires_the_same_copy_and_owner() {
         let copied = ClipboardStamp {
             sequence: 12,
@@ -2096,24 +2328,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_password_property_query_blocks_text_reads() {
+        assert!(password_state_allows_text_reading(Some(false)));
+        assert!(!password_state_allows_text_reading(Some(true)));
+        assert!(!password_state_allows_text_reading(None));
+    }
+
+    #[test]
     fn uia_timeout_skips_only_the_matching_executable_and_still_accepts_native() {
         let cache = CaptureStrategies::default();
         let now = Instant::now();
-        cache.capture(Some("Code.exe"), now, None, || Err(UiaQueryError::TimedOut));
+        cache.capture(Some("Code.exe"), now, None, false, || {
+            Err(UiaQueryError::TimedOut)
+        });
         assert_eq!(
-            cache.capture(Some("CODE.EXE"), now, None, || panic!("unexpected UIA")),
+            cache.capture(Some("CODE.EXE"), now, None, false, || panic!(
+                "unexpected UIA"
+            )),
             None
         );
         for exe in [Some("other.exe"), None] {
-            let text = cache.capture(exe, now, None, || Ok(Some("uia".into())));
+            let text = cache.capture(exe, now, None, false, || Ok(Some("uia".into())));
             assert_eq!(text.as_deref(), Some("uia"));
         }
-        let text = cache.capture(Some("code.exe"), now, Some("edit".into()), || {
+        let text = cache.capture(Some("code.exe"), now, Some("edit".into()), false, || {
             panic!("native edit takes priority")
         });
         assert_eq!(text.as_deref(), Some("edit"));
         assert_eq!(
-            cache.capture(Some("code.exe"), now, None, || panic!("unexpected UIA")),
+            cache.capture(Some("code.exe"), now, None, false, || panic!(
+                "unexpected UIA"
+            )),
             None
         );
     }
@@ -2138,7 +2383,7 @@ mod tests {
             let cache = CaptureStrategies::default();
             let mut probes = 0;
             assert_eq!(
-                cache.capture(Some(&path), now, None, || {
+                cache.capture(Some(&path), now, None, false, || {
                     probes += 1;
                     panic!("seeded strategy must skip the initial UIA query")
                 }),
@@ -2147,13 +2392,13 @@ mod tests {
             assert_eq!(probes, 0);
             assert_eq!(
                 cache
-                    .capture(Some(&path), now, Some("native edit".into()), || {
+                    .capture(Some(&path), now, Some("native edit".into()), false, || {
                         panic!("native edit must be checked before the seeded strategy")
                     })
                     .as_deref(),
                 Some("native edit")
             );
-            let result = cache.capture(Some(&path), now + STRATEGY_TTL, None, || {
+            let result = cache.capture(Some(&path), now + STRATEGY_TTL, None, false, || {
                 probes += 1;
                 Ok(Some("uia selection".into()))
             });
@@ -2163,16 +2408,50 @@ mod tests {
     }
 
     #[test]
+    fn passive_selection_probes_uia_without_using_the_clipboard_cache() {
+        let cache = CaptureStrategies::default();
+        let now = Instant::now();
+        let mut probes = 0;
+        assert_eq!(
+            cache.capture(Some("chrome.exe"), now, None, true, || {
+                probes += 1;
+                Ok(Some("browser selection".into()))
+            }),
+            Some("browser selection".into())
+        );
+        assert_eq!(probes, 1);
+        assert_eq!(
+            cache.capture(Some("chrome.exe"), now, None, false, || panic!(
+                "passive lookup must not replace the explicit cache entry"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn simulated_copy_is_blocked_for_terminal_windows() {
+        for class in [
+            "ConsoleWindowClass",
+            "mintty",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+        ] {
+            assert!(!simulated_copy_allowed(Some(class), None));
+            assert!(!simulated_copy_allowed(None, Some(class)));
+        }
+        assert!(simulated_copy_allowed(Some("Chrome_WidgetWin_1"), None));
+    }
+
+    #[test]
     fn two_consecutive_uia_misses_prefer_clipboard() {
         let cache = CaptureStrategies::default();
         let now = Instant::now();
         let exe = Some("terminal.exe");
-        cache.capture(exe, now, None, || Err(UiaQueryError::Unavailable));
+        cache.capture(exe, now, None, false, || Err(UiaQueryError::Unavailable));
         assert_eq!(cache.lookup("terminal.exe", now), None);
-        cache.capture(exe, now, None, || Ok(None));
-        cache.capture(exe, now, None, || Ok(None));
+        cache.capture(exe, now, None, false, || Ok(None));
+        cache.capture(exe, now, None, false, || Ok(None));
         assert_eq!(
-            cache.capture(exe, now, None, || panic!("unexpected UIA")),
+            cache.capture(exe, now, None, false, || panic!("unexpected UIA")),
             None
         );
     }
@@ -2183,8 +2462,8 @@ mod tests {
         let now = Instant::now();
         let exe = Some("browser.exe");
         for _ in 0..2 {
-            cache.capture(exe, now, None, || Ok(None));
-            let text = cache.capture(exe, now, None, || Ok(Some("selection".into())));
+            cache.capture(exe, now, None, false, || Ok(None));
+            let text = cache.capture(exe, now, None, false, || Ok(Some("selection".into())));
             assert_eq!(text.as_deref(), Some("selection"));
         }
     }
@@ -2194,23 +2473,25 @@ mod tests {
         let cache = CaptureStrategies::default();
         let now = Instant::now();
         let exe = Some("electron.exe");
-        cache.capture(exe, now, None, || Err(UiaQueryError::TimedOut));
+        cache.capture(exe, now, None, false, || Err(UiaQueryError::TimedOut));
         let expiry = now + STRATEGY_TTL;
-        cache.capture(exe, expiry - Duration::from_secs(1), None, || {
+        cache.capture(exe, expiry - Duration::from_secs(1), None, false, || {
             panic!("unexpected probe before expiry")
         });
         let mut probes = 0;
-        cache.capture(exe, expiry, None, || {
+        cache.capture(exe, expiry, None, false, || {
             probes += 1;
             Err(UiaQueryError::Unavailable)
         });
-        cache.capture(exe, expiry, None, || {
+        cache.capture(exe, expiry, None, false, || {
             probes += 1;
             Ok(None)
         });
         assert_eq!(probes, 2);
-        cache.capture(exe, expiry, None, || panic!("failed probe renews cooldown"));
-        let text = cache.capture(exe, expiry + STRATEGY_TTL, None, || {
+        cache.capture(exe, expiry, None, false, || {
+            panic!("failed probe renews cooldown")
+        });
+        let text = cache.capture(exe, expiry + STRATEGY_TTL, None, false, || {
             Ok(Some("available".into()))
         });
         assert_eq!(text.as_deref(), Some("available"));
@@ -2221,12 +2502,12 @@ mod tests {
         let cache = CaptureStrategies::default();
         let now = Instant::now();
         for index in 0..STRATEGY_CAPACITY {
-            cache.capture(Some(&format!("{index}.exe")), now, None, || {
+            cache.capture(Some(&format!("{index}.exe")), now, None, false, || {
                 Err(UiaQueryError::TimedOut)
             });
         }
-        cache.capture(Some("0.exe"), now, None, || panic!("unexpected UIA"));
-        cache.capture(Some("new.exe"), now, None, || Ok(None));
+        cache.capture(Some("0.exe"), now, None, false, || panic!("unexpected UIA"));
+        cache.capture(Some("new.exe"), now, None, false, || Ok(None));
         assert_eq!(cache.entries.lock().unwrap().len(), STRATEGY_CAPACITY);
         assert!(cache.lookup("0.exe", now).is_some());
         assert!(cache.lookup("1.exe", now).is_none());
@@ -2297,9 +2578,10 @@ mod tests {
             );
             proptest::prop_assert!(visited.get() <= 64);
             proptest::prop_assert!(candidates.len() <= UIA_MAX_ANCESTORS + 1);
-            proptest::prop_assert_eq!(candidates.last(), Some(&0));
-            if (cyclic && depth > 0) || depth >= 64 {
-                proptest::prop_assert_eq!(candidates, vec![0]);
+            if !cyclic && depth < 64 {
+                proptest::prop_assert_eq!(candidates.last(), Some(&0));
+            } else if (cyclic && depth > 0) || depth >= 64 {
+                proptest::prop_assert!(!candidates.contains(&0));
             }
         }
     }

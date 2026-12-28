@@ -1,6 +1,6 @@
 [package]
 name = "glosyn"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, privacy-first native desktop translator and dictionary for Windows"
@@ -75,6 +75,7 @@ features = [
   "Win32_System_Ole",
   "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_System_Variant",
   "Win32_Security",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls",

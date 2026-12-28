@@ -18,7 +18,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL};
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GetWindowLongW, IsWindow, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
@@ -53,6 +55,28 @@ impl Captured {
         }
         Ok(self)
     }
+}
+
+fn capture_deferred_badge_text(
+    selection: &crate::ipc::BadgeSelection,
+    uia_text: Option<String>,
+    clipboard_capture: impl FnOnce() -> Result<CaptureResult, CaptureError>,
+) -> Result<Captured, CaptureError> {
+    let captured = match uia_text {
+        Some(text) => CaptureResult::from(text),
+        None => clipboard_capture()?,
+    };
+    if !selection.matches_text(&captured.text) {
+        return Err(match captured.warning {
+            Some(warning) => CaptureError::RecoveryRequired(warning),
+            None => "选区已变化，请重新选中原文。".into(),
+        });
+    }
+    Ok(Captured {
+        text: captured.text,
+        target: None,
+        warning: captured.warning,
+    })
 }
 
 impl From<Captured> for CaptureResult {
@@ -125,11 +149,13 @@ impl SelectionSnapshot {
 
 pub(crate) struct Target {
     epoch: Option<u64>,
+    input_tick: Option<u32>,
     root: isize,
     pid: u32,
     control: isize,
     editor: Editor,
     range: Range<usize>,
+    field_length: usize,
     digest: [u8; 32],
 }
 
@@ -494,13 +520,16 @@ pub(crate) fn capture_badge(
     let root = selection.source_hwnd;
     if selection.snapshot.is_none() && selection.text.is_some() {
         let exe = platform::process_executable_name(root);
-        let text = bounded_uia_query(root, exe.as_deref(), selection.cursor, cancelled)
-            .filter(|text| selection.matches_text(text))
-            .ok_or("选区已变化，请重新选中原文。")?;
-        return Ok(Captured {
-            text,
-            target: None,
-            warning: None,
+        let uia_text = bounded_uia_query(root, exe.as_deref(), selection.cursor, cancelled);
+        return capture_deferred_badge_text(selection, uia_text, || {
+            capture_checked(
+                root,
+                owner,
+                selection.local_foreground_epoch,
+                cancelled,
+                None,
+            )
+            .map(CaptureResult::from)
         });
     }
     let snapshot = selection.snapshot.as_ref();
@@ -646,13 +675,23 @@ impl Target {
     ) -> Self {
         Self {
             epoch,
+            input_tick: current_input_tick(),
             root,
             pid,
             control,
             editor: Editor::Verified(doc.editor),
             range: doc.range,
+            field_length: doc.units.len(),
             digest: digest(&doc.units),
         }
+    }
+
+    pub(crate) fn accept_current_input(&mut self) -> bool {
+        let Some(input_tick) = current_input_tick() else {
+            return false;
+        };
+        self.input_tick = Some(input_tick);
+        true
     }
 
     fn into_paste_fallback(mut self, owner: isize, text: &str) -> Option<Self> {
@@ -677,8 +716,10 @@ impl Target {
 
     #[cfg(test)]
     pub fn browser_for_test() -> Self {
+        let units: Vec<_> = "hello".encode_utf16().collect();
         Self {
             epoch: Some(1),
+            input_tick: Some(1),
             root: 1,
             pid: 1,
             control: 1,
@@ -686,8 +727,9 @@ impl Target {
                 runtime_id: Vec::new(),
                 multiline: false,
             }),
-            range: 0..0,
-            digest: [0; 32],
+            range: 0..units.len(),
+            field_length: units.len(),
+            digest: digest(&units),
         }
     }
 
@@ -707,6 +749,7 @@ impl Target {
     pub fn paste_fallback_for_test() -> Self {
         Self {
             epoch: Some(1),
+            input_tick: Some(1),
             root: 1,
             pid: 1,
             control: 1,
@@ -719,18 +762,29 @@ impl Target {
                 },
             },
             range: 0..0,
+            field_length: 0,
             digest: [0; 32],
         }
     }
 
     pub fn supports_direct(&self) -> bool {
-        let Editor::Verified(DocumentEditor::Edit { rich, .. }) = self.editor else {
+        if self.epoch.is_none() || self.input_tick.is_none() {
             return false;
-        };
-        self.epoch.is_some()
-            && (!rich
-                || platform::process_executable_name(self.root)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe")))
+        }
+        match self.editor {
+            Editor::Verified(DocumentEditor::Edit { rich, .. }) => {
+                !rich
+                    || platform::process_executable_name(self.root)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe"))
+            }
+            Editor::Verified(DocumentEditor::Browser {
+                multiline: false, ..
+            }) => self.range == (0..self.field_length),
+            Editor::Verified(DocumentEditor::Browser {
+                multiline: true, ..
+            })
+            | Editor::PasteFallback { .. } => false,
+        }
     }
 
     pub fn is_paste_fallback(&self) -> bool {
@@ -790,6 +844,9 @@ impl Target {
         if !self.focused() || cancelled.is_cancelled() {
             return Err(CHANGED);
         }
+        if !self.input_is_unchanged() {
+            return Err(CHANGED);
+        }
         if preview == 0 && self.epoch != crate::trigger::foreground_epoch() {
             return Err(CHANGED);
         }
@@ -815,6 +872,7 @@ impl Target {
         if cancelled.is_cancelled()
             || keys_held()
             || !self.focused()
+            || !self.input_is_unchanged()
             || (preview == 0 && self.epoch != crate::trigger::foreground_epoch())
         {
             return Err(CHANGED);
@@ -912,6 +970,7 @@ impl Target {
         let ready = || {
             !cancelled.is_cancelled()
                 && !keys_held()
+                && self.input_is_unchanged()
                 && self.focused()
                 && settled_epoch == crate::trigger::foreground_epoch()
         };
@@ -990,6 +1049,7 @@ impl Target {
             thread::sleep(Duration::from_millis(40));
             if self.focused()
                 && !cancelled.is_cancelled()
+                && self.input_is_unchanged()
                 && let Ok(Some(after)) = document(self.root, self.control, cancelled)
                 && after.editor == expected.editor
                 && after.units == expected.units
@@ -1036,6 +1096,7 @@ impl Target {
                 if !self.matches_document(&doc)
                     || !self.focused()
                     || keys_held()
+                    || !self.input_is_unchanged()
                     || token.is_cancelled()
                     || Instant::now() >= deadline
                 {
@@ -1055,4 +1116,23 @@ impl Target {
             })
             .unwrap_or(Err(UNCERTAIN))
     }
+
+    fn input_is_unchanged(&self) -> bool {
+        self.input_tick.is_some() && self.input_tick == current_input_tick()
+    }
+}
+
+fn current_input_tick() -> Option<u32> {
+    let mut input = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut input) }
+        .as_bool()
+        .then_some(input.dwTime)
+}
+
+#[cfg(test)]
+fn input_tick_matches(captured: Option<u32>, current: Option<u32>) -> bool {
+    captured.is_some() && captured == current
 }

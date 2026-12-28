@@ -106,6 +106,55 @@ fn toolbar_deferred_capture_cannot_upgrade_to_a_writable_target() {
 }
 
 #[test]
+fn deferred_badge_capture_uses_clipboard_when_uia_cannot_reread_selection() {
+    let selection = crate::ipc::BadgeSelection::new(42, Some("selected text".into()));
+    let mut clipboard_reads = 0;
+    let captured = capture_deferred_badge_text(&selection, None, || {
+        clipboard_reads += 1;
+        Ok(CaptureResult {
+            text: "selected text".into(),
+            warning: Some("clipboard restored".into()),
+        })
+    });
+
+    assert_eq!(clipboard_reads, 1);
+    let captured = captured.unwrap();
+    assert_eq!(captured.text, "selected text");
+    assert!(captured.target.is_none());
+    assert_eq!(captured.warning.as_deref(), Some("clipboard restored"));
+}
+
+#[test]
+fn changed_deferred_selection_preserves_recovery() {
+    let selection = crate::ipc::BadgeSelection::new(42, Some("selected text".into()));
+    let result = capture_deferred_badge_text(&selection, None, || {
+        Ok(CaptureResult {
+            text: "different text".into(),
+            warning: Some("backup pending".into()),
+        })
+    });
+    assert!(
+        matches!(result, Err(CaptureError::RecoveryRequired(message)) if message == "backup pending")
+    );
+}
+
+#[test]
+fn deferred_badge_capture_rejects_a_mismatched_uia_selection() {
+    let selection = crate::ipc::BadgeSelection::new(42, Some("selected text".into()));
+    let mut clipboard_reads = 0;
+    let error = match capture_deferred_badge_text(&selection, Some("changed text".into()), || {
+        clipboard_reads += 1;
+        Ok(CaptureResult::from("selected text"))
+    }) {
+        Err(error) => error,
+        Ok(_) => panic!("a changed selection must be rejected"),
+    };
+
+    assert_eq!(clipboard_reads, 0);
+    assert_eq!(error, CaptureError::from("选区已变化，请重新选中原文。"));
+}
+
+#[test]
 fn isolated_native_editor_rejects_write_without_foreground_focus() {
     use windows::core::w;
     let Some(_clipboard) = crate::selection::isolated_clipboard() else {
@@ -139,6 +188,33 @@ fn paste_fallback_never_supports_direct_write() {
     let token = CaptureCancellation::default();
     let error = target.write("你好", 0, &token).unwrap_err();
     assert!(error.contains("预览"));
+}
+
+#[test]
+fn browser_direct_write_requires_a_single_line_full_field_selection() {
+    let full_field = Target::browser_for_test();
+    assert!(full_field.supports_direct());
+
+    let mut partial = Target::browser_for_test();
+    partial.range = 1..4;
+    assert!(!partial.supports_direct());
+
+    let multiline = Target {
+        editor: Editor::Verified(DocumentEditor::Browser {
+            runtime_id: Vec::new(),
+            multiline: true,
+        }),
+        ..full_field
+    };
+    assert!(!multiline.supports_direct());
+}
+
+#[test]
+fn replacement_input_guard_rejects_missing_or_changed_input_ticks() {
+    assert!(input_tick_matches(Some(12), Some(12)));
+    assert!(!input_tick_matches(Some(12), Some(13)));
+    assert!(!input_tick_matches(Some(12), None));
+    assert!(!input_tick_matches(None, None));
 }
 
 struct Fixture(Child);
@@ -204,14 +280,13 @@ impl TestEditor {
                     r#"
         Add-Type -AssemblyName System.Windows.Forms
         $form = New-Object System.Windows.Forms.Form
-        $form.Text = $env:GLOSYN_TITLE
         $box = New-Object System.Windows.Forms.TextBox
         $box.Multiline = $env:GLOSYN_PASSWORD -eq '0'
         if (!$box.Multiline) { $box.PasswordChar = '*' }
         $box.Dock = 'Fill'
         $box.Text = $env:GLOSYN_SAMPLE
         $form.Controls.Add($box)
-        $form.Add_Shown({ $form.Activate(); [void]$box.Focus() })
+        $form.Add_Shown({ $form.Activate(); [void]$box.Focus(); $form.Text = $env:GLOSYN_TITLE })
         $form.Add_Activated({ [void]$box.Focus() })
         [void]$form.ShowDialog()
         "#,

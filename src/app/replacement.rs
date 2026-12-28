@@ -162,6 +162,16 @@ impl Drop for ToneState {
 }
 
 impl GlosynApp {
+    pub(super) fn active_replacement_policy(&self) -> config::ReplacementPolicy {
+        self.settings
+            .app_scene_presets
+            .then_some(self.bubble.active_scene.as_ref())
+            .flatten()
+            .map_or(config::ReplacementPolicy::Auto, |scene| {
+                scene.replacement_policy
+            })
+    }
+
     pub(super) fn capture_replacement(&mut self) {
         self.capture_replacement_from(
             platform::foreground_window(),
@@ -259,14 +269,7 @@ impl GlosynApp {
             tone: None,
         });
         self.open_with_text(captured.text, true);
-        let policy = self
-            .settings
-            .app_scene_presets
-            .then_some(self.bubble.active_scene.as_ref())
-            .flatten()
-            .map_or(config::ReplacementPolicy::Auto, |scene| {
-                scene.replacement_policy
-            });
+        let policy = self.active_replacement_policy();
         let copy_only = policy == config::ReplacementPolicy::CopyOnly;
         // Cache hits can finish and start another run before open_with_text returns.
         let Some(run_id) = self
@@ -430,6 +433,28 @@ impl GlosynApp {
                     && !matches!(card.service, Service::Dictionary | Service::SavedResult)
             })
             .map(|card| card.service)
+    }
+
+    pub(super) fn selection_candidate_text(&self, service: Service, run_id: u64) -> Option<String> {
+        if self.bubble.dirty || self.local_only() {
+            return None;
+        }
+        let card = self
+            .bubble
+            .cards
+            .iter()
+            .find(|card| card.service == service && card.run_id == run_id)?;
+        if !card.complete()
+            || card.is_suppressed()
+            || matches!(service, Service::Dictionary | Service::SavedResult)
+        {
+            return None;
+        }
+        let candidate = ReplacementText::from_provider(card, &self.bubble.source);
+        if candidate.run_id != run_id || candidate.issue.is_some() {
+            return None;
+        }
+        Some(candidate.value.clone())
     }
 
     pub fn replacement_candidate_text(&self, service: Service) -> Option<&str> {
@@ -1369,12 +1394,16 @@ impl GlosynApp {
     }
 
     pub fn confirm_replacement(&mut self) {
-        let Some((target, translation, direct)) = self.take_replacement_write() else {
+        let Some((mut target, translation, direct)) = self.take_replacement_write() else {
             return;
         };
         let preview = if direct { 0 } else { platform::main_window() };
         if !direct && preview == 0 {
             self.finish_replacement(Err("无法确认预览窗口，请复制译文。"));
+            return;
+        }
+        if preview != 0 && !target.accept_current_input() {
+            self.finish_replacement(Err("输入状态已变化，请重新选中后重试。"));
             return;
         }
         let cancelled = selection::CaptureCancellation::default();
@@ -2019,7 +2048,7 @@ mod tests {
                 Some(Target::browser_for_test()),
                 true,
                 true,
-                false,
+                true,
             ),
             (
                 SelectionIntent::Replace,
@@ -2190,6 +2219,81 @@ mod tests {
         assert!(!direct);
         assert!(!app.edit_replacement(key, "late".into()));
         assert!(app.take_replacement_write().is_none());
+    }
+
+    #[test]
+    fn ordinary_selection_keeps_its_write_target_for_a_safe_translation() {
+        let mut app = GlosynApp::for_test();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.minimal_translation = false;
+        app.settings.services.enabled = vec![Service::Google.name()];
+        let source = "hello";
+        app.handle_app_event(AppEvent::Selection {
+            seq: app.capture_seq,
+            result: Ok(selection::CaptureResult {
+                text: source.into(),
+                warning: None,
+            }),
+            target: Some(Target::edit_for_test()),
+        });
+
+        assert!(!app.replacing());
+        assert_eq!(app.active_run.as_ref().unwrap().source, source);
+        let run_id = app.active_run.as_ref().unwrap().id;
+        assert!(
+            app.selection_replacement_candidate(Service::Google, run_id)
+                .is_none()
+        );
+        assert!(!app.can_replace_selection_candidate(Service::Google, run_id, "hello"));
+        complete(&mut app, Service::Google, "你好");
+        assert_eq!(
+            app.selection_replacement_candidate(Service::Google, run_id)
+                .as_deref(),
+            Some("你好"),
+        );
+        assert!(app.can_replace_selection_candidate(Service::Google, run_id, "你好"));
+        assert!(!app.can_replace_selection_candidate(Service::Google, run_id, "再见"));
+        assert_eq!(
+            app.selection_replacement_candidate(Service::Dictionary, run_id),
+            None
+        );
+        assert_eq!(
+            app.selection_replacement_candidate(Service::Google, run_id.wrapping_sub(1)),
+            None,
+        );
+        let scene = |policy| crate::translate::scene::AppScene {
+            app_name: "test.exe".into(),
+            label: "Test".into(),
+            llm_profile: None,
+            target_language: None,
+            strip_code_comments: None,
+            flatten_newlines: None,
+            replacement_policy: policy,
+            is_custom: true,
+        };
+        app.settings.app_scene_presets = true;
+        app.bubble.active_scene = Some(scene(config::ReplacementPolicy::CopyOnly));
+        assert_eq!(
+            app.selection_replacement_candidate(Service::Google, run_id),
+            None
+        );
+        assert!(!app.can_replace_selection_candidate(Service::Google, run_id, "你好"));
+        app.bubble.active_scene = Some(scene(config::ReplacementPolicy::AlwaysPreview));
+        assert_eq!(
+            app.selection_replacement_candidate(Service::Google, run_id)
+                .as_deref(),
+            Some("你好")
+        );
+        app.bubble.active_scene = None;
+        app.replace_selection_candidate(Service::Google, run_id, "错误".into());
+        assert!(app.can_replace_selection_candidate(Service::Google, run_id, "你好"));
+        app.replace_selection_candidate(Service::Google, run_id, "你好".into());
+        assert!(!app.can_replace_selection_candidate(Service::Google, run_id, "你好"));
     }
 
     #[test]

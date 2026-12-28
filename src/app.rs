@@ -741,6 +741,7 @@ pub enum AppEvent {
     Selection {
         seq: u64,
         result: Result<selection::CaptureResult, selection::CaptureError>,
+        target: Option<selection::replacement::Target>,
     },
     FollowCaptured {
         seq: u64,
@@ -873,6 +874,15 @@ impl TranslationRun {
     }
 }
 
+struct SelectionWriteTarget {
+    capture_seq: u64,
+    run_id: u64,
+    source: String,
+    target: Option<selection::replacement::Target>,
+    write_allowed: bool,
+    writing: bool,
+}
+
 pub struct GlosynApp {
     pub settings: Settings,
     pub credentials: Credentials,
@@ -934,6 +944,7 @@ pub struct GlosynApp {
     badge_capture: Option<BadgeSelection>,
     selection_cancel: Option<selection::CaptureCancellation>,
     replacement: Option<replacement::Replacement>,
+    selection_write_target: Option<SelectionWriteTarget>,
     back_translation_handle: Option<tokio::task::JoinHandle<()>>,
     active_run: Option<TranslationRun>,
     translation_cache: TranslationCache,
@@ -1246,6 +1257,7 @@ impl GlosynApp {
             badge_capture: None,
             selection_cancel: None,
             replacement: None,
+            selection_write_target: None,
             back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
@@ -1508,6 +1520,7 @@ impl GlosynApp {
             badge_capture: None,
             selection_cancel: None,
             replacement: None,
+            selection_write_target: None,
             back_translation_handle: None,
             active_run: None,
             translation_cache: TranslationCache::default(),
@@ -2489,6 +2502,13 @@ impl GlosynApp {
 
     fn next_capture_seq(&mut self) -> u64 {
         self.clear_snip_overlay();
+        if self
+            .selection_write_target
+            .as_ref()
+            .is_some_and(|pending| !pending.writing)
+        {
+            self.selection_write_target = None;
+        }
         self.badge_capture = None;
         self.take_preview();
         if let Some(cancel) = self.selection_cancel.take() {
@@ -5489,7 +5509,7 @@ impl GlosynApp {
                 .as_ref()
                 .and_then(|ui| ui.model_lists.get(service))
                 .is_some_and(|list| matches!(list, ModelList::Loading(id) if id == request_id)),
-            AppEvent::Selection { seq, result } => match result {
+            AppEvent::Selection { seq, result, .. } => match result {
                 Err(selection::CaptureError::RecoveryRequired(_)) => selection::has_backup(),
                 Err(selection::CaptureError::Cancelled) => false,
                 _ => *seq == self.capture_seq,
@@ -5526,7 +5546,12 @@ impl GlosynApp {
                     && !matches!(result, Err(selection::CaptureError::Cancelled))
             }
             AppEvent::ReplacementFinished { seq, .. } => {
-                *seq == self.capture_seq && self.replacement_writing()
+                *seq == self.capture_seq
+                    && (self.replacement_writing()
+                        || self
+                            .selection_write_target
+                            .as_ref()
+                            .is_some_and(|pending| pending.writing && pending.capture_seq == *seq))
             }
             AppEvent::SnipReady { seq, .. } => *seq == self.capture_seq,
             AppEvent::BackTranslation { seq, .. } => *seq == self.capture_seq,
@@ -5639,9 +5664,18 @@ impl GlosynApp {
                     Err(error) => self.handle_app_event(AppEvent::Selection {
                         seq,
                         result: Err(error),
+                        target: None,
                     }),
                     _ => (),
                 }
+            }
+            AppEvent::ReplacementFinished { seq, result }
+                if self
+                    .selection_write_target
+                    .as_ref()
+                    .is_some_and(|pending| pending.writing && pending.capture_seq == seq) =>
+            {
+                self.finish_selection_replacement(seq, result);
             }
             AppEvent::ReplacementFinished { seq, result } => {
                 if seq == self.capture_seq {
@@ -5775,7 +5809,11 @@ impl GlosynApp {
                     }
                 }
             }
-            AppEvent::Selection { seq, result } => {
+            AppEvent::Selection {
+                seq,
+                result,
+                target,
+            } => {
                 let result = self.check_badge_capture(seq, result, |capture| {
                     (&capture.text, capture.warning.as_deref())
                 });
@@ -5793,7 +5831,20 @@ impl GlosynApp {
                     }
                     _ if seq != self.capture_seq => (),
                     Ok(captured) => {
+                        let source = captured.text.clone();
+                        let write_allowed = captured.warning.is_none() && !selection::has_backup();
+                        self.selection_write_target = None;
                         self.open_with_text(captured.text, self.settings.minimal_translation);
+                        if let (Some(target), Some(run)) = (target, self.active_run.as_ref()) {
+                            self.selection_write_target = Some(SelectionWriteTarget {
+                                capture_seq: self.capture_seq,
+                                run_id: run.id,
+                                source,
+                                target: Some(target),
+                                write_allowed,
+                                writing: false,
+                            });
+                        }
                         if let Some(warning) = captured.warning {
                             self.notify(warning, true);
                         }
@@ -6408,6 +6459,111 @@ impl GlosynApp {
         self.start_selection_capture(source_hwnd, None);
     }
 
+    pub fn can_replace_selection_candidate(
+        &self,
+        service: Service,
+        run_id: u64,
+        value: &str,
+    ) -> bool {
+        !self.quitting
+            && !self.local_only()
+            && self.active_replacement_policy() != config::ReplacementPolicy::CopyOnly
+            && self.mode == Mode::Bubble
+            && !self.bubble.dirty
+            && !self.replacing()
+            && self.selection_write_target.as_ref().is_some_and(|pending| {
+                pending.capture_seq == self.capture_seq
+                    && pending.run_id == run_id
+                    && pending.target.is_some()
+                    && !pending.writing
+                    && pending.write_allowed
+                    && pending.source.trim() == self.bubble.source.trim()
+                    && !selection::has_backup()
+                    && self.active_run.as_ref().is_some_and(|run| run.id == run_id)
+                    && self.bubble.cards.iter().any(|card| {
+                        card.service == service
+                            && card.run_id == run_id
+                            && card.complete()
+                            && !card.is_suppressed()
+                    })
+                    && self
+                        .selection_candidate_text(service, run_id)
+                        .is_some_and(|candidate| candidate == value)
+            })
+    }
+
+    pub fn selection_replacement_candidate(&self, service: Service, run_id: u64) -> Option<String> {
+        let candidate = self.selection_candidate_text(service, run_id)?;
+        self.can_replace_selection_candidate(service, run_id, &candidate)
+            .then_some(candidate)
+    }
+
+    pub fn replace_selection_candidate(&mut self, service: Service, run_id: u64, value: String) {
+        if !self.can_replace_selection_candidate(service, run_id, &value) {
+            return;
+        }
+        let Some(mut pending) = self.selection_write_target.take() else {
+            return;
+        };
+        if pending.writing || !pending.write_allowed {
+            return;
+        }
+        let Some(mut target) = pending.target.take() else {
+            return;
+        };
+        if !target.accept_current_input() {
+            self.notify("原选区或输入状态已变化，请重新选中原文。".into(), true);
+            return;
+        }
+        pending.writing = true;
+        let seq = pending.capture_seq;
+        self.selection_write_target = Some(pending);
+        let preview = platform::main_window();
+        if preview == 0 {
+            self.selection_write_target = None;
+            self.notify("无法确认预览窗口，请复制译文。".into(), true);
+            return;
+        }
+        let cancelled = selection::CaptureCancellation::default();
+        self.selection_cancel = Some(cancelled.clone());
+        let tx = self.event_sender();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = target.write(&value, preview, &cancelled);
+            let _ = tx.send(AppEvent::ReplacementFinished { seq, result });
+            wake.send();
+        });
+    }
+
+    fn finish_selection_replacement(
+        &mut self,
+        seq: u64,
+        result: Result<selection::replacement::WriteResult, &'static str>,
+    ) {
+        self.selection_cancel = None;
+        if !self
+            .selection_write_target
+            .as_ref()
+            .is_some_and(|pending| pending.writing && pending.capture_seq == seq)
+        {
+            return;
+        }
+        self.selection_write_target = None;
+        if seq != self.capture_seq {
+            return;
+        }
+        match result {
+            Ok(write) if write.warning.is_some() => {
+                self.notify(write.warning.unwrap(), true);
+            }
+            Ok(_) => {
+                self.suppress_focus_restore_once = true;
+                self.request_hide();
+            }
+            Err(error) => self.notify(error.into(), true),
+        }
+    }
+
     fn capture_follow_selection_from(&mut self, source_hwnd: isize) {
         let cfg = self.trigger_config();
         if !self.can_follow_selection()
@@ -6449,20 +6605,37 @@ impl GlosynApp {
         let cancelled = selection::CaptureCancellation::default();
         self.selection_cancel = Some(cancelled.clone());
         let clipboard_owner = self.tray_popup_hwnd;
+        let epoch = trigger::foreground_epoch();
         let tx = self.event_tx.clone();
         let wake_ctx = self.wake.clone();
         std::thread::spawn(move || {
-            let result = match badge {
+            let captured = match badge {
                 Some(selection) if selection.cursor.is_some() => {
                     selection::replacement::capture_badge(&selection, clipboard_owner, &cancelled)
-                        .map(selection::CaptureResult::from)
                 }
                 Some(selection) if !selection.is_current() => {
                     Err(selection::CaptureError::Cancelled)
                 }
-                _ => selection::capture_selected_text_detailed(target, clipboard_owner, &cancelled),
+                _ => selection::replacement::capture(target, clipboard_owner, epoch, &cancelled),
             };
-            let _ = tx.send(AppEvent::Selection { seq, result });
+            let (result, write_target) = match captured {
+                Ok(captured) => {
+                    let write_target = captured.target;
+                    (
+                        Ok(selection::CaptureResult {
+                            text: captured.text,
+                            warning: captured.warning,
+                        }),
+                        write_target,
+                    )
+                }
+                Err(error) => (Err(error), None),
+            };
+            let _ = tx.send(AppEvent::Selection {
+                seq,
+                result,
+                target: write_target,
+            });
             wake_ctx.send();
         });
     }
@@ -6499,6 +6672,7 @@ impl GlosynApp {
         self.handle_app_event(AppEvent::Selection {
             seq: self.capture_seq,
             result: Err(selection::prepare_recovery_for_test()),
+            target: None,
         });
     }
 
@@ -9855,6 +10029,7 @@ mod tests {
         app.handle_app_event(AppEvent::Selection {
             seq: seq.wrapping_sub(1),
             result: Ok("旧结果".into()),
+            target: None,
         });
         assert!(app.badge_capture.is_some());
         let captured = selection::CaptureResult {

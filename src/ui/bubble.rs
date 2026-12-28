@@ -3400,6 +3400,22 @@ impl Panel {
             if source.complete()
                 && let Some(value) = derived
             {
+                let service = source.service;
+                let run_id = source.run_id;
+                if !m.replacing()
+                    && let Some(replacement) = m.selection_replacement_candidate(service, run_id)
+                {
+                    head = head.child(
+                        tool(
+                            format!("replace-selection-{id}"),
+                            "replace",
+                            "替换原应用中的选区",
+                        )
+                        .on_click(action(&model, move |app| {
+                            app.replace_selection_candidate(service, run_id, replacement.clone());
+                        })),
+                    );
+                }
                 if !multiple && !value.is_markdown() {
                     let label = if source.service == Service::Dictionary {
                         "复制释义"

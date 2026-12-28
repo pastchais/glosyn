@@ -243,6 +243,7 @@ fn local_session_cancelled_selection_releases_private_capture_and_ends_session()
     app.handle_app_event(AppEvent::Selection {
         seq: app.capture_seq,
         result: Err(selection::CaptureError::Cancelled),
+        target: None,
     });
     assert!(app.selection_cancel.is_none());
     assert!(!app.local_only());
@@ -1489,6 +1490,7 @@ fn minimal_retries_the_failed_operation_and_keeps_only_its_source() {
     app.handle_app_event(AppEvent::Selection {
         seq: app.capture_seq,
         result: Err("selection unavailable".into()),
+        target: None,
     });
     assert_eq!(app.minimal.retry, MinimalRetry::Selection);
     assert!(
@@ -1543,10 +1545,12 @@ fn cancelled_selection_never_opens_a_result_or_recovery_prompt() {
     app.handle_app_event(AppEvent::Selection {
         seq,
         result: Ok("obsolete selection".into()),
+        target: None,
     });
     app.handle_app_event(AppEvent::Selection {
         seq: app.capture_seq,
         result: Err(selection::CaptureError::Cancelled),
+        target: None,
     });
     assert_eq!(app.mode, Mode::Hidden);
     assert!(app.bubble.source.is_empty());
@@ -1834,7 +1838,12 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     }
     let copied = |text: &str| arboard::Clipboard::new().unwrap().set_text(text).unwrap();
     copied("independent copy");
-    let AppEvent::Selection { seq, result } = receive(&app, Duration::from_secs(3)) else {
+    let AppEvent::Selection {
+        seq,
+        result,
+        target,
+    } = receive(&app, Duration::from_secs(3))
+    else {
         panic!("expected selection")
     };
     assert!(matches!(
@@ -1844,7 +1853,11 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
     assert!(selection::has_backup());
     assert_eq!(clipboard_text().as_deref(), Some("independent copy"));
     app.request_hide();
-    app.handle_app_event(AppEvent::Selection { seq, result });
+    app.handle_app_event(AppEvent::Selection {
+        seq,
+        result,
+        target,
+    });
     assert_eq!(
         app.mode,
         Mode::Minimal,
@@ -1937,7 +1950,12 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
         if scenario == "cancel" {
             app.request_hide();
         }
-        let AppEvent::Selection { seq, result } = receive(&app, Duration::from_secs(5)) else {
+        let AppEvent::Selection {
+            seq,
+            result,
+            target,
+        } = receive(&app, Duration::from_secs(5))
+        else {
             panic!("expected late-copy cleanup")
         };
         if scenario == "late" {
@@ -1957,7 +1975,11 @@ fn hidden_shortcut_captures_through_the_tray_clipboard_owner() {
             clipboard_text() == before,
             "{scenario} lost the original clipboard"
         );
-        app.handle_app_event(AppEvent::Selection { seq, result });
+        app.handle_app_event(AppEvent::Selection {
+            seq,
+            result,
+            target,
+        });
         if scenario != "late" {
             assert_eq!(
                 app.mode,
@@ -4591,7 +4613,7 @@ fn mixed_language_replacement_is_not_blocked_and_respects_user_language_pair() {
         foreign: "en".into(),
     });
     let target = selection::replacement::Target::browser_for_test();
-    assert!(!target.supports_direct());
+    assert!(target.supports_direct());
     app.preview_replacement(selection::replacement::Captured {
         text: "i need 爱你".into(),
         target: Some(target),
