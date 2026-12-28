@@ -45,7 +45,7 @@
 
 ## Highlights
 
-- **Instant Triggers**: Translate selected text via double-tap `Ctrl`, `Ctrl+Alt+D`, an optional floating micro-badge, or direct typing with `Ctrl+Alt+A`.
+- **Instant Triggers**: Double-tap `Ctrl`, press `Ctrl+Alt+D` or use the selection toolbar or micro-badge. Press `Ctrl+Alt+A` to type directly.
 - **Local Screenshot OCR**: Snip any screen region with local Windows Media OCR — zero images leave your PC; hold `Ctrl` while dragging to extract text without translating.
 - **Full & Minimal Reading Modes**: Minimal mode progressively cascades across online providers when a result is unavailable. Expand to compare translations and switch the preferred result with Compare Translations / Try Another Translation.
 - **Bidirectional Language Preferences & Protected Replacement**: Set native and foreign languages for automatic direction switching. Level-2 replacement protects selected text in VS Code, WeChat, Feishu, Slack, Discord, and Firefox, including partial and multi-line selections, while excluding the `Win+V` clipboard-history gesture. Same-language text can be polished with Polish.
@@ -73,7 +73,7 @@ Use `glosyn.exe --hidden` to start in the tray. Seeing two processes for the sam
 
 ```mermaid
 flowchart LR
-    T["Triggers"] --> S["Selection: Double-tap Ctrl / Ctrl+Alt+D / Micro-badge"]
+    T["Triggers"] --> S["Selection: Double-tap Ctrl / Ctrl+Alt+D / Toolbar / Micro-badge"]
     T --> I["Direct Input: Ctrl+Alt+A"]
     T --> O["Screenshot: Ctrl+Alt+S"]
     T --> R["Replace: Ctrl+Alt+R"]
@@ -88,7 +88,7 @@ flowchart LR
 ### 1. Selection & Direct-Input Translation
 
 - **Instant Selection**: Select text anywhere and **double-tap `Ctrl`** or press **`Ctrl+Alt+D`**.
-- **Optional floating badge**: Search settings for the badge. Select text and click to translate, or right-click for in-place replacement, speech, dictionary-only lookup or plain-text copy.
+- **Selection toolbar**: Search for `toolbar` in Settings to choose the toolbar or micro-badge. Pick and reorder quick actions such as Translate, Polish and Replace. Other available actions appear under More.
 - **Automatic direction**: Choose your native and preferred foreign languages during onboarding or in settings. Text in your native language is translated to the foreign language; other languages are translated to your native language.
 - **Pin & Follow**: Pin the translation bubble, then enable Follow in the bubble or tray to replace its contents as you select new text. Pausing automatic selection in the tray pauses follow capture too.
 - **Fast input**: Press `Ctrl+Alt+A` to type or paste. Auto-translate shows local cache and offline dictionary results before the online services finish.
