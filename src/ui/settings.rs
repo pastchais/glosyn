@@ -2502,6 +2502,7 @@ impl Panel {
             ));
         }
         if search_hit(query, "capture.language") {
+            let language = m.read(cx).ocr_language_display();
             rows.push(setting(
                 "截图识别语言",
                 div()
@@ -2509,7 +2510,8 @@ impl Panel {
                     .bg(cx.theme().secondary)
                     .rounded(px(6.))
                     .child(choice(
-                        command("ocr-lang", m.read(cx).ocr_language_display()),
+                        command("ocr-lang", language.clone())
+                            .accessibility_label(format!("截图识别语言：{language}")),
                         s.ocr_languages.clone(),
                         d.ocr_language.clone(),
                         &m,

@@ -2834,30 +2834,62 @@ pub(crate) fn press_hidden_key(
     window.draw(cx).clear(cx);
 }
 
+fn resize_hidden_panel(
+    handle: gpui_kit::AnyWindowHandle,
+    width: f32,
+    height: f32,
+    cx: &mut gpui_kit::App,
+) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let (hwnd, scale, current) = handle
+        .update(cx, |_, window, app| {
+            window.bounds_changed(app);
+            let RawWindowHandle::Win32(raw) = window.window_handle().unwrap().as_raw() else {
+                panic!("expected a native panel");
+            };
+            (
+                raw.hwnd.get(),
+                window.scale_factor(),
+                window.viewport_size(),
+            )
+        })
+        .unwrap();
+    let (left, top, right, bottom) = platform::window_rect(hwnd).unwrap();
+    let frame_width = right - left - (f32::from(current.width) * scale).round() as i32;
+    let frame_height = bottom - top - (f32::from(current.height) * scale).round() as i32;
+    platform::place_window(
+        hwnd,
+        0,
+        0,
+        (width * scale).round() as i32 + frame_width,
+        (height * scale).round() as i32 + frame_height,
+    );
+    handle
+        .update(cx, |_, window, app| {
+            window.bounds_changed(app);
+            let viewport = window.viewport_size();
+            assert!(
+                (f32::from(viewport.width) - width).abs() <= 1.
+                    && (f32::from(viewport.height) - height).abs() <= 1.,
+                "expected {width}x{height}, viewport={viewport:?}, scale={scale}->{}, frame={:?}",
+                window.scale_factor(),
+                platform::window_rect(hwnd),
+            );
+        })
+        .unwrap();
+    hwnd
+}
+
 pub(crate) fn draw_hidden_panel(
     handle: gpui_kit::AnyWindowHandle,
     width: f32,
     height: f32,
     cx: &mut gpui_kit::App,
 ) -> String {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::UI::{Accessibility::UiaRootObjectId, WindowsAndMessaging::WM_GETOBJECT};
 
-    let (hwnd, scale) = handle
-        .update(cx, |_, window, _| {
-            let RawWindowHandle::Win32(raw) = window.window_handle().unwrap().as_raw() else {
-                panic!("expected a native panel");
-            };
-            (raw.hwnd.get(), window.scale_factor())
-        })
-        .unwrap();
-    platform::place_window(
-        hwnd,
-        0,
-        0,
-        (width * scale).round() as i32,
-        (height * scale).round() as i32,
-    );
+    let hwnd = resize_hidden_panel(handle, width, height, cx);
     unsafe {
         SendMessageW(
             HWND(hwnd as *mut _),
@@ -2868,10 +2900,8 @@ pub(crate) fn draw_hidden_panel(
     }
     handle
         .update(cx, |_, window, app| {
-            window.bounds_changed(app);
             window.refresh();
             window.draw(app).clear(app);
-            assert!((f32::from(window.viewport_size().width) - width).abs() <= 1.);
             window.debug_a11y_tree_json().expect("accessibility tree")
         })
         .unwrap()
@@ -2886,7 +2916,7 @@ pub(crate) fn run_hidden_panel(
         &mut gpui_kit::App,
     ) + 'static,
 ) {
-    use gpui_kit::{WindowKind, WindowOptions, px};
+    use gpui_kit::{WindowKind, WindowOptions};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let passed = Rc::new(Cell::new(false));
     let result = passed.clone();
@@ -2923,13 +2953,7 @@ pub(crate) fn run_hidden_panel(
                 })
                 .unwrap();
             platform::place_window(hwnd, 0, 0, (780. * scale) as i32, (620. * scale) as i32);
-            handle
-                .update(cx, |_, window, app| {
-                    window.bounds_changed(app);
-                    assert!(window.viewport_size().width > px(0.));
-                    assert!(window.viewport_size().height > px(0.));
-                })
-                .unwrap();
+            resize_hidden_panel(handle, 780., 620., cx);
             check(model, panel, handle, cx);
             result.set(true);
             cx.quit();
@@ -2957,7 +2981,7 @@ fn isolated_history_menu_returns_focus_and_empty_search_keeps_the_store() {
             crate::ui::style::install(false, 1., crate::config::BackdropStyle::Solid, cx);
             let tree = draw_hidden_panel(handle, 400., 600., cx);
             assert!(tree.contains("更多操作"));
-            handle
+            let trigger = handle
                 .update(cx, |_, window, app| {
                     let mut found = false;
                     for _ in 0..45 {
@@ -2973,6 +2997,11 @@ fn isolated_history_menu_returns_focus_and_empty_search_keeps_the_store() {
                     assert!(found, "history menu trigger must be reachable by Tab");
                     let trigger = window.focused(app).unwrap();
                     press_hidden_key("enter", window, app);
+                    trigger
+                })
+                .unwrap();
+            handle
+                .update(cx, |_, window, app| {
                     assert!(
                         window
                             .debug_a11y_tree_json()
@@ -2980,6 +3009,18 @@ fn isolated_history_menu_returns_focus_and_empty_search_keeps_the_store() {
                             .contains("删除记录及学习数据")
                     );
                     press_hidden_key("escape", window, app);
+                })
+                .unwrap();
+            handle
+                .update(cx, |_, window, app| {
+                    window.refresh();
+                    window.draw(app).clear(app);
+                    assert!(
+                        !window
+                            .debug_a11y_tree_json()
+                            .unwrap()
+                            .contains("删除记录及学习数据")
+                    );
                     assert!(trigger.is_focused(window));
                     assert!(model.read(app).bubble.show_history);
                 })
@@ -3031,7 +3072,15 @@ fn isolated_settings_search_restores_engine_position_after_an_inline_change() {
                 })
                 .unwrap();
             let tree = draw_hidden_panel(handle, 420., 530., cx);
-            assert!(tree.contains("截图识别语言"));
+            assert_eq!(search.read(cx).value(), "OCR");
+            let results: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            assert!(
+                results["nodes"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|node| node["aria"]["label"] == "截图识别语言：自动")
+            );
             let overlay = model.read(cx).settings.snip_overlay_default;
             model.update(cx, |state, cx| {
                 state.apply_instant_setting(|s| s.snip_overlay_default = !overlay);
