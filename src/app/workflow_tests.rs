@@ -1593,6 +1593,71 @@ fn follow_capture_surfaces_clipboard_recovery_without_replacing_the_current_view
 }
 
 #[test]
+fn follow_capture_surfaces_recovery_after_successful_capture_warning() {
+    let Some(mut clipboard) = selection::isolated_clipboard() else {
+        return;
+    };
+    clipboard.set_text("synthetic latest clipboard").unwrap();
+    let mut app = offline_app();
+    app.settings.minimal_translation = true;
+    app.mode = Mode::Bubble;
+    app.bubble.source = "keep the current draft".into();
+    let selection::CaptureError::RecoveryRequired(warning) = selection::prepare_recovery_for_test()
+    else {
+        panic!("expected a retained clipboard recovery backup");
+    };
+    let seq = app.capture_seq;
+
+    app.handle_app_event(AppEvent::FollowCaptured {
+        seq,
+        source_hwnd: 0,
+        result: Ok(selection::CaptureResult {
+            text: "captured selection".into(),
+            warning: Some(warning),
+        }),
+    });
+
+    assert_eq!(app.mode, Mode::Bubble);
+    assert_eq!(app.bubble.source, "keep the current draft");
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    assert!(selection::has_backup());
+    app.recover_clipboard();
+    assert!(app.clipboard_restoring);
+    let restored = app
+        .event_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("visible follow panel should expose clipboard recovery");
+    app.handle_app_event(restored);
+    assert!(!selection::has_backup());
+
+    app.mode = Mode::Hidden;
+    let selection::CaptureError::RecoveryRequired(warning) = selection::prepare_recovery_for_test()
+    else {
+        panic!("expected a retained clipboard recovery backup");
+    };
+    let seq = app.capture_seq;
+    app.handle_app_event(AppEvent::FollowCaptured {
+        seq,
+        source_hwnd: 0,
+        result: Ok(selection::CaptureResult {
+            text: "captured selection".into(),
+            warning: Some(warning),
+        }),
+    });
+    assert_eq!(app.mode, Mode::Minimal);
+    assert_eq!(app.minimal.retry, MinimalRetry::Recovery);
+    assert!(selection::has_backup());
+    app.recover_clipboard();
+    let restored = app
+        .event_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("hidden follow should open a recovery action");
+    app.handle_app_event(restored);
+    assert!(!selection::has_backup());
+    assert!(!app.clipboard_restoring);
+}
+
+#[test]
 fn clipboard_recovery_does_not_disable_other_retry_operations() {
     let mut app = offline_app();
     app.minimal.retry = MinimalRetry::Recovery;

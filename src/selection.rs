@@ -1179,16 +1179,16 @@ pub(crate) fn capture_for_follow(
     target: isize,
     clipboard_owner: isize,
     cancelled: &CaptureCancellation,
-) -> Result<String, CaptureError> {
-    capture_selected_text_detailed(target, clipboard_owner, cancelled)
-        .map(|capture| capture.text)
-        .and_then(|text| {
-            if text.trim().is_empty() || text.trim().chars().count() > 4_000 {
-                Err(CaptureError::from("选区已变化，请重新选择后再试。"))
-            } else {
-                Ok(text)
-            }
-        })
+) -> Result<CaptureResult, CaptureError> {
+    let capture = capture_selected_text_detailed(target, clipboard_owner, cancelled)?;
+    let CaptureResult { text, warning } = capture;
+    if text.trim().is_empty() || text.trim().chars().count() > 4_000 {
+        return Err(match warning {
+            Some(warning) => CaptureError::RecoveryRequired(warning),
+            None => CaptureError::from("选区已变化，请重新选择后再试。"),
+        });
+    }
+    Ok(CaptureResult { text, warning })
 }
 
 pub fn capture_selected_text_detailed(

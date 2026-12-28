@@ -745,7 +745,7 @@ pub enum AppEvent {
     FollowCaptured {
         seq: u64,
         source_hwnd: isize,
-        result: Result<String, selection::CaptureError>,
+        result: Result<selection::CaptureResult, selection::CaptureError>,
     },
     ReplacementCaptured {
         seq: u64,
@@ -5495,6 +5495,14 @@ impl GlosynApp {
                 _ => *seq == self.capture_seq,
             },
             AppEvent::FollowCaptured {
+                result: Ok(capture),
+                ..
+            } if capture.warning.is_some() => true,
+            AppEvent::FollowCaptured {
+                result: Err(selection::CaptureError::RecoveryRequired(_)),
+                ..
+            } => true,
+            AppEvent::FollowCaptured {
                 seq,
                 source_hwnd,
                 result: Ok(_),
@@ -5803,23 +5811,24 @@ impl GlosynApp {
                 seq,
                 source_hwnd,
                 result,
-            } if seq == self.capture_seq => {
-                self.selection_cancel = None;
+            } => {
+                if seq == self.capture_seq {
+                    self.selection_cancel = None;
+                }
                 match result {
-                    Ok(text) => self.follow_selected_text(text, source_hwnd),
-                    Err(selection::CaptureError::RecoveryRequired(error))
-                        if selection::has_backup() =>
-                    {
-                        if self.mode == Mode::Hidden {
-                            self.show_selection_error(error, MinimalRetry::Recovery);
-                        } else {
-                            self.notify(error, true);
+                    Ok(capture) => {
+                        if let Some(warning) = capture.warning {
+                            self.show_follow_recovery_warning(warning);
+                        } else if seq == self.capture_seq {
+                            self.follow_selected_text(capture.text, source_hwnd);
                         }
+                    }
+                    Err(selection::CaptureError::RecoveryRequired(error)) => {
+                        self.show_follow_recovery_warning(error);
                     }
                     _ => (),
                 }
             }
-            AppEvent::FollowCaptured { .. } => (),
             AppEvent::Lexical {
                 run_id,
                 card,
@@ -6474,6 +6483,14 @@ impl GlosynApp {
         } else {
             self.show_bubble(Some(String::new()));
             self.notify(err, true);
+        }
+    }
+
+    fn show_follow_recovery_warning(&mut self, error: String) {
+        if self.mode == Mode::Hidden {
+            self.show_selection_error(error, MinimalRetry::Recovery);
+        } else {
+            self.notify(error, true);
         }
     }
 

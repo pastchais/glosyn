@@ -25,6 +25,7 @@ struct SpeakJob {
     text: String,
     accent: VoiceAccent,
     allow_youdao_audio: bool,
+    expected_privacy_epoch: Option<u64>,
     ctx: crate::desktop::Wake,
 }
 
@@ -155,6 +156,36 @@ fn speech_request_is_current(expected_epoch: Option<u64>, current_epoch: u64) ->
     expected_epoch.is_none_or(|expected| expected == current_epoch)
 }
 
+fn online_request_allowed(expected_epoch: Option<u64>) -> bool {
+    speech_request_is_current(expected_epoch, LOCAL_SESSION_EPOCH.load(Ordering::Acquire))
+        && !LOCAL_ONLY.load(Ordering::Acquire)
+}
+
+fn poll_online_request_start_with_gate<F: Future>(
+    gate: &Mutex<()>,
+    allowed: impl FnOnce() -> bool,
+    request: &mut std::pin::Pin<Box<F>>,
+) -> Option<std::task::Poll<F::Output>> {
+    let _guard = gate.lock().expect("audio privacy gate");
+    if !allowed() {
+        return None;
+    }
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    Some(request.as_mut().poll(&mut context))
+}
+
+fn poll_online_request_start<F: Future>(
+    request: &mut std::pin::Pin<Box<F>>,
+    expected_epoch: Option<u64>,
+) -> Option<std::task::Poll<F::Output>> {
+    poll_online_request_start_with_gate(
+        &AUDIO_PRIVACY_GATE,
+        || online_request_allowed(expected_epoch),
+        request,
+    )
+}
+
 /// Toggle playback, reporting worker startup failure instead of leaving a playing icon.
 pub fn toggle_speak(
     target_id: &str,
@@ -206,6 +237,7 @@ pub(crate) fn toggle_speak_for_session(
                 text: trimmed,
                 accent,
                 allow_youdao_audio,
+                expected_privacy_epoch: expected_epoch,
                 ctx: ctx.clone(),
             },
             |rx, pending| {
@@ -270,7 +302,11 @@ fn run_audio_future<F: Future>(future: F) -> Option<F::Output> {
     block_on_audio(RUNTIME_HANDLE.get(), future)
 }
 
-fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
+fn fetch_dictionary_mp3(
+    word: &str,
+    accent: VoiceAccent,
+    expected_epoch: Option<u64>,
+) -> Option<Vec<u8>> {
     let normalized = clean_pronounce_word(word).replace('’', "'");
     if normalized.is_empty() {
         return None;
@@ -288,7 +324,11 @@ fn fetch_dictionary_mp3(word: &str, accent: VoiceAccent) -> Option<Vec<u8>> {
 
     run_audio_future(async move {
         tokio::time::timeout(Duration::from_millis(2600), async {
-            let resp = client.get(url).send().await.ok()?;
+            let mut request = Box::pin(client.get(url).send());
+            let resp = match poll_online_request_start(&mut request, expected_epoch)? {
+                std::task::Poll::Ready(result) => result.ok()?,
+                std::task::Poll::Pending => request.await.ok()?,
+            };
             if !resp.status().is_success() {
                 return None;
             }
@@ -357,9 +397,9 @@ fn play_mp3_in_memory(bytes: &[u8], seq: u64) -> bool {
 
 fn speak_job(job: &SpeakJob, engine: &mut Option<tts::Tts>) -> Result<(), String> {
     if job.allow_youdao_audio
-        && !LOCAL_ONLY.load(Ordering::Acquire)
+        && online_request_allowed(job.expected_privacy_epoch)
         && is_english_pronounceable(&job.text)
-        && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
+        && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent, job.expected_privacy_epoch)
         && CURRENT_GEN.load(Ordering::SeqCst) == job.seq
         && play_mp3_in_memory(&mp3, job.seq)
     {
@@ -476,6 +516,7 @@ mod tests {
             text: "hello".into(),
             accent: VoiceAccent::Auto,
             allow_youdao_audio: false,
+            expected_privacy_epoch: None,
             ctx: crate::desktop::Wake::channel().0,
         }
     }
@@ -488,6 +529,89 @@ mod tests {
         assert!(online_audio_allowed(true, false));
         assert!(!online_audio_allowed(true, true));
         assert!(!online_audio_allowed(false, false));
+    }
+
+    #[test]
+    fn online_request_start_is_serialized_with_local_only_changes() {
+        let gate = std::sync::Arc::new(Mutex::new(()));
+        let local_only = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate_for_request = gate.clone();
+        let local_for_request = local_only.clone();
+        let polls_for_request = polls.clone();
+        let request_guard = gate.lock().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let request_thread = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let mut request = Box::pin(std::future::poll_fn(move |_| {
+                polls_for_request.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::<()>::Pending
+            }));
+            poll_online_request_start_with_gate(
+                &gate_for_request,
+                || !local_for_request.load(Ordering::Acquire),
+                &mut request,
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        local_only.store(true, Ordering::Release);
+        drop(request_guard);
+        assert!(request_thread.join().unwrap().is_none());
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        let gate = std::sync::Arc::new(Mutex::new(()));
+        let local_only = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let order = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let request_order = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let privacy_order = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (setter_attempt_tx, setter_attempt_rx) = mpsc::channel();
+        let gate_for_request = gate.clone();
+        let local_for_request = local_only.clone();
+        let order_for_request = order.clone();
+        let request_order_for_request = request_order.clone();
+        let request_thread = std::thread::spawn(move || {
+            let mut request = Box::pin(std::future::poll_fn(move |_| {
+                request_order_for_request.store(
+                    order_for_request.fetch_add(1, Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                std::task::Poll::<()>::Pending
+            }));
+            poll_online_request_start_with_gate(
+                &gate_for_request,
+                || !local_for_request.load(Ordering::Acquire),
+                &mut request,
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let gate_for_setter = gate.clone();
+        let local_for_setter = local_only.clone();
+        let order_for_setter = order.clone();
+        let privacy_order_for_setter = privacy_order.clone();
+        let setter_thread = std::thread::spawn(move || {
+            setter_attempt_tx.send(()).unwrap();
+            let _guard = gate_for_setter.lock().unwrap();
+            local_for_setter.store(true, Ordering::Release);
+            privacy_order_for_setter.store(
+                order_for_setter.fetch_add(1, Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        });
+        setter_attempt_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            request_thread.join().unwrap(),
+            Some(std::task::Poll::Pending)
+        ));
+        setter_thread.join().unwrap();
+        assert_eq!(request_order.load(Ordering::SeqCst), 0);
+        assert_eq!(privacy_order.load(Ordering::SeqCst), 1);
     }
 
     #[test]
