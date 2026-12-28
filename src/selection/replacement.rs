@@ -76,7 +76,10 @@ enum DocumentEditor {
         multiline: bool,
         limit: usize,
     },
-    Browser(Vec<i32>),
+    Browser {
+        runtime_id: Vec<i32>,
+        multiline: bool,
+    },
 }
 
 enum Editor {
@@ -267,15 +270,17 @@ fn browser_document(
     unsafe {
         if element.CurrentControlType().ok()? != UIA_EditControlTypeId
             || !element.CurrentHasKeyboardFocus().ok()?.as_bool()
-            || !element
-                .CurrentAriaProperties()
-                .ok()?
-                .to_string()
-                .split(';')
-                .any(|property| property == "multiline=false")
         {
             return None;
         }
+        let multiline = element
+            .CurrentAriaProperties()
+            .ok()?
+            .to_string()
+            .split(';')
+            .find_map(|property| property.strip_prefix("multiline="))?
+            .parse::<bool>()
+            .ok()?;
         let window = uia.ElementFromHandle(HWND(root as *mut _)).ok()?;
         let walker = uia.RawViewWalker().ok()?;
         let mut parent = element.clone();
@@ -302,7 +307,7 @@ fn browser_document(
         let document = pattern.DocumentRange().ok()?;
         let units = document.GetText((MAX_UNITS + 1) as i32).ok()?.to_vec();
         if units.len() > MAX_UNITS
-            || units.iter().any(|&unit| matches!(unit, 0x0A | 0x0D))
+            || (!multiline && units.iter().any(|&unit| matches!(unit, 0x0A | 0x0D)))
             || units != value.CurrentValue().ok()?.as_ref()
         {
             return None;
@@ -320,7 +325,10 @@ fn browser_document(
         if !units.starts_with(&prefix) || units.get(range.clone())? != selected.as_ref() {
             return None;
         }
-        let editor = DocumentEditor::Browser(runtime_id(element)?);
+        let editor = DocumentEditor::Browser {
+            runtime_id: runtime_id(element)?,
+            multiline,
+        };
         let writable = element.CurrentIsEnabled().ok()?.as_bool()
             && !value.CurrentIsReadOnly().ok()?.as_bool();
         if !element.CurrentHasKeyboardFocus().ok()?.as_bool() {
@@ -379,16 +387,24 @@ fn supported_browser(root: isize) -> bool {
     })
 }
 
-pub(crate) fn badge_snapshot(root: isize, text: &str) -> Option<SelectionSnapshot> {
+pub(crate) fn badge_snapshot(root: isize, text: Option<&str>) -> Option<SelectionSnapshot> {
     let control = focused_control(root)?;
-    if platform::window_process_id(control) != platform::window_process_id(root)
-        || (native_edit_kind(control).is_none() && !supported_browser(root))
+    let native = text.is_some() && native_edit_kind(control).is_some();
+    if platform::foreground_window() != root
+        || platform::window_process_id(control) != platform::window_process_id(root)
+        || (!native && !supported_browser(root))
     {
         return None;
     }
     let doc = document(root, control, &CaptureCancellation::default()).ok()??;
     let selected = String::from_utf16(doc.units.get(doc.range.clone())?).ok()?;
-    if !doc.writable || selected.trim() != text.trim() || focused_control(root) != Some(control) {
+    let selected = selected.trim();
+    if !doc.writable
+        || selected.is_empty()
+        || selected.chars().count() > 4_000
+        || text.is_some_and(|expected| selected != expected.trim())
+        || focused_control(root) != Some(control)
+    {
         return None;
     }
     Some(SelectionSnapshot {
@@ -536,10 +552,10 @@ fn capture_checked(
             && platform::window_process_id(control) == pid
             && epoch == crate::trigger::foreground_epoch()
         {
-            let partial_browser = matches!(doc.editor, DocumentEditor::Browser(_))
-                && doc.range != (0..doc.units.len());
+            let needs_paste = matches!(doc.editor, DocumentEditor::Browser { multiline, .. }
+                if multiline || doc.range != (0..doc.units.len()));
             let target = Target::from_document(root, pid, control, epoch, doc);
-            if partial_browser {
+            if needs_paste {
                 target.into_paste_fallback(owner, &text)
             } else {
                 Some(target)
@@ -666,7 +682,10 @@ impl Target {
             root: 1,
             pid: 1,
             control: 1,
-            editor: Editor::Verified(DocumentEditor::Browser(Vec::new())),
+            editor: Editor::Verified(DocumentEditor::Browser {
+                runtime_id: Vec::new(),
+                multiline: false,
+            }),
             range: 0..0,
             digest: [0; 32],
         }
@@ -694,7 +713,10 @@ impl Target {
             editor: Editor::PasteFallback {
                 owner: 1,
                 original_text: " hello\n".into(),
-                source: DocumentEditor::Browser(Vec::new()),
+                source: DocumentEditor::Browser {
+                    runtime_id: Vec::new(),
+                    multiline: false,
+                },
             },
             range: 0..0,
             digest: [0; 32],
@@ -779,7 +801,7 @@ impl Target {
         let newline = match self.editor.source() {
             DocumentEditor::Edit { rich: true, .. } => "\r",
             DocumentEditor::Edit { .. } => "\r\n",
-            DocumentEditor::Browser(_) => "\n",
+            DocumentEditor::Browser { .. } => "\n",
         };
         if translation.trim().is_empty() || translation.contains('\0') {
             return Err("译文内容无效，请核对后复制。");
@@ -810,9 +832,9 @@ impl Target {
                 message(self.control, EM_REPLACESEL, 1, units.as_ptr() as isize)
                     .ok_or(UNCERTAIN)?;
             }
-            DocumentEditor::Browser(_) => {
+            DocumentEditor::Browser { multiline, .. } => {
                 // ValuePattern writes the full field. Never rewrite unselected text.
-                if doc.units != units || replacement.chars().any(char::is_control) {
+                if multiline || doc.units != units || replacement.chars().any(char::is_control) {
                     return Err("请选中输入框中的全部单行文字，或复制译文。");
                 }
                 return self
@@ -873,15 +895,15 @@ impl Target {
         if replacement.trim().is_empty() || replacement.contains('\0') {
             return Err("译文内容无效，请核对后复制。");
         }
-        if matches!(self.editor.source(), DocumentEditor::Browser(_))
-            && replacement.chars().any(char::is_control)
+        if let DocumentEditor::Browser { multiline, .. } = self.editor.source()
+            && replacement
+                .chars()
+                .any(|ch| ch.is_control() && !(*multiline && matches!(ch, '\r' | '\n')))
         {
             return Err("译文超出输入框限制，请复制译文。");
         }
-        let replacement = replacement
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n");
+        let replacement = replacement.replace("\r\n", "\n").replace('\r', "\n");
+        let clipboard_text = replacement.replace('\n', "\r\n");
         if !platform::focus_window(self.root) {
             return Err(CHANGED);
         }
@@ -893,19 +915,33 @@ impl Target {
                 && self.focused()
                 && settled_epoch == crate::trigger::foreground_epoch()
         };
-        let selection_matches = || {
-            ready()
-                && document(self.root, self.control, cancelled).is_ok_and(|doc| {
-                    doc.is_some_and(|doc| self.matches_document(&doc) && doc.selection_is(original))
-                })
-                && ready()
+        let verified_selection = || {
+            if !ready() {
+                return None;
+            }
+            let doc = document(self.root, self.control, cancelled).ok()??;
+            (self.matches_document(&doc) && doc.selection_is(original) && ready()).then_some(doc)
         };
-        if !selection_matches() || ClipboardStamp::current().sequence != backup.sequence {
+        let mut expected = verified_selection().ok_or(CHANGED)?;
+        let inserted = match expected.editor {
+            DocumentEditor::Browser { .. } => &replacement,
+            DocumentEditor::Edit { .. } => &clipboard_text,
+        };
+        if original == inserted {
+            return Ok(WriteResult { warning: None });
+        }
+        expected
+            .units
+            .splice(self.range.clone(), inserted.encode_utf16());
+        if expected.units.len() > MAX_UNITS {
+            return Err("内容过长，请复制译文。");
+        }
+        if ClipboardStamp::current().sequence != backup.sequence {
             return Err(CHANGED);
         }
         let own_window = HWND(owner as *mut _);
         let owns_clipboard = || unsafe { GetClipboardOwner().ok() } == Some(own_window);
-        let stamp = match write_clipboard_text(owner, &replacement) {
+        let stamp = match write_clipboard_text(owner, &clipboard_text) {
             Ok(_) => {
                 let closed_stamp = ClipboardStamp::current();
                 if closed_stamp.owner_pid != std::process::id() || !owns_clipboard() {
@@ -928,7 +964,8 @@ impl Target {
                 return Err("无法写入剪贴板，已取消替换。");
             }
         };
-        if !selection_matches() || ClipboardStamp::current() != stamp || !owns_clipboard() {
+        if verified_selection().is_none() || ClipboardStamp::current() != stamp || !owns_clipboard()
+        {
             if ClipboardStamp::current() == stamp
                 && restore_clipboard(&backup, stamp, own_window).is_err()
             {
@@ -936,7 +973,8 @@ impl Target {
             }
             return Err(CHANGED);
         }
-        if send_ctrl_key(0x56) < 4 {
+        let sent = send_ctrl_key(0x56);
+        if sent < 2 {
             let restore_result = if ClipboardStamp::current() == stamp {
                 restore_clipboard(&backup, stamp, own_window)
             } else {
@@ -947,12 +985,23 @@ impl Target {
             }
             return Err("无法发送粘贴快捷键，请复制译文。");
         }
-        let deadline = Instant::now() + Duration::from_millis(280);
-        while Instant::now() < deadline
-            && !cancelled.is_cancelled()
-            && ClipboardStamp::current() == stamp
-        {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
             thread::sleep(Duration::from_millis(40));
+            if self.focused()
+                && !cancelled.is_cancelled()
+                && let Ok(Some(after)) = document(self.root, self.control, cancelled)
+                && after.editor == expected.editor
+                && after.units == expected.units
+            {
+                break;
+            }
+            if Instant::now() >= deadline || cancelled.is_cancelled() || !self.focused() {
+                if ClipboardStamp::current() == stamp {
+                    keep_backup(backup, UNCERTAIN);
+                }
+                return Err(UNCERTAIN);
+            }
         }
         if ClipboardStamp::current() != stamp {
             return Ok(WriteResult { warning: None });

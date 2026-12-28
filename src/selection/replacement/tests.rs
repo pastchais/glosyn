@@ -125,7 +125,7 @@ fn isolated_native_editor_rejects_write_without_foreground_focus() {
         crate::trigger::foreground_epoch(),
         selected,
     );
-    assert!(badge_snapshot(control, "hello").is_none());
+    assert!(badge_snapshot(control, Some("hello")).is_none());
     assert_eq!(target.write("wrong", 0, &token), Err(CHANGED));
     assert_eq!(native_text(control, false), "hello hello");
     assert_eq!(stamp, ClipboardStamp::current());
@@ -366,12 +366,27 @@ fn capture_native_selection_as_paste_fallback(editor: &TestEditor, owner: isize)
 #[test]
 #[ignore = "opens an isolated Chromium profile and uses the system clipboard"]
 fn paste_fallback_pastes_the_unchanged_selection() {
+    check_browser_badge_paste(false, "你好", "left  你好  right hello");
+}
+
+#[test]
+#[ignore = "opens an isolated Chromium textarea and uses the system clipboard"]
+fn toolbar_pastes_only_the_selected_text_in_a_multiline_browser_field() {
+    check_browser_badge_paste(true, "第一行\n第二行", "left  第一行\n第二行\nright hello");
+}
+
+fn check_browser_badge_paste(multiline: bool, replacement: &'static str, expected: &str) {
     let preview = TestWindow::preview();
     let dir = tempfile::tempdir().unwrap();
     let token = CaptureCancellation::default();
-    let (browser, root, control) = browser_with_selection(dir.path(), 6..11, &token);
+    let (browser, root, control) = browser_with_selection(dir.path(), 6..11, multiline, &token);
     let _clipboard = super::super::preserve_clipboard_for_test(browser.0.id());
-    let selected = capture(root, preview.0, crate::trigger::foreground_epoch(), &token).unwrap();
+    let point = crate::screen::cursor_position().unwrap();
+    let text = capture_via_uia_at_point(root, point);
+    let badge = crate::ipc::BadgeSelection::at_point(root, text, point, point);
+    assert!(badge.is_current());
+    assert!(badge.snapshot.is_some());
+    let selected = capture_badge(&badge, preview.0, &token).unwrap();
     assert_eq!(selected.text, "hello");
     let target = selected
         .target
@@ -380,10 +395,9 @@ fn paste_fallback_pastes_the_unchanged_selection() {
 
     write_clipboard_text(preview.0, "clipboard before paste").unwrap();
     assert_eq!(
-        preview.confirm(target, "你好"),
+        preview.confirm(target, replacement),
         Ok(WriteResult { warning: None })
     );
-    let expected = "left  你好  right hello";
     let deadline = Instant::now() + Duration::from_secs(2);
     let actual = loop {
         let doc = document(root, control, &token).unwrap().unwrap();
@@ -527,17 +541,30 @@ fn notepad_replacement_and_undo() {
 fn browser_with_selection(
     dir: &std::path::Path,
     range: Range<usize>,
+    multiline: bool,
     token: &CaptureCancellation,
 ) -> (Fixture, isize, isize) {
     let path = dir.join("field.html");
     let name = format!("glosyn-{}", uuid::Uuid::new_v4());
+    let editor = if multiline {
+        "<textarea autofocus>left  hello\nright hello</textarea>".to_owned()
+    } else {
+        format!(r#"<input autofocus value="{SAMPLE}">"#)
+    };
     std::fs::write(
         &path,
         format!(
-            r#"<!doctype html><meta charset=utf-8><title>{name}</title><input autofocus value="{SAMPLE}"><input value="untouched"><script>
-                const field = document.querySelector('input');
+            r#"<!doctype html><meta charset=utf-8><title>{name}</title>{editor}<input value="untouched"><script>
+                const field = document.querySelector('[autofocus]');
                 field.focus();
                 field.setSelectionRange({}, {});
+                if (field.tagName === 'TEXTAREA') {{
+                    field.onkeydown = event => {{
+                        if (!event.ctrlKey || event.key.toLowerCase() !== 'v') return;
+                        const resume = performance.now() + 450;
+                        while (performance.now() < resume) {{}}
+                    }};
+                }}
                 field.oninput = () => {{ if (field.nextElementSibling.value !== 'untouched') document.title = 'wrong field' }};
             </script>"#,
             range.start, range.end,
@@ -582,7 +609,8 @@ fn browser_with_selection(
 fn browser_replacement_targets_only_a_verified_field() {
     let dir = tempfile::tempdir().unwrap();
     let token = CaptureCancellation::default();
-    let (_browser, root, control) = browser_with_selection(dir.path(), 0..SAMPLE.len(), &token);
+    let (_browser, root, control) =
+        browser_with_selection(dir.path(), 0..SAMPLE.len(), false, &token);
     let stamp = ClipboardStamp::current();
     let selected = capture(root, 0, None, &token).unwrap();
     assert_eq!(selected.text, SAMPLE);

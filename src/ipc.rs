@@ -53,10 +53,8 @@ impl BadgeSelection {
         selection.cursor = Some(cursor);
         selection.drag_start = Some(drag_start);
         selection.focused_hwnd = crate::selection::focused_control(source_hwnd);
-        selection.snapshot = selection
-            .text
-            .as_deref()
-            .and_then(|text| crate::selection::replacement::badge_snapshot(source_hwnd, text));
+        selection.snapshot =
+            crate::selection::replacement::badge_snapshot(source_hwnd, selection.text.as_deref());
         selection
     }
 
