@@ -311,7 +311,10 @@ fn disabled_learning_commands_target_their_switch_without_automatic_sync() {
         app.close_settings();
         app.drain_events();
         assert_eq!(app.mode, Mode::Bubble);
-        assert_eq!(app.bubble.source, command);
+        assert_eq!(
+            app.bubble.source,
+            if command == "/anki" { "" } else { command }
+        );
         assert!(app.pending_translation().is_none());
         assert!(!app.anki_syncing && !app.anki_testing && !app.bubble.pending_flashcard);
         assert_ne!(
@@ -1533,6 +1536,10 @@ fn cancelled_selection_never_opens_a_result_or_recovery_prompt() {
         selection::capture_selected_text_detailed(0, 0, &cancel),
         Err(selection::CaptureError::Cancelled)
     );
+    assert_eq!(
+        selection::capture_for_follow(0, 0, &cancel),
+        Err(selection::CaptureError::Cancelled)
+    );
     app.handle_app_event(AppEvent::Selection {
         seq,
         result: Ok("obsolete selection".into()),
@@ -1544,6 +1551,45 @@ fn cancelled_selection_never_opens_a_result_or_recovery_prompt() {
     assert_eq!(app.mode, Mode::Hidden);
     assert!(app.bubble.source.is_empty());
     assert!(app.minimal.error.is_none());
+}
+
+#[test]
+fn follow_capture_surfaces_clipboard_recovery_without_replacing_the_current_view() {
+    let Some(mut clipboard) = selection::isolated_clipboard() else {
+        return;
+    };
+    clipboard.set_text("synthetic latest clipboard").unwrap();
+    let mut app = offline_app();
+    app.settings.minimal_translation = true;
+    app.mode = Mode::Bubble;
+    app.bubble.source = "keep the current draft".into();
+    let seq = app.capture_seq;
+
+    app.handle_app_event(AppEvent::FollowCaptured {
+        seq,
+        source_hwnd: 0,
+        result: Err(selection::prepare_recovery_for_test()),
+    });
+
+    assert_eq!(app.mode, Mode::Bubble);
+    assert_eq!(app.bubble.source, "keep the current draft");
+    assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    assert!(selection::has_backup());
+    app.discard_clipboard_backup();
+    assert!(!selection::has_backup());
+
+    app.request_hide();
+    let seq = app.capture_seq;
+    app.handle_app_event(AppEvent::FollowCaptured {
+        seq,
+        source_hwnd: 0,
+        result: Err(selection::prepare_recovery_for_test()),
+    });
+    assert_eq!(app.mode, Mode::Minimal);
+    assert_eq!(app.minimal.retry, MinimalRetry::Recovery);
+    assert!(selection::has_backup());
+    app.discard_clipboard_backup();
+    assert!(!selection::has_backup());
 }
 
 #[test]

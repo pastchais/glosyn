@@ -61,9 +61,12 @@ fn wait_timeout(
     }
     let handshake = handshake_deadline.map(|deadline| deadline.duration_since(now));
     let badge = badge_deadline.map(|deadline| {
-        deadline
-            .saturating_duration_since(now)
-            .min(BADGE_CHECK_INTERVAL)
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            BADGE_CHECK_INTERVAL
+        } else {
+            remaining.min(BADGE_CHECK_INTERVAL)
+        }
     });
     Ok(handshake.into_iter().chain(badge).min())
 }
@@ -213,6 +216,7 @@ pub fn run(
     let mut tray_dark = platform::system_dark_snapshot();
     let mut tray_icon = build_tray(&hotkeys.errors, tray_dark);
     let mut input = ResidentInput::default();
+    audio::set_local_only(input.local_session.is_some());
     let update_tx = event_tx.clone();
     let mut updates = session::Session::new(&settings.update, move |event| {
         update_tx.send(Event::Update(Box::new(event)));
@@ -272,7 +276,7 @@ pub fn run(
             && (active.should_dismiss(
                 Instant::now(),
                 screen::cursor_position(),
-                platform::badge_menu_active(),
+                platform::badge_menu_active() || platform::badge_hover_active(),
             ) || !active.selection.is_current())
         {
             dismiss_badge(&mut badge, &trigger_handle);
@@ -332,6 +336,7 @@ pub fn run(
                     TrayMenuAction::ToggleMinimal => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::ToggleMinimal)?,
                     TrayMenuAction::ToggleLocalOnly => {
                         input.local_session = input.local_session.is_none().then(uuid::Uuid::new_v4);
+                        audio::set_local_only(input.local_session.is_some());
                     }
                     TrayMenuAction::TogglePauseSelection => {
                         input.selection_paused = !input.selection_paused;
@@ -441,7 +446,10 @@ pub fn run(
                     UiToResident::CancelHotkeys => hotkeys.cancel_prepared(),
                     UiToResident::RememberSnip(region) => last_snip = Some(region),
                     UiToResident::SelectionPaused(paused) => input.selection_paused = paused,
-                    UiToResident::EndLocalSession(id) => input.end_local_session(id),
+                    UiToResident::EndLocalSession(id) => {
+                        input.end_local_session(id);
+                        audio::set_local_only(input.local_session.is_some());
+                    }
                     UiToResident::TraySync { pinned, pin_follow, minimal, dark, local_blocked, badge_blocked } => {
                         input.local_blocked = local_blocked;
                         input.badge_blocked = badge_blocked;
@@ -537,8 +545,7 @@ pub fn run(
             default => {
                 let handshake = ui_host.as_ref().filter(|host| !host.ready)
                     .map(|host| host.started_at + HANDSHAKE_TIMEOUT);
-                let expires = badge.as_ref().filter(|_| !platform::badge_menu_active())
-                    .map(|active| active.expires);
+                let expires = badge.as_ref().map(|active| active.expires);
                 let timeout = wait_timeout(Instant::now(), handshake, expires)?
                     .into_iter().chain(updates.delay(&update_state)).min();
                 if let Some(action) = wakeups.wait_for_input(&wake, timeout)? {
@@ -547,6 +554,7 @@ pub fn run(
             },
         }
         if previous_input.local_session != input.local_session {
+            audio::set_local_only(input.local_session.is_some());
             audio::stop(None);
             dismiss_badge(&mut badge, &trigger_handle);
             if previous_input.local_session.is_some()
@@ -690,10 +698,13 @@ pub(crate) fn dispatch_badge_action(
     if let Some(command) = badge_ui_command(action, &selection) {
         return Some(command);
     }
-    let online = settings.online_pronunciation && !local_only;
+    let online = settings.online_pronunciation;
+    let privacy_epoch = audio::local_session_epoch();
     let wake = wake.clone();
     std::thread::spawn(move || {
-        if let Err(error) = local_badge_action(action, selection, owner, online, wake) {
+        if let Err(error) =
+            local_badge_action(action, selection, owner, online, privacy_epoch, wake)
+        {
             platform::show_error(&error);
         }
     });
@@ -745,6 +756,7 @@ fn local_badge_action(
     selection: BadgeSelection,
     owner: isize,
     online: bool,
+    privacy_epoch: u64,
     wake: Wake,
 ) -> Result<(), String> {
     if !selection.is_current() {
@@ -771,7 +783,14 @@ fn local_badge_action(
         }
         BadgeAction::Lookup => platform::show_dictionary_entry(&lookup_message(&text)),
         BadgeAction::Speak => {
-            audio::toggle_speak("badge", text, audio::VoiceAccent::Auto, online, wake);
+            audio::toggle_speak_for_session(
+                "badge",
+                text,
+                audio::VoiceAccent::Auto,
+                online,
+                wake,
+                Some(privacy_epoch),
+            );
         }
         BadgeAction::Translate
         | BadgeAction::Polish
@@ -1262,6 +1281,10 @@ mod tests {
             wait_timeout(now, handshake, Some(now + soon)).unwrap(),
             Some(soon)
         );
+        assert_eq!(
+            wait_timeout(now, None, Some(now - soon)).unwrap(),
+            Some(BADGE_CHECK_INTERVAL)
+        );
         assert!(wait_timeout(now + HANDSHAKE_TIMEOUT, handshake, None).is_err());
     }
 
@@ -1290,6 +1313,7 @@ mod tests {
         assert!(badge.should_dismiss(now, Some((1316, 1042)), false));
         assert!(badge.should_dismiss(now, Some((1240, 1242)), false));
         assert!(!badge.should_dismiss(end, Some((1500, 1500)), true));
+        assert!(!badge.should_dismiss(end, Some((1016, 1017)), true));
     }
 
     #[test]

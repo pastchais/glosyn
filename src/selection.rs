@@ -1177,12 +1177,18 @@ fn send_ctrl_c() -> u32 {
 
 pub(crate) fn capture_for_follow(
     target: isize,
+    clipboard_owner: isize,
     cancelled: &CaptureCancellation,
 ) -> Result<String, CaptureError> {
-    let exe = crate::platform::process_executable_name(target);
-    bounded_uia_query(target, exe.as_deref(), None, cancelled)
-        .filter(|text| !text.trim().is_empty() && text.trim().chars().count() <= 4_000)
-        .ok_or(CaptureError::Cancelled)
+    capture_selected_text_detailed(target, clipboard_owner, cancelled)
+        .map(|capture| capture.text)
+        .and_then(|text| {
+            if text.trim().is_empty() || text.trim().chars().count() > 4_000 {
+                Err(CaptureError::from("选区已变化，请重新选择后再试。"))
+            } else {
+                Ok(text)
+            }
+        })
 }
 
 pub fn capture_selected_text_detailed(

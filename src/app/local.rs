@@ -71,6 +71,7 @@ impl GlosynApp {
             self.notify(format!("未开启仅本机。{reason}"), true);
             return;
         }
+        audio::set_local_only(session.is_some());
         audio::stop(None);
         self.bubble.cleared_input = None;
         self.bubble.use_original = false;

@@ -44,6 +44,19 @@ pub(super) struct BilingualView {
 }
 
 impl BilingualView {
+    fn close_segment_editor(&self, segment_id: usize) -> bool {
+        if self
+            .editing
+            .get()
+            .is_some_and(|(editing_id, _)| editing_id == segment_id)
+        {
+            self.editing.set(None);
+            true
+        } else {
+            false
+        }
+    }
+
     fn unfinished(&self) -> bool {
         self.open.get()
             && (self.changed.get()
@@ -132,6 +145,21 @@ impl BilingualView {
             return None;
         }
         Some((doc.key.clone(), doc.segment(segment_id)?.clone()))
+    }
+}
+
+fn bilingual_field_key(mode: &str, stamp: u64, segment_id: usize, service: Service) -> String {
+    format!("bilingual-{mode}-{stamp}-{segment_id}-{}", service.name())
+}
+
+fn clear_bilingual_segment_fields<T>(
+    fields: &mut HashMap<String, T>,
+    stamp: u64,
+    segment_id: usize,
+    service: Service,
+) {
+    for mode in ["edit", "refine"] {
+        fields.remove(&bilingual_field_key(mode, stamp, segment_id, service));
     }
 }
 
@@ -3737,7 +3765,7 @@ impl Panel {
                 )));
             if refine_active || edit_active {
                 let mode = if refine_active { "refine" } else { "edit" };
-                let field_key = format!("bilingual-{mode}-{stamp}-{seg_id}-{}", service.name());
+                let field_key = bilingual_field_key(mode, stamp, seg_id, service);
                 if let Some((input, _, _)) = self.fields.get(&field_key) {
                     item = item.child(Input::new(input).small().w_full());
                 }
@@ -3847,9 +3875,13 @@ impl Panel {
             return;
         };
         self.bilingual.errors.borrow_mut().remove(&segment.id);
-        self.bilingual.editing.set(None);
-        self.fields
-            .retain(|name, _| !name.starts_with("bilingual-"));
+        self.bilingual.close_segment_editor(segment.id);
+        clear_bilingual_segment_fields(
+            &mut self.fields,
+            self.bilingual.stamp.get(),
+            segment.id,
+            key.service,
+        );
         let request_segment = segment.clone();
         let key_for_app = key.clone();
         let Some(rx) = self.model.update(cx, |app, _| {
@@ -4015,19 +4047,24 @@ impl Panel {
         }
         let stamp = self.bilingual.stamp.get();
         let mode = if refine { "refine" } else { "edit" };
-        let field_key = format!(
-            "bilingual-{mode}-{stamp}-{}-{}",
-            segment.id,
-            key.service.name()
-        );
-        if self.fields.remove(&field_key).is_some() {
-            self.bilingual.editing.set(None);
+        let field_key = bilingual_field_key(mode, stamp, segment.id, key.service);
+        if self.bilingual.editing.get() == Some((segment.id, refine)) {
+            self.fields.remove(&field_key);
+            self.bilingual.close_segment_editor(segment.id);
             self.focus.focus(window, cx);
             cx.notify();
             return;
         }
-        self.fields
-            .retain(|name, _| !name.starts_with("bilingual-"));
+        if let Some(input) = self
+            .fields
+            .get(&field_key)
+            .map(|(input, _, _)| input.clone())
+        {
+            self.bilingual.editing.set(Some((segment.id, refine)));
+            input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
         let initial = if refine {
             String::new()
         } else {
@@ -4974,8 +5011,9 @@ impl Panel {
 mod tests {
     use super::{
         AltFlags, BilingualView, FlashcardSession, HistoryList, alternative_card_included,
-        dictionary_pair, minimal_body, naming_input, show_compare_trigger, show_naming,
-        source_app_label, thinking_expanded, thinking_text,
+        bilingual_field_key, clear_bilingual_segment_fields, dictionary_pair, minimal_body,
+        naming_input, show_compare_trigger, show_naming, source_app_label, thinking_expanded,
+        thinking_text,
     };
     use crate::{
         app::CardState,
@@ -4983,6 +5021,7 @@ mod tests {
         translate::{DictionaryEntry, PosItem, SenseItem, Service},
     };
 
+    use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -5264,6 +5303,32 @@ mod tests {
         assert!(view.unfinished());
         view.toggle(7, Service::Google);
         assert!(!view.unfinished());
+    }
+
+    #[test]
+    fn bilingual_requests_and_editors_preserve_other_segment_drafts() {
+        let stamp = 12;
+        let service = Service::Google;
+        let first_edit = bilingual_field_key("edit", stamp, 1, service);
+        let first_refine = bilingual_field_key("refine", stamp, 1, service);
+        let second_edit = bilingual_field_key("edit", stamp, 2, service);
+        let mut fields = HashMap::from([
+            (first_edit.clone(), "discard this requested segment"),
+            (first_refine.clone(), "discard this requested prompt"),
+            (second_edit.clone(), "keep the other page draft"),
+        ]);
+
+        clear_bilingual_segment_fields(&mut fields, stamp, 1, service);
+
+        assert!(!fields.contains_key(&first_edit));
+        assert!(!fields.contains_key(&first_refine));
+        assert_eq!(fields.get(&second_edit), Some(&"keep the other page draft"));
+        let view = BilingualView::default();
+        view.editing.set(Some((2, false)));
+        assert!(!view.close_segment_editor(1));
+        assert_eq!(view.editing.get(), Some((2, false)));
+        assert!(view.close_segment_editor(2));
+        assert_eq!(view.editing.get(), None);
     }
 
     #[test]

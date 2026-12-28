@@ -1431,6 +1431,7 @@ impl GlosynApp {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
+        audio::set_local_only(false);
         config::isolate_data_dir();
         let settings = Settings::default();
         let (run_tx, run_rx) = unbounded_channel();
@@ -2718,7 +2719,7 @@ impl GlosynApp {
     }
 
     pub fn repeat_last_snip(&mut self) {
-        let Some(region) = self.last_snip_region.clone() else {
+        let Some(mut region) = self.last_snip_region.clone() else {
             self.notify("没有上次截图区域。".into(), true);
             return;
         };
@@ -2734,6 +2735,11 @@ impl GlosynApp {
         };
         if !self.try_clear_bubble() {
             return;
+        }
+        region.text_only = text_only;
+        self.last_snip_region = Some(region.clone());
+        if !self.local_only() {
+            self.send_resident(UiToResident::RememberSnip(region.clone()));
         }
         self.ocr_from_clipboard = false;
         self.ocr_prefer_minimal = Some(use_minimal);
@@ -5799,8 +5805,18 @@ impl GlosynApp {
                 result,
             } if seq == self.capture_seq => {
                 self.selection_cancel = None;
-                if let Ok(text) = result {
-                    self.follow_selected_text(text, source_hwnd);
+                match result {
+                    Ok(text) => self.follow_selected_text(text, source_hwnd),
+                    Err(selection::CaptureError::RecoveryRequired(error))
+                        if selection::has_backup() =>
+                    {
+                        if self.mode == Mode::Hidden {
+                            self.show_selection_error(error, MinimalRetry::Recovery);
+                        } else {
+                            self.notify(error, true);
+                        }
+                    }
+                    _ => (),
                 }
             }
             AppEvent::FollowCaptured { .. } => (),
@@ -6397,10 +6413,11 @@ impl GlosynApp {
         let seq = self.next_capture_seq();
         let cancelled = selection::CaptureCancellation::default();
         self.selection_cancel = Some(cancelled.clone());
+        let clipboard_owner = self.tray_popup_hwnd;
         let tx = self.event_tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let result = selection::capture_for_follow(source_hwnd, &cancelled);
+            let result = selection::capture_for_follow(source_hwnd, clipboard_owner, &cancelled);
             let _ = tx.send(AppEvent::FollowCaptured {
                 seq,
                 source_hwnd,
@@ -6663,6 +6680,10 @@ impl GlosynApp {
         };
         self.bubble.last_edit = None;
         if let Some(target) = missing {
+            if action == crate::slash::SlashAction::Anki {
+                self.bubble.source.clear();
+                self.bubble.dirty = false;
+            }
             self.open_settings();
             if let Some(ui) = &mut self.settings_ui {
                 ui.locate(target);
@@ -8073,8 +8094,11 @@ impl GlosynApp {
 
         if let Some(badge) = &self.badge
             && !platform::badge_menu_active()
-            && (badge.should_dismiss(Instant::now(), screen::cursor_position(), false)
-                || !badge.selection.is_current())
+            && (badge.should_dismiss(
+                Instant::now(),
+                screen::cursor_position(),
+                platform::badge_menu_active() || platform::badge_hover_active(),
+            ) || !badge.selection.is_current())
         {
             self.request_hide();
         }
@@ -9311,6 +9335,15 @@ mod tests {
             assert_eq!(next.repeat_snip_label(), Some("上次区域提字"));
             next.repeat_last_snip();
             assert!(next.snip.text_only && next.active_run.is_none());
+            assert!(next.last_snip_region.as_ref().unwrap().text_only);
+            next.cancel_snip();
+            next.mode = Mode::Hidden;
+            next.snip.text_only = false;
+            next.bubble.local_ocr = false;
+            next.minimal.ocr_text = None;
+            assert_eq!(next.repeat_snip_label(), Some("上次区域提字"));
+            next.repeat_last_snip();
+            assert!(next.snip.text_only);
             next.cancel_snip();
             let mut outside = region.clone();
             outside.crop.0 = 1919;
@@ -10591,5 +10624,26 @@ mod tests {
         assert!(!app.bubble.target_lang_manual);
         assert_eq!(app.bubble.llm_profile_override.as_deref(), Some("academic"));
         assert!(app.active_run.is_none());
+    }
+
+    #[test]
+    fn disabled_anki_slash_consumes_command_before_redirecting_to_settings() {
+        let mut app = GlosynApp::for_test();
+        app.settings.anki.enabled = false;
+        app.mode = Mode::Bubble;
+        app.bubble.source = "/anki ".into();
+        app.bubble.dirty = true;
+
+        app.run_slash_action(crate::slash::SlashAction::Anki);
+
+        assert_eq!(app.mode, Mode::Settings);
+        assert!(app.bubble.source.is_empty());
+        assert!(!app.bubble.dirty);
+        app.settings.anki.enabled = true;
+        app.mode = Mode::Bubble;
+        app.set_target_language("fr");
+        assert!(app.bubble.source.is_empty());
+        assert!(!app.anki_syncing);
+        assert!(app.anki_status.is_none());
     }
 }

@@ -107,6 +107,9 @@ pub fn take_error() -> Option<String> {
 static CURRENT_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_TARGET: OnceLock<Mutex<PlaybackState>> = OnceLock::new();
 static AUDIO_TX: OnceLock<Mutex<AudioWorkerSlot>> = OnceLock::new();
+static AUDIO_PRIVACY_GATE: Mutex<()> = Mutex::new(());
+static LOCAL_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOCAL_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn active_slot() -> &'static Mutex<PlaybackState> {
     ACTIVE_TARGET.get_or_init(Default::default)
@@ -133,6 +136,25 @@ pub fn stop(ctx: Option<&crate::desktop::Wake>) {
     }
 }
 
+pub fn set_local_only(local_only: bool) {
+    let _guard = AUDIO_PRIVACY_GATE.lock().expect("audio privacy gate");
+    if LOCAL_ONLY.swap(local_only, Ordering::AcqRel) != local_only {
+        LOCAL_SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn local_session_epoch() -> u64 {
+    LOCAL_SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+fn online_audio_allowed(configured: bool, local_only: bool) -> bool {
+    configured && !local_only
+}
+
+fn speech_request_is_current(expected_epoch: Option<u64>, current_epoch: u64) -> bool {
+    expected_epoch.is_none_or(|expected| expected == current_epoch)
+}
+
 /// Toggle playback, reporting worker startup failure instead of leaving a playing icon.
 pub fn toggle_speak(
     target_id: &str,
@@ -141,6 +163,24 @@ pub fn toggle_speak(
     allow_youdao_audio: bool,
     ctx: crate::desktop::Wake,
 ) {
+    toggle_speak_for_session(target_id, text, accent, allow_youdao_audio, ctx, None);
+}
+
+pub(crate) fn toggle_speak_for_session(
+    target_id: &str,
+    text: String,
+    accent: VoiceAccent,
+    allow_youdao_audio: bool,
+    ctx: crate::desktop::Wake,
+    expected_epoch: Option<u64>,
+) {
+    let _privacy_guard = AUDIO_PRIVACY_GATE.lock().expect("audio privacy gate");
+    let epoch = LOCAL_SESSION_EPOCH.load(Ordering::Acquire);
+    if !speech_request_is_current(expected_epoch, epoch) {
+        return;
+    }
+    let allow_youdao_audio =
+        online_audio_allowed(allow_youdao_audio, LOCAL_ONLY.load(Ordering::Acquire));
     if is_playing(target_id) {
         stop(Some(&ctx));
         return;
@@ -317,6 +357,7 @@ fn play_mp3_in_memory(bytes: &[u8], seq: u64) -> bool {
 
 fn speak_job(job: &SpeakJob, engine: &mut Option<tts::Tts>) -> Result<(), String> {
     if job.allow_youdao_audio
+        && !LOCAL_ONLY.load(Ordering::Acquire)
         && is_english_pronounceable(&job.text)
         && let Some(mp3) = fetch_dictionary_mp3(&job.text, job.accent)
         && CURRENT_GEN.load(Ordering::SeqCst) == job.seq
@@ -437,6 +478,16 @@ mod tests {
             allow_youdao_audio: false,
             ctx: crate::desktop::Wake::channel().0,
         }
+    }
+
+    #[test]
+    fn badge_speech_drops_requests_after_privacy_changes_and_disables_online_audio() {
+        assert!(speech_request_is_current(Some(8), 8));
+        assert!(!speech_request_is_current(Some(8), 9));
+        assert!(speech_request_is_current(None, 9));
+        assert!(online_audio_allowed(true, false));
+        assert!(!online_audio_allowed(true, true));
+        assert!(!online_audio_allowed(false, false));
     }
 
     #[test]
