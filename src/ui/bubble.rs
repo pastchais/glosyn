@@ -853,7 +853,6 @@ fn translation_body(
     div()
         .w_full()
         .min_w_0()
-        .text_size(rems(18. / 14.))
         .line_height(relative(1.62))
         .child(text(id.to_owned(), body.to_owned()))
         .into_any_element()
@@ -1056,7 +1055,7 @@ fn pos_badge(pos: &str, cx: &App) -> Div {
         .rounded(px(4.))
         .text_xs()
         .text_color(color)
-        .bg(color.opacity(0.08))
+        .bg(color.opacity(style::POS_BADGE_OPACITY))
         .child(pos.to_owned())
 }
 
@@ -1895,7 +1894,6 @@ impl Panel {
                     content = content.child(
                         div()
                             .line_height(relative(1.62))
-                            .text_size(rems(18. / 14.))
                             .child(text("replace-preview", value)),
                     );
                     if let Some(check) = self.back_translation_section(m, cx) {
@@ -3453,10 +3451,10 @@ impl Panel {
                 })
                 .flex()
                 .flex_col()
-                .px(px(14.))
-                .gap(px(6.))
-                .pt(px(8.))
-                .pb(px(12.))
+                .px(px(18.))
+                .gap(px(10.))
+                .pt(px(12.))
+                .pb(px(16.))
                 .child(head);
             if let Some(editor) = self
                 .term_editor
@@ -4215,14 +4213,13 @@ impl Panel {
             let id = format!("{prefix}-{}-{i}", d.headword);
             let entries = p.resolved_senses();
             let expanded = self.expanded_senses.contains(&id);
-            let label = crate::translate::pos_chinese_label(&p.pos);
             if entries.len() > 1 && !p.pos.is_empty() {
                 out = out.child(
                     row().child(pos_badge(&p.pos, cx)).child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label),
+                            .text_color(style::pos_ink(&p.pos, cx.theme().is_dark()))
+                            .child(crate::translate::pos_chinese_label(&p.pos)),
                     ),
                 );
             }
@@ -4255,7 +4252,6 @@ impl Panel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(rems(18. / 14.))
                         .child(text(format!("{id}-{j}"), sense.meaning.clone())),
                 );
                 if !sense.example_en.is_empty() || !sense.example_zh.is_empty() {

@@ -156,19 +156,19 @@ fn focus_color(dark: bool) -> Rgba {
     rgb(if dark { 0xabc5e8 } else { 0x1d4ed8 })
 }
 
+pub(super) const POS_BADGE_OPACITY: f32 = 0.12;
+
 pub(super) fn pos_ink(pos: &str, dark: bool) -> Rgba {
-    let (light, charcoal) = match pos.trim_end_matches('.') {
-        "n" | "pl" | "n./v" => (0x334d6a, 0xb1cce8),
-        "v" | "vt" | "vi" | "aux" | "vt./vi" | "vt.&vi" | "vi./vt" | "v./n" => (0x35583e, 0xb4d5ae),
-        "a" | "adj" => (0x704609, 0xe8c48e),
-        "ad" | "adv" => (0x803e2d, 0xefbaa8),
-        _ => {
-            return if dark {
-                rgb(0xd8d0c2)
-            } else {
-                text_colors(dark).1
-            };
+    let (light, charcoal) = match pos.trim().trim_end_matches('.') {
+        "n" | "pl" | "n./v" | "可数" | "不可数" | "可/不可数" => (0x163fba, 0x90caff),
+        "v" | "vt" | "vi" | "aux" | "vt./vi" | "vt.&vi" | "vi./vt" | "v./n" | "系动" => {
+            (0x005a40, 0x47dfa3)
         }
+        "a" | "adj" => (0x794000, 0xffce75),
+        "ad" | "adv" => (0x8e2b12, 0xffb095),
+        "prep" | "conj" | "pron" | "art" | "num" => (0x573997, 0xe2b1ff),
+        "int" | "interj" => (0x792453, 0xffabd6),
+        _ => (0x514d48, 0xd8d0c2),
     };
     rgb(if dark { charcoal } else { light })
 }
@@ -418,6 +418,34 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_badges_keep_distinct_colors_and_group_grammar_details() {
+        for dark in [false, true] {
+            let ink = |tag| super::pos_ink(tag, dark);
+            let tags = ["n.", "v.", "adj.", "adv.", "prep.", "int."];
+            for (index, tag) in tags.iter().enumerate() {
+                let color = ink(tag);
+                let chroma = color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b);
+                assert!(chroma >= 0.3, "dark={dark}, tag={tag}, chroma={chroma}");
+                let hue = super::Hsla::from(color).h;
+                for other in &tags[..index] {
+                    let gap = (hue - super::Hsla::from(ink(other)).h).abs();
+                    let degrees = gap.min(1. - gap) * 360.;
+                    assert!(degrees >= 15., "dark={dark}, {tag}/{other}: {degrees}°");
+                }
+            }
+            for tag in ["pl.", "可数", "不可数", "可/不可数"] {
+                assert_eq!(ink(tag), ink("n."));
+            }
+            for tag in ["vt.", "vi.", "vt.&vi.", "aux.", "系动"] {
+                assert_eq!(ink(tag), ink("v."));
+            }
+            assert_eq!(ink("a."), ink("adj."));
+            assert_eq!(ink("ad."), ink("adv."));
+            assert_eq!(ink("[医]"), ink("[计]"));
+        }
+    }
+
+    #[test]
     fn primary_and_secondary_text_meet_aa_on_solid_and_frosted_surfaces() {
         fn luminance(color: Rgba) -> f32 {
             let linear = |channel: f32| {
@@ -447,12 +475,13 @@ mod tests {
                 let ratio = (text.max(background) + 0.05) / (text.min(background) + 0.05);
                 assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
             }
-            for pos in ["n.", "v.", "adj.", "adv.", "[医]"] {
+            let opacity = super::POS_BADGE_OPACITY;
+            for pos in ["n.", "v.", "adj.", "adv.", "prep.", "int.", "[医]"] {
                 let ink = super::pos_ink(pos, dark);
                 let badge = luminance(Rgba {
-                    r: 0.92 * base.r + 0.08 * ink.r,
-                    g: 0.92 * base.g + 0.08 * ink.g,
-                    b: 0.92 * base.b + 0.08 * ink.b,
+                    r: (1. - opacity) * base.r + opacity * ink.r,
+                    g: (1. - opacity) * base.g + opacity * ink.g,
+                    b: (1. - opacity) * base.b + opacity * ink.b,
                     a: 1.,
                 });
                 let text = luminance(ink);
