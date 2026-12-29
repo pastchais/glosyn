@@ -1,8 +1,5 @@
 //! Build-time compiler for `assets/ecdict.csv.gz` -> `OUT_DIR/ecdict.bin` (`GLOSDICT v2`).
 
-mod format;
-mod terms;
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
@@ -10,11 +7,12 @@ use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::DeflateEncoder;
 
-use format::{
+use super::columns::{Columns, cell};
+use super::format::{
     CANDIDATE_BUCKET_COUNT, EMBEDDED_CANDIDATE_LEN, EMBEDDED_HEADER_LEN, EMBEDDED_MAGIC,
     EMBEDDED_VERSION, MAX_DECOMPRESSED_BLOCK_BYTES, PAYLOAD_BLOCK_SIZE, letter_mask,
 };
-use terms::{is_reverse_headword, visit_reverse_terms};
+use super::terms::{is_reverse_headword, visit_reverse_terms};
 
 const REVERSE_BLOCK_SIZE: usize = 128;
 
@@ -37,49 +35,30 @@ fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, RawEntry>, String> {
         .flexible(true)
         .from_reader(csv_data.as_slice());
     let mut entries: BTreeMap<String, RawEntry> = BTreeMap::new();
-    let mut translation_column = None;
+    let mut header = None;
     let mut first_record = true;
     for record in reader.records() {
         let record = record.map_err(|error| format!("词典 CSV 读取失败：{error}"))?;
         let word = record.get(0).unwrap_or("").trim();
         let line = record.position().map_or(0, |position| position.line());
-        let Some(second) = record.get(1) else {
+        if record.len() < 2 {
             return Err(format!("词典第 {line} 行缺少释义字段。"));
-        };
+        }
         if word.is_empty() {
             return Err(format!("词典第 {line} 行缺少单词。"));
         }
         if std::mem::take(&mut first_record)
-            && word.eq_ignore_ascii_case("word")
-            && [
-                "phonetic",
-                "definition",
-                "translation",
-                "meaning",
-                "meanings",
-            ]
-            .iter()
-            .any(|name| second.trim().eq_ignore_ascii_case(name))
+            && let Some(columns) = Columns::from_header(&record)
         {
-            translation_column = record
-                .iter()
-                .position(|s| s.trim().eq_ignore_ascii_case("translation"));
+            header = Some(columns);
             continue;
         }
-        if translation_column.is_some_and(|column| record.len() <= column) {
-            return Err(format!("词典第 {line} 行缺少 translation 字段。"));
-        }
-        let (raw_phonetic, raw_meanings) = if record.len() >= 3 {
-            (
-                second.trim(),
-                record
-                    .get(translation_column.unwrap_or(2))
-                    .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?
-                    .trim(),
-            )
-        } else {
-            ("", second.trim())
-        };
+        let columns = header.unwrap_or_else(|| Columns::for_len(record.len()));
+        let raw_phonetic = cell(&record, columns.phonetic);
+        let raw_meanings = record
+            .get(columns.translation)
+            .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?
+            .trim();
         if raw_meanings.is_empty() {
             continue;
         }

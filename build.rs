@@ -1,8 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/translate/dictionary/columns.rs"]
+mod columns;
 #[path = "src/translate/dictionary/compiler.rs"]
-mod dictionary;
+mod compiler;
+#[path = "src/translate/dictionary/format.rs"]
+mod format;
+#[path = "src/translate/dictionary/terms.rs"]
+mod terms;
 
 fn compile_ecdict() {
     println!("cargo:rerun-if-changed=src/translate/dictionary");
@@ -10,7 +16,7 @@ fn compile_ecdict() {
     let out_dir = std::env::var("OUT_DIR").expect("Cargo 未设置 OUT_DIR");
     let compressed = std::fs::read("assets/ecdict.csv.gz")
         .expect("读取 assets/ecdict.csv.gz 失败，无法生成离线词典二进制包");
-    let binary = dictionary::compile(&compressed).expect("预编译离线词典失败");
+    let binary = compiler::compile(&compressed).expect("预编译离线词典失败");
     std::fs::write(Path::new(&out_dir).join("ecdict.bin"), binary)
         .expect("写入 OUT_DIR/ecdict.bin 失败");
 }

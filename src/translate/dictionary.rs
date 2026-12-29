@@ -2,6 +2,9 @@
 //! external dictionary overrides, English inflection lemmatization, verb/noun
 //! derivational family discovery, and CJK-to-English lexical reverse lookup.
 
+mod columns;
+#[cfg(test)]
+mod compiler;
 mod format;
 pub(super) mod terms;
 
@@ -20,6 +23,7 @@ use super::{
     parse_pos_items,
 };
 
+use columns::{Columns, cell, column};
 use format::{
     CANDIDATE_BUCKET_COUNT, EMBEDDED_CANDIDATE_LEN, EMBEDDED_HEADER_LEN, EMBEDDED_MAGIC,
     EMBEDDED_VERSION, MAX_DECOMPRESSED_BLOCK_BYTES, PAYLOAD_BLOCK_SIZE, letter_mask,
@@ -459,16 +463,23 @@ impl EmbeddedDict {
             .map(str::to_owned)
     }
 
-    fn entry(&self, key: &str) -> Option<EntryView<'static>> {
-        let index = self.find_key(key)?;
-        let block = self.payload_block(index / PAYLOAD_BLOCK_SIZE)?;
-        let (phonetic, meanings) = block.entry(index % PAYLOAD_BLOCK_SIZE)?;
-        Some(EntryView {
+    fn entry(&self, key: &str) -> Result<Option<EntryView<'static>>, TranslateError> {
+        let Some(index) = self.find_key(key) else {
+            return Ok(None);
+        };
+        let damaged = || TranslateError::Message("内嵌词典释义数据损坏，请重新下载程序。".into());
+        let block = self
+            .payload_block(index / PAYLOAD_BLOCK_SIZE)
+            .ok_or_else(damaged)?;
+        let (phonetic, meanings) = block
+            .entry(index % PAYLOAD_BLOCK_SIZE)
+            .ok_or_else(damaged)?;
+        Ok(Some(EntryView {
             phonetic: Cow::Owned(phonetic.to_owned()),
             meanings: Cow::Owned(meanings.to_owned()),
             metadata: None,
             exchange_forms: &[],
-        })
+        }))
     }
 
     fn find_key(&self, key: &str) -> Option<usize> {
@@ -560,16 +571,21 @@ impl EmbeddedDict {
         })
     }
 
-    fn with_reverse_postings<R>(&self, term: &str, f: impl FnOnce(&[u32]) -> R) -> Option<R> {
+    fn with_reverse_postings<R>(
+        &self,
+        term: &str,
+        read: impl FnOnce(&[u32]) -> Option<R>,
+    ) -> Result<Option<R>, TranslateError> {
         if self.rev_block_count == 0 {
-            return None;
+            return Ok(None);
         }
+        let damaged = || TranslateError::Message("内嵌词典反查数据损坏，请重新下载程序。".into());
         let target = term.as_bytes();
         // Find the first block whose head term > target, then step back by 1.
         let (mut low, mut high) = (0usize, self.rev_block_count);
         while low < high {
             let mid = low + (high - low) / 2;
-            let head = self.rev_head_bytes(mid)?;
+            let head = self.rev_head_bytes(mid).ok_or_else(damaged)?;
             if head <= target {
                 low = mid + 1;
             } else {
@@ -577,11 +593,16 @@ impl EmbeddedDict {
             }
         }
         if low == 0 {
-            return None;
+            return Ok(None);
         }
-        let block = self.reverse_block(low - 1)?;
-        let postings = block.find(target)?;
-        Some(f(postings))
+        let block = self.reverse_block(low - 1).ok_or_else(damaged)?;
+        if block.entries.is_empty() {
+            return Err(damaged());
+        }
+        block
+            .find(target)
+            .map(|postings| read(postings).ok_or_else(damaged))
+            .transpose()
     }
 }
 
@@ -621,23 +642,25 @@ impl Dictionary {
         })
     }
 
-    fn entry<'a>(&'a self, key: &str) -> Option<EntryView<'a>> {
+    fn entry<'a>(&'a self, key: &str) -> Result<Option<EntryView<'a>>, TranslateError> {
         if let Some(raw) = self.overlay.get(key) {
-            return Some(EntryView {
+            return Ok(Some(EntryView {
                 phonetic: Cow::Borrowed(&raw.phonetic),
                 meanings: Cow::Borrowed(&raw.meanings),
                 metadata: Some(&raw.metadata),
                 exchange_forms: &raw.exchange_forms,
-            });
+            }));
         }
         match &self.base {
             BaseDictionary::Embedded(embedded) => embedded.entry(key),
-            BaseDictionary::External(external) => external.words.get(key).map(|raw| EntryView {
-                phonetic: Cow::Borrowed(&raw.phonetic),
-                meanings: Cow::Borrowed(&raw.meanings),
-                metadata: Some(&raw.metadata),
-                exchange_forms: &raw.exchange_forms,
-            }),
+            BaseDictionary::External(external) => {
+                Ok(external.words.get(key).map(|raw| EntryView {
+                    phonetic: Cow::Borrowed(&raw.phonetic),
+                    meanings: Cow::Borrowed(&raw.meanings),
+                    metadata: Some(&raw.metadata),
+                    exchange_forms: &raw.exchange_forms,
+                }))
+            }
         }
     }
 
@@ -701,7 +724,12 @@ impl Dictionary {
 
 impl WordSource for Dictionary {
     fn meanings(&self, key: &str) -> Option<Cow<'_, str>> {
-        self.entry(key).map(|entry| entry.meanings)
+        self.overlay.meanings(key).or_else(|| match &self.base {
+            BaseDictionary::External(external) => external.words.meanings(key),
+            BaseDictionary::Embedded(embedded) => embedded
+                .meanings_at(embedded.find_key(key)?)
+                .map(Cow::Owned),
+        })
     }
 }
 
@@ -1118,8 +1146,7 @@ fn prefix_completions_in(words: &DictMap, prefix: &str, limit: usize) -> Vec<(St
 
 #[derive(Clone, Copy)]
 struct CsvLayout {
-    phonetic: Option<usize>,
-    translation: Option<usize>,
+    columns: Columns,
     collins: Option<usize>,
     oxford: Option<usize>,
     tag: Option<usize>,
@@ -1130,69 +1157,32 @@ struct CsvLayout {
 
 impl CsvLayout {
     fn for_len(len: usize) -> Self {
-        if len >= 11 {
-            // Standard ECDICT 13 columns: word,phonetic,definition,translation,
-            // pos,collins,oxford,tag,bnc,frq,exchange,detail,audio.
-            Self {
-                phonetic: Some(1),
-                translation: Some(3),
-                collins: Some(5),
-                oxford: Some(6),
-                tag: Some(7),
-                bnc: Some(8),
-                frq: Some(9),
-                exchange: Some(10),
-            }
-        } else if len >= 3 {
-            Self {
-                phonetic: Some(1),
-                translation: Some(2),
-                collins: None,
-                oxford: None,
-                tag: None,
-                bnc: None,
-                frq: None,
-                exchange: None,
-            }
-        } else {
-            Self {
-                phonetic: None,
-                translation: Some(1),
-                collins: None,
-                oxford: None,
-                tag: None,
-                bnc: None,
-                frq: None,
-                exchange: None,
-            }
+        let standard = len >= columns::STANDARD_COLUMNS;
+        Self {
+            columns: Columns::for_len(len),
+            collins: standard.then_some(5),
+            oxford: standard.then_some(6),
+            tag: standard.then_some(7),
+            bnc: standard.then_some(8),
+            frq: standard.then_some(9),
+            exchange: standard.then_some(10),
         }
     }
 
     fn from_header(record: &csv::StringRecord) -> Option<Self> {
-        let col = |names: &[&str]| {
-            record.iter().position(|cell| {
-                let cell = cell.trim();
-                names.iter().any(|name| cell.eq_ignore_ascii_case(name))
-            })
-        };
-        let translation = col(&["translation"])?;
+        let columns = Columns::from_header(record)?;
+        if column(record, &["translation"]).is_none() {
+            return Some(Self::for_len(record.len()));
+        }
         Some(Self {
-            phonetic: col(&["phonetic"]),
-            translation: Some(translation),
-            collins: col(&["collins"]),
-            oxford: col(&["oxford"]),
-            tag: col(&["tag", "tags"]),
-            bnc: col(&["bnc"]),
-            frq: col(&["frq"]),
-            exchange: col(&["exchange"]),
+            columns,
+            collins: column(record, &["collins"]),
+            oxford: column(record, &["oxford"]),
+            tag: column(record, &["tag", "tags"]),
+            bnc: column(record, &["bnc"]),
+            frq: column(record, &["frq"]),
+            exchange: column(record, &["exchange"]),
         })
-    }
-
-    fn cell(record: &csv::StringRecord, column: Option<usize>) -> &str {
-        column
-            .and_then(|index| record.get(index))
-            .map(str::trim)
-            .unwrap_or("")
     }
 }
 
@@ -1242,50 +1232,34 @@ fn parse_csv_into<R: Read>(
         if record.len() < 2 {
             return Err(format!("词典第 {line} 行缺少释义字段。"));
         }
-        if std::mem::take(&mut first_record) && word.eq_ignore_ascii_case("word") {
-            let second = record.get(1).unwrap_or("").trim();
-            let second_is_header = [
-                "phonetic",
-                "definition",
-                "translation",
-                "meaning",
-                "meanings",
-            ]
-            .iter()
-            .any(|name| second.eq_ignore_ascii_case(name));
-            if let Some(from_header) = CsvLayout::from_header(&record) {
-                layout = Some(from_header);
-                continue;
-            }
-            if second_is_header {
-                layout = Some(CsvLayout::for_len(record.len()));
-                continue;
-            }
+        if std::mem::take(&mut first_record)
+            && let Some(from_header) = CsvLayout::from_header(&record)
+        {
+            layout = Some(from_header);
+            continue;
         }
         let row_layout = layout.unwrap_or_else(|| CsvLayout::for_len(record.len()));
-        let translation_col = row_layout.translation.unwrap_or(1);
         let raw_meanings = record
-            .get(translation_col)
+            .get(row_layout.columns.translation)
             .map(str::trim)
             .ok_or_else(|| format!("词典第 {line} 行缺少 translation 字段。"))?;
         if raw_meanings.is_empty() {
             continue;
         }
-        let raw_phonetic = CsvLayout::cell(&record, row_layout.phonetic);
+        let raw_phonetic = cell(&record, row_layout.columns.phonetic);
         let mut metadata = DictionaryMeta {
-            collins: parse_ecdict_collins(CsvLayout::cell(&record, row_layout.collins)),
-            oxford: parse_ecdict_flag(CsvLayout::cell(&record, row_layout.oxford)),
-            bnc: parse_ecdict_rank(CsvLayout::cell(&record, row_layout.bnc)),
-            frq: parse_ecdict_rank(CsvLayout::cell(&record, row_layout.frq)),
+            collins: parse_ecdict_collins(cell(&record, row_layout.collins)),
+            oxford: parse_ecdict_flag(cell(&record, row_layout.oxford)),
+            bnc: parse_ecdict_rank(cell(&record, row_layout.bnc)),
+            frq: parse_ecdict_rank(cell(&record, row_layout.frq)),
             ..Default::default()
         };
-        for tag in CsvLayout::cell(&record, row_layout.tag)
+        for tag in cell(&record, row_layout.tag)
             .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '，' | '；' | '|'))
         {
             metadata.add_exam_tag(tag);
         }
-        let (_, exchange_forms) =
-            parse_exchange_forms(CsvLayout::cell(&record, row_layout.exchange));
+        let (_, exchange_forms) = parse_exchange_forms(cell(&record, row_layout.exchange));
         let entry = RawEntry {
             phonetic: raw_phonetic.to_string(),
             meanings: raw_meanings.replace("\\n", "\n").replace("\\r", ""),
@@ -1827,7 +1801,7 @@ fn lookup_in(word: &str, dictionary: &Dictionary) -> Result<DictionaryEntry, Tra
         return Err(TranslateError::Skip);
     }
     let key = cleaned.to_ascii_lowercase();
-    if let Some(exact) = dictionary.entry(&key) {
+    if let Some(exact) = dictionary.entry(&key)? {
         let metadata = exact.metadata.cloned().unwrap_or_default();
         let mut word_forms = exact.exchange_forms.to_vec();
         let mut meanings = exact.meanings.into_owned();
@@ -1839,7 +1813,7 @@ fn lookup_in(word: &str, dictionary: &Dictionary) -> Result<DictionaryEntry, Tra
         // If exact hit is only an inflection stub (e.g. `ran -> run的过去式`), enrich from lemma.
         if !has_real_pos
             && let Some(lemma) = extract_stub_lemma(&meanings)
-            && let Some(base) = dictionary.entry(&lemma)
+            && let Some(base) = dictionary.entry(&lemma)?
         {
             base_lemma = Some(lemma);
             let EntryView {
@@ -1900,7 +1874,7 @@ fn lookup_in(word: &str, dictionary: &Dictionary) -> Result<DictionaryEntry, Tra
 
     // Fallback to morphological lemmatization (`configured` -> `configure`, `runs` -> `run`).
     for (lemma, relation) in lemma_candidates(&key) {
-        if let Some(base) = dictionary.entry(&lemma) {
+        if let Some(base) = dictionary.entry(&lemma)? {
             let EntryView {
                 phonetic: base_phonetic,
                 meanings: base_meanings,
@@ -1987,7 +1961,10 @@ where
     })
 }
 
-fn embedded_reverse_entry(embedded: &EmbeddedDict, term: &str) -> Option<DictionaryEntry> {
+fn embedded_reverse_entry(
+    embedded: &EmbeddedDict,
+    term: &str,
+) -> Result<Option<DictionaryEntry>, TranslateError> {
     embedded.with_reverse_postings(term, |postings| {
         let mut pos_items = Vec::new();
         let mut lines = Vec::new();
@@ -2023,28 +2000,28 @@ fn embedded_reverse_entry(embedded: &EmbeddedDict, term: &str) -> Option<Diction
             pos_items,
             ..Default::default()
         })
-    })?
+    })
 }
 
 fn merged_reverse_entry(
     dictionary: &Dictionary,
     embedded: &EmbeddedDict,
     term: &str,
-) -> Option<DictionaryEntry> {
+) -> Result<Option<DictionaryEntry>, TranslateError> {
     let mut hits: Vec<(u8, &str)> = Vec::new();
-    let _ = embedded.with_reverse_postings(term, |postings| {
+    embedded.with_reverse_postings(term, |postings| {
         for &posting in postings {
             let rank = (posting >> 24) as u8;
+            REVERSE_POS.get(rank as usize)?;
             let entry_index = (posting & 0x00FF_FFFF) as usize;
-            let Some(word) = embedded.key_str_at(entry_index) else {
-                continue;
-            };
+            let word = embedded.key_str_at(entry_index)?;
             if dictionary.overlay.contains_key(word) {
                 continue;
             }
             hits.push((rank, word));
         }
-    });
+        Some(())
+    })?;
     if let Some(overlay_hits) = dictionary.overlay_reverse().get(term) {
         hits.extend(
             overlay_hits
@@ -2053,11 +2030,11 @@ fn merged_reverse_entry(
         );
     }
     if hits.is_empty() {
-        return None;
+        return Ok(None);
     }
     hits.sort_unstable_by_key(|&(rank, word)| (rank, word.len(), word));
     hits.dedup();
-    reverse_entry_from_hits(term, hits)
+    Ok(reverse_entry_from_hits(term, hits))
 }
 
 fn external_reverse_entry(external: &ExternalDictionary, term: &str) -> Option<DictionaryEntry> {
@@ -2074,7 +2051,7 @@ pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, Transla
         return Ok(None);
     }
     let dictionary = entries()?;
-    let entry = match &dictionary.base {
+    match &dictionary.base {
         BaseDictionary::Embedded(embedded) => {
             if dictionary.overlay.is_empty() {
                 embedded_reverse_entry(embedded, term)
@@ -2082,9 +2059,8 @@ pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, Transla
                 merged_reverse_entry(&dictionary, embedded, term)
             }
         }
-        BaseDictionary::External(external) => external_reverse_entry(external, term),
-    };
-    Ok(entry)
+        BaseDictionary::External(external) => Ok(external_reverse_entry(external, term)),
+    }
 }
 
 fn allows_chinese_lookup(req: &Request) -> bool {
@@ -2101,7 +2077,7 @@ pub(crate) fn lookup_embedded(req: &Request) -> Result<DictionaryEntry, Translat
     }
     if allows_chinese_lookup(req) {
         let dictionary = embedded().map_err(TranslateError::Message)?;
-        return embedded_reverse_entry(dictionary, clean_lookup_word(&req.text))
+        return embedded_reverse_entry(dictionary, clean_lookup_word(&req.text))?
             .ok_or(TranslateError::Skip);
     }
     Err(TranslateError::Skip)
@@ -2255,9 +2231,9 @@ mod tests {
             cache.reload(dir.path(), cache.request_reload()).unwrap();
             let updated = cache.load(dir.path()).unwrap();
             prop_assert_eq!(updated.word_count(), meanings.len());
-            prop_assert_eq!(updated.entry("word0").unwrap().meanings, "final");
+            prop_assert_eq!(updated.entry("word0").unwrap().unwrap().meanings, "final");
             prop_assert_eq!(
-                original.entry("word0").unwrap().meanings,
+                original.entry("word0").unwrap().unwrap().meanings,
                 format!("n. {}", meanings[0])
             );
         }
@@ -2357,6 +2333,7 @@ mod tests {
                 .unwrap()
                 .entry("word")
                 .unwrap()
+                .unwrap()
                 .meanings,
             "new"
         );
@@ -2373,6 +2350,75 @@ mod tests {
                     .any(|(_, word)| word == form)
             );
         }
+    }
+
+    #[test]
+    fn compiled_and_external_csv_agree_on_translation_and_phonetic_columns() {
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        for csv in [
+            "abandon,əˈbændən,,v. 放弃,4,5,1,cet4,1234,567,p:abandoned,detail,audio\n",
+            "word,translation,phonetic\nabandon,v. 放弃,əˈbændən\n",
+            "word,phonetic,definition,translation\nabandon,əˈbændən,give up,v. 放弃\n",
+            "abandon,əˈbændən,v. 放弃\n",
+            "abandon,v. 放弃\n",
+        ] {
+            let mut external = DictMap::new();
+            parse_csv_into(csv.as_bytes(), b',', false, &mut external).unwrap();
+            let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(csv.as_bytes()).unwrap();
+            let binary = compiler::compile(&encoder.finish().unwrap()).unwrap();
+            let dict = EmbeddedDict::parse(Box::leak(binary.into_boxed_slice())).unwrap();
+            let entry = dict.entry("abandon").unwrap().unwrap();
+            assert_eq!(entry.meanings, "v. 放弃");
+            assert_eq!(entry.meanings, external["abandon"].meanings);
+            assert_eq!(entry.phonetic, external["abandon"].phonetic);
+        }
+    }
+
+    #[test]
+    fn damaged_embedded_payload_is_not_a_missing_word() {
+        let mut bytes = build_synthetic_v2(&[("word".into(), "w".into(), "n. 词".into())], &[]);
+        let start = read_u32(&bytes, 44).unwrap() as usize;
+        bytes[start] = 0xff;
+        let dictionary = Dictionary {
+            base: BaseDictionary::Embedded(
+                EmbeddedDict::parse(Box::leak(bytes.into_boxed_slice())).unwrap(),
+            ),
+            overlay: DictMap::new(),
+            overlay_reverse: OnceLock::new(),
+        };
+        assert!(matches!(
+            lookup_in("word", &dictionary),
+            Err(TranslateError::Message(_))
+        ));
+        assert!(matches!(
+            lookup_in("missing", &dictionary),
+            Err(TranslateError::Skip)
+        ));
+    }
+
+    #[test]
+    fn damaged_embedded_reverse_index_is_not_a_missing_word() {
+        let entries = [("word".into(), "w".into(), "n. 词".into())];
+        let mut bytes = build_synthetic_v2(&entries, &[("词".into(), vec![1 << 24])]);
+        let start = read_u32(&bytes, 60).unwrap() as usize;
+        bytes[start] = 0xff;
+        let embedded = EmbeddedDict::parse(Box::leak(bytes.into_boxed_slice())).unwrap();
+        assert!(matches!(
+            embedded_reverse_entry(&embedded, "词"),
+            Err(TranslateError::Message(_))
+        ));
+        let dictionary = Dictionary {
+            base: BaseDictionary::Embedded(embedded),
+            overlay: DictMap::new(),
+            overlay_reverse: OnceLock::new(),
+        };
+        assert!(matches!(
+            merged_reverse_entry(&dictionary, &embedded, "词"),
+            Err(TranslateError::Message(_))
+        ));
     }
 
     #[test]
@@ -2430,16 +2476,25 @@ mod tests {
         .unwrap();
 
         let dictionary = build_dictionary_from_dir(&tmp_dir).unwrap();
-        assert!(dictionary.entry("word").unwrap().meanings.contains('词'));
+        assert!(
+            dictionary
+                .entry("word")
+                .unwrap()
+                .unwrap()
+                .meanings
+                .contains('词')
+        );
         assert_eq!(
             dictionary
                 .entry("glosyn_custom_term")
+                .unwrap()
                 .map(|entry| entry.meanings.into_owned()),
             Some("n. 自定义词库测试释义".to_owned())
         );
         assert_eq!(
             dictionary
                 .entry("hello")
+                .unwrap()
                 .map(|entry| entry.meanings.into_owned()),
             Some("int. 自定义覆盖问候".to_owned())
         );
@@ -2656,7 +2711,7 @@ mod tests {
                 let key = format!("w{check:04}");
                 let idx = dict.find_key(&key).expect("key exists");
                 assert_eq!(idx, check);
-                let view = dict.entry(&key).expect("payload decodes");
+                let view = dict.entry(&key).unwrap().expect("payload decodes");
                 assert_eq!(view.phonetic.as_ref(), format!("p{check}"));
                 assert_eq!(view.meanings.as_ref(), format!("n. meaning-{check}"));
             }
@@ -2674,12 +2729,23 @@ mod tests {
         for idx in [0usize, 127, 128, 255, 256, 259] {
             let term = format!("t{idx:04}");
             let got = rev_dict
-                .with_reverse_postings(&term, |p| p.to_vec())
+                .with_reverse_postings(&term, |postings| Some(postings.to_vec()))
+                .unwrap()
                 .expect("term found across reverse blocks");
             assert_eq!(got, vec![(1u32 << 24) | (idx % 10) as u32]);
         }
-        assert!(rev_dict.with_reverse_postings("a0000", |_| ()).is_none());
-        assert!(rev_dict.with_reverse_postings("z9999", |_| ()).is_none());
+        assert!(
+            rev_dict
+                .with_reverse_postings("a0000", |_| Some(()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rev_dict
+                .with_reverse_postings("z9999", |_| Some(()))
+                .unwrap()
+                .is_none()
+        );
 
         // 3. Corrupted deflate bytes return None cleanly instead of panicking.
         assert!(PayloadBlock::decode(&[0xff, 0x00, 0xde, 0xad]).is_none());
@@ -2738,7 +2804,8 @@ mod tests {
     fn embedded_overlay_applies_to_lookup_reverse_completion_and_corrections() {
         let embedded = embedded().unwrap();
         let posting = embedded
-            .with_reverse_postings("记录", |postings| postings[0])
+            .with_reverse_postings("记录", |postings| postings.first().copied())
+            .unwrap()
             .expect("reverse term 记录");
         let overridden = embedded
             .key_str_at((posting & 0x00FF_FFFF) as usize)
@@ -2755,15 +2822,17 @@ mod tests {
         .unwrap();
         let dictionary = build_dictionary_from_dir(dir.path()).unwrap();
         assert_eq!(
-            dictionary.entry("configure").unwrap().meanings,
+            dictionary.entry("configure").unwrap().unwrap().meanings,
             "n. 覆盖配置"
         );
         assert_eq!(
-            dictionary.entry("glosyword").unwrap().meanings,
+            dictionary.entry("glosyword").unwrap().unwrap().meanings,
             "n. 叠加测试\nsecond line"
         );
 
-        let stale = merged_reverse_entry(&dictionary, embedded, "记录").unwrap();
+        let stale = merged_reverse_entry(&dictionary, embedded, "记录")
+            .unwrap()
+            .unwrap();
         let words: Vec<&str> = stale
             .pos_items
             .iter()
@@ -2771,7 +2840,9 @@ mod tests {
             .collect();
         assert!(!words.contains(&overridden.as_str()));
 
-        let overlay_reverse = merged_reverse_entry(&dictionary, embedded, "叠加测试").unwrap();
+        let overlay_reverse = merged_reverse_entry(&dictionary, embedded, "叠加测试")
+            .unwrap()
+            .unwrap();
         assert!(
             overlay_reverse
                 .pos_items
@@ -2867,7 +2938,7 @@ mod tests {
         assert!(raw.metadata.is_empty());
         assert!(raw.exchange_forms.is_empty());
         let embedded = Dictionary::embedded_default().unwrap();
-        let built_in = embedded.entry("word").expect("embedded entry");
+        let built_in = embedded.entry("word").unwrap().expect("embedded entry");
         assert!(built_in.metadata.is_none());
         assert!(built_in.exchange_forms.is_empty());
     }

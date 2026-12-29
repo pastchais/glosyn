@@ -18,6 +18,7 @@
 Cargo 执行 [build.rs](../build.rs)，调用[词典编译器](../src/translate/dictionary/compiler.rs)把 [ECDICT 源数据](../assets/ecdict.csv.gz) 转为 `OUT_DIR/ecdict.bin`。[运行时词典](../src/translate/dictionary.rs)把它嵌入可执行文件，并按需加载外置词库。
 
 - [format.rs](../src/translate/dictionary/format.rs) 定义二进制布局、格式版本、分块上限和拼写候选掩码。修改格式时同步检查编译器、读取器及损坏输入测试。
+- [columns.rs](../src/translate/dictionary/columns.rs) 统一内嵌编译和外置词库的音标、释义列识别，兼容两列、三列、标准 ECDICT 和自定义表头。
 - [terms.rs](../src/translate/dictionary/terms.rs) 提供词性解析、查词清理和反查索引规则。内置词库、外置词库和覆盖词条共用这些规则。
 - [assets](../assets/) 还包含应用图标、托盘资源和文档截图。根目录的 [CHANGELOG.md](../CHANGELOG.md) 同时供[应用内更新说明](../src/ui/whats_new.rs)和发布工作流读取。
 
