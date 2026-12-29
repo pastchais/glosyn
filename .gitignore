@@ -1,7 +1,7 @@
-/target
-/dist
-/.audit-target
-/.measure
+/target/
+/dist/
+/.audit-target/
+/.measure/
 *.log
 .unipi/
 .codex/
@@ -21,6 +21,13 @@ settings.json
 settings.json.bak
 bootstrap.json
 history.json
+history.json.wal
+translate-cache.bin
 vocabulary.md
+vocabulary-anki.tsv
 custom_dict.csv
 custom_dict.tsv
+glosyn-diagnostics-*.json
+glosyn-download-*.tmp
+glosyn.exe.glosyn-update.json
+glosyn.exe.glosyn-update-*.old

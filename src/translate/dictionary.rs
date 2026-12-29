@@ -2,6 +2,9 @@
 //! external dictionary overrides, English inflection lemmatization, verb/noun
 //! derivational family discovery, and CJK-to-English lexical reverse lookup.
 
+mod format;
+pub(super) mod terms;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -17,12 +20,13 @@ use super::{
     parse_pos_items,
 };
 
-const EMBEDDED_MAGIC: &[u8; 8] = b"GLOSDICT";
-const EMBEDDED_VERSION: u32 = 2;
-const EMBEDDED_HEADER_LEN: usize = 64;
-const EMBEDDED_CANDIDATE_LEN: usize = 8;
-const CANDIDATE_BUCKET_COUNT: usize = 34;
-const PAYLOAD_BLOCK_SIZE: usize = 128;
+use format::{
+    CANDIDATE_BUCKET_COUNT, EMBEDDED_CANDIDATE_LEN, EMBEDDED_HEADER_LEN, EMBEDDED_MAGIC,
+    EMBEDDED_VERSION, MAX_DECOMPRESSED_BLOCK_BYTES, PAYLOAD_BLOCK_SIZE, letter_mask,
+};
+use terms::{REVERSE_POS, is_reverse_headword, visit_reverse_terms};
+pub use terms::{clean_lookup_word, is_short_cjk_word_query};
+
 const PAYLOAD_CACHE_CAPACITY: usize = 24;
 const REVERSE_CACHE_CAPACITY: usize = 12;
 const BASE_FILES: [&str; 2] = ["ecdict.csv.gz", "ecdict.csv"];
@@ -92,8 +96,6 @@ struct PayloadBlock {
     raw: Vec<u8>,
     slots: Vec<PayloadSlot>,
 }
-
-const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 512 * 1024;
 
 fn inflate_bounded(compressed: &[u8], initial_cap: usize) -> Option<Vec<u8>> {
     let mut raw = Vec::with_capacity(initial_cap);
@@ -592,7 +594,7 @@ fn embedded() -> Result<&'static EmbeddedDict, String> {
         .map_err(|error| format!("内嵌词典加载失败：{error}"))
 }
 
-type GlossIndex = HashMap<String, Vec<(usize, Arc<str>)>>;
+type GlossIndex = HashMap<String, Vec<(u8, Arc<str>)>>;
 
 struct ExternalDictionary {
     words: DictMap,
@@ -607,7 +609,7 @@ enum BaseDictionary {
 struct Dictionary {
     base: BaseDictionary,
     overlay: DictMap,
-    overlay_reverse: OnceLock<HashMap<String, Vec<(u8, String)>>>,
+    overlay_reverse: OnceLock<GlossIndex>,
 }
 
 impl Dictionary {
@@ -669,9 +671,9 @@ impl Dictionary {
         (!self.overlay.is_empty()).then_some(&self.overlay)
     }
 
-    fn overlay_reverse(&self) -> &HashMap<String, Vec<(u8, String)>> {
+    fn overlay_reverse(&self) -> &GlossIndex {
         self.overlay_reverse
-            .get_or_init(|| build_overlay_reverse(&self.overlay))
+            .get_or_init(|| build_gloss_index(&self.overlay))
     }
 
     fn suggest_corrections(&self, word: &str, limit: usize) -> Vec<String> {
@@ -836,14 +838,6 @@ fn bounded_damerau(left: &[u8], right: &[u8]) -> Option<u8> {
     }
     let distance = previous[right.len()];
     (distance <= 2).then_some(distance)
-}
-
-fn letter_mask(word: &[u8]) -> u32 {
-    word.iter()
-        .filter(|byte| byte.is_ascii_alphabetic())
-        .fold(0u32, |mask, byte| {
-            mask | (1u32 << (byte.to_ascii_lowercase() - b'a'))
-        })
 }
 
 fn levenshtein_peq(pattern: &[u8]) -> [u64; 26] {
@@ -1372,31 +1366,6 @@ fn entries() -> Result<Arc<Dictionary>, TranslateError> {
         .map_err(TranslateError::Message)
 }
 
-/// Strip surrounding punctuation/quotes from selected words (`"record,"` -> `"record"`).
-pub fn clean_lookup_word(raw: &str) -> &str {
-    raw.trim()
-        .trim_matches(|c: char| {
-            (c.is_ascii_punctuation() && !matches!(c, '-' | '\''))
-                || matches!(
-                    c,
-                    '“' | '”'
-                        | '‘'
-                        | '’'
-                        | '，'
-                        | '。'
-                        | '；'
-                        | '：'
-                        | '！'
-                        | '？'
-                        | '（'
-                        | '）'
-                        | '【'
-                        | '】'
-                )
-        })
-        .trim()
-}
-
 pub fn is_english_word_query(raw: &str) -> bool {
     let text = clean_lookup_word(raw);
     if text.is_empty() || text.chars().count() > 45 || text.contains('\n') {
@@ -1409,16 +1378,6 @@ pub fn is_english_word_query(raw: &str) -> bool {
         && text
             .chars()
             .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '\'' | '’' | ' '))
-}
-
-pub fn is_short_cjk_word_query(raw: &str) -> bool {
-    let text = clean_lookup_word(raw);
-    let count = text.chars().count();
-    (1..=4).contains(&count)
-        && !text.contains(char::is_whitespace)
-        && text
-            .chars()
-            .all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF))
 }
 
 pub fn allows_english_lookup(req: &Request) -> bool {
@@ -1780,7 +1739,7 @@ fn discover_offline_word_forms<W: WordSource + ?Sized>(
     };
     let mut noun = false;
     let mut verb = false;
-    for (pos, _) in base_meanings.lines().filter_map(super::split_pos_line) {
+    for (pos, _) in base_meanings.lines().filter_map(terms::split_pos_line) {
         noun |= pos == "n.";
         verb |= pos.starts_with('v');
     }
@@ -1974,78 +1933,24 @@ fn lookup_in(word: &str, dictionary: &Dictionary) -> Result<DictionaryEntry, Tra
     Err(TranslateError::Skip)
 }
 
-const REVERSE_POS: [&str; 7] = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
-
-fn build_overlay_reverse(overlay: &DictMap) -> HashMap<String, Vec<(u8, String)>> {
-    let mut index: HashMap<String, Vec<(u8, String)>> = HashMap::new();
-    for (eng_word, raw) in overlay {
-        if eng_word.len() < 2 || eng_word.len() > 18 || eng_word.contains([' ', '-', '\'']) {
-            continue;
-        }
-        for line in raw.meanings.lines() {
-            let Some((pos, rest)) = super::split_pos_line(line) else {
-                continue;
-            };
-            let pos = match pos.as_str() {
-                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.",
-                other => other,
-            };
-            let Some(rank) = REVERSE_POS.iter().position(|&p| p == pos) else {
-                continue;
-            };
-            for term in rest
-                .split([',', '，', '、', ';', '；', '(', '（', ')', '）', ']'])
-                .map(str::trim)
-            {
-                if is_short_cjk_word_query(term) && clean_lookup_word(term) == term {
-                    index
-                        .entry(term.to_owned())
-                        .or_default()
-                        .push((rank as u8, eng_word.clone()));
-                }
-            }
-        }
-    }
-    for hits in index.values_mut() {
-        hits.sort_unstable_by(|(a, x), (b, y)| (*a, x.len(), x).cmp(&(*b, y.len(), y)));
-        hits.dedup();
-    }
-    index
-}
-
 fn build_gloss_index(words: &DictMap) -> GlossIndex {
     let mut index = GlossIndex::new();
-    for (eng_word, raw) in words {
-        if eng_word.len() < 2 || eng_word.len() > 18 || eng_word.contains([' ', '-', '\'']) {
+    for (headword, entry) in words {
+        if !is_reverse_headword(headword) {
             continue;
         }
-        let word: Arc<str> = Arc::from(eng_word.as_str());
-        for line in raw.meanings.lines() {
-            let Some((pos, rest)) = super::split_pos_line(line) else {
-                continue;
-            };
-            let pos = match pos.as_str() {
-                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.",
-                other => other,
-            };
-            let Some(rank) = REVERSE_POS.iter().position(|&p| p == pos) else {
-                continue;
-            };
-            for term in rest
-                .split([',', '，', '、', ';', '；', '(', '（', ')', '）', ']'])
-                .map(str::trim)
-            {
-                if is_short_cjk_word_query(term) && clean_lookup_word(term) == term {
-                    index
-                        .entry(term.to_owned())
-                        .or_default()
-                        .push((rank, word.clone()));
-                }
-            }
-        }
+        let word: Arc<str> = Arc::from(headword.as_str());
+        visit_reverse_terms(&entry.meanings, |term, rank| {
+            index
+                .entry(term.to_owned())
+                .or_default()
+                .push((rank, word.clone()));
+        });
     }
     for hits in index.values_mut() {
-        hits.sort_unstable_by(|(a, x), (b, y)| (a, x.len(), x).cmp(&(b, y.len(), y)));
+        hits.sort_unstable_by(|(left_rank, left), (right_rank, right)| {
+            (left_rank, left.len(), left).cmp(&(right_rank, right.len(), right))
+        });
         hits.dedup();
     }
     index
@@ -2126,7 +2031,7 @@ fn merged_reverse_entry(
     embedded: &EmbeddedDict,
     term: &str,
 ) -> Option<DictionaryEntry> {
-    let mut hits: Vec<(u8, String)> = Vec::new();
+    let mut hits: Vec<(u8, &str)> = Vec::new();
     let _ = embedded.with_reverse_postings(term, |postings| {
         for &posting in postings {
             let rank = (posting >> 24) as u8;
@@ -2137,18 +2042,22 @@ fn merged_reverse_entry(
             if dictionary.overlay.contains_key(word) {
                 continue;
             }
-            hits.push((rank, word.to_owned()));
+            hits.push((rank, word));
         }
     });
     if let Some(overlay_hits) = dictionary.overlay_reverse().get(term) {
-        hits.extend(overlay_hits.iter().cloned());
+        hits.extend(
+            overlay_hits
+                .iter()
+                .map(|(rank, word)| (*rank, word.as_ref())),
+        );
     }
     if hits.is_empty() {
         return None;
     }
-    hits.sort_unstable_by(|(a, x), (b, y)| (*a, x.len(), x).cmp(&(*b, y.len(), y)));
+    hits.sort_unstable_by_key(|&(rank, word)| (rank, word.len(), word));
     hits.dedup();
-    reverse_entry_from_hits(term, hits.iter().map(|(rank, word)| (*rank, word.as_str())))
+    reverse_entry_from_hits(term, hits)
 }
 
 fn external_reverse_entry(external: &ExternalDictionary, term: &str) -> Option<DictionaryEntry> {
@@ -2156,10 +2065,7 @@ fn external_reverse_entry(external: &ExternalDictionary, term: &str) -> Option<D
         .reverse
         .get_or_init(|| build_gloss_index(&external.words))
         .get(term)?;
-    reverse_entry_from_hits(
-        term,
-        hits.iter().map(|(rank, word)| (*rank as u8, word.as_ref())),
-    )
+    reverse_entry_from_hits(term, hits.iter().map(|(rank, word)| (*rank, word.as_ref())))
 }
 
 pub fn lookup_cjk_pos(cjk_word: &str) -> Result<Option<DictionaryEntry>, TranslateError> {

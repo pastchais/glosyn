@@ -1,29 +1,7 @@
 //! Build-time compiler for `assets/ecdict.csv.gz` -> `OUT_DIR/ecdict.bin` (`GLOSDICT v2`).
-//!
-//! Format (little-endian), matching the reader constants in
-//! `src/translate/dictionary.rs`:
-//!
-//! Header (64 bytes):
-//!   [0..8]   magic `GLOSDICT`
-//!   [8..12]  version u32 (= 2)
-//!   [12..16] entry_count u32
-//!   [16..20] key_offs_off u32        // (entry_count + 1) * u32, relative to key_pool_off
-//!   [20..24] key_pool_off u32        // contiguous sorted UTF-8 keys (uncompressed)
-//!   [24..28] key_pool_len u32
-//!   [28..32] cand_buckets_off u32    // 34 * u32
-//!   [32..36] candidates_off u32      // candidate_count * 8B ({ entry_idx: u32, mask: u32 })
-//!   [36..40] candidate_count u32
-//!   [40..44] payload_offs_off u32    // (payload_block_count + 1) * u32, relative to payload_data_off
-//!   [44..48] payload_data_off u32    // raw deflate blocks of 128 (phonetic, meanings) payloads
-//!   [48..52] rev_block_count u32     // number of 128-term CJK reverse blocks
-//!   [52..56] rev_head_offs_off u32   // (rev_block_count + 1) * u32, relative to rev_head_pool_off
-//!   [56..60] rev_blk_offs_off u32    // (rev_block_count + 1) * u32, relative to rev_data_off
-//!   [60..64] rev_data_off u32        // raw deflate blocks of 128 CJK reverse terms + postings
-//!
-//! Section order:
-//!   Header -> key_offs -> key_pool -> cand_buckets -> candidates ->
-//!   payload_offs -> payload_data -> rev_head_offs -> rev_blk_offs ->
-//!   rev_head_pool -> rev_data
+
+mod format;
+mod terms;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -32,120 +10,19 @@ use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::DeflateEncoder;
 
-pub const MAGIC: &[u8; 8] = b"GLOSDICT";
-pub const VERSION: u32 = 2;
-const HEADER_LEN: usize = 64;
-const CANDIDATE_LEN: usize = 8;
-const BUCKET_COUNT: usize = 34;
-pub const PAYLOAD_BLOCK_SIZE: usize = 128;
-pub const REVERSE_BLOCK_SIZE: usize = 128;
-/// Must stay in sync with `MAX_DECOMPRESSED_BLOCK_BYTES` in `src/translate/dictionary.rs`.
-pub const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 512 * 1024;
-const REVERSE_POS: [&str; 7] = ["v.", "n.", "adj.", "adv.", "prep.", "conj.", "pron."];
+use format::{
+    CANDIDATE_BUCKET_COUNT, EMBEDDED_CANDIDATE_LEN, EMBEDDED_HEADER_LEN, EMBEDDED_MAGIC,
+    EMBEDDED_VERSION, MAX_DECOMPRESSED_BLOCK_BYTES, PAYLOAD_BLOCK_SIZE, letter_mask,
+};
+use terms::{is_reverse_headword, visit_reverse_terms};
+
+const REVERSE_BLOCK_SIZE: usize = 128;
 
 struct RawEntry {
     phonetic: String,
     meanings: String,
 }
 
-fn normalize_pos_tag(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    match trimmed.as_str() {
-        "n" | "noun" => "n.".into(),
-        "v" | "verb" => "v.".into(),
-        "vt" | "transitive verb" => "vt.".into(),
-        "vi" | "intransitive verb" => "vi.".into(),
-        "a" | "adj" | "adjective" => "adj.".into(),
-        "ad" | "adv" | "adverb" => "adv.".into(),
-        "prep" | "preposition" => "prep.".into(),
-        "conj" | "conjunction" => "conj.".into(),
-        "pron" | "pronoun" => "pron.".into(),
-        "int" | "interj" | "interjection" => "int.".into(),
-        "art" | "article" => "art.".into(),
-        "num" | "numeral" => "num.".into(),
-        "aux" | "auxiliary" | "auxiliary verb" => "aux.".into(),
-        "abbr" | "abbreviation" => "abbr.".into(),
-        "pl" | "plural" => "pl.".into(),
-        other
-            if !other.is_empty()
-                && other.len() <= 8
-                && other
-                    .chars()
-                    .all(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '&')) =>
-        {
-            format!("{other}.")
-        }
-        _ => raw.trim().to_owned(),
-    }
-}
-
-fn split_pos_line(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim();
-    if let Some(rest_after_open) = trimmed.strip_prefix('[')
-        && let Some(close) = rest_after_open.find(']')
-        && (1..=12).contains(&close)
-    {
-        let tag = &trimmed[..=close + 1];
-        let rest = rest_after_open[close + 1..].trim_start();
-        if !rest.is_empty() {
-            return Some((tag.to_owned(), rest.to_owned()));
-        }
-    }
-    let dot = trimmed.find('.')?;
-    if dot == 0 || dot > 9 {
-        return None;
-    }
-    let prefix_raw = &trimmed[..dot];
-    if !prefix_raw
-        .chars()
-        .all(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '&'))
-    {
-        return None;
-    }
-    let rest = trimmed[dot + 1..].trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-    Some((normalize_pos_tag(&trimmed[..=dot]), rest.to_owned()))
-}
-
-fn clean_lookup_word(raw: &str) -> &str {
-    raw.trim()
-        .trim_matches(|c: char| {
-            (c.is_ascii_punctuation() && !matches!(c, '-' | '\''))
-                || matches!(
-                    c,
-                    '“' | '”'
-                        | '‘'
-                        | '’'
-                        | '，'
-                        | '。'
-                        | '；'
-                        | '：'
-                        | '！'
-                        | '？'
-                        | '（'
-                        | '）'
-                        | '【'
-                        | '】'
-                )
-        })
-        .trim()
-}
-
-fn is_short_cjk_word_query(raw: &str) -> bool {
-    let text = clean_lookup_word(raw);
-    let count = text.chars().count();
-    (1..=4).contains(&count)
-        && !text.contains(char::is_whitespace)
-        && text
-            .chars()
-            .all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF))
-}
-
-/// Parse the embedded CSV with the exact same rules as `dictionary.rs`'s
-/// runtime `parse_csv_into` (first occurrence wins, header detection,
-/// `\n`/`\r` unescaping, ASCII-lowercase keys).
 fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, RawEntry>, String> {
     let mut decoder = MultiGzDecoder::new(bytes);
     let mut csv_data = Vec::new();
@@ -218,14 +95,6 @@ fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<String, RawEntry>, String> {
 struct Candidate {
     entry_idx: u32,
     mask: u32,
-}
-
-fn letter_mask(word: &str) -> u32 {
-    word.bytes()
-        .filter(|byte| byte.is_ascii_alphabetic())
-        .fold(0u32, |mask, byte| {
-            mask | (1u32 << (byte.to_ascii_lowercase() - b'a'))
-        })
 }
 
 fn is_candidate_word(word: &str) -> bool {
@@ -309,16 +178,16 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     payload_offs.push(as_u32(payload_data.len())?);
 
     // Spelling candidates grouped by word length (3..=32), in sorted key order.
-    let mut by_len: Vec<Vec<Candidate>> = (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
+    let mut by_len: Vec<Vec<Candidate>> = (0..CANDIDATE_BUCKET_COUNT).map(|_| Vec::new()).collect();
     for (index, key) in keys.iter().enumerate() {
         if is_candidate_word(key) {
             by_len[key.len()].push(Candidate {
                 entry_idx: index as u32,
-                mask: letter_mask(key),
+                mask: letter_mask(key.as_bytes()),
             });
         }
     }
-    let mut buckets = [0u32; BUCKET_COUNT];
+    let mut buckets = [0u32; CANDIDATE_BUCKET_COUNT];
     let mut candidates = Vec::new();
     for (len, bucket) in buckets.iter_mut().enumerate() {
         *bucket = candidates.len() as u32;
@@ -331,37 +200,17 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     }
     let candidate_count = candidates.len();
 
-    // CJK reverse index: exact clone of `build_gloss_index` rules, grouped into
-    // 128-term Raw Deflate blocks with an uncompressed block-head search table.
     let mut reverse: BTreeMap<String, Vec<(u8, u32)>> = BTreeMap::new();
     for (index, key) in keys.iter().enumerate() {
-        if key.len() < 2 || key.len() > 18 || key.contains([' ', '-', '\'']) {
+        if !is_reverse_headword(key) {
             continue;
         }
-        let entry = ordered_entries[index];
-        for line in entry.meanings.lines() {
-            let Some((pos, rest)) = split_pos_line(line) else {
-                continue;
-            };
-            let pos = match pos.as_str() {
-                "vt." | "vi." | "vt./vi." | "vt.&vi." => "v.",
-                other => other,
-            };
-            let Some(rank) = REVERSE_POS.iter().position(|&p| p == pos) else {
-                continue;
-            };
-            for term in rest
-                .split([',', '，', '、', ';', '；', '(', '（', ')', '）', ']'])
-                .map(str::trim)
-            {
-                if is_short_cjk_word_query(term) && clean_lookup_word(term) == term {
-                    reverse
-                        .entry(term.to_owned())
-                        .or_default()
-                        .push((rank as u8, index as u32));
-                }
-            }
-        }
+        visit_reverse_terms(&ordered_entries[index].meanings, |term, rank| {
+            reverse
+                .entry(term.to_owned())
+                .or_default()
+                .push((rank, index as u32));
+        });
     }
     let mut terms: Vec<(String, Vec<u32>)> = Vec::with_capacity(reverse.len());
     for (term, mut hits) in reverse {
@@ -403,11 +252,11 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     rev_blk_offs.push(as_u32(rev_data.len())?);
 
     // Sequential section layout.
-    let key_offs_off = HEADER_LEN;
+    let key_offs_off = EMBEDDED_HEADER_LEN;
     let key_pool_off = key_offs_off + key_offs.len() * 4;
     let cand_buckets_off = key_pool_off + key_pool.len();
-    let candidates_off = cand_buckets_off + BUCKET_COUNT * 4;
-    let payload_offs_off = candidates_off + candidate_count * CANDIDATE_LEN;
+    let candidates_off = cand_buckets_off + CANDIDATE_BUCKET_COUNT * 4;
+    let payload_offs_off = candidates_off + candidate_count * EMBEDDED_CANDIDATE_LEN;
     let payload_data_off = payload_offs_off + payload_offs.len() * 4;
     let rev_head_offs_off = payload_data_off + payload_data.len();
     let rev_blk_offs_off = rev_head_offs_off + rev_head_offs.len() * 4;
@@ -416,8 +265,8 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let total = rev_data_off + rev_data.len();
 
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(MAGIC);
-    push_u32(&mut out, VERSION);
+    out.extend_from_slice(EMBEDDED_MAGIC);
+    push_u32(&mut out, EMBEDDED_VERSION);
     push_u32(&mut out, as_u32(count)?);
     push_u32(&mut out, as_u32(key_offs_off)?);
     push_u32(&mut out, as_u32(key_pool_off)?);
@@ -431,7 +280,7 @@ pub fn compile(compressed: &[u8]) -> Result<Vec<u8>, String> {
     push_u32(&mut out, as_u32(rev_head_offs_off)?);
     push_u32(&mut out, as_u32(rev_blk_offs_off)?);
     push_u32(&mut out, as_u32(rev_data_off)?);
-    debug_assert_eq!(out.len(), HEADER_LEN);
+    debug_assert_eq!(out.len(), EMBEDDED_HEADER_LEN);
 
     for offset in key_offs {
         push_u32(&mut out, offset);
