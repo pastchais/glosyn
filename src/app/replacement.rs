@@ -2306,6 +2306,7 @@ mod tests {
         );
         app.settings.history_enabled = false;
         app.settings.minimal_translation = minimal;
+        app.settings.app_scene_presets = false;
         app.settings.llm_profile = profile.into();
         app.settings.services.enabled = vec![service.name()];
         let source = "hello";
@@ -2788,11 +2789,17 @@ mod tests {
             let service = Service::IndexTranslate;
             let mut app = ordinary_selection(minimal, service, "explain");
             complete(&mut app, service, "你好\n\n- 常见问候语。");
+            assert_eq!(
+                app.active_run.as_ref().unwrap().settings.llm_profile,
+                "explain"
+            );
+            assert!(app.has_selection_write_target());
             let run_id = app.primary_card().unwrap().run_id;
             assert_eq!(app.selection_replacement_candidate(service, run_id), None);
 
             let mut app = ordinary_selection(minimal, service, "standard");
             complete(&mut app, service, "hello");
+            assert!(app.has_selection_write_target());
             let run_id = app.primary_card().unwrap().run_id;
             assert_eq!(app.selection_replacement_candidate(service, run_id), None);
         }

@@ -189,6 +189,7 @@ impl GlosynApp {
             .spawn(move || {
                 let result = aligned_blocks(&frame, lines, &source, &text)
                     .and_then(|blocks| platform::compose_snip_overlay(&frame, &blocks));
+                drop(frame);
                 let _ = sender.send(AppEvent::SnipComposed {
                     run_id,
                     service,
