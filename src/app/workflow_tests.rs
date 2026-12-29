@@ -1233,6 +1233,92 @@ fn busy_updater_parks_an_expired_timer() {
 }
 
 #[test]
+fn hidden_prewarm_does_not_consume_the_next_visible_update_notice() {
+    let mut app = offline_app();
+    app.mode = Mode::Hidden;
+    app.settings.update.set_policy(config::UpdatePolicy::Notify);
+    app.updates = Some(session::Session::new(&app.settings.update, |_| {
+        panic!("unexpected network")
+    }));
+    let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
+        unreachable!()
+    };
+    let state = UpdateState::Available(info);
+    app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::UpdateState {
+        feedback: app.updates.as_ref().unwrap().feedback(&state, false),
+        state: Box::new(state.clone()),
+    }));
+    app.drain_events();
+    assert!(app.notice.is_none());
+    assert_eq!(
+        app.updates.as_ref().unwrap().feedback(&state, false),
+        session::Feedback::NewVersion
+    );
+    app.mode = Mode::Minimal;
+    app.drain_events();
+    assert!(app.notice.as_ref().unwrap().text.contains("v99.0.0"));
+    assert_eq!(
+        app.updates.as_ref().unwrap().feedback(&state, false),
+        session::Feedback::Silent
+    );
+}
+
+#[test]
+fn automatic_update_notifies_visible_readers_without_interrupting_work() {
+    for mode in [Mode::Minimal, Mode::Bubble, Mode::Settings] {
+        let mut app = offline_app();
+        app.mode = mode;
+        app.settings.update.set_policy(config::UpdatePolicy::Notify);
+        let mut resident =
+            session::Session::new(&app.settings.update, |_| panic!("unexpected update task"));
+        let UpdateState::ReadyToRestart { info, .. } = ready_update_for_test() else {
+            unreachable!()
+        };
+        let pipe = app.attach_test_resident();
+        let event = |resident: &session::Session| {
+            let state = UpdateState::Available(info.clone());
+            AppEvent::ResidentCommand(ResidentToUi::UpdateState {
+                feedback: resident.feedback(&state, false),
+                state: Box::new(state),
+            })
+        };
+        app.handle_app_event(event(&resident));
+        app.drain_events();
+        assert_eq!(app.mode, mode);
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|notice| notice.text.contains(&info.tag))
+        );
+        let Some(UiToResident::UpdateNoticeShown(tag)) = pipe.receive().unwrap().1 else {
+            panic!("expected the visible panel to acknowledge the update");
+        };
+        assert_eq!(tag, info.tag);
+        resident.acknowledge_notice(tag);
+        app.notice = None;
+        app.handle_app_event(event(&resident));
+        app.drain_events();
+        assert!(app.notice.is_none());
+        let mut reopened = offline_app();
+        reopened.mode = mode;
+        reopened
+            .settings
+            .update
+            .set_policy(config::UpdatePolicy::Notify);
+        reopened.handle_app_event(event(&resident));
+        reopened.drain_events();
+        assert!(reopened.notice.is_none());
+        app.notify("未保存的修改".into(), true);
+        app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::UpdateState {
+            state: Box::new(UpdateState::Available(info.clone())),
+            feedback: session::Feedback::NewVersion,
+        }));
+        app.drain_events();
+        assert_eq!(app.notice.as_ref().unwrap().text, "未保存的修改");
+    }
+}
+
+#[test]
 fn auto_check_failure_is_retained_until_next_check_and_ready_update_is_preserved() {
     use crate::updater::UpdateState;
 
@@ -2558,7 +2644,7 @@ fn stage_update_for_test(app: &mut GlosynApp) {
     ));
 }
 
-fn ready_update_for_test() -> crate::updater::UpdateState {
+pub(super) fn ready_update_for_test() -> crate::updater::UpdateState {
     use crate::updater::{ReleaseInfo, StagedInfo, UpdateState};
     UpdateState::ReadyToRestart {
         info: ReleaseInfo {
@@ -2767,7 +2853,7 @@ fn hosted_update_forwards_only_an_install_intent_and_preserves_dialog_edits() {
             .set_policy(config::UpdatePolicy::InstallOnExit);
         app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::UpdateState {
             state: Box::new(ready_update_for_test()),
-            manual: false,
+            feedback: session::Feedback::Silent,
         }));
         assert!(app.updates.is_none());
         app.panel_blocker = Some("请先完成或取消当前对话框。");

@@ -119,7 +119,7 @@ pub enum ResidentToUi {
     LocalSession(Option<uuid::Uuid>),
     UpdateState {
         state: Box<crate::updater::UpdateState>,
-        manual: bool,
+        feedback: crate::updater::session::Feedback,
     },
     UpdateProgress(crate::updater::DownloadProgress),
     Shutdown,
@@ -175,6 +175,7 @@ pub enum UiToResident {
         dark: bool,
     },
     ConfigChanged,
+    UpdateNoticeShown(String),
     Update(crate::updater::session::Request),
 }
 

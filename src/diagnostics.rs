@@ -394,6 +394,7 @@ fn update_state_summary(state: &updater::UpdateState) -> Value {
         updater::UpdateState::Idle => json!({ "status": "idle" }),
         updater::UpdateState::Checking => json!({ "status": "checking" }),
         updater::UpdateState::UpToDate { .. } => json!({ "status": "up_to_date" }),
+        updater::UpdateState::Skipped { tag } => json!({ "status": "skipped", "tag": tag }),
         updater::UpdateState::Available(info) => json!({ "status": "available", "tag": info.tag }),
         updater::UpdateState::Downloading { info, progress } => json!({
             "status": "downloading",

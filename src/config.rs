@@ -367,6 +367,10 @@ impl UpdateSettings {
         self.auto_check = policy != UpdatePolicy::Manual;
         self.auto_update = policy == UpdatePolicy::InstallOnExit;
     }
+
+    pub fn auto_installs(&self, tag: &str) -> bool {
+        self.policy() == UpdatePolicy::InstallOnExit && self.skipped_version != tag
+    }
 }
 
 impl Default for UpdateSettings {

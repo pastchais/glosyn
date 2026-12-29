@@ -132,7 +132,11 @@ Run `glosyn.exe` to open the panel, `glosyn.exe --settings` for preferences or `
 
 Under Appearance and Overlay → Startup and Updates, choose Off, Silent Tray or Open Translation Panel for Windows sign-in. After moving the executable, launch it from the new location, choose Repair Startup Path and check Windows Startup Apps.
 
-Update checks are manual by default. You can choose notifications or background download with installation on exit. Downloads continue with the panel hidden and can resume within the same task. Quitting the program ends the task. Preview releases and mirrors are under Details and Advanced Options.
+Under Settings → About and Diagnostics → Updates, checks are manual by default. You can choose notifications or background download with installation on exit. An orange dot on the tray icon indicates an update action. Right-click to see the version and action. Skipping a release suppresses automatic reminders and installation for that version. A manual check can still find it.
+
+With automatic checks enabled, Glosyn normally checks about six seconds after startup and every four hours thereafter. Restarts within 15 minutes reuse recent checks for the same app version and channel, but pending releases are checked again online. After failures, Glosyn retries in 2, then 10, then 30 minutes and every 30 minutes thereafter. Local-only mode pauses checks.
+
+Downloads continue with the panel hidden and can resume within the same task. Quitting the program ends the task. Advanced Options contains preview releases and mirrors. If a download is already offered, expand Advanced Options to check again.
 
 Once the download passes verification, choose Restart to Update. With installation on exit enabled, quit from the tray to install and leave Glosyn closed. Use Restart to Update if Windows requires administrator approval. Save drafts, close pins or finish replacements when prompted.
 

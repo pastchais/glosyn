@@ -5081,15 +5081,14 @@ impl Panel {
         ));
         let app = m.read(cx);
         let state = app.update_state.clone();
-        let auto_update_enabled = app.settings.update.auto_update;
         let mut actions = row().flex_wrap();
-        if !app.local_only()
-            && state.can_auto_check()
-            && state
-                .available_info()
-                .is_none_or(|info| info.asset_url.is_none())
-        {
-            let label = if matches!(state, UpdateState::Failed { .. }) {
+        let has_download = state
+            .available_info()
+            .is_some_and(|info| info.asset_url.is_some());
+        if !app.local_only() && state.can_auto_check() && (!has_download || advanced) {
+            let label = if has_download {
+                "重新检查"
+            } else if matches!(state, UpdateState::Failed { .. }) {
                 "重试检查"
             } else {
                 "检查更新"
@@ -5101,10 +5100,14 @@ impl Panel {
             _ if m.read(cx).local_only() => updater::session::LOCAL_UPDATE_PAUSED.into(),
             UpdateState::Idle => format!("当前版本 v{}", updater::current_version()),
             UpdateState::Checking => "正在检查…".into(),
-            UpdateState::UpToDate { checked_at } => format!(
-                "已是最新版本（{} 分钟前检查）",
-                checked_at.elapsed().unwrap_or_default().as_secs() / 60
-            ),
+            UpdateState::UpToDate { checked_at } => {
+                let minutes = checked_at.elapsed().unwrap_or_default().as_secs() / 60;
+                match minutes {
+                    0 => "已是最新版本（刚刚检查）".into(),
+                    _ => format!("已是最新版本（{minutes} 分钟前检查）"),
+                }
+            }
+            UpdateState::Skipped { tag } => format!("已跳过 {tag}"),
             UpdateState::Available(info) => format!("发现新版本 {}", info.tag),
             UpdateState::Downloading { progress, .. } => {
                 updater::format_download_status(progress, false)
@@ -5115,7 +5118,7 @@ impl Panel {
                         "新版本 {} 已就绪（安装目录需管理员权限，请点击「重启更新」并确认 UAC）",
                         info.tag
                     )
-                } else if auto_update_enabled {
+                } else if app.settings.update.auto_installs(&info.tag) {
                     format!(
                         "新版本 {} 已就绪（从托盘退出时安装，也可立即重启更新）",
                         info.tag
@@ -5327,7 +5330,12 @@ impl Panel {
                     .on_click(action(&m, |m| m.apply_ready_update(false))),
             );
         }
-        let mut status_row = v_flex().gap_1().child(setting(&status, actions));
+        let mut status_row = v_flex().gap_1().child(
+            setting(&status, actions)
+                .id("update-status")
+                .role(Role::Status)
+                .aria_label(status),
+        );
         if let UpdateState::Downloading { progress, .. } = &state
             && let Some(fraction) = updater::download_fraction(progress)
         {
@@ -5682,6 +5690,54 @@ mod tests {
         }
         assert_eq!(super::ui_scale_label(1.22), "界面字号缩放（当前 122%）");
         assert_eq!(super::ui_scale_label(0.92), "界面字号缩放（当前 92%）");
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_settings_update_status_distinguishes_skips_failures_and_success() {
+        use crate::desktop::{draw_hidden_panel, run_hidden_panel};
+        use crate::updater::UpdateState;
+        run_hidden_panel(
+            |app| app.open_settings_about(),
+            |model, _, handle, cx| {
+                for width in [420., 860.] {
+                    for (state, status, button) in [
+                        (
+                            UpdateState::Skipped {
+                                tag: "v99.0.0".into(),
+                            },
+                            "已跳过 v99.0.0",
+                            "检查更新",
+                        ),
+                        (
+                            UpdateState::Failed {
+                                message: "暂时无法连接更新服务".into(),
+                                info: None,
+                                staged: None,
+                            },
+                            "暂时无法连接更新服务",
+                            "重试检查",
+                        ),
+                        (
+                            UpdateState::UpToDate {
+                                checked_at: std::time::SystemTime::now(),
+                            },
+                            "已是最新版本",
+                            "检查更新",
+                        ),
+                    ] {
+                        model.update(cx, |app, cx| {
+                            app.update_state = state;
+                            cx.notify();
+                        });
+                        let tree = draw_hidden_panel(handle, width, 620., cx);
+                        assert!(tree.contains(status), "missing {status} at {width}");
+                        assert!(tree.contains(button), "missing {button} at {width}");
+                        assert_eq!(tree.contains("已是最新版本"), status == "已是最新版本");
+                    }
+                }
+            },
+        );
     }
 
     #[test]

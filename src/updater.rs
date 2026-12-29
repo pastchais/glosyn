@@ -271,6 +271,9 @@ pub enum UpdateState {
     UpToDate {
         checked_at: std::time::SystemTime,
     },
+    Skipped {
+        tag: String,
+    },
     Available(ReleaseInfo),
     Downloading {
         info: ReleaseInfo,
@@ -721,10 +724,10 @@ fn parse_release_json(v: &Value) -> Option<ReleaseInfo> {
         Some(pre) => format!("{}.{}.{}-{pre}", semver.major, semver.minor, semver.patch),
         None => format!("{}.{}.{}", semver.major, semver.minor, semver.patch),
     };
-    let prerelease = v
-        .get("prerelease")
-        .and_then(Value::as_bool)
-        .unwrap_or(semver.pre.is_some());
+    let prerelease = semver.pre.is_some()
+        || v.get("prerelease")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let html_url = v
         .get("html_url")
         .and_then(Value::as_str)
@@ -1250,24 +1253,21 @@ async fn query_release_api(
         .await
         .map_err(|e| format!("网络不可达：{e}"))?;
     let status = resp.status();
-    if status.as_u16() == 404 {
-        return Ok(None);
-    }
     if status.is_success() {
         let json: Value = crate::http_body::read_json(resp)
             .await
             .map_err(|e| format!("解析版本信息失败：{e}"))?;
-        let candidate = if include_prerelease {
+        let info = if include_prerelease {
             json.as_array()
                 .ok_or("版本列表格式无效")?
                 .iter()
                 .filter_map(parse_release_json)
                 .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+                .ok_or("版本列表中没有有效的发布版本")?
         } else {
-            Some(parse_release_json(&json).ok_or("版本信息格式无效")?)
-        };
-        let Some(info) = candidate else {
-            return Ok(None);
+            parse_release_json(&json)
+                .filter(|info| !info.prerelease)
+                .ok_or("未获取到有效的正式版信息")?
         };
         return if is_newer_version(current_version(), &info.version) {
             Ok(Some(info))
@@ -2696,36 +2696,76 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn malformed_api_response_and_missing_official_hash_are_errors() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    async fn read_release_fixture(
+        status: &str,
+        body: &str,
+        include_prerelease: bool,
+    ) -> Result<Option<ReleaseInfo>, String> {
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(reader.read_line(&mut headers).await.unwrap() > 0);
-            }
-            let mut socket = reader.into_inner();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n<html>")
-                .await
-                .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
         });
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
+        let result = query_release_api(&client, &url, include_prerelease).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn inaccessible_or_invalid_release_feed_is_not_up_to_date() {
         assert!(
-            query_release_api(&client, &url, false)
+            read_release_fixture("404 Not Found", "{}", false)
+                .await
+                .is_err()
+        );
+        for body in ["[]", r#"[{"tag_name":"not-a-version"}]"#] {
+            assert!(read_release_fixture("200 OK", body, true).await.is_err());
+        }
+        let current = format!(r#"{{"tag_name":"v{}"}}"#, current_version());
+        assert!(
+            read_release_fixture("200 OK", &current, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn stable_checks_reject_prereleases_even_if_the_host_mislabels_them() {
+        for body in [
+            r#"{"tag_name":"v99.0.0","prerelease":true}"#,
+            r#"{"tag_name":"v99.0.0-beta.1","prerelease":false}"#,
+        ] {
+            assert!(read_release_fixture("200 OK", body, false).await.is_err());
+            let release = read_release_fixture("200 OK", &format!("[{body}]"), true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(release.prerelease);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_api_response_and_missing_official_hash_are_errors() {
+        assert!(
+            read_release_fixture("200 OK", "<html>", false)
                 .await
                 .unwrap_err()
                 .contains("解析版本信息失败")
         );
-        server.await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let release = parse_release_json(&serde_json::json!({"tag_name":"v1.2.3"})).unwrap();
         assert!(release_hashes(&client, &release).await.is_err());
         assert_eq!(
@@ -3965,7 +4005,10 @@ mod tests {
         assert!(!stale.exists());
         assert!(user_file.exists());
 
-        let policy = fast_test_policy(512);
+        let policy = DownloadPolicy {
+            stall_grace: DownloadPolicy::default().stall_grace,
+            ..fast_test_policy(512)
+        };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let seen_zero_total = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen_zero_ref = seen_zero_total.clone();

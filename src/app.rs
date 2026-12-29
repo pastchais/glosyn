@@ -10,7 +10,6 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui_kit::Point;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::audio;
 use crate::config::{self, Settings};
@@ -36,6 +35,7 @@ mod local;
 pub(crate) use local::LOCAL_LOOKUP_MISS;
 mod replacement;
 mod snip;
+pub(crate) mod tray;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -908,6 +908,7 @@ pub struct GlosynApp {
     pub snip: SnipState,
     pub settings_ui: Option<SettingsUi>,
     pub update_state: crate::updater::UpdateState,
+    pending_update_notice: bool,
     pub notice: Option<Notice>,
     term_undo: Option<Box<TermUndo>>,
     pub(crate) copy_notice: Option<Notice>,
@@ -934,7 +935,7 @@ pub struct GlosynApp {
     hotkey_recording: bool,
     trigger_handle: Option<TriggerHandle>,
     trigger_rx: CrossbeamReceiver<TriggerEvent>,
-    _tray: Option<TrayIcon>,
+    tray: Option<tray::Tray>,
     tray_dark: bool,
     tray_popup_hwnd: isize,
     pub clipboard_restoring: bool,
@@ -1027,7 +1028,7 @@ impl GlosynApp {
         check_startup_integrations(
             &self.settings,
             self.hotkeys.as_ref(),
-            self._tray.is_some() && self.tray_popup_hwnd != 0,
+            self.tray.is_some() && self.tray_popup_hwnd != 0,
         )
     }
 
@@ -1171,7 +1172,7 @@ impl GlosynApp {
         let tray_dark = platform::is_system_dark_mode();
         let tray = ui_host
             .is_none()
-            .then(|| build_tray(&hotkey_errors, tray_dark))
+            .then(|| tray::Tray::new(&hotkey_errors, tray_dark))
             .flatten();
         if ui_host.is_none() && (tray.is_none() || tray_popup_hwnd == 0) {
             hotkey_errors.push(TRAY_UNAVAILABLE.into());
@@ -1220,7 +1221,10 @@ impl GlosynApp {
             minimal: MinimalState::default(),
             snip: SnipState::default(),
             settings_ui: None,
-            update_state: crate::updater::UpdateState::Idle,
+            update_state: updates
+                .as_ref()
+                .map_or(UpdateState::Idle, session::Session::initial_state),
+            pending_update_notice: false,
             notice: None,
             term_undo: None,
             copy_notice: None,
@@ -1247,7 +1251,7 @@ impl GlosynApp {
             hotkey_recording: false,
             trigger_handle,
             trigger_rx,
-            _tray: tray,
+            tray,
             tray_dark,
             tray_popup_hwnd,
             clipboard_restoring: false,
@@ -1484,6 +1488,7 @@ impl GlosynApp {
             snip: SnipState::default(),
             settings_ui: None,
             update_state: crate::updater::UpdateState::Idle,
+            pending_update_notice: false,
             notice: None,
             term_undo: None,
             copy_notice: None,
@@ -1510,7 +1515,7 @@ impl GlosynApp {
             hotkey_recording: false,
             trigger_handle: None,
             trigger_rx,
-            _tray: None,
+            tray: None,
             tray_dark: true,
             tray_popup_hwnd: 0,
             clipboard_restoring: false,
@@ -2579,9 +2584,7 @@ impl GlosynApp {
         let system_tray_dark = platform::is_system_dark_mode();
         if system_tray_dark != self.tray_dark {
             self.tray_dark = system_tray_dark;
-            if let (Some(tray), Some(icon)) = (&self._tray, load_tray_icon(system_tray_dark)) {
-                let _ = tray.set_icon(Some(icon));
-            }
+            self.refresh_tray_state();
         }
     }
 
@@ -5972,7 +5975,8 @@ impl GlosynApp {
                         if progress {
                             self.refresh_tray_state();
                         } else {
-                            self.update_changed(manual);
+                            let feedback = updates.feedback(&self.update_state, manual);
+                            self.update_changed(feedback);
                         }
                     }
                 }
@@ -6255,10 +6259,10 @@ impl GlosynApp {
                     self.refresh_tray_state();
                     self.wake.send();
                 }
-                ResidentToUi::UpdateState { state, manual } => {
+                ResidentToUi::UpdateState { state, feedback } => {
                     if !matches!(self.update_state, UpdateState::SavingHistory { .. }) {
                         self.update_state = *state;
-                        self.update_changed(manual);
+                        self.update_changed(feedback);
                     }
                 }
                 ResidentToUi::UpdateProgress(progress) => {
@@ -7285,11 +7289,42 @@ impl GlosynApp {
         self.notify(message, true);
     }
 
-    fn update_changed(&mut self, manual: bool) {
+    fn acknowledge_update_notice(&mut self, tag: String) {
+        self.pending_update_notice = false;
+        if let Some(session) = &mut self.updates {
+            session.acknowledge_notice(tag);
+        } else {
+            self.send_resident(UiToResident::UpdateNoticeShown(tag));
+        }
+    }
+
+    fn show_pending_update_notice(&mut self) -> bool {
+        if !self.pending_update_notice
+            || !matches!(self.mode, Mode::Bubble | Mode::Minimal | Mode::Settings)
+            || self.notice.is_some()
+            || self.local_only()
+            || self.settings.update.policy() != config::UpdatePolicy::Notify
+        {
+            return false;
+        }
+        let UpdateState::Available(info) = &self.update_state else {
+            return false;
+        };
+        let tag = info.tag.clone();
+        self.notify(format!("发现新版本 {tag} · 设置 → 关于与诊断"), false);
+        self.acknowledge_update_notice(tag);
+        true
+    }
+
+    fn update_changed(&mut self, feedback: session::Feedback) {
         self.refresh_tray_state();
+        self.pending_update_notice = feedback == session::Feedback::NewVersion;
+        let manual = feedback == session::Feedback::Manual;
         match &self.update_state {
             UpdateState::Available(info) if manual && self.mode == Mode::Settings => {
-                self.notify(format!("发现新版本 {}。", info.tag), false);
+                let tag = info.tag.clone();
+                self.notify(format!("发现新版本 {tag}。"), false);
+                self.acknowledge_update_notice(tag);
             }
             UpdateState::UpToDate { .. } if manual => {
                 self.notify(
@@ -7300,7 +7335,7 @@ impl GlosynApp {
             UpdateState::ReadyToRestart { info, staged } if manual => {
                 let action = if staged.needs_elevation {
                     "点击「重启更新」并确认管理员权限。"
-                } else if self.settings.update.policy() == config::UpdatePolicy::InstallOnExit {
+                } else if self.settings.update.auto_installs(&info.tag) {
                     "退出时安装，也可选择「重启更新」。"
                 } else {
                     "点击「重启更新」即可安装。"
@@ -8011,31 +8046,21 @@ impl GlosynApp {
     }
 
     fn refresh_tray_state(&mut self) {
-        if let Ok(mut guard) = self.tray_menu_state.lock() {
-            *guard = build_tray_menu_state(
-                self.hotkeys.as_ref(),
-                &self.hotkey_errors,
-                &self.update_state,
-                self.settings.minimal_translation,
-                self.selection_paused,
-                self.settings.pin_follow_selection,
-            );
-            guard.local_only = self.local_only();
-            guard.local_blocked = self.local_session_blocker().is_some();
+        let mut next = build_tray_menu_state(
+            self.hotkeys.as_ref(),
+            &self.hotkey_errors,
+            &self.update_state,
+            self.settings.minimal_translation,
+            self.selection_paused,
+            self.settings.pin_follow_selection,
+        );
+        next.local_only = self.local_only();
+        next.local_blocked = self.local_session_blocker().is_some();
+        if let Some(tray) = &mut self.tray {
+            tray.sync(self.tray_dark, &next, &self.update_state);
         }
-        if let Some(tray) = &self._tray {
-            let ver = env!("CARGO_PKG_VERSION");
-            let mut tooltip = format!("Glosyn v{ver} — 桌面翻译");
-            if let Some(info) = self.update_state.available_info() {
-                tooltip.push_str(&format!("\n发现新版本 {}", info.tag));
-            }
-            if self.selection_paused {
-                tooltip.push_str("\n自动划词已暂停");
-            }
-            if let Some(error) = self.hotkey_errors.first() {
-                tooltip.push_str(&format!("\n{error}"));
-            }
-            let _ = tray.set_tooltip(Some(tooltip));
+        if let Ok(mut guard) = self.tray_menu_state.lock() {
+            *guard = next;
         }
     }
 
@@ -8208,6 +8233,7 @@ impl GlosynApp {
             }
             crate::updater::UpdateState::Idle
             | crate::updater::UpdateState::UpToDate { .. }
+            | crate::updater::UpdateState::Skipped { .. }
             | crate::updater::UpdateState::Failed { .. } => {
                 self.open_settings_about();
                 self.check_updates();
@@ -8496,6 +8522,7 @@ impl GlosynApp {
             self.notify(warning, true);
             ui_dirty = true;
         }
+        ui_dirty |= self.show_pending_update_notice();
 
         let geometry = self.window_revision != previous_revision;
         let theme = previous_theme.0 != self.dark
@@ -8509,7 +8536,7 @@ impl GlosynApp {
                 pin_follow: self.settings.pin_follow_selection,
                 minimal: self.settings.minimal_translation,
                 pinned: self.pinned_for_follow(),
-                dark: self.dark,
+                dark: self.tray_dark,
             };
             if self.last_tray_sync.as_ref() != Some(&state)
                 && connection.send_ui(state.clone()).is_ok()
@@ -8723,35 +8750,6 @@ fn recapture_snip_region(region: &LastSnipRegion) -> Result<screen::BgraImage, S
         width,
         height,
     )
-}
-
-fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
-    let bytes: &[u8] = if dark {
-        include_bytes!("../assets/tray-dark.png")
-    } else {
-        include_bytes!("../assets/tray-light.png")
-    };
-    let image = image::load_from_memory(bytes)
-        .ok()?
-        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
-}
-
-fn build_tray(hotkey_errors: &[String], dark: bool) -> Option<TrayIcon> {
-    let icon = load_tray_icon(dark)?;
-    let ver = env!("CARGO_PKG_VERSION");
-    TrayIconBuilder::new()
-        .with_tooltip(if let Some(error) = hotkey_errors.first() {
-            format!("Glosyn v{ver} — 桌面翻译\n{error}")
-        } else {
-            format!("Glosyn v{ver} — 桌面翻译")
-        })
-        .with_icon(icon)
-        .with_menu_on_left_click(false)
-        .build()
-        .ok()
 }
 
 pub(crate) fn build_hotkeys(settings: &Settings) -> Option<Hotkeys> {

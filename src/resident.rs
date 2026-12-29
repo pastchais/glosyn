@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, unbounded};
 use futures_util::Stream;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::app::{self, BadgeState, HotkeyAction, Hotkeys};
 use crate::config::{self, Settings};
@@ -214,16 +213,19 @@ pub fn run(
     let mut hotkeys = app::build_hotkeys(&settings).ok_or("无法初始化全局快捷键。")?;
     let mut autostart_error = platform::check_autostart(settings.login_mode).err();
     let mut tray_dark = platform::system_dark_snapshot();
-    let mut tray_icon = build_tray(&hotkeys.errors, tray_dark);
+    let mut tray_icon = app::tray::Tray::new(&hotkeys.errors, tray_dark);
     let mut input = ResidentInput::default();
     audio::set_local_only(input.local_session.is_some());
     let update_tx = event_tx.clone();
     let mut updates = session::Session::new(&settings.update, move |event| {
         update_tx.send(Event::Update(Box::new(event)));
     });
-    let mut update_state = UpdateState::Idle;
+    let mut update_state = updates.initial_state();
     let tray_state = Arc::new(Mutex::new(build_tray_state(
-        &settings, &hotkeys, None, input,
+        &settings,
+        &hotkeys,
+        app::tray_update_label(&update_state),
+        input,
     )));
     let tray_popup = platform::create_tray_popup_host();
     let tray_ready = tray_icon.is_some() && tray_popup != 0;
@@ -420,7 +422,8 @@ pub fn run(
                             host.pending.push_front(ResidentToUi::RestoreSnip(region.clone()));
                         }
                         host.pending.push_front(ResidentToUi::UpdateState {
-                            state: Box::new(update_state.clone()), manual: false,
+                            state: Box::new(update_state.clone()),
+                            feedback: updates.feedback(&update_state, false),
                         });
                         if let Some(error) = autostart_error.take() {
                             host.pending.push_back(ResidentToUi::AutostartError(error));
@@ -436,6 +439,7 @@ pub fn run(
                         registration = input.host_hidden();
                     }
                     UiToResident::QuitAll => break,
+                    UiToResident::UpdateNoticeShown(tag) => updates.acknowledge_notice(tag),
                     UiToResident::Update(request) => update_request = Some(request),
                     UiToResident::HotkeySuspend(recording) => registration = input.record(recording),
                     UiToResident::PrepareHotkeys(combos) => {
@@ -457,10 +461,7 @@ pub fn run(
                         settings.pin_follow_selection = pin_follow;
                         settings.minimal_translation = minimal;
                         tray_sync = true;
-                        if tray_dark != dark {
-                            tray_dark = dark;
-                            if let (Some(icon), Some(image)) = (&tray_icon, load_tray_icon(dark)) { let _ = icon.set_icon(Some(image)); }
-                        }
+                        tray_dark = dark;
                     }
                     UiToResident::ConfigChanged => match config::load() {
                         Ok(next) => {
@@ -600,7 +601,7 @@ pub fn run(
                     }
                     _ => ResidentToUi::UpdateState {
                         state: Box::new(update_state.clone()),
-                        manual,
+                        feedback: updates.feedback(&update_state, manual),
                     },
                 };
                 if let Err(error) = send_ui(&ui_host, message) {
@@ -618,9 +619,7 @@ pub fn run(
                 RegistrationChange::Resume => hotkeys.resume(),
                 RegistrationChange::Configure => hotkeys.configure(&settings, true),
             }
-            if let Some(icon) = &tray_icon {
-                let _ = icon.set_tooltip(Some(tray_tooltip(&hotkeys.errors)));
-            }
+            tray_sync = true;
         }
         if input.recording != previous_input.recording {
             trigger_handle.set_suspended(input.recording);
@@ -637,13 +636,19 @@ pub fn run(
             trigger_handle.update_config(input.trigger_config(&settings));
             tray_sync = true;
         }
-        if tray_sync && let Ok(mut shared) = tray_state.lock() {
-            *shared = build_tray_state(
+        if tray_sync {
+            let next = build_tray_state(
                 &settings,
                 &hotkeys,
                 app::tray_update_label(&update_state),
                 input,
             );
+            if let Some(tray) = &mut tray_icon {
+                tray.sync(tray_dark, &next, &update_state);
+            }
+            if let Ok(mut shared) = tray_state.lock() {
+                *shared = next;
+            }
         }
         if let Some(host) = &mut ui_host
             && host.ready
@@ -976,37 +981,6 @@ fn install_tray_events(tray_tx: EventSender, state: Arc<Mutex<TrayMenuState>>, p
         }
         _ => {}
     }));
-}
-
-fn load_tray_icon(dark: bool) -> Option<tray_icon::Icon> {
-    let bytes: &[u8] = if dark {
-        include_bytes!("../assets/tray-dark.png")
-    } else {
-        include_bytes!("../assets/tray-light.png")
-    };
-    let image = image::load_from_memory(bytes)
-        .ok()?
-        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    tray_icon::Icon::from_rgba(image.into_raw(), width, height).ok()
-}
-
-fn tray_tooltip(errors: &[String]) -> String {
-    if let Some(error) = errors.first() {
-        format!("Glosyn v{} — 桌面翻译\n{error}", env!("CARGO_PKG_VERSION"))
-    } else {
-        format!("Glosyn v{} — 桌面翻译", env!("CARGO_PKG_VERSION"))
-    }
-}
-
-fn build_tray(errors: &[String], dark: bool) -> Option<TrayIcon> {
-    TrayIconBuilder::new()
-        .with_tooltip(tray_tooltip(errors))
-        .with_icon(load_tray_icon(dark)?)
-        .with_menu_on_left_click(false)
-        .build()
-        .ok()
 }
 
 struct Job(OwnedHandle);
