@@ -1,5 +1,6 @@
 use super::*;
 use crate::{config, languages, translate};
+use gpui_kit::component::scroll::ScrollableElement;
 
 const EXAMPLE_QUERY: &str = "ephemeral";
 fn onboarding_visible(settings: &config::Settings) -> bool {
@@ -295,6 +296,11 @@ fn cheatsheet_groups(settings: &config::Settings) -> Vec<ShortcutGroup> {
     }
     push_entry(
         &mut bubble,
+        vec!["Enter".into()],
+        "极简浮窗复制译文或润色结果",
+    );
+    push_entry(
+        &mut bubble,
         vec!["Tab".into()],
         "极简浮窗展开完整面板 / 切换替换目标",
     );
@@ -307,6 +313,7 @@ fn cheatsheet_groups(settings: &config::Settings) -> Vec<ShortcutGroup> {
         vec!["按住 Ctrl".into()],
         "截图框选时仅提取文字",
     );
+    push_entry(&mut capture, combo_keys("Alt+O"), "切换文本与原位叠字");
     push_combo(
         &mut capture,
         hotkeys,
@@ -349,8 +356,8 @@ fn cheatsheet_groups(settings: &config::Settings) -> Vec<ShortcutGroup> {
 
 fn keycap(label: &str, cx: &App) -> Div {
     div()
-        .h(px(21.))
-        .min_w(px(21.))
+        .h(rems(1.5))
+        .min_w(rems(1.5))
         .px(px(5.))
         .flex()
         .items_center()
@@ -369,7 +376,7 @@ fn keycap(label: &str, cx: &App) -> Div {
 
 fn shortcut_entry_view(entry: &ShortcutEntry, cx: &App) -> Div {
     let mut keys = h_flex()
-        .w(px(112.))
+        .w(rems(8.))
         .flex_shrink_0()
         .flex_wrap()
         .justify_end()
@@ -377,17 +384,17 @@ fn shortcut_entry_view(entry: &ShortcutEntry, cx: &App) -> Div {
     for key in &entry.keys {
         keys = keys.child(keycap(key, cx));
     }
-    h_flex().min_w_0().gap_2().child(keys).child(
+    h_flex().w_full().min_w_0().gap_2().child(keys).child(
         div()
             .flex_1()
             .min_w_0()
-            .truncate()
+            .whitespace_normal()
             .text_sm()
             .child(entry.label),
     )
 }
 
-fn shortcut_group_view(group: &ShortcutGroup, cx: &App) -> Div {
+fn shortcut_group_view(group: &ShortcutGroup, two_columns: bool, cx: &App) -> Div {
     let column = |entries: &[ShortcutEntry]| {
         let mut column = v_flex().flex_1().min_w_0().gap_1();
         for entry in entries {
@@ -395,7 +402,11 @@ fn shortcut_group_view(group: &ShortcutGroup, cx: &App) -> Div {
         }
         column
     };
-    let split = group.entries.len().div_ceil(2);
+    let split = if two_columns {
+        group.entries.len().div_ceil(2)
+    } else {
+        group.entries.len()
+    };
     v_flex()
         .w_full()
         .gap_2()
@@ -412,44 +423,70 @@ fn shortcut_group_view(group: &ShortcutGroup, cx: &App) -> Div {
                 .items_start()
                 .gap_3()
                 .child(column(&group.entries[..split]))
-                .child(column(&group.entries[split..])),
+                .when(two_columns, |row| {
+                    row.child(column(&group.entries[split..]))
+                }),
         )
 }
 
 pub(super) fn shortcut_cheatsheet(
     m: &GlosynApp,
+    sheet: &ShortcutSheet,
+    viewport: gpui_kit::Size<Pixels>,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
-    let mut card = style::surface(cx)
+    let scale = m.active_ui_scale();
+    let width = (f32::from(viewport.width) - 16.).min(680. * scale);
+    let two_columns = width >= 614. * scale;
+    let height =
+        (f32::from(viewport.height) - 16.).min(if two_columns { 480. } else { 610. } * scale);
+    let mut content = v_flex().gap_3().px_3().py_2();
+    for group in cheatsheet_groups(&m.settings) {
+        if !group.entries.is_empty() {
+            content = content.child(shortcut_group_view(&group, two_columns, cx));
+        }
+    }
+    style::surface(cx)
         .flex()
         .flex_col()
-        .w(px(560.))
-        .max_w_full()
-        .gap_3()
-        .p_4()
+        .w(px(width))
+        .h(px(height))
+        .overflow_hidden()
         .shadow_sm()
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .child(title("快捷键速查").text_size(rems(1.08)))
+                .child(div().flex_1())
+                .child(
+                    tool("shortcut-cheatsheet-close", "x", "关闭快捷键速查")
+                        .track_focus(&sheet.close)
+                        .tooltip("关闭  Esc")
+                        .on_click(on_close),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("按 ? 或 Esc 关闭"),
+                        .id("shortcut-cheatsheet-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&sheet.scroll)
+                        .child(content),
                 )
-                .child(div().flex_1())
-                .child(tool("shortcut-cheatsheet-close", "x", "关闭").on_click(on_close)),
-        );
-    for group in cheatsheet_groups(&m.settings) {
-        if group.entries.is_empty() {
-            continue;
-        }
-        card = card.child(shortcut_group_view(&group, cx));
-    }
-    card
+                .vertical_scrollbar(&sheet.scroll),
+        )
 }
 
 #[cfg(test)]

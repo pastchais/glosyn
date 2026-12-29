@@ -823,8 +823,9 @@ fn draft_dot() -> Div {
 
 fn draft_label(label: &str, changed: bool) -> Div {
     row()
+        .min_w_0()
         .gap_2()
-        .child(label.to_owned())
+        .child(div().min_w_0().whitespace_normal().child(label.to_owned()))
         .when(changed, |row| row.child(draft_dot()))
 }
 
@@ -855,6 +856,7 @@ fn setting(label: &str, control: impl IntoElement) -> Div {
 fn draft_setting(label: &str, changed: bool, control: impl IntoElement) -> Div {
     row()
         .flex_wrap()
+        .gap_2()
         .justify_between()
         .min_h(px(48.))
         .py(px(10.))
@@ -906,6 +908,8 @@ fn segments<T: Copy + PartialEq + 'static>(
     cx: &App,
 ) -> Div {
     let mut strip = row()
+        .max_w_full()
+        .flex_wrap()
         .gap_0()
         .p(px(3.))
         .rounded(px(8.))
@@ -927,6 +931,8 @@ fn segments<T: Copy + PartialEq + 'static>(
         strip = strip.child(
             command((id, i), label)
                 .custom(variant)
+                .toggled(active)
+                .flex_shrink_0()
                 .px_2()
                 .h(px(28.))
                 .when(active, |b| {
@@ -1490,6 +1496,19 @@ impl Panel {
         }
     }
 
+    fn select_scenario(&mut self, scenario: Scenario, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_general_scenario(scenario);
+        self.model.update(cx, |model, _| {
+            if let Some(settings) = &mut model.settings_ui {
+                settings.tab = scenario.tab();
+                settings.recording = None;
+            }
+        });
+        self.clear_search(window, cx);
+        self.control_focus(scenario.label().into(), cx)
+            .focus(window, cx);
+    }
+
     fn target_row(
         &self,
         row: Div,
@@ -1579,7 +1598,7 @@ impl Panel {
             .iter()
             .any(|context| context.contains("PopupMenu"));
         let blocked = !in_settings
-            || self.show_cheatsheet
+            || self.cheatsheet.is_some()
             || recording
             || menu_open
             || window.has_active_dialog(cx);
@@ -1748,6 +1767,14 @@ impl Panel {
         }
         let scale = model.read(cx).active_ui_scale();
         let narrow = window.viewport_size().width < px(610. * scale);
+        let tight = window.viewport_size().width < px(405. * scale);
+        let search_width = if tight {
+            96.
+        } else if narrow {
+            150.
+        } else {
+            268.
+        };
         let general_scenario = self.current_general_scenario();
         let active_scenario = Scenario::from_tab(s.tab, general_scenario);
         let search_value = self
@@ -1760,6 +1787,10 @@ impl Panel {
         let scroll_slot = view_scroll_slot(active_scenario, searching);
         let scroll = self.scroll_handle_for(scroll_slot);
         let mut tabs = v_flex()
+            .id("settings-sidebar")
+            .role(Role::TabList)
+            .aria_label("设置分类")
+            .aria_orientation(Orientation::Vertical)
             .w(px(if narrow { 52. } else { 192. } * scale))
             .h_full()
             .flex_shrink_0()
@@ -1780,15 +1811,24 @@ impl Panel {
                     })
                     .window_control_area(WindowControlArea::Drag),
             );
-        for scenario in Scenario::SIDEBAR {
+        for (index, scenario) in Scenario::SIDEBAR.into_iter().enumerate() {
             if scenario == Scenario::Hotkeys {
                 tabs = tabs.child(div().flex_1().window_control_area(WindowControlArea::Drag));
             }
             let active = scenario == active_scenario;
             let label = scenario.label();
+            let focus = self.control_focus(label.into(), cx).tab_stop(true);
+            let ring = cx.theme().ring;
             tabs = tabs.child(
                 row()
                     .id(label)
+                    .role(Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .track_focus(&focus)
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(move |style| style.border_color(ring))
                     .h(px(34.))
                     .rounded(px(8.))
                     .cursor_pointer()
@@ -1829,22 +1869,27 @@ impl Panel {
                                 .bg(cx.theme().secondary)
                                 .text_xs()
                                 .font_family("Consolas")
-                                .child(format!(
-                                    "{}/{}",
-                                    s.draft.services.enabled.len(),
-                                    s.draft.services.order.len()
-                                )),
+                                .child(s.draft.services.enabled.len().to_string()),
                         )
                     })
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers != Modifiers::default() {
+                            return;
+                        }
+                        let count = Scenario::SIDEBAR.len();
+                        let next = match event.keystroke.key.as_str() {
+                            "up" => (index + count - 1) % count,
+                            "down" => (index + 1) % count,
+                            "home" => 0,
+                            "end" => count - 1,
+                            _ => return,
+                        };
+                        this.select_scenario(Scenario::SIDEBAR[next], window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_general_scenario(scenario);
-                        this.model.update(cx, |m, _| {
-                            if let Some(s) = &mut m.settings_ui {
-                                s.tab = scenario.tab();
-                                s.recording = None;
-                            }
-                        });
-                        this.clear_search(window, cx);
+                        this.select_scenario(scenario, window, cx);
                     })),
             );
         }
@@ -1869,7 +1914,7 @@ impl Panel {
         let search_input = self.field(
             "settings-search".into(),
             search_value.clone(),
-            FieldKind::Text("搜索所有设置（Ctrl+K 或 / 聚焦）"),
+            FieldKind::Text("搜索设置"),
             window,
             cx,
             |_, _| {},
@@ -1944,10 +1989,10 @@ impl Panel {
                 .min_w_0()
                 .child(
                     row()
-                        .pl(px(24.))
+                        .pl(px(if narrow { 14. } else { 24. }))
                         .pr_3()
                         .flex_shrink_0()
-                        .gap_1()
+                        .gap(px(if tight { 2. } else { 4. }))
                         .border_b_1()
                         .border_color(cx.theme().border)
                         .child(
@@ -1961,16 +2006,26 @@ impl Panel {
                                         .min_w_0()
                                         .truncate()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_size(px(16.5 * scale))
+                                        .text_size(px(if tight { 13.5 } else { 16.5 } * scale))
                                         .child(heading),
                                 ),
                         )
                         .child(
                             row()
                                 .gap_1()
-                                .w(px(if narrow { 150. } else { 268. }))
+                                .w(px(search_width))
                                 .mr_1()
-                                .child(div().flex_1().min_w_0().child(search_input))
+                                .child(
+                                    div()
+                                        .id("settings-search-hint")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("搜索所有设置  Ctrl+K 或 /")
+                                                .build(window, cx)
+                                        })
+                                        .child(search_input),
+                                )
                                 .when(!search_value.is_empty(), |r| {
                                     r.child(
                                         tool("settings-search-clear", "x", "清除搜索").on_click(
@@ -2486,19 +2541,29 @@ impl Panel {
         let d = &s.draft;
         let mut rows = Vec::new();
         if search_hit(query, "capture.minimal") {
-            rows.push(instant_toggle(
-                &m,
-                "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
-                d.screenshot_minimal(),
-                |s, v| s.ocr_minimal = Some(v),
+            rows.push(setting(
+                "截图翻译使用极简浮窗",
+                instant_switch(
+                    &m,
+                    "capture-minimal",
+                    "截图翻译使用极简浮窗（Ctrl 框选仅取字）",
+                    d.screenshot_minimal(),
+                    |settings, enabled| settings.ocr_minimal = Some(enabled),
+                )
+                .tooltip("按住 Ctrl 框选，仅提取文字"),
             ));
         }
         if search_hit(query, "capture.overlay") {
-            rows.push(instant_toggle(
-                &m,
-                "截图翻译后自动显示原位叠字（Alt+O 切换）",
-                d.snip_overlay_default,
-                |settings, enabled| settings.snip_overlay_default = enabled,
+            rows.push(setting(
+                "自动显示原位叠字",
+                instant_switch(
+                    &m,
+                    "capture-overlay",
+                    "截图翻译后自动显示原位叠字（Alt+O 切换）",
+                    d.snip_overlay_default,
+                    |settings, enabled| settings.snip_overlay_default = enabled,
+                )
+                .tooltip("截图翻译后按 Alt+O 切换文本与叠字"),
             ));
         }
         if search_hit(query, "capture.language") {
@@ -3829,6 +3894,7 @@ impl Panel {
         }
         let scroll = scroll.clone();
         let network = s.proxy_status.clone();
+        let compact = w.viewport_size().width < px(690. * model.read(cx).active_ui_scale());
         let menu_model = model.clone();
         let searching = !query.trim().is_empty();
         let mut body = page().gap_2();
@@ -4043,6 +4109,7 @@ impl Panel {
                     .to_owned()
             });
             let line = row()
+                .min_w_0()
                 .min_h(px(45.))
                 .child(
                     div()
@@ -4084,8 +4151,12 @@ impl Panel {
                     )
                 })
                 .child(
-                    command(format!("expand-{id}"), svc.label(list).to_owned())
+                    command(format!("expand-{id}"), label.to_owned())
                         .ghost()
+                        .min_w_0()
+                        .flex_shrink_1()
+                        .max_w(relative(if compact { 0.6 } else { 0.35 }))
+                        .tooltip(label.to_owned())
                         .on_click(edit(&model, move |s| {
                             s.expanded = if s.expanded == Some(svc) {
                                 None
@@ -4093,7 +4164,10 @@ impl Panel {
                                 Some(svc)
                             }
                         })),
-                )
+                );
+            let details = row()
+                .min_w_0()
+                .flex_wrap()
                 .child(
                     row()
                         .flex_shrink_0()
@@ -4109,7 +4183,7 @@ impl Panel {
                                     })),
                             )
                         })
-                        .when(!needs_config, |row| {
+                        .when(!needs_config || (compact && !on), |row| {
                             row.child(
                                 div()
                                     .text_xs()
@@ -4163,7 +4237,10 @@ impl Panel {
                             .child(style::dot(color))
                             .child(label),
                     )
-                })
+                });
+            let controls = row()
+                .flex_shrink_0()
+                .gap_0()
                 .child(
                     tool(format!("up-{id}"), "arrow-up", "上移")
                         .disabled(index == 0)
@@ -4196,7 +4273,12 @@ impl Panel {
                         }
                     })),
                 );
-            card = card.child(line);
+            let details = details.child(controls);
+            card = if compact {
+                card.child(line).child(details.pb_1())
+            } else {
+                card.child(line.child(details.flex_1()))
+            };
             if s.expanded != Some(svc) {
                 let target = drop_target(card).into_any_element();
                 if on {
@@ -4868,12 +4950,14 @@ impl Panel {
     ) -> (Div, usize) {
         let m = self.model.clone();
         let u = &s.draft.update;
-        let version = format!(
-            "v{} ({})  /  Windows {}  /  MIT License",
+        let compact = w.viewport_size().width < px(510. * m.read(cx).active_ui_scale());
+        let build = format!(
+            "v{} ({})",
             updater::current_version(),
-            env!("GLOSYN_GIT_HASH"),
-            std::env::consts::ARCH
+            env!("GLOSYN_GIT_HASH")
         );
+        let platform = format!("Windows {}  /  MIT License", std::env::consts::ARCH);
+        let version = format!("{build}  /  {platform}");
         let brand = v_flex()
             .items_center()
             .gap_1()
@@ -4882,12 +4966,20 @@ impl Panel {
             .child(
                 self.copy_label_button(
                     "version".into(),
-                    version.clone(),
+                    if compact { build } else { version.clone() },
                     move |model, button| model.copy_text(&version, Some(button)),
                     cx,
                 )
                 .tooltip("复制版本信息"),
-            );
+            )
+            .when(compact, |brand| {
+                brand.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(platform),
+                )
+            });
         let preset = config::UPDATE_MIRROR_PRESETS
             .iter()
             .find(|(v, _)| u.mirror.eq_ignore_ascii_case(v));
@@ -5271,6 +5363,7 @@ impl Panel {
             shown += 1;
             body = body.child(brand).child(
                 row()
+                    .flex_wrap()
                     .child(
                         command("whats-new", "查看本版更新内容")
                             .on_click(action(&m, GlosynApp::open_whats_new)),
@@ -5301,6 +5394,7 @@ impl Panel {
         if show_brand {
             body = body.child(
                 row()
+                    .flex_wrap()
                     .child(
                         command("project", "GitHub 项目")
                             .disabled(m.read(cx).local_only())
@@ -5316,6 +5410,7 @@ impl Panel {
                     .child(div().flex_1())
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("GPUI Kit · {}", env!("GLOSYN_RUSTC_VER"))),
@@ -5587,6 +5682,61 @@ mod tests {
         }
         assert_eq!(super::ui_scale_label(1.22), "界面字号缩放（当前 122%）");
         assert_eq!(super::ui_scale_label(0.92), "界面字号缩放（当前 92%）");
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_settings_sidebar_exposes_every_page_and_accepts_keyboard_navigation() {
+        use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+        run_hidden_panel(
+            |app| app.open_settings(),
+            |model, panel, handle, cx| {
+                for width in [420., 860.] {
+                    let tree = draw_hidden_panel(handle, width, 530., cx);
+                    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+                    let nodes = tree["nodes"].as_object().unwrap();
+                    for page in Scenario::SIDEBAR {
+                        assert!(
+                            nodes.values().any(|node| {
+                                node["aria"]["role"] == "Tab"
+                                    && node["aria"]["label"] == page.label()
+                            }),
+                            "missing sidebar page: {page:?}"
+                        );
+                    }
+                    handle
+                        .update(cx, |_, window, app| {
+                            for _ in 0..32 {
+                                press_hidden_key("tab", window, app);
+                                let tree: serde_json::Value =
+                                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap())
+                                        .unwrap();
+                                let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+                                if tree["nodes"][focus]["aria"]["label"] == "翻译引擎" {
+                                    press_hidden_key("enter", window, app);
+                                    assert!(
+                                        model.read(app).settings_ui.as_ref().unwrap().tab
+                                            == SettingsTab::Services
+                                    );
+                                    press_hidden_key("down", window, app);
+                                    return;
+                                }
+                            }
+                            panic!("Tab never reached engine settings");
+                        })
+                        .unwrap();
+                    let tree = draw_hidden_panel(handle, width, 530., cx);
+                    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+                    let focus = tree["gpui_focus"].as_str().unwrap();
+                    assert_eq!(tree["nodes"][focus]["aria"]["label"], "截图与 OCR");
+                    assert_eq!(tree["nodes"][focus]["aria"]["selected"], true);
+                    assert_eq!(panel.read(cx).settings_scenario, Scenario::CaptureOcr);
+                    assert!(
+                        model.read(cx).settings_ui.as_ref().unwrap().tab == SettingsTab::General
+                    );
+                }
+            },
+        );
     }
 
     #[test]

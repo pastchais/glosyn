@@ -926,27 +926,31 @@ struct SavedFormat {
 // Each handle is a private, unlocked copy. Ownership moves to one thread at a time.
 unsafe impl Send for SavedFormat {}
 
-static RECOVERY: std::sync::Mutex<Option<Backup>> = std::sync::Mutex::new(None);
+static RECOVERY: std::sync::RwLock<Option<std::sync::Mutex<Backup>>> = std::sync::RwLock::new(None);
 static CLIPBOARD_CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn has_backup() -> bool {
-    RECOVERY.try_lock().map_or(true, |slot| slot.is_some())
+    RECOVERY.try_read().map_or(true, |slot| slot.is_some())
 }
 
 pub fn discard_backup() {
-    *RECOVERY.lock().expect("clipboard recovery") = None;
+    *RECOVERY.write().expect("clipboard recovery") = None;
 }
 
 pub fn recover_backup(owner: isize, expected: ClipboardStamp) -> Result<(), String> {
-    let mut slot = RECOVERY.lock().expect("clipboard recovery");
-    let backup = slot.as_ref().ok_or("没有待恢复的剪贴板备份")?;
+    let mut slot = RECOVERY.write().expect("clipboard recovery");
+    let backup = slot
+        .as_mut()
+        .ok_or("没有待恢复的剪贴板备份")?
+        .get_mut()
+        .expect("exclusive clipboard backup");
     restore_clipboard(backup, expected, HWND(owner as *mut _))?;
     *slot = None;
     Ok(())
 }
 
 fn keep_backup(backup: Backup, reason: &str) -> String {
-    *RECOVERY.lock().expect("clipboard recovery") = Some(backup);
+    *RECOVERY.write().expect("clipboard recovery") = Some(std::sync::Mutex::new(backup));
     format!("{reason} 划词前的剪贴板已备份，可在面板中恢复。")
 }
 
@@ -2288,6 +2292,19 @@ pub(crate) fn with_busy_clipboard<T>(attempt: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_backup_checks_do_not_block_each_other_or_allow_writes_during_recovery() {
+        if !private_clipboard_process() {
+            return;
+        }
+        let reader = RECOVERY.read().unwrap();
+        assert!(reader.is_none());
+        assert!(!has_backup());
+        drop(reader);
+        let _restoring = RECOVERY.write().unwrap();
+        assert!(has_backup());
+    }
 
     pub(super) fn private_clipboard_process() -> bool {
         use windows::Win32::Foundation::GENERIC_ALL;

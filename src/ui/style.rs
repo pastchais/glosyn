@@ -24,6 +24,7 @@ gpui_kit::assets::icon_assets!(
         GripVertical,
         Square,
         Copy,
+        Image,
         Check,
         Eye,
         Trash,
@@ -341,6 +342,19 @@ mod tests {
     use super::{
         BackdropStyle, Rgba, backdrop_color, sidebar_color, surface_color, text_colors, well_color,
     };
+
+    #[test]
+    fn snip_copy_icons_load_from_the_application_assets() {
+        use gpui_kit::AssetSource;
+        for icon in ["copy", "image", "check"] {
+            let path = format!("icons/{icon}.svg");
+            let svg = super::Assets.load(&path).unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&svg).unwrap().contains("<svg"),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn light_theme_preserves_warm_paper_surfaces_and_ink() {

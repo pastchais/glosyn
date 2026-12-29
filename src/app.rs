@@ -369,6 +369,9 @@ impl BadgeState {
 #[derive(Default)]
 pub struct MinimalState {
     pub ocr_text: Option<String>,
+    pub source_expanded: bool,
+    back_translation: Option<replacement::BackTranslation>,
+    saved_polish: Option<replacement::SelectionVariant>,
     pub error: Option<String>,
     retry: MinimalRetry,
     pub loading: bool,
@@ -879,7 +882,6 @@ struct SelectionWriteTarget {
     run_id: u64,
     source: String,
     target: Option<selection::replacement::Target>,
-    write_allowed: bool,
     writing: bool,
 }
 
@@ -1830,13 +1832,6 @@ impl GlosynApp {
         }
         let scene = self.bubble.active_scene.as_ref()?;
         let mut changes = self.scene_changes();
-        if !self.replacing() {
-            match scene.replacement_policy {
-                config::ReplacementPolicy::Auto => {}
-                config::ReplacementPolicy::CopyOnly => changes.push("仅复制".into()),
-                config::ReplacementPolicy::AlwaysPreview => changes.push("总是预览".into()),
-            }
-        }
         if changes.is_empty() {
             return None;
         }
@@ -1917,6 +1912,13 @@ impl GlosynApp {
 
     pub fn minimal_width(&self) -> f32 {
         (MINIMAL_WIDTH * self.active_ui_scale()).round()
+    }
+
+    pub(crate) fn has_minimal_source(&self) -> bool {
+        self.mode == Mode::Minimal
+            && !self.bubble.source.is_empty()
+            && self.minimal.ocr_text.is_none()
+            && !self.minimal.recognizing
     }
 
     pub fn max_bubble_height(&self) -> f32 {
@@ -2007,7 +2009,42 @@ impl GlosynApp {
         !self.bubble.local_ocr && !self.bubble.source.trim().is_empty()
     }
 
+    fn can_retranslate_capture(&self) -> bool {
+        !self.replacing()
+            && !self.local_only()
+            && !self.bubble.dirty
+            && !self.bubble.composing
+            && self.can_resubmit_source()
+            && (self.has_minimal_source()
+                || self.has_selection_write_target()
+                || (self.mode == Mode::Bubble
+                    && self.bubble.from_ocr
+                    && self.snip.overlay.is_some()))
+    }
+
+    fn retranslate_capture(&mut self, source: String, target: String, manual_target: bool) -> bool {
+        if !self.begin_translation() {
+            return false;
+        }
+        self.bubble.source_lang = source;
+        self.bubble.target_lang_manual = manual_target;
+        if self.bubble.from_ocr {
+            self.change_snip_target(&target);
+        } else {
+            self.change_translation_direction(target, TranslationIntent::Submit);
+        }
+        true
+    }
+
     pub fn set_source_language(&mut self, language: &str) {
+        if self.can_retranslate_capture() {
+            self.retranslate_capture(
+                language.into(),
+                self.bubble.target_lang.clone(),
+                self.bubble.target_lang_manual,
+            );
+            return;
+        }
         if !self.prepare_translation_change() {
             return;
         }
@@ -2019,6 +2056,10 @@ impl GlosynApp {
 
     pub fn set_target_language(&mut self, language: &str) {
         if self.replacement_writing() {
+            return;
+        }
+        if self.can_retranslate_capture() {
+            self.retranslate_capture(self.bubble.source_lang.clone(), language.into(), true);
             return;
         }
         if !self.prepare_translation_change() {
@@ -2056,6 +2097,9 @@ impl GlosynApp {
         let Some(target) = self.swappable_source().map(str::to_owned) else {
             return false;
         };
+        if self.can_retranslate_capture() {
+            return self.retranslate_capture(self.bubble.target_lang.clone(), target, true);
+        }
         if !self.prepare_translation_change() {
             return false;
         }
@@ -2305,14 +2349,7 @@ impl GlosynApp {
         {
             return;
         }
-        if self.local_only()
-            || (intent == SelectionIntent::Translate
-                && (selection.cursor.is_none() || self.settings.selection_toolbar.micro_icon))
-        {
-            self.start_selection_capture(selection.source_hwnd, Some(selection));
-        } else {
-            self.capture_replacement_from(selection.source_hwnd, Some(selection), intent);
-        }
+        self.start_selection_capture(selection.source_hwnd, Some(selection), intent);
     }
 
     pub fn clear_bubble(&mut self) {
@@ -2960,11 +2997,27 @@ impl GlosynApp {
         }
     }
 
-    pub fn copy_ocr_text(&mut self) -> bool {
-        let Some(text) = self.minimal.ocr_text.clone() else {
+    pub(crate) fn minimal_source_copy_id(&self) -> Option<&'static str> {
+        if self.mode == Mode::Minimal && self.minimal.ocr_text.is_some() {
+            return Some("ocr-copy");
+        }
+        (self.has_minimal_source()
+            && (self.local_only() || self.bubble.from_ocr)
+            && self.primary_card().is_none())
+        .then_some("minimal-source-copy")
+    }
+
+    pub(crate) fn copy_minimal_source(&mut self) -> bool {
+        let Some(button) = self.minimal_source_copy_id() else {
             return false;
         };
-        self.copy_text(&text, Some("ocr-copy"))
+        let text = self
+            .minimal
+            .ocr_text
+            .as_ref()
+            .unwrap_or(&self.bubble.source)
+            .clone();
+        self.copy_text(&text, Some(button))
     }
 
     pub fn translate_ocr_text(&mut self) {
@@ -3591,12 +3644,14 @@ impl GlosynApp {
             let key = QueryKey::new(&req, service, &run_settings);
             if !force
                 && replacing
-                && let Some(restored) = self
+                && let Some((restored, was_selected)) = self
                     .replacement
                     .as_mut()
                     .and_then(|preview| preview.restore_variant(key, run_id))
             {
-                selected = Some(service);
+                if was_selected {
+                    selected = Some(service);
+                }
                 *card = restored;
                 online_cache_hit = true;
                 dispatched_online += 1;
@@ -4921,26 +4976,35 @@ impl GlosynApp {
                 "to_target": next_target,
             }),
         );
-        let replacing = self.replacing();
+        self.change_translation_direction(next_target, TranslationIntent::Reroute);
+        self.bubble.detected = detected;
+        true
+    }
+
+    fn change_translation_direction(&mut self, target: String, intent: TranslationIntent) {
+        let first_run = self.next_run_id;
+        let pending = if self.has_selection_write_target() {
+            self.selection_write_target.take()
+        } else {
+            None
+        };
         let preview = self.take_preview();
         if preview.is_some() && self.mode == Mode::Hidden {
             self.set_mode(Mode::Minimal);
         }
-        let text = self.bubble.source.clone();
-        let source_lang = self.bubble.source_lang.clone();
         self.translate_text(
-            text,
-            source_lang,
-            next_target,
-            TranslationIntent::Reroute,
+            self.bubble.source.clone(),
+            self.bubble.source_lang.clone(),
+            target,
+            intent,
             false,
-            replacing,
+            preview.is_some(),
         );
-        self.bubble.detected = detected;
         if let Some(preview) = preview {
             self.resume_preview(preview);
+        } else if let Some(pending) = pending {
+            self.bind_selection_target(first_run, pending.source, pending.target);
         }
-        true
     }
 
     fn merge_lexical(&mut self, mut entry: translate::DictionaryEntry, prefer_new: bool) {
@@ -5286,6 +5350,7 @@ impl GlosynApp {
 
     fn clear_translation_cache_memory(&mut self) {
         self.clear_replacement_back_translation();
+        self.minimal.saved_polish = None;
         if let Some(preview) = &mut self.replacement {
             preview.clear_variant();
         }
@@ -5546,12 +5611,7 @@ impl GlosynApp {
                     && !matches!(result, Err(selection::CaptureError::Cancelled))
             }
             AppEvent::ReplacementFinished { seq, .. } => {
-                *seq == self.capture_seq
-                    && (self.replacement_writing()
-                        || self
-                            .selection_write_target
-                            .as_ref()
-                            .is_some_and(|pending| pending.writing && pending.capture_seq == *seq))
+                *seq == self.capture_seq && self.replacement_writing()
             }
             AppEvent::SnipReady { seq, .. } => *seq == self.capture_seq,
             AppEvent::BackTranslation { seq, .. } => *seq == self.capture_seq,
@@ -5832,21 +5892,13 @@ impl GlosynApp {
                     _ if seq != self.capture_seq => (),
                     Ok(captured) => {
                         let source = captured.text.clone();
-                        let write_allowed = captured.warning.is_none() && !selection::has_backup();
+                        let first_run = self.next_run_id;
                         self.selection_write_target = None;
                         self.open_with_text(captured.text, self.settings.minimal_translation);
-                        if let (Some(target), Some(run)) = (target, self.active_run.as_ref()) {
-                            self.selection_write_target = Some(SelectionWriteTarget {
-                                capture_seq: self.capture_seq,
-                                run_id: run.id,
-                                source,
-                                target: Some(target),
-                                write_allowed,
-                                writing: false,
-                            });
-                        }
                         if let Some(warning) = captured.warning {
                             self.notify(warning, true);
+                        } else {
+                            self.bind_selection_target(first_run, source, target);
                         }
                     }
                     Err(selection::CaptureError::Failed(err)) => {
@@ -6117,7 +6169,11 @@ impl GlosynApp {
                 ResidentToUi::CaptureSelection(None) => self.capture_selection(),
                 ResidentToUi::CaptureSelection(Some(selection)) => {
                     if selection.is_current() {
-                        self.start_selection_capture(selection.source_hwnd, Some(selection));
+                        self.start_selection_capture(
+                            selection.source_hwnd,
+                            Some(selection),
+                            SelectionIntent::Translate,
+                        );
                     } else if selection.source_pid == std::process::id()
                         && selection.source_hwnd == platform::foreground_window()
                     {
@@ -6126,7 +6182,7 @@ impl GlosynApp {
                 }
                 ResidentToUi::ReplaceSelection(selection) => {
                     if selection.is_current() {
-                        self.capture_replacement_from(
+                        self.start_selection_capture(
                             selection.source_hwnd,
                             Some(selection),
                             SelectionIntent::Replace,
@@ -6444,7 +6500,7 @@ impl GlosynApp {
         if target == 0 || platform::window_process_id(target) == std::process::id() {
             target = self.previous_foreground;
         }
-        self.start_selection_capture(target, None);
+        self.start_selection_capture(target, None, SelectionIntent::Translate);
     }
 
     fn capture_selection_from(&mut self, source_hwnd: isize) {
@@ -6456,7 +6512,52 @@ impl GlosynApp {
         {
             return;
         }
-        self.start_selection_capture(source_hwnd, None);
+        self.start_selection_capture(source_hwnd, None, SelectionIntent::Translate);
+    }
+
+    fn bind_selection_target(
+        &mut self,
+        first_run: u64,
+        source: String,
+        target: Option<selection::replacement::Target>,
+    ) {
+        if let (Some(target), Some(run)) = (target, self.active_run.as_ref())
+            && run.id >= first_run
+            && run.source == source.trim()
+            && !selection::has_backup()
+            && !self.local_only()
+            && self.active_replacement_policy() != config::ReplacementPolicy::CopyOnly
+        {
+            self.selection_write_target = Some(SelectionWriteTarget {
+                capture_seq: self.capture_seq,
+                run_id: run.id,
+                source,
+                target: Some(target),
+                writing: false,
+            });
+        }
+    }
+
+    fn has_selection_write_target(&self) -> bool {
+        !self.quitting
+            && !self.local_only()
+            && !self.bubble.from_ocr
+            && self.active_replacement_policy() != config::ReplacementPolicy::CopyOnly
+            && matches!(self.mode, Mode::Bubble | Mode::Minimal)
+            && !self.bubble.dirty
+            && !self.bubble.composing
+            && !self.replacing()
+            && !self.clipboard_restoring
+            && self.selection_write_target.as_ref().is_some_and(|pending| {
+                pending.capture_seq == self.capture_seq
+                    && pending.target.is_some()
+                    && !pending.writing
+                    && pending.source.trim() == self.bubble.source.trim()
+                    && !selection::has_backup()
+                    && self.active_run.as_ref().is_some_and(|run| {
+                        run.id == pending.run_id && run.source == self.bubble.source
+                    })
+            })
     }
 
     pub fn can_replace_selection_candidate(
@@ -6465,37 +6566,16 @@ impl GlosynApp {
         run_id: u64,
         value: &str,
     ) -> bool {
-        !self.quitting
-            && !self.local_only()
-            && self.active_replacement_policy() != config::ReplacementPolicy::CopyOnly
-            && self.mode == Mode::Bubble
-            && !self.bubble.dirty
-            && !self.replacing()
-            && self.selection_write_target.as_ref().is_some_and(|pending| {
-                pending.capture_seq == self.capture_seq
-                    && pending.run_id == run_id
-                    && pending.target.is_some()
-                    && !pending.writing
-                    && pending.write_allowed
-                    && pending.source.trim() == self.bubble.source.trim()
-                    && !selection::has_backup()
-                    && self.active_run.as_ref().is_some_and(|run| run.id == run_id)
-                    && self.bubble.cards.iter().any(|card| {
-                        card.service == service
-                            && card.run_id == run_id
-                            && card.complete()
-                            && !card.is_suppressed()
-                    })
-                    && self
-                        .selection_candidate_text(service, run_id)
-                        .is_some_and(|candidate| candidate == value)
-            })
+        self.selection_replacement_candidate(service, run_id)
+            .as_deref()
+            == Some(value)
     }
 
     pub fn selection_replacement_candidate(&self, service: Service, run_id: u64) -> Option<String> {
-        let candidate = self.selection_candidate_text(service, run_id)?;
-        self.can_replace_selection_candidate(service, run_id, &candidate)
-            .then_some(candidate)
+        if !self.has_selection_write_target() {
+            return None;
+        }
+        self.selection_candidate_text(service, run_id)
     }
 
     pub fn replace_selection_candidate(&mut self, service: Service, run_id: u64, value: String) {
@@ -6505,9 +6585,6 @@ impl GlosynApp {
         let Some(mut pending) = self.selection_write_target.take() else {
             return;
         };
-        if pending.writing || !pending.write_allowed {
-            return;
-        }
         let Some(mut target) = pending.target.take() else {
             return;
         };
@@ -6592,7 +6669,22 @@ impl GlosynApp {
         });
     }
 
-    fn start_selection_capture(&mut self, target: isize, badge: Option<BadgeSelection>) {
+    fn start_selection_capture(
+        &mut self,
+        target: isize,
+        badge: Option<BadgeSelection>,
+        intent: SelectionIntent,
+    ) {
+        if self.replacement_writing() {
+            return;
+        }
+        let preview = intent != SelectionIntent::Translate && !self.local_only();
+        if preview {
+            if !trigger::window_allowed(&self.trigger_config(), target) {
+                return;
+            }
+            self.restore_focus = false;
+        }
         self.suspend_settings();
         let seq = self.next_capture_seq();
         self.badge_capture = badge.clone();
@@ -6618,6 +6710,15 @@ impl GlosynApp {
                 }
                 _ => selection::replacement::capture(target, clipboard_owner, epoch, &cancelled),
             };
+            if preview {
+                let _ = tx.send(AppEvent::ReplacementCaptured {
+                    seq,
+                    intent,
+                    result: captured,
+                });
+                wake_ctx.send();
+                return;
+            }
             let (result, write_target) = match captured {
                 Ok(captured) => {
                     let write_target = captured.target;
@@ -8513,11 +8614,17 @@ impl GlosynApp {
             self.last_focused = false;
             return;
         }
-        if !focused && self.last_focused && self.mode == Mode::Minimal && self.replacement.is_some()
-        {
-            self.blur_replacement();
-            self.last_focused = false;
-            return;
+        if !focused && self.last_focused {
+            if self.replacement_writing() {
+                self.last_focused = false;
+                return;
+            }
+            self.selection_write_target = None;
+            if self.mode == Mode::Minimal && self.replacing() {
+                self.blur_replacement();
+                self.last_focused = false;
+                return;
+            }
         }
         if focused {
             self.last_focused_at = Some(Instant::now());

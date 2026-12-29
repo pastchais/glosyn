@@ -46,7 +46,7 @@ pub struct Panel {
     model: Entity<GlosynApp>,
     mode: Mode,
     mini_drag_from_bar: bool,
-    show_cheatsheet: bool,
+    cheatsheet: Option<ShortcutSheet>,
     style_bar_expanded: bool,
     control_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     snip_edit: snip::SnipEdit,
@@ -84,6 +84,12 @@ pub struct Panel {
     flashcard: Option<bubble::FlashcardSession>,
     flashcard_run: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+struct ShortcutSheet {
+    return_to: FocusHandle,
+    close: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 struct SuggestionCache {
@@ -398,7 +404,7 @@ impl Panel {
             model,
             mode,
             mini_drag_from_bar: false,
-            show_cheatsheet: false,
+            cheatsheet: None,
             style_bar_expanded: false,
             control_focus: Default::default(),
             snip_edit: snip::SnipEdit::default(),
@@ -733,6 +739,8 @@ impl Panel {
             }
         }
         self.replacement_editor = None;
+        self.model
+            .update(cx, |model, _| model.finish_translation_tools());
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -844,8 +852,17 @@ impl Panel {
     }
 
     fn toggle_cheatsheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_cheatsheet = !self.show_cheatsheet;
-        self.focus.focus(window, cx);
+        if let Some(sheet) = self.cheatsheet.take() {
+            sheet.return_to.focus(window, cx);
+        } else {
+            let sheet = ShortcutSheet {
+                return_to: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+                close: cx.focus_handle(),
+                scroll: ScrollHandle::new(),
+            };
+            sheet.close.focus(window, cx);
+            self.cheatsheet = Some(sheet);
+        }
         cx.notify();
     }
 
@@ -856,7 +873,7 @@ impl Panel {
             .px_0()
             .accessibility_label("快捷键速查")
             .tooltip("快捷键速查  Shift + /")
-            .aria_expanded(self.show_cheatsheet)
+            .aria_expanded(self.cheatsheet.is_some())
             .on_click(cx.listener(|panel, _, window, cx| panel.toggle_cheatsheet(window, cx)))
     }
 
@@ -1059,7 +1076,7 @@ impl Panel {
     }
 
     fn cycle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_cheatsheet
+        if self.cheatsheet.is_some()
             || window.has_active_dialog(cx)
             || event.modifiers != Modifiers::default()
         {
@@ -1120,8 +1137,29 @@ impl Panel {
             cx.stop_propagation();
             return;
         }
-        if self.show_cheatsheet && key.key == "escape" {
-            self.toggle_cheatsheet(window, cx);
+        if let Some(sheet) = &self.cheatsheet {
+            if matches!(key.key.as_str(), "escape" | "enter" | "space")
+                || cheatsheet_shortcut(self.mode, key, false)
+            {
+                self.toggle_cheatsheet(window, cx);
+            } else {
+                let scroll = &sheet.scroll;
+                let offset = scroll.offset().y;
+                let page = scroll.bounds().size.height;
+                let end = -scroll.max_offset().y;
+                let next = match key.key.as_str() {
+                    "up" => offset + px(32.),
+                    "down" => offset - px(32.),
+                    "pageup" => offset + page,
+                    "pagedown" => offset - page,
+                    "home" => px(0.),
+                    "end" => end,
+                    _ => offset,
+                };
+                scroll.set_offset(point(px(0.), next.clamp(end, px(0.))));
+                sheet.close.focus(window, cx);
+                cx.notify();
+            }
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1162,7 +1200,7 @@ impl Panel {
             cx.stop_propagation();
             return;
         }
-        if event.input_preference == InputPreference::CharacterInput || self.show_cheatsheet {
+        if event.input_preference == InputPreference::CharacterInput {
             return;
         }
         if matches!(key.key.as_str(), "enter" | "escape" | "up" | "down" | "tab")
@@ -1214,7 +1252,7 @@ impl Panel {
             .iter()
             .any(|context| context.contains("PopupMenu"))
             || (self.mode == Mode::Minimal
-                && self.model.read(cx).replacing()
+                && key.key != "escape"
                 && !self.focus.is_focused(window)))
         {
             return;
@@ -1493,7 +1531,9 @@ impl Panel {
                 && key.modifiers == Modifiers::default()
             {
                 if m.replacing() {
-                    m.toggle_replacement_target();
+                    if !m.toggle_replacement_target() {
+                        return false;
+                    }
                 } else if !m.minimal.loading && !m.minimal.recognizing {
                     m.expand_minimal_to_bubble();
                 } else {
@@ -1517,9 +1557,11 @@ impl Panel {
             {
                 if m.replacing() {
                     m.accept_replacement();
-                } else if m.minimal.ocr_text.is_some() {
-                    m.copy_ocr_text();
-                } else {
+                } else if m.minimal_source_copy_id().is_some() {
+                    m.copy_minimal_source();
+                } else if let Some(service) = bubble::primary_copy_service(m) {
+                    copy_result_card(m, service);
+                } else if !m.has_minimal_source() && !m.minimal.recognizing {
                     m.expand_minimal_to_bubble();
                 }
             } else if let Some(handled) = combo.as_deref().and_then(|c| user_hotkey(m, c)) {
@@ -1713,10 +1755,8 @@ fn copy_result_card(model: &mut GlosynApp, service: crate::translate::Service) -
                 Some("minimal-copy".to_owned())
             } else if model.replacement_bilingual() {
                 None
-            } else if model.replacement_copy_only() {
-                Some("confirm-replace".to_owned())
             } else {
-                Some("replace-copy".to_owned())
+                Some("confirm-replace".to_owned())
             }
         }
         _ => None,
@@ -1846,8 +1886,8 @@ pub(crate) fn user_hotkey(m: &mut GlosynApp, combo: &str) -> Option<bool> {
         return Some(true);
     }
 
-    if primary && m.mode == Mode::Minimal && m.minimal.ocr_text.is_some() {
-        m.copy_ocr_text();
+    if primary && m.minimal_source_copy_id().is_some() {
+        m.copy_minimal_source();
         return Some(true);
     }
     let service = if primary {
@@ -2142,7 +2182,9 @@ impl Render for Panel {
             }
         }
         if let Some(image) = self.model.read(cx).snip_overlay_image() {
-            return self.snip_overlay(image, cx).track_focus(&self.focus);
+            return self
+                .snip_overlay(image, window, cx)
+                .track_focus(&self.focus);
         }
         let inner = match mode {
             Mode::Settings => self.settings(window, cx).into_any_element(),
@@ -2207,7 +2249,7 @@ impl Render for Panel {
                     },
                 )));
         }
-        if self.show_cheatsheet {
+        if let Some(sheet) = &self.cheatsheet {
             let close_scrim = cx
                 .listener(|panel, _: &ClickEvent, window, cx| panel.toggle_cheatsheet(window, cx));
             let close_button = cx
@@ -2217,19 +2259,23 @@ impl Render for Panel {
                     .id("shortcut-cheatsheet-scrim")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p_4()
                     .bg(rgba(0x00000055))
                     .on_click(close_scrim)
                     .child(
                         div()
                             .id("shortcut-cheatsheet-card")
+                            .role(Role::Dialog)
+                            .aria_label("快捷键速查")
                             .max_w_full()
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(onboarding::shortcut_cheatsheet(
                                 self.model.read(cx),
+                                sheet,
+                                window.viewport_size(),
                                 close_button,
                                 cx,
                             )),
@@ -2247,6 +2293,43 @@ mod tests {
     };
     use crate::config;
     use crate::translate::{DictionaryEntry, Service};
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_shortcut_sheet_keeps_keyboard_focus_in_a_short_window() {
+        use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+        run_hidden_panel(
+            |app| app.set_mode(super::Mode::Minimal),
+            |_, panel, handle, cx| {
+                draw_hidden_panel(handle, 420., 164., cx);
+                handle
+                    .update(cx, |_, window, app| {
+                        assert!(panel.read(app).focus.is_focused(window));
+                        press_hidden_key("shift-/", window, app);
+                    })
+                    .unwrap();
+                let tree = draw_hidden_panel(handle, 420., 164., cx);
+                let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+                let focus = tree["gpui_focus"].as_str().unwrap();
+                assert_eq!(tree["nodes"][focus]["aria"]["label"], "关闭快捷键速查");
+                handle
+                    .update(cx, |_, window, app| {
+                        let close = window.focused(app).unwrap();
+                        press_hidden_key("tab", window, app);
+                        assert!(close.is_focused(window));
+                        press_hidden_key("end", window, app);
+                        let scroll = panel.read(app).cheatsheet.as_ref().unwrap().scroll.clone();
+                        assert!(scroll.max_offset().y > gpui_kit::px(0.));
+                        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+                        press_hidden_key("home", window, app);
+                        assert_eq!(scroll.offset().y, gpui_kit::px(0.));
+                        press_hidden_key("escape", window, app);
+                        assert!(panel.read(app).focus.is_focused(window));
+                    })
+                    .unwrap();
+            },
+        );
+    }
 
     #[test]
     fn replacement_editor_keys_only_finish_or_discard_the_candidate() {

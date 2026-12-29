@@ -1,7 +1,6 @@
 use super::*;
 
-pub(crate) const LOCAL_LOOKUP_MISS: &str =
-    "本机词典未收录。可查中英文单词、复制原文、截图提字或转换命名。";
+pub(crate) const LOCAL_LOOKUP_MISS: &str = "本机词典未收录。试试单个中文词或英文单词。";
 
 impl GlosynApp {
     pub(crate) fn local_only(&self) -> bool {

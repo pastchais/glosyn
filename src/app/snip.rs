@@ -97,6 +97,28 @@ impl GlosynApp {
         });
     }
 
+    pub(super) fn change_snip_target(&mut self, language: &str) {
+        let overlay = self.snip.overlay.take().filter(|overlay| {
+            overlay.preview.is_none()
+                && self
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.id == overlay.run_id && run.source == self.bubble.source)
+        });
+        self.change_translation_direction(language.to_owned(), TranslationIntent::Submit);
+        if let (Some(mut overlay), Some(run)) = (overlay, &self.active_run)
+            && run
+                .request
+                .text
+                .split_whitespace()
+                .eq(run.source.split_whitespace())
+        {
+            overlay.run_id = run.id;
+            overlay.composing = false;
+            self.snip.overlay = Some(overlay);
+        }
+    }
+
     fn snip_card(&self) -> Option<&CardState> {
         let overlay = self.snip.overlay.as_ref()?;
         let run = self.active_run.as_ref()?;
@@ -519,6 +541,113 @@ mod tests {
         app.selection_cancel = None;
         app.clipboard_restoring = true;
         assert!(app.snip_copy_allowed().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_compact_ocr_and_private_lookup_keep_their_own_actions() {
+        use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+        run_hidden_panel(
+            |app| {
+                *app = overlay_app();
+                app.bubble.from_ocr = true;
+                app.bubble.detected = "en".into();
+                app.mode = Mode::Minimal;
+                app.minimal.service = Some(Service::Google);
+            },
+            |model, _, handle, cx| {
+                let screenshot = draw_hidden_panel(handle, 420., 192., cx);
+                for label in ["更多操作", "固定窗口", "关闭", "复制译文", "文本", "叠字"]
+                {
+                    assert!(screenshot.contains(label), "missing {label}");
+                }
+                assert!(!screenshot.contains("替换") && !screenshot.contains("收藏至生词本"));
+                model.update(cx, |app, cx| {
+                    assert!(app.try_clear_bubble());
+                    app.snip.text_only = true;
+                    app.handle_app_event(AppEvent::Ocr {
+                        seq: app.capture_seq,
+                        result: Ok("record".into()),
+                    });
+                    cx.notify();
+                });
+                let text = draw_hidden_panel(handle, 420., 160., cx);
+                for label in ["编辑原文", "翻译", "复制原文", "固定窗口", "关闭"] {
+                    assert!(text.contains(label), "missing {label}");
+                }
+                assert!(!text.contains("复制译文") && !text.contains("叠字"));
+                assert!(model.read(cx).active_run.is_none());
+                model.update(cx, |app, cx| {
+                    app.set_local_session(Some(uuid::Uuid::new_v4()));
+                    app.mode = Mode::Minimal;
+                    app.snip.text_only = true;
+                    app.handle_app_event(AppEvent::Ocr {
+                        seq: app.capture_seq,
+                        result: Ok("record".into()),
+                    });
+                    cx.notify();
+                });
+                let private = draw_hidden_panel(handle, 420., 184., cx);
+                assert!(private.contains("查词") && private.contains("结束并清空"));
+                model.update(cx, |app, cx| {
+                    app.translate_ocr_text();
+                    cx.notify();
+                });
+                let found = draw_hidden_panel(handle, 420., 320., cx);
+                assert!(found.contains("复制释义") && found.contains("更多操作"));
+                assert!(!found.contains("收藏至生词本") && !found.contains("替换"));
+                model.update(cx, |app, cx| {
+                    app.open_with_text("An offline sentence.".into(), true);
+                    cx.notify();
+                });
+                let miss = draw_hidden_panel(handle, 420., 200., cx);
+                assert!(miss.contains("复制原文") && miss.contains("结束并清空"));
+                assert!(!miss.contains("重试") && !miss.contains("复制译文"));
+                assert!(model.read(cx).local_only());
+                assert!(model.read(cx).translation_handles.is_empty());
+                handle
+                    .update(cx, |_, window, app| press_hidden_key("escape", window, app))
+                    .unwrap();
+                assert!(!model.read(cx).local_only());
+                assert!(model.read(cx).bubble.source.is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn changing_ocr_language_reuses_only_matching_line_positions_in_both_layouts() {
+        for mode in [Mode::Minimal, Mode::Bubble] {
+            check_ocr_language_change(mode);
+        }
+    }
+
+    fn check_ocr_language_change(mode: Mode) {
+        let mut app = overlay_app();
+        app.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        app.settings.history_enabled = false;
+        app.settings.services.enabled = vec![Service::Google.name()];
+        app.mode = mode;
+        app.bubble.from_ocr = true;
+        app.next_run_id = 9;
+        app.set_target_language("fr");
+        let run_id = app.active_run.as_ref().unwrap().id;
+        assert!(!app.can_show_snip_overlay());
+        app.handle_run_event(RunEvent::Done {
+            run_id,
+            service: Service::Google,
+            result: Box::new(translate::ProviderResult {
+                text: "Ouvrir le fichier".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(app.bubble.target_lang, "fr");
+        assert!(app.can_show_snip_overlay());
+        app.open_with_text("open another file".into(), true);
+        assert!(app.snip.overlay.is_none());
     }
 
     #[test]

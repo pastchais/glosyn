@@ -1270,6 +1270,8 @@ pub fn load_with_existed() -> Result<(Settings, bool), String> {
         None if paths.data_dir.is_empty() => {
             let settings = Settings {
                 language_pair: Some(crate::languages::LanguagePair::suggested("")),
+                minimal_translation: true,
+                ocr_minimal: Some(false),
                 ..Settings::default()
             };
             save_to(&settings, &path)?;
@@ -2112,6 +2114,20 @@ mod tests {
         draft.restore_instant_delta(&before, &after);
         assert!(!draft.snip_overlay_default);
         assert_eq!(draft.ocr_language, "fr");
+    }
+
+    #[test]
+    fn fresh_selections_use_the_compact_window_without_overriding_existing_preferences() {
+        isolate_data_dir();
+        let (mut settings, existed) = load_with_existed().unwrap();
+        assert!(!existed && settings.minimal_translation);
+        assert!(!settings.screenshot_minimal());
+        settings.minimal_translation = false;
+        settings.ocr_minimal = None;
+        save(&settings).unwrap();
+        let (loaded, existed) = load_with_existed().unwrap();
+        assert!(existed && !loaded.minimal_translation);
+        assert_eq!(loaded.ocr_minimal, None);
     }
 
     #[test]

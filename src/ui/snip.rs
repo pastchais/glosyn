@@ -208,14 +208,14 @@ impl Panel {
 
     pub(super) fn snip_view_switch(&self, overlay: bool) -> Div {
         h_flex()
-            .h(px(40.))
-            .px_2()
             .gap_1()
             .flex_shrink_0()
             .child(
                 command("snip-text", "文本")
                     .ghost()
+                    .px_1()
                     .selected(!overlay)
+                    .toggled(!overlay)
                     .tooltip("文本译文卡  Esc")
                     .when(overlay, |button| {
                         button.on_click(action(&self.model, GlosynApp::return_to_snip_text))
@@ -224,32 +224,56 @@ impl Panel {
             .child(
                 command("snip-overlay", "叠字")
                     .ghost()
+                    .px_1()
                     .selected(overlay)
+                    .toggled(overlay)
                     .tooltip("在截图原位显示译文  Alt+O")
                     .when(!overlay, |button| {
                         button.on_click(action(&self.model, GlosynApp::show_snip_overlay))
                     }),
             )
+    }
+
+    pub(super) fn snip_toolbar(&self, overlay: bool) -> Div {
+        h_flex()
+            .h(px(40.))
+            .px_2()
+            .gap_1()
+            .flex_shrink_0()
+            .child(self.snip_view_switch(overlay))
             .child(drag_gap())
     }
 
-    pub(super) fn snip_overlay(&self, photo: &Arc<RenderImage>, cx: &App) -> Div {
+    pub(super) fn snip_overlay(&self, photo: &Arc<RenderImage>, window: &Window, cx: &App) -> Div {
         let model = self.model.read(cx);
+        let compact = window.viewport_size().width < px(330. * model.active_ui_scale());
         let toolbar = self
-            .snip_view_switch(true)
-            .child(self.copy_feedback_button(
-                "snip-copy-text",
-                "复制译文文本",
-                command("snip-copy-text", "复制译文").icon(Icon::empty().path("icons/copy.svg")),
-                GlosynApp::copy_snip_translation,
-                cx,
-            ))
+            .snip_toolbar(true)
+            .child(
+                self.copy_feedback_button(
+                    "snip-copy-text",
+                    "复制译文文本",
+                    command("snip-copy-text", "复制译文")
+                        .icon(Icon::empty().path("icons/copy.svg"))
+                        .when(compact, |button| button.px(px(4.))),
+                    GlosynApp::copy_snip_translation,
+                    cx,
+                ),
+            )
             .child(
                 self.copy_feedback_button(
                     "snip-copy-overlay",
                     "复制叠字图片",
-                    command("snip-copy-overlay", "复制叠字图")
-                        .icon(Icon::empty().path("icons/image.svg")),
+                    command(
+                        "snip-copy-overlay",
+                        if compact {
+                            "复制图片"
+                        } else {
+                            "复制叠字图"
+                        },
+                    )
+                    .icon(Icon::empty().path("icons/image.svg"))
+                    .when(compact, |button| button.px(px(4.)).tooltip("复制叠字图片")),
                     GlosynApp::copy_snip_overlay,
                     cx,
                 ),

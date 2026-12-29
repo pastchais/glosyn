@@ -7,6 +7,8 @@
 Select text and double-tap `Ctrl` or press `Ctrl+Alt+D`. To type or paste, press `Ctrl+Alt+A`. With auto-translation enabled, the panel can show cached results and offline dictionary entries while online engines are working.
 
 - **Selection toolbar** — Enable the toolbar or micro-badge under Selection and Replacement. Choose and reorder quick actions such as Translate, Polish and Replace. Look under More for other actions.
+- **Translation window** — Translate on the toolbar, the micro-badge and selection shortcuts use the same layout preference. Fresh installs start in compact mode. Existing preferences stay unchanged. Press `Ctrl+Alt+F` to switch the default or `Tab` to expand the compact window.
+- **Reading a translation** — Select the target language at the top, or open Other translations to pick an alternative when available. Press `Enter` to copy the result. The … menu offers editing, polishing, back-translation, tone and bilingual options, and copying the source when applicable.
 - **Language direction** — Choose your native and preferred foreign languages. Text in your native language is translated to the foreign language. Other languages are translated to your native language.
 - **Follow** — Pin the panel and enable Follow in the panel or tray. Each new selection updates the same window. Pausing automatic selection in the tray also pauses Follow.
 - **Bilingual reading** — Open a multi-paragraph translation in bilingual view. Retrying or refining a paragraph sends only that paragraph. Edits affect the bilingual copy. Copy Markdown exports the entire bilingual text.
@@ -18,11 +20,13 @@ Type `/` in the input field to see commands. For example, `/en /tech 连接超�
 | Starting point | Action |
 | --- | --- |
 | You already have a translation | Click Replace on an eligible card to use its result |
-| You want a preview | Select text and press `Ctrl+Alt+R`. Check the target application and original selection, then press `Enter` for the displayed primary action |
-| You want to edit a candidate | Change direction, pick a result or edit it. Press `Ctrl+Enter` to finish editing or choose Save and Replace to write it back |
-| You want to improve text in the same language | Choose Polish, review the text and select Apply |
+| You want to replace the selection | Press `Ctrl+Alt+R` or select Replace on the toolbar. In the preview, check the source and result, then press `Enter` to confirm. If the selection cannot be verified, Glosyn suggests copying instead |
+| You want to edit a candidate | Choose … → Edit translation. Press `Ctrl+Enter` to finish or `Esc` to cancel. An explicit replacement preview also offers Save and Replace |
+| You want to improve text in the same language | Choose Polish on the toolbar or … → Polish original. Review the result and select Apply or Copy result |
 
-Use the tone and bilingual options to change tone or append the original in another paragraph. Direct replacement and polishing write only the result. Application rules can require a preview or limit the action to copying.
+Ordinary translation never writes automatically and hides Replace when the selection cannot be verified. Canceling an edit or saving without changes returns you to reading mode. Use … → Switch back to translation to recover the previous translation or edit, even while polishing is pending or after it fails.
+
+Use … → Tone and bilingual options to change tone or append the original in another paragraph. Direct replacement and polishing write only the result. Application rules can require a preview or limit the action to copying.
 
 **Which fields can Glosyn update?**
 
@@ -35,6 +39,8 @@ Use the tone and bilingual options to change tone or append the original in anot
 ## Screenshots and pins
 
 Press `Ctrl+Alt+S` and drag to select a region. Windows OCR extracts the text, then the current translation service receives it. Right-click to reselect or press `Esc` to cancel. Screenshot and OCR settings control the recognition language, default view and automatic overlay.
+
+Screenshots have their own layout preference. In compact mode, select the target language at the top to translate again. Use the copy icon beside the source to copy recognized text, or press `Enter` to copy the translation. When available, the Text / Overlay switch is at the bottom left of the card. Local-only mode offers a dictionary lookup instead of translation and lets you copy the source if no entry is found.
 
 | Task | Action |
 | --- | --- |
@@ -89,8 +95,9 @@ Record or disable [global shortcuts](../README.md#shortcuts) in Settings → Sho
 
 | Action | Default Shortcut |
 | --- | --- |
-| Translate / confirm replacement / copy OCR source | `Enter` |
-| Save edited replacement candidate | `Ctrl+Enter` |
+| Submit in the full panel / copy a compact result / confirm an explicit replacement / copy OCR source | `Enter` |
+| Finish editing a translation | `Ctrl+Enter` |
+| Shortcut reference | Press `Shift+/` outside an input. Scroll with the wheel, arrow keys or Page Up / Page Down. Press `Esc` to close |
 | Copy primary result | `Ctrl+Shift+C` |
 | Copy visible result card 1–9 | `Ctrl+1` – `Ctrl+9` |
 | Pin panel / History & vocabulary | `Ctrl+P` / `Ctrl+H` |
@@ -101,7 +108,7 @@ Record or disable [global shortcuts](../README.md#shortcuts) in Settings → Sho
 | Paste clipboard image | `Ctrl+V` in the bubble |
 | Cancel replacement or close panel | `Esc` |
 
-In Settings press `Ctrl+K` or type `/` outside an input field to search. Adjust supported switches and service order in place or undo the last change. Drag the panel edge to resize it.
+In Settings press `Ctrl+K` or type `/` outside an input field to search. Use `Tab` to focus a sidebar category, `Enter` to open it, and `↑` / `↓` to switch pages. Adjust supported switches and service order in place or undo the last change. Drag the panel edge to resize it.
 
 ## Data and privacy
 
