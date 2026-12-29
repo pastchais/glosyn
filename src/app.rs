@@ -939,6 +939,8 @@ pub struct GlosynApp {
     tray_dark: bool,
     tray_popup_hwnd: isize,
     pub clipboard_restoring: bool,
+    #[cfg(test)]
+    pub(crate) test_clipboard: Option<Arc<Mutex<String>>>,
     tray_menu_state: Arc<Mutex<platform::TrayMenuState>>,
     tray_rx: CrossbeamReceiver<TrayEvent>,
     hotkey_rx: CrossbeamReceiver<GlobalHotKeyEvent>,
@@ -1256,6 +1258,8 @@ impl GlosynApp {
             tray_dark,
             tray_popup_hwnd,
             clipboard_restoring: false,
+            #[cfg(test)]
+            test_clipboard: None,
             tray_menu_state,
             tray_rx,
             hotkey_rx,
@@ -1520,6 +1524,7 @@ impl GlosynApp {
             tray_dark: true,
             tray_popup_hwnd: 0,
             clipboard_restoring: false,
+            test_clipboard: None,
             tray_menu_state: Arc::new(Mutex::new(platform::TrayMenuState::default())),
             tray_rx,
             hotkey_rx,
@@ -6319,6 +6324,14 @@ impl GlosynApp {
     }
 
     pub(crate) fn copy_text(&mut self, text: &str, button: Option<&str>) -> bool {
+        #[cfg(test)]
+        if let Some(clipboard) = &self.test_clipboard {
+            let result = clipboard
+                .try_lock()
+                .map(|mut contents| text.clone_into(&mut contents))
+                .map_err(|error| error.to_string());
+            return self.finish_copy(button, result);
+        }
         let result = arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.set_text(text))
             .map_err(|error| error.to_string());

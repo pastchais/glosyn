@@ -1215,8 +1215,9 @@ impl Panel {
                                     command(format!("alt-primary-{}", service.name()), "选用")
                                         .ghost()
                                         .px_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.compare_run = None;
+                                            this.focus.focus(window, cx);
                                             this.model.update(cx, |app, _| {
                                                 app.choose_primary(service);
                                                 app.request_ui_refresh();
@@ -1689,10 +1690,7 @@ impl Panel {
             ));
         }
         header = header
-            .child(drag_gap().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.mini_drag_from_bar = false),
-            ))
+            .child(drag_gap())
             .when(state.minimal.pinned && !state.replacing(), |header| {
                 header.child(follow_button(
                     model,
@@ -1982,6 +1980,7 @@ impl Panel {
         }
         let mode = self.mode;
         let compact = mode == Mode::Minimal;
+        let drag_bar = px(0.)..px(16.);
         let comparing = self
             .compare_run
             .is_some_and(|run| m.primary_card().is_some_and(|c| c.run_id == run));
@@ -2043,27 +2042,22 @@ impl Panel {
                 .and_then(|service| self.result_text.get(service))
                 .cloned()
                 .unwrap_or_default();
-            let drag_height = px(16.);
             let cursor = w.mouse_position();
             let highlighted = if crate::platform::window_is_moving(crate::platform::main_window()) {
                 self.mini_drag_from_bar
             } else {
-                w.is_window_hovered() && cursor.y >= px(0.) && cursor.y < drag_height
+                w.is_window_hovered() && drag_bar.contains(&cursor.y)
             };
             top = top.child(
                 div()
                     .id("mini-drag")
-                    .h(drag_height)
+                    .h(drag_bar.end)
                     .cursor(CursorStyle::OpenHand)
                     .flex()
                     .justify_center()
                     .items_center()
                     .window_control_area(WindowControlArea::Drag)
                     .on_hover(|_, w, _| w.refresh())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.mini_drag_from_bar = true),
-                    )
                     .child(
                         div()
                             .w(px(32.))
@@ -2843,11 +2837,18 @@ impl Panel {
         v_flex()
             .size_full()
             .when(compact, |panel| {
-                panel.on_scroll(cx.listener(|panel, event, window, cx| {
-                    if panel.translation_scroll.max_offset().y <= px(0.) {
-                        panel.cycle_scroll(event, window, cx);
-                    }
-                }))
+                panel
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            this.mini_drag_from_bar = drag_bar.contains(&event.position.y);
+                        }),
+                    )
+                    .on_scroll(cx.listener(|panel, event, window, cx| {
+                        if panel.translation_scroll.max_offset().y <= px(0.) {
+                            panel.cycle_scroll(event, window, cx);
+                        }
+                    }))
             })
             .child(
                 div()
@@ -5237,6 +5238,13 @@ impl Panel {
                     ),
             );
         }
+        #[cfg(test)]
+        if matches!(prefix, "source" | "minimal") {
+            let bounds = self.naming_bounds.clone();
+            items = items.on_children_prepainted(move |buttons, _, _| {
+                bounds.replace(buttons);
+            });
+        }
         let mut strip = v_flex().gap_1().min_w_0().child(items);
         if let Some(preview) = focused {
             strip = strip.child(
@@ -5276,11 +5284,11 @@ mod tests {
     fn isolated_naming_keyboard_preview_copy_and_clear_keep_focus() {
         use crate::desktop::{draw_hidden_panel, press_hidden_key};
         use gpui_kit::{EntityInputHandler, Focusable};
-        let Some(mut clipboard) = crate::selection::isolated_clipboard() else {
-            return;
-        };
+        let clipboard = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = clipboard.clone();
         crate::desktop::run_hidden_panel(
-            |app| {
+            move |app| {
+                app.test_clipboard = Some(sink);
                 app.settings.history_enabled = false;
                 app.settings.auto_translate_ms = 0;
                 app.settings.services.enabled = vec![Service::Dictionary.name()];
@@ -5309,9 +5317,10 @@ mod tests {
                             let expected = crate::naming::format("getUserName", style);
                             assert!(window.debug_a11y_tree_json().unwrap().contains(&expected));
                             if style == "lowerCamel" {
-                                crate::selection::with_busy_clipboard(|| {
-                                    press_hidden_key("enter", window, app)
-                                });
+                                let busy = clipboard.lock().unwrap();
+                                press_hidden_key("enter", window, app);
+                                assert!(busy.is_empty());
+                                drop(busy);
                                 assert!(model.read(app).copy_failed(&id));
                                 assert!(!model.read(app).settings.naming_hint_dismissed);
                                 assert!(
@@ -5319,7 +5328,7 @@ mod tests {
                                 );
                             }
                             press_hidden_key("enter", window, app);
-                            assert_eq!(clipboard.get_text().unwrap(), expected);
+                            assert_eq!(*clipboard.lock().unwrap(), expected);
                             assert!(model.read(app).copy_feedback_active(&id));
                             assert!(model.read(app).settings.naming_hint_dismissed);
                             assert!(target.is_focused(window));

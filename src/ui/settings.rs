@@ -1429,41 +1429,38 @@ impl Panel {
             return;
         }
         window.open_dialog(cx, move |dialog, _, _| {
+            let choice = |button: Button, apply: fn(&mut GlosynApp)| {
+                let model = model.clone();
+                let finish = move |window: &mut Window, cx: &mut App| {
+                    model.update(cx, |app, _| {
+                        apply(app);
+                        app.request_ui_refresh();
+                    });
+                    window.close_dialog(cx);
+                };
+                let confirm = finish.clone();
+                button
+                    .flex_shrink_0()
+                    .on_click(move |_, window, cx| finish(window, cx))
+                    .on_action(move |_: &dialog::Confirm, window, cx| confirm(window, cx))
+            };
             let buttons = row()
                 .w_full()
                 .flex_wrap()
                 .justify_end()
                 .gap_2()
-                .child(
-                    command("discard", "放弃草稿")
-                        .danger()
-                        .outline()
-                        .flex_shrink_0()
-                        .on_click(action(&model, GlosynApp::close_settings)),
-                )
-                .child(
-                    command("continue-edit", "继续编辑")
-                        .flex_shrink_0()
-                        .on_click({
-                            let model = model.clone();
-                            move |_, w, cx| {
-                                model.update(cx, |m, _| m.cancel_settings_close());
-                                w.close_dialog(cx);
-                            }
-                        }),
-                )
-                .child(
-                    command("save-close", "保存并关闭")
-                        .primary()
-                        .flex_shrink_0()
-                        .on_click({
-                            let model = model.clone();
-                            move |_, w, cx| {
-                                model.update(cx, |m, _| m.save_and_close_settings());
-                                w.close_dialog(cx);
-                            }
-                        }),
-                );
+                .child(choice(
+                    command("discard", "放弃草稿").danger().outline(),
+                    GlosynApp::close_settings,
+                ))
+                .child(choice(
+                    command("continue-edit", "继续编辑"),
+                    GlosynApp::cancel_settings_close,
+                ))
+                .child(choice(
+                    command("save-close", "保存并关闭").primary(),
+                    GlosynApp::save_and_close_settings,
+                ));
             dialog
                 .centered()
                 .w(px(394.))

@@ -58,6 +58,8 @@ pub struct Panel {
     expanded_dock: Option<(u64, crate::translate::Service, bubble::DockPage)>,
     #[cfg(test)]
     pub(crate) dock_copy_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(test)]
+    pub(crate) naming_bounds: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
@@ -420,6 +422,8 @@ impl Panel {
             expanded_dock: None,
             #[cfg(test)]
             dock_copy_bounds: Default::default(),
+            #[cfg(test)]
+            naming_bounds: Default::default(),
             fields: HashMap::new(),
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),

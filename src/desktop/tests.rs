@@ -97,6 +97,32 @@ fn activate_panel_action(label: &str, cx: &mut AsyncApp) {
     });
 }
 
+fn choose_menu_item(label: &str, cx: &mut AsyncApp) {
+    cx.update(|app| {
+        app.windows()[0]
+            .update(app, |_, window, app| {
+                for step in 1.. {
+                    press_hidden_key("down", window, app);
+                    let tree: serde_json::Value =
+                        serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                    let mut items = tree["nodes"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|node| &node["aria"])
+                        .filter(|item| item["role"] == "MenuItem");
+                    let count = items.clone().count();
+                    if items.any(|item| item["selected"] == true && item["label"] == label) {
+                        press_hidden_key("enter", window, app);
+                        return;
+                    }
+                    assert!(step < count, "menu item not selectable: {label}");
+                }
+            })
+            .unwrap();
+    });
+}
+
 fn wheel(x: f32, y: f32, notches: i16) {
     let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
     let (x, y) = client_point(x, y);
@@ -109,22 +135,9 @@ fn wheel(x: f32, y: f32, notches: i16) {
 }
 
 async fn check_glossary_scroll(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
-    click(85., 224.);
+    activate_panel_action("开发者与进阶", cx);
     check_window(model, Mode::Settings, "settings-developer", cx).await;
-    let (editor, page) = cx.update(|cx| {
-        cx.windows()[0]
-            .update(cx, |_, w, cx| {
-                let root = w.root::<gpui_kit::base::Root>().flatten().unwrap();
-                let panel = root
-                    .read(cx)
-                    .view()
-                    .clone()
-                    .downcast::<crate::ui::Panel>()
-                    .unwrap();
-                panel.read(cx).glossary_controls()
-            })
-            .unwrap()
-    });
+    let (editor, page) = read_panel(cx, crate::ui::Panel::glossary_controls);
     if page.max_offset().y > gpui_kit::px(0.) {
         wheel(550., 280., -70);
         wait_for(cx, "scroll to glossary", |_| {
@@ -332,6 +345,23 @@ fn mini_bar_pixels(hwnd: isize) -> image::RgbaImage {
         .unwrap()
 }
 
+fn drag_highlight(cx: &mut AsyncApp) -> [u8; 3] {
+    use gpui_kit::component::ActiveTheme;
+    cx.update(|app| {
+        let color = app.theme().accent_foreground.to_rgb();
+        [color.r, color.g, color.b].map(|channel| (channel * 255.).round() as u8)
+    })
+}
+
+fn highlight_width(image: &image::RgbaImage, row: u32, color: [u8; 3]) -> usize {
+    image
+        .rows()
+        .nth(row as usize)
+        .unwrap()
+        .filter(|pixel| (0..3).all(|channel| pixel[channel].abs_diff(color[channel]) <= 4))
+        .count()
+}
+
 async fn check_title_drag(x: f32, y: f32, check_bar: bool, cx: &mut AsyncApp) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
@@ -369,11 +399,9 @@ async fn check_title_drag(x: f32, y: f32, check_bar: bool, cx: &mut AsyncApp) {
     assert_eq!(hit.0, HTCAPTION as isize, "title drag at {x},{y}");
     if check_bar {
         let expect_highlight = y - top < client_point(0., 16.).1;
+        let color = drag_highlight(cx);
         wait_for(cx, "painted drag indicator before the press", |_| {
-            mini_bar_pixels(hwnd)
-                .pixels()
-                .any(|p| p[2].saturating_sub(p[0]) > 100)
-                == expect_highlight
+            (highlight_width(&mini_bar_pixels(hwnd), 0, color) > 0) == expect_highlight
         })
         .await;
     }
@@ -442,7 +470,7 @@ async fn check_title_drag(x: f32, y: f32, check_bar: bool, cx: &mut AsyncApp) {
     }
 }
 
-fn services_scroll(cx: &mut AsyncApp) -> gpui_kit::ScrollHandle {
+fn read_panel<T>(cx: &mut AsyncApp, read: impl FnOnce(&crate::ui::Panel) -> T) -> T {
     cx.update(|cx| {
         cx.windows()[0]
             .update(cx, |_, w, cx| {
@@ -453,9 +481,15 @@ fn services_scroll(cx: &mut AsyncApp) -> gpui_kit::ScrollHandle {
                     .clone()
                     .downcast::<crate::ui::Panel>()
                     .unwrap();
-                panel.read(cx).settings_scroll_handle(SettingsTab::Services)
+                read(panel.read(cx))
             })
             .unwrap()
+    })
+}
+
+fn services_scroll(cx: &mut AsyncApp) -> gpui_kit::ScrollHandle {
+    read_panel(cx, |panel| {
+        panel.settings_scroll_handle(SettingsTab::Services)
     })
 }
 
@@ -535,8 +569,11 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmGetWindowAttribute,
     };
     let hwnd = platform::main_window();
-    for (position, mode) in [(605., LoginMode::Tray), (690., LoginMode::Panel)] {
-        click(position, 114.);
+    for (label, mode) in [
+        ("静默驻留托盘", LoginMode::Tray),
+        ("打开翻译面板", LoginMode::Panel),
+    ] {
+        activate_panel_action(label, cx);
         wait_for(cx, "login preference applies immediately", |cx| {
             model.read(cx).settings.login_mode == mode
         })
@@ -550,9 +587,8 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         )
         .await;
     }
-    for (x, dark) in [(660., false), (617., true)] {
-        pointer(WM_LBUTTONDOWN, 1, x, 323.);
-        pointer(WM_LBUTTONUP, 0, x, 323.);
+    for (label, dark) in [("浅色", false), ("夜读", true)] {
+        activate_panel_action(label, cx);
         wait_for(cx, "live color scheme", |cx| model.read(cx).dark == dark).await;
         assert_eq!(platform::main_window(), hwnd);
         assert_eq!(
@@ -574,7 +610,7 @@ async fn check_theme_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
             assert_eq!(color, DWMWA_COLOR_NONE);
         }
     }
-    click(543., 114.);
+    activate_panel_action("关闭", cx);
     wait_for(cx, "remove login preference", |cx| {
         model.read(cx).settings.login_mode == LoginMode::Off
     })
@@ -1647,7 +1683,7 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     check_window(model, Mode::Settings, "models-fetch", cx).await;
-    click(703., 354.);
+    activate_panel_action("获取模型", cx);
     wait_for(cx, "fetch model list from custom endpoint", |cx| {
         matches!(
             model
@@ -1662,24 +1698,20 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     })
     .await;
     check_window(model, Mode::Settings, "models-ready", cx).await;
-    click(605., 354.);
+    activate_panel_action("选择模型（2）", cx);
     check_window(model, Mode::Settings, "models-menu", cx).await;
-    press("down", cx);
-    press("enter", cx);
+    choose_menu_item("example-a", cx);
     wait_for(cx, "model selected in the draft only", |cx| {
-        let m = model.read(cx);
-        m.settings.services.custom.is_empty()
-            && m.settings_ui.as_ref().unwrap().draft.services.custom[0]
-                .api
-                .model
-                .starts_with("example-")
+        let app = model.read(cx);
+        let draft = &app.settings_ui.as_ref().unwrap().draft;
+        app.settings.services.custom.is_empty() && draft.services.custom[0].api.model == "example-a"
     })
     .await;
     for (ok, name, color) in [
         (true, "service-test-success", [5u8, 104, 71]),
         (false, "service-test-error", [185u8, 28, 28]),
     ] {
-        click(263., 425.);
+        activate_panel_action("测试连接", cx);
         wait_for(cx, "connection test completes before saving", |cx| {
             let m = model.read(cx);
             m.settings.services.custom.is_empty()
@@ -1706,9 +1738,9 @@ async fn check_model_picker(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         .await;
     }
     server.join().unwrap();
-    click(605., 354.);
+    activate_panel_action("选择模型（2）", cx);
     check_window(model, Mode::Settings, "service-test-change-model", cx).await;
-    click(585., 409.);
+    choose_menu_item("example-b", cx);
     wait_for(
         cx,
         "changing the draft model invalidates its previous test",
@@ -1774,12 +1806,11 @@ async fn check_window_when(
             "{name} outside monitor: {bounds:?}"
         );
         let image = mon.capture_region(x, y, w, h).unwrap();
-        let (expected, translucent) = model.read_with(cx, |m, _| {
-            let expected = if m.dark {
-                [24u8, 23, 21]
-            } else {
-                [240, 239, 236]
-            };
+        let (expected, translucent) = model.read_with(cx, |m, app| {
+            use gpui_kit::component::ActiveTheme;
+            let background = app.theme().background.to_rgb();
+            let expected = [background.r, background.g, background.b]
+                .map(|channel| (channel * 255.).round() as u8);
             let translucent = super::panel_backdrop(mode, m.settings.backdrop_style)
                 != crate::config::BackdropStyle::Solid;
             (expected, translucent)
@@ -1839,21 +1870,15 @@ async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut Async
     let (x, y) = client_point(32., 8.);
     // Hover beyond the painted bar to exercise the full native caption hitbox.
     unsafe { SetCursorPos(l + x, t + y).unwrap() };
-    let blue_pixels = |image: &image::RgbaImage| {
-        image
-            .rows()
-            .nth(y as usize)
-            .unwrap()
-            .filter(|p| p[2].saturating_sub(p[0]) > 100)
-            .count()
-    };
+    let color = drag_highlight(cx);
+    let highlighted = |image: &image::RgbaImage| highlight_width(image, y as u32, color);
     let minimum_width = client_point(44., 0.).0 as usize;
     let hovered = check_window_when(
         model,
         Mode::Minimal,
         &format!("minimal-hover-{label}"),
         cx,
-        |image| blue_pixels(image) >= minimum_width,
+        |image| highlighted(image) >= minimum_width,
     )
     .await;
     let mon = crate::screen::monitor_at_point(l, t).unwrap();
@@ -1869,7 +1894,7 @@ async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut Async
         Mode::Minimal,
         &format!("minimal-exit-{label}"),
         cx,
-        |image| blue_pixels(image) == 0,
+        |image| highlighted(image) == 0,
     )
     .await;
     unsafe { SetCursorPos(l + x, t + y).unwrap() };
@@ -1878,7 +1903,7 @@ async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut Async
         Mode::Minimal,
         &format!("minimal-reenter-{label}"),
         cx,
-        |image| blue_pixels(image) == blue_pixels(&hovered),
+        |image| highlighted(image) == highlighted(&hovered),
     )
     .await;
     unsafe { SetCursorPos(l + x, t + client_point(0., 30.).1).unwrap() };
@@ -1887,7 +1912,7 @@ async fn check_mini_hover(model: &Entity<GlosynApp>, label: &str, cx: &mut Async
         Mode::Minimal,
         &format!("minimal-{label}"),
         cx,
-        |image| blue_pixels(image) == 0,
+        |image| highlighted(image) == 0,
     )
     .await;
     let strip = |image: &image::RgbaImage| {
@@ -1927,10 +1952,10 @@ async fn check_example(model: &Entity<GlosynApp>, cx: &mut AsyncApp) -> image::R
         m.request_ui_refresh();
     });
     let closed = check_window(model, Mode::Minimal, "dictionary-word", cx).await;
-    click(382., 68.);
+    activate_panel_action("看例句", cx);
     let expanded = check_window(model, Mode::Minimal, "dictionary-example", cx).await;
     assert!(expanded.height() > closed.height());
-    click(382., 68.);
+    activate_panel_action("收起例句", cx);
     let collapsed = check_window(model, Mode::Minimal, "dictionary-collapsed", cx).await;
     assert_eq!(collapsed.height(), closed.height());
     expanded
@@ -2011,11 +2036,6 @@ async fn check_local_snip(model: &Entity<GlosynApp>, sample: image::RgbaImage, c
 }
 
 async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
-    let click_dock = |x| {
-        let (left, top, _, bottom) = platform::window_rect(platform::main_window()).unwrap();
-        let scale = crate::screen::monitor_at_point(left, top).unwrap().scale;
-        click(x, (bottom - top) as f32 / scale - 22.);
-    };
     model.update(cx, |m, _| {
         m.clear_bubble();
         m.notice = None;
@@ -2057,7 +2077,7 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     let before_compare = check_window(model, Mode::Minimal, "translation-choice", cx)
         .await
         .dimensions();
-    click_dock(43.);
+    activate_panel_action("其他译文", cx);
     let after_compare = check_window(model, Mode::Minimal, "translation-compare", cx)
         .await
         .dimensions();
@@ -2065,13 +2085,13 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         after_compare.1 > before_compare.1,
         "opening compare did not grow minimal height: {before_compare:?} -> {after_compare:?}"
     );
-    click(80., 103.);
+    activate_panel_action("选用", cx);
     wait_for(cx, "select alternative translation", |cx| {
         model.read(cx).minimal.service == Some(Service::DeepL)
     })
     .await;
     let verify = crate::selection::verify_clipboard_copy("我们会在周五发布更新。".into());
-    press("ctrl-shift-c", cx);
+    press("enter", cx);
     wait_for(cx, "copy selected translation as plain text", |cx| {
         model.read(cx).copy_feedback_active("minimal-copy")
     })
@@ -2100,7 +2120,7 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
         copied.dimensions(),
         "copy feedback resized OCR"
     );
-    click_dock(96.);
+    activate_panel_action("编辑原文", cx);
     check_window(model, Mode::Bubble, "ocr-edit", cx).await;
     model.update(cx, |m, _| {
         assert!(m.bubble.local_ocr && m.bubble.source == original);
@@ -2111,10 +2131,15 @@ async fn check_minimal_actions(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
 
 async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) {
     let identifier = "load_pending_internationalization_preferences_and_application_configuration";
-    let ordinary = check_window(model, Mode::Minimal, "conversion-baseline", cx).await;
-    model.update(cx, |m, _| {
+    let formats = model.update(cx, |m, _| {
         m.bubble.source = identifier.into();
         m.bubble.cards[0].text = "加载配置".into();
+        m.request_ui_refresh();
+        std::mem::take(&mut m.settings.copy_formats)
+    });
+    let ordinary = check_window(model, Mode::Minimal, "conversion-baseline", cx).await;
+    model.update(cx, |m, _| {
+        m.settings.copy_formats = formats;
         m.request_ui_refresh();
     });
     let compact = check_window(model, Mode::Minimal, "conversion", cx).await;
@@ -2122,7 +2147,15 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     assert!(extra_height > 0 && extra_height <= client_point(0., 40.).1 as u32);
     let previous = crate::screen::cursor_position().unwrap();
     let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
-    let (x, y) = client_point(86., 65.);
+    let (first, last) = read_panel(cx, |panel| {
+        let buttons = panel.naming_bounds.borrow();
+        assert_eq!(buttons.len(), crate::naming::styles().len());
+        let first = buttons.first().unwrap().center();
+        let last = buttons.last().unwrap().center();
+        assert_eq!(first.y, last.y);
+        (first, last)
+    });
+    let (x, y) = client_point(first.x.into(), first.y.into());
     unsafe { SetCursorPos(l + x, t + y).unwrap() };
     cx.background_executor()
         .timer(Duration::from_millis(850))
@@ -2132,7 +2165,7 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     assert_eq!(preview.dimensions(), compact.dimensions());
     let verify =
         crate::selection::verify_clipboard_copy(crate::naming::format(identifier, "kebab"));
-    click(294., 65.);
+    click(last.x.into(), last.y.into());
     wait_for(cx, "copy full identifier with the last shortcut", |cx| {
         model.read(cx).copy_feedback_active("minimal-name-kebab")
     })
@@ -2148,9 +2181,12 @@ async fn check_conversion_preview(model: &Entity<GlosynApp>, cx: &mut AsyncApp) 
     });
     check_window(model, Mode::Bubble, "conversion-panel", cx).await;
     let verify = crate::selection::verify_clipboard_copy("retryIntervalMs".into());
-    click(98., 152.);
+    let camel = read_panel(cx, |panel| panel.naming_bounds.borrow()[0].center());
+    click(camel.x.into(), camel.y.into());
     wait_for(cx, "copy camel case in the full panel", |cx| {
-        model.read(cx).copy_feedback_active("source-name-camel")
+        model
+            .read(cx)
+            .copy_feedback_active("source-name-lowerCamel")
     })
     .await;
     verify();
@@ -2336,13 +2372,12 @@ fn native_panels_and_tray_lifecycle() {
                     platform::place_window(hwnd, l, t, client_point(338., 0.).0, b - t);
                     let narrow = check_window(&model, Mode::Bubble, "languages-narrow", cx).await;
                     assert_eq!(narrow.width(), client_point(338., 0.).0 as u32);
-                    click(242., 27.);
+                    activate_panel_action(crate::languages::short_name("pt"), cx);
                     check_window(&model, Mode::Bubble, "languages-menu", cx).await;
-                    press("down", cx);
-                    press("enter", cx);
+                    choose_menu_item(crate::languages::name("zh-HANS"), cx);
                     wait_for(cx, "narrow language picker selection", |cx| {
                         model.read(cx).bubble.target_lang_manual
-                            && model.read(cx).bubble.target_lang != "pt"
+                            && model.read(cx).bubble.target_lang == "zh-HANS"
                     })
                     .await;
                     let target = model.read_with(cx, |m, _| m.bubble.target_lang.clone());
@@ -2352,7 +2387,7 @@ fn native_panels_and_tray_lifecycle() {
                         m.request_ui_refresh();
                     });
                     check_window(&model, Mode::Bubble, "languages-installing", cx).await;
-                    click(242., 27.);
+                    press("tab", cx);
                     press("down", cx);
                     press("down", cx);
                     press("enter", cx);
@@ -2377,13 +2412,11 @@ fn native_panels_and_tray_lifecycle() {
                         m.request_ui_refresh();
                     });
                     check_window(&model, Mode::Bubble, "languages-unblocked", cx).await;
-                    click(242., 27.);
+                    activate_panel_action(crate::languages::short_name(&target), cx);
                     check_window(&model, Mode::Bubble, "languages-retry-menu", cx).await;
-                    press("down", cx);
-                    press("down", cx);
-                    press("enter", cx);
+                    choose_menu_item(crate::languages::name("en"), cx);
                     wait_for(cx, "language picker can retry after the operation", |cx| {
-                        model.read(cx).bubble.target_lang != target
+                        model.read(cx).bubble.target_lang == "en"
                     })
                     .await;
                     check_window(&model, Mode::Bubble, "languages-recovered", cx).await;
@@ -2488,14 +2521,14 @@ fn native_panels_and_tray_lifecycle() {
                     check_model_picker(&model, cx).await;
                 }
                 if tab == SettingsTab::About {
-                    let verify = crate::selection::verify_clipboard_copy(format!(
+                    let version = format!(
                         "v{} ({})  /  Windows {}  /  MIT License",
                         env!("CARGO_PKG_VERSION"),
                         env!("GLOSYN_GIT_HASH"),
                         std::env::consts::ARCH
-                    ));
-                    pointer(WM_LBUTTONDOWN, 1, 485., 158.);
-                    pointer(WM_LBUTTONUP, 0, 485., 158.);
+                    );
+                    let verify = crate::selection::verify_clipboard_copy(version.clone());
+                    activate_panel_action(&version, cx);
                     wait_for(cx, "copy version feedback", |cx| {
                         model.read(cx).copy_feedback_active("version")
                     })
@@ -2508,9 +2541,10 @@ fn native_panels_and_tray_lifecycle() {
                     .await;
                 }
             }
+            let saved_fullscreen_dnd = model.read_with(cx, |app, _| app.settings.fullscreen_dnd);
             model.update(cx, |m, _| {
                 let s = m.settings_ui.as_mut().unwrap();
-                s.draft.fullscreen_dnd = !s.draft.fullscreen_dnd;
+                s.draft.fullscreen_dnd = !saved_fullscreen_dnd;
                 s.draft.ui_scale = 1.22;
                 s.tab = SettingsTab::General;
                 m.request_ui_refresh();
@@ -2535,7 +2569,15 @@ fn native_panels_and_tray_lifecycle() {
             let (w, h) = client_point(395., 430.);
             platform::place_window(hwnd, l, t, w, h);
             check_window(&model, Mode::Settings, "confirm-narrow", cx).await;
-            click(32., 110.);
+            click(32., 150.);
+            check_window(&model, Mode::Settings, "confirm-outside", cx).await;
+            assert!(model.read_with(cx, |app, _| {
+                app.settings_ui.as_ref().is_some_and(|settings| {
+                    settings.tab == SettingsTab::General
+                        && settings.confirm_discard
+                        && settings.has_unsaved_changes()
+                })
+            }));
             press("escape", cx);
             wait_for(cx, "Escape resumes editing the same draft", |cx| {
                 model.read(cx).settings_ui.as_ref().is_some_and(|s| {
@@ -2545,21 +2587,22 @@ fn native_panels_and_tray_lifecycle() {
             .await;
             press("escape", cx);
             check_window(&model, Mode::Settings, "confirm-continue", cx).await;
-            click(220., 236.);
-            wait_for(cx, "continue editing", |cx| {
-                model
-                    .read(cx)
-                    .settings_ui
-                    .as_ref()
-                    .is_some_and(|s| !s.confirm_discard && s.has_unsaved_changes())
-            })
-            .await;
+            activate_panel_action("继续编辑", cx);
+            model.read_with(cx, |app, _| {
+                let settings = app.settings_ui.as_ref().expect("continue editing");
+                assert!(!settings.confirm_discard && settings.has_unsaved_changes());
+                assert_ne!(settings.draft.fullscreen_dnd, saved_fullscreen_dnd);
+                assert_eq!(app.settings.fullscreen_dnd, saved_fullscreen_dnd);
+            });
             press("escape", cx);
             check_window(&model, Mode::Settings, "confirm-discard", cx).await;
-            click(135., 236.);
+            activate_panel_action("放弃草稿", cx);
             check_window(&model, Mode::Minimal, "return-to-mini", cx).await;
             assert_eq!(hwnd, platform::main_window());
-            assert!(model.read_with(cx, |m, _| m.settings_ui.is_none()));
+            model.read_with(cx, |app, _| {
+                assert!(app.settings_ui.is_none());
+                assert_eq!(app.settings.fullscreen_dnd, saved_fullscreen_dnd);
+            });
             super::set_warm_window_grace_for_tests(Duration::from_secs(60));
             let warm_hwnd = platform::main_window();
             model.update(cx, |m, _| m.request_hide());
@@ -2942,7 +2985,7 @@ fn resize_hidden_panel(
 }
 
 pub(crate) fn activate_action(label: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
-    for _ in 0..24 {
+    for step in 1.. {
         press_hidden_key("shift-tab", window, cx);
         let tree: serde_json::Value =
             serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
@@ -2950,6 +2993,9 @@ pub(crate) fn activate_action(label: &str, window: &mut gpui_kit::Window, cx: &m
         if tree["nodes"][focus]["aria"]["label"] == label {
             press_hidden_key("enter", window, cx);
             return;
+        }
+        if step >= tree["frame"]["tab_stop_count"].as_u64().unwrap() {
+            break;
         }
     }
     panic!("not keyboard accessible: {label}");
