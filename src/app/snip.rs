@@ -558,11 +558,22 @@ mod tests {
             },
             |model, _, handle, cx| {
                 let screenshot = draw_hidden_panel(handle, 420., 192., cx);
-                for label in ["更多操作", "固定窗口", "关闭", "复制译文", "文本", "叠字"]
-                {
+                for label in [
+                    "展开完整面板",
+                    "固定窗口",
+                    "关闭",
+                    "复制原文",
+                    "朗读译文",
+                    "复制译文",
+                    "文本",
+                    "叠字",
+                ] {
                     assert!(screenshot.contains(label), "missing {label}");
                 }
-                assert!(!screenshot.contains("替换") && !screenshot.contains("收藏至生词本"));
+                for hidden in ["替换", "收藏至生词本", "更多操作", "编辑译文", "润色原文"]
+                {
+                    assert!(!screenshot.contains(hidden), "unexpected {hidden}");
+                }
                 model.update(cx, |app, cx| {
                     assert!(app.try_clear_bubble());
                     app.snip.text_only = true;
@@ -595,8 +606,18 @@ mod tests {
                     cx.notify();
                 });
                 let found = draw_hidden_panel(handle, 420., 320., cx);
-                assert!(found.contains("复制释义") && found.contains("更多操作"));
-                assert!(!found.contains("收藏至生词本") && !found.contains("替换"));
+                assert!(found.contains("复制释义") && found.contains("朗读原词"));
+                assert!(found.contains("结束并清空") && found.contains("展开完整面板"));
+                for hidden in [
+                    "收藏至生词本",
+                    "替换",
+                    "更多操作",
+                    "编辑译文",
+                    "朗读译文",
+                    "润色原文",
+                ] {
+                    assert!(!found.contains(hidden), "unexpected {hidden}");
+                }
                 model.update(cx, |app, cx| {
                     app.open_with_text("An offline sentence.".into(), true);
                     cx.notify();

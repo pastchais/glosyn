@@ -1582,6 +1582,7 @@ async fn back_translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::activate_action;
 
     fn preview() -> GlosynApp {
         preview_for("See you soon", Some(Target::browser_for_test()))
@@ -2321,35 +2322,27 @@ mod tests {
         app
     }
 
-    fn open_tools_menu(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
-        for _ in 0..16 {
-            crate::desktop::press_hidden_key("shift-tab", window, cx);
-            let tree: serde_json::Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
-            let focus = tree["gpui_focus"].as_str().unwrap_or_default();
-            if tree["nodes"][focus]["aria"]["label"] == "更多操作" {
-                crate::desktop::press_hidden_key("enter", window, cx);
-                return;
-            }
-        }
-        panic!("translation menu must be keyboard accessible");
-    }
-
     #[test]
     #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
-    fn isolated_translation_card_keeps_actions_in_the_menu_and_rechecks_write_access() {
+    fn isolated_translation_card_exposes_common_actions_and_rechecks_write_access() {
         use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
         run_hidden_panel(
             |app| {
                 *app = ordinary_selection(true, Service::IndexTranslate, "standard");
                 app.bubble.detected = "en".into();
                 complete(app, Service::IndexTranslate, "你好");
+                app.minimal.dictionary = None;
             },
             |model, panel, handle, cx| {
                 crate::ui::style::install(false, 1., config::BackdropStyle::Solid, cx);
                 let tree = draw_hidden_panel(handle, 420., 184., cx);
                 for label in [
                     "更多操作",
+                    "展开完整面板",
+                    "复制原文",
+                    "朗读译文",
+                    "编辑译文",
+                    "润色原文",
                     "固定窗口",
                     "关闭",
                     "复制译文",
@@ -2364,22 +2357,30 @@ mod tests {
                     "选区只读",
                     "回译核对",
                     "语气与双语",
-                    "编辑译文",
+                    "复制 Markdown",
                 ] {
                     assert!(!tree.contains(hidden), "unexpected {hidden}");
                 }
-                handle
-                    .update(cx, |_, window, app| open_tools_menu(window, app))
-                    .unwrap();
-                let menu = draw_hidden_panel(handle, 420., 184., cx);
-                for label in ["编辑译文", "润色原文", "回译核对", "语气与双语", "复制原文"]
-                {
-                    assert!(menu.contains(label), "missing menu item {label}");
-                }
+                let copy = panel.read(cx).dock_copy_bounds.get().unwrap();
                 handle
                     .update(cx, |_, window, app| {
-                        press_hidden_key("down", window, app);
-                        press_hidden_key("enter", window, app);
+                        activate_action("更多操作", window, app)
+                    })
+                    .unwrap();
+                let tools = draw_hidden_panel(handle, 420., 184., cx);
+                for label in ["收起更多操作", "回译核对", "语气与双语", "复制原文"]
+                {
+                    assert!(tools.contains(label), "missing inline action {label}");
+                }
+                assert_eq!(panel.read(cx).dock_copy_bounds.get(), Some(copy));
+                handle
+                    .update(cx, |_, window, app| press_hidden_key("escape", window, app))
+                    .unwrap();
+                let closed = draw_hidden_panel(handle, 420., 184., cx);
+                assert!(!closed.contains("回译核对") && model.read(cx).mode == Mode::Minimal);
+                handle
+                    .update(cx, |_, window, app| {
+                        activate_action("编辑译文", window, app)
                     })
                     .unwrap();
                 let editing = draw_hidden_panel(handle, 420., 214., cx);
@@ -2444,12 +2445,10 @@ mod tests {
                     cx.notify();
                 });
                 let naming = draw_hidden_panel(handle, 420., 260., cx);
-                assert!(naming.contains("get_user_name") && naming.contains("更多操作"));
+                assert!(naming.contains("get_user_name") && naming.contains("编辑译文"));
                 handle
                     .update(cx, |_, window, app| {
-                        open_tools_menu(window, app);
-                        press_hidden_key("down", window, app);
-                        press_hidden_key("enter", window, app);
+                        activate_action("编辑译文", window, app)
                     })
                     .unwrap();
                 draw_hidden_panel(handle, 420., 260., cx);
@@ -2478,7 +2477,93 @@ mod tests {
                 });
                 let polishing = draw_hidden_panel(handle, 420., 184., cx);
                 assert!(polishing.contains("采用") && polishing.contains("复制结果"));
-                assert!(!polishing.contains("回译核对"));
+                assert!(polishing.contains("切回翻译") && polishing.contains("编辑结果"));
+                assert!(!polishing.contains("回译核对") && !polishing.contains("更多操作"));
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
+    fn isolated_compact_word_and_markdown_keep_the_copy_target_stable() {
+        use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+        run_hidden_panel(
+            |app| {
+                *app = ordinary_selection(true, Service::IndexTranslate, "standard");
+                app.bubble.detected = "en".into();
+                complete(app, Service::IndexTranslate, "**你好**");
+                app.minimal.dictionary = Some(translate::DictionaryEntry {
+                    headword: "hello".into(),
+                    phonetic: "həˈləʊ".into(),
+                    meanings: "int. 你好".into(),
+                    ..Default::default()
+                });
+            },
+            |model, panel, handle, cx| {
+                for (width, scale, dark) in [
+                    (420., 1., false),
+                    (360., 1., true),
+                    (420., 1.25, false),
+                    (420., 1.5, true),
+                ] {
+                    model.update(cx, |app, cx| {
+                        app.settings.ui_scale = scale;
+                        app.dark = dark;
+                        cx.notify();
+                    });
+                    crate::ui::style::install(dark, scale, config::BackdropStyle::Solid, cx);
+                    let draw = |cx: &mut gpui_kit::App| {
+                        draw_hidden_panel(handle, width * scale, 184. * scale, cx)
+                    };
+                    let reading = draw(cx);
+                    let tree: serde_json::Value = serde_json::from_str(&reading).unwrap();
+                    let pronunciations = tree["nodes"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .filter(|node| node["aria"]["label"] == "朗读原词")
+                        .count();
+                    assert_eq!(pronunciations, 1);
+                    assert!(reading.contains("朗读译文") && reading.contains("选择复制格式"));
+                    assert!(!reading.contains("润色原文") && !reading.contains("复制 Markdown"));
+                    let copy = panel.read(cx).dock_copy_bounds.get().unwrap();
+                    assert!(copy.right() <= gpui_kit::px(width * scale));
+                    for (toggle, label) in
+                        [("更多操作", "润色原文"), ("选择复制格式", "复制 Markdown")]
+                    {
+                        handle
+                            .update(cx, |_, window, app| activate_action(toggle, window, app))
+                            .unwrap();
+                        let open = draw(cx);
+                        assert!(open.contains(label), "missing {label} at {width} × {scale}");
+                        assert_eq!(panel.read(cx).dock_copy_bounds.get(), Some(copy));
+                        handle
+                            .update(cx, |_, window, app| press_hidden_key("escape", window, app))
+                            .unwrap();
+                        assert!(!draw(cx).contains(label));
+                    }
+                }
+                handle
+                    .update(cx, |_, window, app| {
+                        activate_action("选择复制格式", window, app)
+                    })
+                    .unwrap();
+                model.update(cx, |app, cx| {
+                    app.open_with_text("A very long sentence.\n".repeat(20), true);
+                    complete(app, Service::IndexTranslate, "长句");
+                    cx.notify();
+                });
+                let long = draw_hidden_panel(handle, 630., 350., cx);
+                assert!(!long.contains("复制 Markdown") && !long.contains("选择复制格式"));
+                assert!(long.contains("展开原文") && long.contains("复制原文"));
+                handle
+                    .update(cx, |_, window, app| {
+                        activate_action("展开原文", window, app)
+                    })
+                    .unwrap();
+                let expanded = draw_hidden_panel(handle, 630., 420., cx);
+                assert!(expanded.contains("收起原文") && expanded.contains("复制译文"));
+                assert_eq!(model.read(cx).bubble.source.lines().count(), 20);
             },
         );
     }
@@ -2654,8 +2739,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires a dedicated Windows GPUI process with a graphics device"]
-    fn isolated_polish_menu_returns_while_pending_or_failed_and_rejects_late_results() {
-        use crate::desktop::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+    fn isolated_polish_returns_while_pending_or_failed_and_rejects_late_results() {
+        use crate::desktop::{draw_hidden_panel, run_hidden_panel};
         let service = Service::IndexTranslate;
         run_hidden_panel(
             move |app| {
@@ -2687,16 +2772,11 @@ mod tests {
                         cx.notify();
                         run_id
                     });
-                    draw_hidden_panel(handle, 420., 190., cx);
-                    handle
-                        .update(cx, |_, window, app| open_tools_menu(window, app))
-                        .unwrap();
-                    let menu = draw_hidden_panel(handle, 420., 190., cx);
-                    assert!(menu.contains("切回翻译") && !menu.contains("编辑结果"));
+                    let pending = draw_hidden_panel(handle, 420., 190., cx);
+                    assert!(pending.contains("切回翻译") && !pending.contains("编辑结果"));
                     handle
                         .update(cx, |_, window, app| {
-                            press_hidden_key("down", window, app);
-                            press_hidden_key("enter", window, app);
+                            activate_action("切回翻译", window, app)
                         })
                         .unwrap();
                     draw_hidden_panel(handle, 420., 190., cx);

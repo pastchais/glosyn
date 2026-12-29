@@ -91,6 +91,7 @@ pub enum ResidentToUi {
     OpenPanel,
     TogglePanel,
     OpenSettings,
+    OpenHotkeySettings,
     OpenSettingsAbout,
     CaptureSelection(Option<BadgeSelection>),
     ReplaceSelection(BadgeSelection),
@@ -110,7 +111,6 @@ pub enum ResidentToUi {
         source_hwnd: isize,
     },
     DismissBadge,
-    TogglePinFollow,
     SettingsError(String),
     HotkeyErrors(Vec<String>),
     HotkeysPrepared(Result<(), String>),
@@ -170,7 +170,6 @@ pub enum UiToResident {
         #[serde(default)]
         badge_blocked: bool,
         pin_follow: bool,
-        minimal: bool,
         pinned: bool,
         dark: bool,
     },

@@ -23,6 +23,12 @@ use std::{
 
 const LOCAL_STATUS: &str = "本次仅本机 · 不联网、不记历史";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DockPage {
+    Tools,
+    Format,
+}
+
 pub(super) struct TermEditor {
     service: Service,
     run_id: u64,
@@ -766,6 +772,31 @@ fn text(id: impl Into<ElementId>, value: String) -> SelectableText {
     SelectableText::new(id, value)
 }
 
+fn source_overflows(source: &str, window: &Window, cx: &App) -> bool {
+    if source.len() > 320 || source.lines().nth(2).is_some() {
+        return true;
+    }
+    let em = cx.theme().font_size;
+    let width = (window.viewport_size().width - px(28.) - em * 8.).max(px(1.));
+    let mut run = window.text_style().to_run(source.len());
+    run.font.family = cx.theme().font_family.clone();
+    let Ok(lines) = window.text_system().shape_text(
+        source.to_owned().into(),
+        em * 0.875,
+        &[run],
+        Some(width),
+        Some(3),
+    ) else {
+        return true;
+    };
+    lines.len()
+        + lines
+            .iter()
+            .map(|line| line.wrap_boundaries().len())
+            .sum::<usize>()
+        > 2
+}
+
 fn minimal_body<'a>(result: &'a str, dictionary: Option<&DictionaryEntry>) -> &'a str {
     let Some(entry) = dictionary.filter(|entry| !entry.headword.trim().is_empty()) else {
         return result;
@@ -1311,128 +1342,272 @@ impl Panel {
         Some(section)
     }
 
-    fn translation_menu(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
-        let model = self.model.clone();
-        let panel = cx.weak_entity();
-        tool("translation-more", "ellipsis", "更多操作")
-            .disabled(locked)
-            .dropdown_menu(move |mut menu, _, cx| {
-                let state = model.read(cx);
-                let polishing = state.replacement_polishing();
+    fn result_tools(&self, state: &GlosynApp, cx: &Context<Self>) -> Option<Div> {
+        let primary = state.primary_card()?;
+        if primary.service == Service::Dictionary
+            || state.local_only()
+            || state.replacement_writing()
+            || self.replacement_editor.is_some()
+        {
+            return None;
+        }
+        let polishing = state.replacement_polishing();
+        let voice = if state.replacing() {
+            "replacement"
+        } else {
+            "minimal"
+        };
+        let playing = crate::audio::is_playing(voice);
+        let label = match (playing, polishing) {
+            (true, _) => "停止朗读",
+            (_, true) => "朗读结果",
+            _ => "朗读译文",
+        };
+        let mut buttons = row().flex_shrink_0().gap_0().child(
+            tool(voice, if playing { "square" } else { "volume-2" }, label)
+                .toggled(playing)
+                .selected(playing)
+                .on_click(action(&self.model, speak_primary)),
+        );
+        if state.can_open_translation_tools() {
+            let edit = if polishing {
+                "编辑结果"
+            } else {
+                "编辑译文"
+            };
+            buttons = buttons.child(tool("edit-translation", "pencil", edit).on_click(
+                cx.listener(|this, _, window, cx| {
+                    let ready = this.model.update(cx, |app, _| {
+                        if !app.open_translation_tools() {
+                            return false;
+                        }
+                        app.clear_replacement_back_translation();
+                        true
+                    });
+                    if ready {
+                        this.start_editing_replacement(window, cx);
+                    }
+                }),
+            ));
+        }
+        Some(buttons)
+    }
+
+    fn polish_button(&self, polishing: bool, cx: &Context<Self>) -> Button {
+        let label = if polishing {
+            "切回翻译"
+        } else {
+            "润色原文"
+        };
+        command("translation-polish", if polishing { label } else { "润色" })
+            .ghost()
+            .px_1()
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.expanded_dock = None;
+                this.focus.focus(window, cx);
+                this.model.update(cx, |app, _| {
+                    if polishing || app.open_translation_tools() {
+                        app.set_replacement_polish(!polishing);
+                    }
+                    app.request_ui_refresh();
+                });
+            }))
+    }
+
+    fn translation_tools(
+        &self,
+        state: &GlosynApp,
+        word: bool,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> Vec<Button> {
+        let mut buttons = Vec::new();
+        if !state.can_open_translation_tools() || self.replacement_editor.is_some() {
+            return buttons;
+        }
+        let polishing = state.replacement_polishing();
+        if word && !polishing && state.can_polish_replacement() {
+            buttons.push(self.polish_button(false, cx));
+        }
+        let option = |id: &'static str,
+                      label: &'static str,
+                      short: &'static str,
+                      expanded,
+                      toggle: fn(&mut GlosynApp)| {
+            command(id, if narrow { short } else { label })
+                .ghost()
+                .px_1()
+                .selected(expanded)
+                .aria_expanded(expanded)
+                .accessibility_label(label)
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.expanded_dock = None;
+                    this.focus.focus(window, cx);
+                    this.model.update(cx, |app, _| {
+                        if app.open_translation_tools() {
+                            toggle(app);
+                            app.request_ui_refresh();
+                        }
+                    });
+                }))
+        };
+        if state.replacement_back_translation_target().is_some() {
+            buttons.push(
+                option(
+                    "translation-back",
+                    "回译核对",
+                    "回译",
+                    state
+                        .replacement_back_translation()
+                        .is_some_and(|check| check.expanded),
+                    GlosynApp::toggle_back_translation,
+                )
+                .disabled(state.replacement_tone_pending()),
+            );
+        }
+        if !polishing || state.can_tone_replacement() {
+            buttons.push(option(
+                "translation-options",
                 if polishing {
-                    menu = menu.item(
-                        PopupMenuItem::new("切回翻译")
-                            .on_click(action(&model, |app| app.set_replacement_polish(false))),
-                    );
+                    "调整语气"
+                } else {
+                    "语气与双语"
+                },
+                if polishing {
+                    "语气"
+                } else {
+                    "语气与双语"
+                },
+                state.replacement_options_expanded(),
+                GlosynApp::toggle_replacement_options,
+            ));
+        }
+        buttons
+    }
+
+    fn minimal_markdown(&self, state: &GlosynApp) -> Option<SharedString> {
+        if state.local_only() || state.replacing() || state.replacement_writing() {
+            return None;
+        }
+        let card = state.primary_card()?;
+        let value = self.result_text.get(card.service)?;
+        value.is_markdown().then(|| value.raw.clone())
+    }
+
+    fn dock_toggle(&self, page: DockPage, cx: &Context<Self>) -> Button {
+        let open = self
+            .expanded_dock
+            .is_some_and(|(_, _, active)| active == page);
+        let button = match (page, open) {
+            (DockPage::Tools, false) => tool("translation-more", "ellipsis", "更多操作"),
+            (DockPage::Tools, true) => tool("translation-more", "arrow-left", "收起更多操作"),
+            (DockPage::Format, false) => tool("copy-format", "chevron-down", "选择复制格式"),
+            (DockPage::Format, true) => tool("copy-format", "chevron-up", "收起格式选项"),
+        };
+        button
+            .aria_expanded(open)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.expanded_dock = this
+                    .model
+                    .read(cx)
+                    .primary_card()
+                    .filter(|_| !open)
+                    .map(|card| (card.run_id, card.service, page));
+                cx.notify();
+            }))
+    }
+
+    fn translation_dock(
+        &mut self,
+        state: &GlosynApp,
+        word: bool,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> (Div, Option<Div>) {
+        let mut dock = h_flex()
+            .gap(px(4.))
+            .items_center()
+            .px(px(9.))
+            .h(rems(3.))
+            .on_scroll(cx.listener(Self::cycle_scroll));
+        if self.replacement_editor.is_some()
+            || state.local_only()
+            || state.replacement_writing()
+            || state.minimal.ocr_text.is_some()
+            || state.primary_card().is_none()
+        {
+            self.expanded_dock = None;
+            self.compare_run = None;
+            return (dock, None);
+        }
+        let markdown = self.minimal_markdown(state);
+        let narrow = width < 390. || word || markdown.is_some() || state.replacement_bilingual();
+        let buttons = self.translation_tools(state, word, narrow, cx);
+        let (compare, list) = self.alternative_translations(state, cx).unzip();
+        let list = list.flatten();
+        self.expanded_dock = self.expanded_dock.filter(|&(run, service, page)| {
+            state
+                .primary_card()
+                .is_some_and(|card| card.run_id == run && card.service == service)
+                && match page {
+                    DockPage::Tools => buttons.len() > 1,
+                    DockPage::Format => markdown.is_some(),
                 }
-                if state.can_open_translation_tools() {
-                    let editor = panel.clone();
-                    let edit = if polishing {
-                        "编辑结果"
-                    } else {
-                        "编辑译文"
-                    };
-                    menu = menu.item(PopupMenuItem::new(edit).on_click(move |_, window, cx| {
-                        let editor = editor.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = editor.update(cx, |view, cx| {
-                                let ready = view.model.update(cx, |app, _| {
-                                    if !app.open_translation_tools() {
-                                        return false;
-                                    }
-                                    app.clear_replacement_back_translation();
-                                    true
-                                });
-                                if ready {
-                                    view.start_editing_replacement(window, cx);
-                                }
-                            });
-                        });
-                    }));
-                    if !polishing && state.can_polish_replacement() {
-                        menu = menu.item(PopupMenuItem::new("润色原文").on_click(action(
-                            &model,
-                            |app| {
-                                if app.open_translation_tools() {
-                                    app.set_replacement_polish(true);
-                                }
-                            },
-                        )));
-                    }
-                    if state.replacement_back_translation_target().is_some() {
-                        menu = menu.item(
-                            PopupMenuItem::new("回译核对")
-                                .checked(
-                                    state
-                                        .replacement_back_translation()
-                                        .is_some_and(|check| check.expanded),
-                                )
-                                .disabled(state.replacement_tone_pending())
-                                .on_click(action(&model, |app| {
-                                    if app.open_translation_tools() {
-                                        app.toggle_back_translation();
-                                    }
-                                })),
-                        );
-                    }
-                    if !polishing || state.can_tone_replacement() {
-                        menu = menu.item(
-                            PopupMenuItem::new(if polishing {
-                                "调整语气"
-                            } else {
-                                "语气与双语"
-                            })
-                            .checked(state.replacement_options_expanded())
-                            .on_click(action(&model, |app| {
-                                if app.open_translation_tools() {
-                                    app.toggle_replacement_options();
-                                }
-                            })),
-                        );
-                    }
-                    menu = menu.separator();
-                }
-                if (!state.bubble.from_ocr || state.local_only())
-                    && state.minimal_source_copy_id().is_none()
-                {
-                    menu = menu.item(PopupMenuItem::new("复制原文").on_click(action(
-                        &model,
-                        |app| {
-                            app.copy_text(&app.bubble.source.clone(), None);
-                        },
-                    )));
-                }
-                if let Some(card) = state.primary_card() {
-                    if !state.local_only()
-                        && !state.replacing()
-                        && markdown::looks_like_markdown(&card.text)
-                    {
-                        let raw = card.text.clone();
-                        menu = menu.item(PopupMenuItem::new("复制 Markdown").on_click(action(
-                            &model,
-                            move |app| {
-                                app.copy_text(&raw, None);
-                            },
-                        )));
-                    }
-                    menu = menu.item(
-                        PopupMenuItem::new("朗读结果").on_click(action(&model, speak_primary)),
-                    );
-                }
-                if !state.replacing() {
-                    if let Some(label) = state.repeat_snip_label() {
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .on_click(action(&model, GlosynApp::repeat_last_snip)),
-                        );
-                    }
-                    menu = menu.item(
-                        PopupMenuItem::new("展开完整面板")
-                            .on_click(action(&model, GlosynApp::expand_minimal_to_bubble)),
-                    );
-                }
-                menu.scrollable(true)
-            })
+        });
+        let page = self.expanded_dock.map(|(_, _, page)| page);
+        if page == Some(DockPage::Format)
+            && let Some(raw) = markdown
+        {
+            let back = tool("format-back", "arrow-left", "返回翻译操作").on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.expanded_dock = None;
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                },
+            ));
+            let copy = self
+                .copy_label_button(
+                    "minimal-copy-markdown".into(),
+                    "复制 Markdown",
+                    move |app, button| {
+                        if app.local_only()
+                            || app.replacing()
+                            || !app
+                                .primary_card()
+                                .is_some_and(|card| card.text == raw.as_ref())
+                        {
+                            return false;
+                        }
+                        app.copy_text(raw.as_ref(), Some(button))
+                    },
+                    cx,
+                )
+                .ghost()
+                .px_1();
+            return (dock.child(back).child(copy), list);
+        }
+        if state.can_show_snip_overlay() {
+            dock = dock.child(self.snip_view_switch(false));
+        }
+        let has_tools = !buttons.is_empty();
+        if buttons.len() > 1 {
+            dock = dock.child(self.dock_toggle(DockPage::Tools, cx));
+            if page == Some(DockPage::Tools) {
+                return (dock.children(buttons), list);
+            }
+        } else {
+            dock = dock.children(buttons);
+        }
+        if let Some(compare) = compare {
+            if has_tools {
+                dock = dock.child(div().w(px(1.)).h(rems(1.)).bg(cx.theme().border));
+            }
+            dock = dock.child(compare.px_1());
+        }
+        (dock, list)
     }
 
     fn end_local_button(&self) -> Button {
@@ -1442,15 +1617,27 @@ impl Panel {
             .on_click(action(&self.model, GlosynApp::request_hide))
     }
 
-    fn translation_header(&self, state: &GlosynApp, cx: &Context<Self>) -> Div {
+    fn translation_header(
+        &self,
+        state: &GlosynApp,
+        dictionary: Option<&DictionaryEntry>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let model = &self.model;
         let locked = state.replacement_writing() || self.replacement_editor.is_some();
         let has_source = state.has_minimal_source();
         let extracted = state.minimal.ocr_text.is_some();
         let ocr = extracted || state.minimal.recognizing || state.ocr_retry_label().is_some();
-        let show_menu = has_source
-            && (state.minimal_source_copy_id().is_none() || state.repeat_snip_label().is_some());
-        let source = if state.bubble.source_lang != "auto" {
+        let mut repeat = state
+            .repeat_snip_label()
+            .filter(|_| (ocr || state.bubble.from_ocr) && !state.replacing())
+            .map(|label| {
+                tool("repeat-snip-mini", "crop", label)
+                    .disabled(locked || state.minimal.recognizing)
+                    .on_click(action(model, GlosynApp::repeat_last_snip))
+            });
+        let language = if state.bubble.source_lang != "auto" {
             languages::short_name(&state.bubble.source_lang)
         } else if state.bubble.source_mixed {
             "混合文本"
@@ -1461,7 +1648,13 @@ impl Panel {
         };
         let mut header = row().px(px(14.)).text_sm();
         if state.local_only() {
-            header = header.child(LOCAL_STATUS);
+            let compact = window.viewport_size().width < px(380. * state.active_ui_scale())
+                || state.minimal.pinned;
+            header = header.child(if compact {
+                "本次仅本机"
+            } else {
+                LOCAL_STATUS
+            });
         } else if !has_source {
             header = header.child(if ocr { "本机识别" } else { "划词翻译" });
         } else {
@@ -1469,9 +1662,14 @@ impl Panel {
                 .when(state.bubble.from_ocr, |row| {
                     row.child(Icon::empty().path("icons/crop.svg").small())
                 })
-                .child(div().text_color(cx.theme().muted_foreground).child(source));
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(language),
+                );
         }
-        if state.replacement_polishing() {
+        let polishing = state.replacement_polishing();
+        if polishing {
             header = header.child("·").child("润色");
         } else if has_source && !state.local_only() {
             header = header.child("→").child(choice(
@@ -1503,54 +1701,72 @@ impl Panel {
                     cx,
                 ))
             })
-            .when(show_menu, |header| {
-                header.child(self.translation_menu(locked, cx))
-            })
-            .when(!show_menu, |header| {
-                header
-                    .when_some(state.repeat_snip_label(), |header, label| {
-                        header.child(
-                            tool("repeat-snip-mini", "crop", label)
-                                .disabled(state.minimal.recognizing)
-                                .on_click(action(model, GlosynApp::repeat_last_snip)),
-                        )
-                    })
-                    .when(!extracted, |header| {
-                        header.child(
-                            tool("expand", "maximize-2", "展开完整面板")
-                                .on_click(action(model, GlosynApp::expand_minimal_to_bubble)),
-                        )
-                    })
+            .when(!has_source, |header| header.children(repeat.take()))
+            .when(!extracted && !locked && !state.replacing(), |header| {
+                header.child(
+                    tool("expand", "maximize-2", "展开完整面板")
+                        .on_click(action(model, GlosynApp::expand_minimal_to_bubble)),
+                )
             })
             .child(pin(state.minimal.pinned, cx).on_click(action(model, GlosynApp::toggle_pin)))
             .child(tool("close", "x", "关闭").on_click(action(model, GlosynApp::request_hide)));
         if !has_source && !state.local_only() {
-            return v_flex().pb(px(7.)).child(header);
+            return v_flex().pb(px(6.)).child(header);
         }
         let expanded = state.minimal.source_expanded;
         let source = &state.bubble.source;
-        let long = has_source && (source.contains('\n') || source.chars().nth(25).is_some());
-        let original = row()
+        let word = dictionary.filter(|entry| source.trim().eq_ignore_ascii_case(&entry.headword));
+        let long =
+            has_source && word.is_none() && (expanded || source_overflows(source, window, cx));
+        let mut original = row()
             .px(px(14.))
-            .pt(px(3.))
-            .pb(px(7.))
+            .pb(px(6.))
             .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(div().flex_1().min_w_0().truncate().child(if !has_source {
-                if ocr { "本机识别" } else { "离线词典" }.to_owned()
-            } else if expanded {
-                "原文".to_owned()
-            } else {
-                source.clone()
-            }))
+            .text_color(cx.theme().muted_foreground);
+        let line = div().flex_1().min_w_0();
+        if !has_source {
+            original =
+                original.child(line.child(if ocr { "本机识别" } else { "离线词典" }));
+        } else if let Some(entry) = word {
+            let heading = row().flex_1().min_w_0().flex_wrap().child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_base()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(source.clone()),
+            );
+            original = original.child(self.pronunciation(heading, "minimal", entry, cx));
+        } else if expanded {
+            original = original.child(
+                line.on_scroll(|_, _, cx| cx.stop_propagation()).child(
+                    div()
+                        .id("minimal-original-scroll")
+                        .max_h(rems(5.25))
+                        .line_height(relative(1.5))
+                        .pr_2()
+                        .child(text("minimal-original", source.clone()))
+                        .overflow_y_scrollbar(),
+                ),
+            );
+        } else {
+            original = original.child(
+                line.line_clamp(2)
+                    .text_ellipsis()
+                    .line_height(relative(1.45))
+                    .child(source.clone()),
+            );
+        }
+        original = original
             .when(long, |row| {
                 row.child(
                     tool(
                         "toggle-original",
                         if expanded {
-                            "chevron-down"
+                            "chevron-up"
                         } else {
-                            "chevron-right"
+                            "chevron-down"
                         },
                         if expanded {
                             "收起原文"
@@ -1562,11 +1778,19 @@ impl Panel {
                     .on_click(action(model, GlosynApp::toggle_minimal_source)),
                 )
             })
-            .when(state.local_only(), |row| row.child(self.end_local_button()))
+            .children(repeat)
             .when(
-                !state.local_only() && state.bubble.from_ocr && state.primary_card().is_some(),
+                polishing
+                    || (dictionary.is_none()
+                        && state.can_open_translation_tools()
+                        && state.can_polish_replacement()),
+                |row| row.child(self.polish_button(polishing, cx).disabled(locked)),
+            )
+            .when(
+                has_source && state.minimal_source_copy_id().is_none(),
                 |row| row.child(self.copy_button("minimal-source-copy", source.clone(), cx)),
             )
+            .when(state.local_only(), |row| row.child(self.end_local_button()))
             .when(!state.local_only() && !state.bubble.from_ocr, |row| {
                 row.child(star(model, state, cx).disabled(locked || state.primary_card().is_none()))
             });
@@ -1712,7 +1936,7 @@ impl Panel {
                 !primary_write && !state.copy_feedback_active(id),
                 |button| button.primary(),
             );
-        dock.child(self.copy_feedback_button(
+        let copy = self.copy_feedback_button(
             id,
             label,
             copy,
@@ -1724,7 +1948,21 @@ impl Panel {
                 }
             },
             cx,
-        ))
+        );
+        if self.minimal_markdown(state).is_some() {
+            let format = self.dock_toggle(DockPage::Format, cx).when(
+                !primary_write && !state.copy_feedback_active(id),
+                |button| button.primary(),
+            );
+            dock.child(
+                ButtonGroup::new("minimal-copy-group")
+                    .flex_shrink_0()
+                    .child(copy)
+                    .child(format),
+            )
+        } else {
+            dock.child(copy)
+        }
     }
 
     pub(super) fn translation(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -1837,11 +2075,23 @@ impl Panel {
                             }),
                     ),
             );
-            top = top.child(self.translation_header(m, cx));
+            let width = f32::from(w.viewport_size().width) / m.active_ui_scale();
+            let word = dictionary.is_some();
+            top = top.child(self.translation_header(m, dictionary, w, cx));
+            let result_block = |body: AnyElement| {
+                if let Some(tools) = self.result_tools(m, cx) {
+                    row()
+                        .items_start()
+                        .child(div().flex_1().min_w_0().child(body))
+                        .child(tools)
+                } else {
+                    div().w_full().min_w_0().child(body)
+                }
+            };
             content = content
-                .px(px(14.))
-                .pt(px(12.))
-                .pb(px(6.))
+                .px(px(12.))
+                .pt(px(9.))
+                .pb(px(4.))
                 .gap_2()
                 .text_size(rems(15. / 14.));
             if self.replacement_editor.is_none()
@@ -1863,14 +2113,6 @@ impl Panel {
                         .child(style::dot(style::service_color(card.service)))
                         .child(card.service.label(&m.settings.services).to_owned())
                         .child("首选"),
-                );
-            }
-            if m.has_minimal_source() && m.minimal.source_expanded {
-                content = content.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(text("minimal-original", m.bubble.source.clone())),
                 );
             }
             if m.replacing() {
@@ -1952,7 +2194,14 @@ impl Panel {
                             .on_click(action(&model, GlosynApp::toggle_replacement_bilingual)),
                         );
                     }
-                    content = content.child(tone_row);
+                    content = content.child(
+                        tone_row.child(
+                            tool("close-options", "chevron-up", "收起语气选项")
+                                .size(rems(1.65))
+                                .disabled(locked)
+                                .on_click(action(&model, GlosynApp::toggle_replacement_options)),
+                        ),
+                    );
                 }
                 if let Some(error) = m.replacement_tone_error() {
                     content =
@@ -1979,6 +2228,11 @@ impl Panel {
                 }
             }
             content = content.children(self.processed_source_section(m, cx));
+            let show_translation = !result.is_empty()
+                && !pair
+                    .as_ref()
+                    .is_some_and(|pair| pair.covers_translation(result))
+                && (m.minimal.service != Some(Service::Dictionary) || dictionary.is_none());
             if let Some(source) = m.minimal.ocr_text.as_deref() {
                 content = content.child(text("ocr-source", source.to_owned()));
             } else if let Some(err) = &m.minimal.error {
@@ -2013,31 +2267,27 @@ impl Panel {
                 );
             } else if m.replacing() {
                 if let Some(value) = m.replacement_output_text() {
-                    content = content.child(
+                    content = content.child(result_block(
                         div()
                             .line_height(relative(1.62))
-                            .child(text("replace-preview", value)),
-                    );
+                            .child(text("replace-preview", value))
+                            .into_any_element(),
+                    ));
                     if let Some(check) = self.back_translation_section(m, cx) {
                         content = content.child(check);
                     }
                 } else {
                     content = content.child(loading_lines(cx));
                 }
-            } else if !result.is_empty()
-                && !pair
-                    .as_ref()
-                    .is_some_and(|pair| pair.covers_translation(result))
-                && (m.minimal.service != Some(Service::Dictionary) || dictionary.is_none())
-            {
-                content = content.child(translation_body(
+            } else if show_translation {
+                content = content.child(result_block(translation_body(
                     "minimal-result",
                     &derived,
                     result,
                     m.minimal.streaming,
                     m.local_only(),
                     cx,
-                ));
+                )));
             }
             if !m.replacing()
                 && m.minimal.ocr_text.is_none()
@@ -2054,7 +2304,12 @@ impl Panel {
                 && !m.replacing()
                 && m.minimal.ocr_text.is_none()
             {
-                content = content.child(self.dictionary("minimal", d, cx));
+                let entry = self.dictionary("minimal", d, cx);
+                content = content.child(if show_translation {
+                    entry
+                } else {
+                    result_block(entry.into_any_element())
+                });
             }
             drop(memo);
             if !m.replacing() && m.minimal.ocr_text.is_none() {
@@ -2095,25 +2350,9 @@ impl Panel {
             {
                 bottom = bottom.child(div().px_3().pb_1().child(self.translation_notice(note, cx)));
             }
-            let mut dock = h_flex()
-                .gap(px(6.))
-                .items_center()
-                .px(px(10.))
-                .h(rems(3.))
-                .on_scroll(cx.listener(Self::cycle_scroll))
-                .when(m.can_show_snip_overlay(), |dock| {
-                    dock.child(self.snip_view_switch(false))
-                });
-            if self.replacement_editor.is_none()
-                && !m.local_only()
-                && !m.replacement_writing()
-                && m.minimal.ocr_text.is_none()
-                && let Some((trigger, list)) = self.alternative_translations(m, cx)
-            {
-                if let Some(list) = list {
-                    content = content.child(list);
-                }
-                dock = dock.child(trigger);
+            let (dock, alternatives) = self.translation_dock(m, word, width, cx);
+            if let Some(list) = alternatives {
+                content = content.child(list);
             }
             if m.replacement_uses_paste_fallback() && m.can_replace() {
                 bottom = bottom.child(
@@ -2142,7 +2381,15 @@ impl Panel {
                 );
             }
             if m.primary_card().is_some() || m.minimal_source_copy_id().is_some() {
-                bottom = bottom.child(self.translation_actions(dock, m, edit_blocked, cx));
+                let actions = self.translation_actions(dock, m, edit_blocked, cx);
+                #[cfg(test)]
+                let actions = {
+                    let copy_bounds = self.dock_copy_bounds.clone();
+                    actions.on_children_prepainted(move |bounds, _, _| {
+                        copy_bounds.set(bounds.last().copied());
+                    })
+                };
+                bottom = bottom.child(actions);
             }
         } else {
             top = top
@@ -4107,46 +4354,58 @@ impl Panel {
         cx.notify();
     }
 
+    fn pronunciation(&self, mut head: Div, prefix: &str, entry: &DictionaryEntry, cx: &App) -> Div {
+        let model = self.model.read(cx);
+        let compact = self.mode == Mode::Minimal;
+        let voice = |key: &str, accent, label: String| {
+            let id = format!("{prefix}-{key}");
+            let tip = if crate::audio::is_playing(&id) {
+                "停止朗读"
+            } else {
+                match accent {
+                    VoiceAccent::Us => "朗读原词（美式）",
+                    VoiceAccent::Uk => "朗读原词（英式）",
+                    _ => "朗读原词",
+                }
+            };
+            speak_button(id, entry.headword.clone(), accent, model)
+                .when(!label.is_empty(), |button| button.label(label))
+                .when(compact, |button| button.ghost().px_1())
+                .when(!compact, |button| button.secondary())
+                .accessibility_label(tip)
+                .tooltip(tip)
+        };
+        for (key, label, phonetic, accent) in [
+            ("us", "美", &entry.us_phonetic, VoiceAccent::Us),
+            ("uk", "英", &entry.uk_phonetic, VoiceAccent::Uk),
+        ] {
+            if !phonetic.is_empty() {
+                head = head.child(voice(key, accent, format!("{label} /{phonetic}/")));
+            }
+        }
+        if entry.uk_phonetic.is_empty() && entry.us_phonetic.is_empty() {
+            if !entry.phonetic.is_empty() {
+                head = head.child(voice(
+                    "ipa",
+                    VoiceAccent::Auto,
+                    format!("/{}/", entry.phonetic),
+                ));
+            } else if compact {
+                head = head.child(voice("word", VoiceAccent::Auto, String::new()));
+            }
+        }
+        head
+    }
+
     fn dictionary(&self, prefix: &str, d: &DictionaryEntry, cx: &Context<Self>) -> Div {
         let m = self.model.read(cx);
         let mut out = v_flex().gap(px(6.));
         let compact = self.mode == Mode::Minimal;
         let show_headword = !compact || !m.bubble.source.trim().eq_ignore_ascii_case(&d.headword);
-        let mut head = row().flex_wrap().when(show_headword, |head| {
-            head.child(title(d.headword.clone()).text_size(rems(1.25)))
-        });
-        for (key, label, phonetic, accent) in [
-            ("us", "美", &d.us_phonetic, VoiceAccent::Us),
-            ("uk", "英", &d.uk_phonetic, VoiceAccent::Uk),
-        ] {
-            if !phonetic.is_empty() {
-                head = head.child(
-                    speak_button(format!("{prefix}-{key}"), d.headword.clone(), accent, m)
-                        .label(format!("{label} /{phonetic}/"))
-                        .secondary(),
-                );
-            }
-        }
-        if d.uk_phonetic.is_empty() && d.us_phonetic.is_empty() && !d.phonetic.is_empty() {
-            head = head.child(
-                speak_button(
-                    format!("{prefix}-ipa"),
-                    d.headword.clone(),
-                    VoiceAccent::Auto,
-                    m,
-                )
-                .label(format!("/{}/", d.phonetic))
-                .secondary(),
-            );
-        }
-        if compact && d.uk_phonetic.is_empty() && d.us_phonetic.is_empty() && d.phonetic.is_empty()
-        {
-            head = head.child(speak_button(
-                format!("{prefix}-word"),
-                d.headword.clone(),
-                VoiceAccent::Auto,
-                m,
-            ));
+        let mut head = row().flex_wrap();
+        if show_headword {
+            head = head.child(title(d.headword.clone()).text_size(rems(1.25)));
+            head = self.pronunciation(head, prefix, d, cx);
         }
         if let Some(lemma) = &d.base_lemma {
             head = head.child(
@@ -4159,7 +4418,9 @@ impl Panel {
                     .child(format!("原型 {lemma}")),
             );
         }
-        out = out.child(head);
+        if show_headword || d.base_lemma.is_some() {
+            out = out.child(head);
+        }
         let tags = d.metadata.display_tags();
         if !compact && !tags.is_empty() {
             let mut tag_row = row().flex_wrap().gap_1();

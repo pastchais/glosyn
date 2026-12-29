@@ -8,9 +8,11 @@ Select text and double-tap `Ctrl` or press `Ctrl+Alt+D`. To type or paste, press
 
 - **Selection toolbar** — Enable the toolbar or micro-badge under Selection and Replacement. Choose and reorder quick actions such as Translate, Polish and Replace. Look under More for other actions.
 - **Translation window** — Translate on the toolbar, the micro-badge and selection shortcuts use the same layout preference. Fresh installs start in compact mode. Existing preferences stay unchanged. Press `Ctrl+Alt+F` to switch the default or `Tab` to expand the compact window.
-- **Reading a translation** — Select the target language at the top, or open Other translations to pick an alternative when available. Press `Enter` to copy the result. The … menu offers editing, polishing, back-translation, tone and bilingual options, and copying the source when applicable.
+- **Reading a translation** — Select the target language at the top, or open Other translations to pick an alternative when available. Press `Enter` to copy the result. Copy the full source beside the original, click a pronunciation to hear the word, or use the speaker and pencil beside the translation. When Markdown is available, use the arrow beside Copy to copy the original formatting.
+- **Translation tools** — Select … in the bottom bar for back-translation, tone and bilingual options. Press `Esc` to close the tools. A single available tool appears directly.
 - **Language direction** — Choose your native and preferred foreign languages. Text in your native language is translated to the foreign language. Other languages are translated to your native language.
-- **Follow** — Pin the panel and enable Follow in the panel or tray. Each new selection updates the same window. Pausing automatic selection in the tray also pauses Follow.
+- **Follow** — Pin the panel and choose Follow, or enable it under Settings → Selection and Replacement. Pausing automatic selection in the tray also pauses Follow.
+- **System tray** — Left-click to show or hide the panel. Right-click to translate a selection, screenshot or clipboard, pause automatic selection, switch local-only mode, open preferences or quit. When a shortcut conflicts, Preferences opens the shortcuts page.
 - **Bilingual reading** — Open a multi-paragraph translation in bilingual view. Retrying or refining a paragraph sends only that paragraph. Edits affect the bilingual copy. Copy Markdown exports the entire bilingual text.
 
 Type `/` in the input field to see commands. For example, `/en /tech 连接超时` requests technical English. Use `/zh`, `/ja` or `/ko` to specify a language, `/auto` for automatic direction and `/polish` for same-language editing. On their own, `/snip` starts screenshot translation, `/ocr` extracts text and `/settings` opens preferences.
@@ -21,12 +23,12 @@ Type `/` in the input field to see commands. For example, `/en /tech 连接超�
 | --- | --- |
 | You already have a translation | Click Replace on an eligible card to use its result |
 | You want to replace the selection | Press `Ctrl+Alt+R` or select Replace on the toolbar. In the preview, check the source and result, then press `Enter` to confirm. If the selection cannot be verified, Glosyn suggests copying instead |
-| You want to edit a candidate | Choose … → Edit translation. Press `Ctrl+Enter` to finish or `Esc` to cancel. An explicit replacement preview also offers Save and Replace |
-| You want to improve text in the same language | Choose Polish on the toolbar or … → Polish original. Review the result and select Apply or Copy result |
+| You want to edit a candidate | Click the pencil beside the translation. Press `Ctrl+Enter` to finish or `Esc` to cancel. An explicit replacement preview also offers Save and Replace |
+| You want to improve text in the same language | Choose Polish on the toolbar or beside the original. For dictionary entries, look under … in the bottom bar. Review the result and select Apply or Copy result |
 
-Ordinary translation never writes automatically and hides Replace when the selection cannot be verified. Canceling an edit or saving without changes returns you to reading mode. Use … → Switch back to translation to recover the previous translation or edit, even while polishing is pending or after it fails.
+Ordinary translation never writes automatically and hides Replace when the selection cannot be verified. Canceling an edit or saving without changes returns you to reading mode. Use Switch back to translation beside the original to recover the previous translation or edit, even while polishing is pending or after it fails.
 
-Use … → Tone and bilingual options to change tone or append the original in another paragraph. Direct replacement and polishing write only the result. Application rules can require a preview or limit the action to copying.
+Use Tone and bilingual options in the bottom bar to change tone or append the original in another paragraph. Direct replacement and polishing write only the result. Application rules can require a preview or limit the action to copying.
 
 **Which fields can Glosyn update?**
 
@@ -45,7 +47,7 @@ Screenshots have their own layout preference. In compact mode, select the target
 | Task | Action |
 | --- | --- |
 | Extract text only | Hold `Ctrl` while dragging. Press `Enter` to copy the text or edit it before translating |
-| Read a clipboard image | Press `Ctrl+V` in the panel or use the tray OCR action. Pasting gives clipboard text priority |
+| Read a clipboard image | Press `Ctrl+V` in the panel or choose Translate clipboard in the tray. Pasting gives clipboard text priority |
 | Adjust, copy or pin a crop | Hold `Shift` as you release the mouse. Adjust the crop, then press `C` to copy or `P` to pin |
 | Work with a pin | Drag to move, scroll to zoom, `Ctrl+scroll` for opacity, `T` for OCR and translation, double-click or `Esc` to close |
 | Repeat a crop or change language | In the snipping overlay, `R` captures the current contents of the last region and `L` cycles OCR languages |
@@ -132,7 +134,7 @@ Run `glosyn.exe` to open the panel, `glosyn.exe --settings` for preferences or `
 
 Under Appearance and Overlay → Startup and Updates, choose Off, Silent Tray or Open Translation Panel for Windows sign-in. After moving the executable, launch it from the new location, choose Repair Startup Path and check Windows Startup Apps.
 
-Under Settings → About and Diagnostics → Updates, checks are manual by default. You can choose notifications or background download with installation on exit. An orange dot on the tray icon indicates an update action. Right-click to see the version and action. Skipping a release suppresses automatic reminders and installation for that version. A manual check can still find it.
+Under Settings → About and Diagnostics → Updates, checks are manual by default. You can choose notifications or background download with installation on exit. An orange dot on the tray icon indicates an update action. Right-click to find the action above Preferences. Hover over the tray icon to see download progress. Skipping a release suppresses automatic reminders and installation for that version. A manual check can still find it.
 
 With automatic checks enabled, Glosyn normally checks about six seconds after startup and every four hours thereafter. Restarts within 15 minutes reuse recent checks for the same app version and channel, but pending releases are checked again online. After failures, Glosyn retries in 2, then 10, then 30 minutes and every 30 minutes thereafter. Local-only mode pauses checks.
 

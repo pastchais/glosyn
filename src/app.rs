@@ -1117,14 +1117,20 @@ impl GlosynApp {
             .as_ref()
             .map(|h| h.errors.clone())
             .unwrap_or_default();
-        let tray_menu_state = Arc::new(Mutex::new(build_tray_menu_state(
+        let initial_menu = build_tray_menu_state(
             hotkeys.as_ref(),
             &hotkey_errors,
-            &crate::updater::UpdateState::Idle,
-            settings.minimal_translation,
+            &UpdateState::Idle,
             false,
-            settings.pin_follow_selection,
-        )));
+            false,
+            false,
+        );
+        let tray_dark = platform::is_system_dark_mode();
+        let tray = ui_host
+            .is_none()
+            .then(|| tray::Tray::new(&initial_menu, tray_dark))
+            .flatten();
+        let tray_menu_state = Arc::new(Mutex::new(initial_menu));
         let tray_popup_hwnd = if ui_host.is_none() {
             platform::create_tray_popup_host()
         } else {
@@ -1169,11 +1175,6 @@ impl GlosynApp {
                 },
             ));
         }
-        let tray_dark = platform::is_system_dark_mode();
-        let tray = ui_host
-            .is_none()
-            .then(|| tray::Tray::new(&hotkey_errors, tray_dark))
-            .flatten();
         if ui_host.is_none() && (tray.is_none() || tray_popup_hwnd == 0) {
             hotkey_errors.push(TRAY_UNAVAILABLE.into());
         }
@@ -1627,25 +1628,6 @@ impl GlosynApp {
             "自动划词已暂停（免打扰）"
         } else {
             "自动划词已恢复"
-        };
-        self.notify(status.into(), false);
-        self.wake.send();
-    }
-
-    fn toggle_pin_follow_selection(&mut self) {
-        let was_enabled = self.settings.pin_follow_selection;
-        self.apply_instant_setting(|settings| {
-            settings.pin_follow_selection = !was_enabled;
-        });
-        if self.settings.pin_follow_selection == was_enabled {
-            return;
-        }
-        let status = if self.settings.pin_follow_selection && self.selection_paused {
-            "已开启固定窗口跟随划词（当前自动划词已暂停，可在托盘恢复）"
-        } else if self.settings.pin_follow_selection {
-            "已开启固定窗口跟随划词"
-        } else {
-            "已关闭固定窗口跟随划词"
         };
         self.notify(status.into(), false);
         self.wake.send();
@@ -6169,6 +6151,7 @@ impl GlosynApp {
                 ResidentToUi::LocalSession(session) => self.set_local_session(session),
                 ResidentToUi::TogglePanel => self.toggle_panel_from_tray(),
                 ResidentToUi::OpenSettings => self.open_settings(),
+                ResidentToUi::OpenHotkeySettings => self.open_hotkey_settings(),
                 ResidentToUi::OpenSettingsAbout => self.tray_update_action(),
                 ResidentToUi::CaptureSelection(None) => self.capture_selection(),
                 ResidentToUi::CaptureSelection(Some(selection)) => {
@@ -6226,7 +6209,6 @@ impl GlosynApp {
                     self.prewarm_engines();
                 }
                 ResidentToUi::DismissBadge => self.request_hide(),
-                ResidentToUi::TogglePinFollow => self.toggle_pin_follow_selection(),
                 ResidentToUi::SettingsError(error) => {
                     if let Some(ui) = &mut self.settings_ui {
                         ui.error = Some(error.clone());
@@ -7216,6 +7198,13 @@ impl GlosynApp {
         self.set_mode(Mode::Settings);
     }
 
+    fn open_hotkey_settings(&mut self) {
+        self.open_settings();
+        if let Some(ui) = &mut self.settings_ui {
+            ui.locate(SettingsTarget::Hotkeys);
+        }
+    }
+
     pub fn open_settings_about(&mut self) {
         self.open_settings();
         if let Some(ui) = &mut self.settings_ui {
@@ -8046,18 +8035,16 @@ impl GlosynApp {
     }
 
     fn refresh_tray_state(&mut self) {
-        let mut next = build_tray_menu_state(
+        let next = build_tray_menu_state(
             self.hotkeys.as_ref(),
             &self.hotkey_errors,
             &self.update_state,
-            self.settings.minimal_translation,
             self.selection_paused,
-            self.settings.pin_follow_selection,
+            self.local_only(),
+            self.local_session_blocker().is_some(),
         );
-        next.local_only = self.local_only();
-        next.local_blocked = self.local_session_blocker().is_some();
         if let Some(tray) = &mut self.tray {
-            tray.sync(self.tray_dark, &next, &self.update_state);
+            tray.sync(self.tray_dark, &next);
         }
         if let Ok(mut guard) = self.tray_menu_state.lock() {
             *guard = next;
@@ -8260,16 +8247,8 @@ impl GlosynApp {
                 TrayEvent::Action(action) => action,
             };
             match action {
-                platform::TrayMenuAction::Open => {
-                    self.show_bubble(None);
-                    self.wake.send();
-                }
                 platform::TrayMenuAction::TranslateClipboard => {
                     self.translate_clipboard();
-                    self.wake.send();
-                }
-                platform::TrayMenuAction::ToggleMinimal => {
-                    self.toggle_minimal();
                     self.wake.send();
                 }
                 platform::TrayMenuAction::TogglePauseSelection => {
@@ -8277,9 +8256,6 @@ impl GlosynApp {
                 }
                 platform::TrayMenuAction::ToggleLocalOnly => {
                     self.set_local_session((!self.local_only()).then(uuid::Uuid::new_v4));
-                }
-                platform::TrayMenuAction::TogglePinFollow => {
-                    self.toggle_pin_follow_selection();
                 }
                 platform::TrayMenuAction::Selection => {
                     self.capture_selection();
@@ -8291,6 +8267,10 @@ impl GlosynApp {
                 }
                 platform::TrayMenuAction::Settings => {
                     self.open_settings();
+                    self.wake.send();
+                }
+                platform::TrayMenuAction::HotkeySettings => {
+                    self.open_hotkey_settings();
                     self.wake.send();
                 }
                 platform::TrayMenuAction::CheckUpdate => {
@@ -8369,9 +8349,9 @@ impl GlosynApp {
                     hotkeys.suspend();
                 } else {
                     hotkeys.resume();
-                    self.hotkey_errors = hotkeys.errors.clone();
-                    self.refresh_tray_state();
                 }
+                self.hotkey_errors = hotkeys.errors.clone();
+                self.refresh_tray_state();
             }
             if let Some(trig) = &self.trigger_handle {
                 trig.set_suspended(recording);
@@ -8534,7 +8514,6 @@ impl GlosynApp {
                 local_blocked,
                 badge_blocked: self.badge_blocked(),
                 pin_follow: self.settings.pin_follow_selection,
-                minimal: self.settings.minimal_translation,
                 pinned: self.pinned_for_follow(),
                 dark: self.tray_dark,
             };
@@ -9119,17 +9098,18 @@ pub(crate) fn tray_update_label(update_state: &crate::updater::UpdateState) -> O
     }
 }
 
-fn build_tray_menu_state(
+pub(crate) fn build_tray_menu_state(
     hotkeys: Option<&Hotkeys>,
     errors: &[String],
-    update_state: &crate::updater::UpdateState,
-    minimal_default: bool,
+    update_state: &UpdateState,
     selection_paused: bool,
-    pin_follow_selection: bool,
+    local_only: bool,
+    local_blocked: bool,
 ) -> platform::TrayMenuState {
-    let eff = hotkeys.map(|h| &h.effective);
     let resolve = |action| {
-        eff.and_then(|m| m.get(&action))
+        hotkeys
+            .filter(|keys| !keys.suspended)
+            .and_then(|keys| keys.effective.get(&action))
             .cloned()
             .unwrap_or_default()
     };
@@ -9137,13 +9117,11 @@ fn build_tray_menu_state(
         panel_hotkey: resolve(HotkeyAction::Panel),
         selection_hotkey: resolve(HotkeyAction::Selection),
         ocr_hotkey: resolve(HotkeyAction::Ocr),
-        minimal_hotkey: resolve(HotkeyAction::Minimal),
-        minimal_default,
-        local_only: false,
-        local_blocked: false,
+        local_only,
+        local_blocked,
         selection_paused,
-        pin_follow_selection,
         update_label: tray_update_label(update_state),
+        update_actionable: !update_state.is_busy() && update_state.available_info().is_some(),
         warning: errors.first().cloned(),
     }
 }
@@ -10825,6 +10803,14 @@ mod tests {
     }
 
     #[test]
+    fn tray_hotkey_warning_opens_the_shortcut_settings() {
+        let mut app = GlosynApp::for_test();
+        app.handle_app_event(AppEvent::ResidentCommand(ResidentToUi::OpenHotkeySettings));
+        assert_eq!(app.mode, Mode::Settings);
+        assert_eq!(app.settings_ui.as_ref().unwrap().tab, SettingsTab::Hotkeys);
+    }
+
+    #[test]
     fn pause_selection_is_runtime_only_and_updates_trigger_config() {
         let mut app = GlosynApp::for_test();
         app.settings.pin_follow_selection = true;
@@ -10837,13 +10823,13 @@ mod tests {
         assert!(app.trigger_config().paused);
         assert_eq!(app.settings, saved);
         let paused = app.tray_menu_state.lock().unwrap().clone();
-        assert!(paused.selection_paused && paused.pin_follow_selection);
+        assert!(paused.selection_paused);
 
         app.toggle_pause_selection();
         assert!(!app.selection_paused);
         assert!(!app.trigger_config().paused);
         let resumed = app.tray_menu_state.lock().unwrap().clone();
-        assert!(!resumed.selection_paused && resumed.pin_follow_selection);
+        assert!(!resumed.selection_paused);
         assert_eq!(app.settings, saved);
     }
 

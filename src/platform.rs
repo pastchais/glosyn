@@ -2570,16 +2570,14 @@ pub fn focus_window(hwnd: isize) -> bool {
 /// Action returned synchronously by the native Win32 tray popup menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayMenuAction {
-    Open,
     Selection,
     Ocr,
     TranslateClipboard,
-    Settings,
-    CheckUpdate,
-    ToggleMinimal,
-    ToggleLocalOnly,
     TogglePauseSelection,
-    TogglePinFollow,
+    ToggleLocalOnly,
+    CheckUpdate,
+    Settings,
+    HotkeySettings,
     Quit,
 }
 
@@ -2588,42 +2586,64 @@ pub struct TrayMenuState {
     pub panel_hotkey: String,
     pub selection_hotkey: String,
     pub ocr_hotkey: String,
-    pub minimal_hotkey: String,
     pub update_label: Option<String>,
+    pub update_actionable: bool,
     pub warning: Option<String>,
-    pub minimal_default: bool,
     pub local_only: bool,
     pub local_blocked: bool,
     pub selection_paused: bool,
-    pub pin_follow_selection: bool,
 }
 
-const TRAY_CMD_OPEN: u32 = 1001;
-const TRAY_CMD_OCR: u32 = 1002;
-const TRAY_CMD_SETTINGS: u32 = 1003;
-const TRAY_CMD_QUIT: u32 = 1004;
-const TRAY_CMD_SELECTION: u32 = 1005;
-const TRAY_CMD_UPDATE: u32 = 1006;
-const TRAY_CMD_TRANSLATE_CLIPBOARD: u32 = 1007;
-const TRAY_CMD_TOGGLE_MINIMAL: u32 = 1008;
-const TRAY_CMD_TOGGLE_PAUSE_SELECTION: u32 = 1009;
-const TRAY_CMD_TOGGLE_PIN_FOLLOW: u32 = 1010;
-const TRAY_CMD_LOCAL_ONLY: u32 = 1011;
+impl TrayMenuState {
+    pub fn update_action(&self) -> Option<&str> {
+        self.update_label
+            .as_deref()
+            .filter(|_| self.update_actionable && !self.local_only)
+    }
 
-fn tray_action_from_cmd(cmd: i32) -> Option<TrayMenuAction> {
-    match cmd as u32 {
-        TRAY_CMD_OPEN => Some(TrayMenuAction::Open),
-        TRAY_CMD_SELECTION => Some(TrayMenuAction::Selection),
-        TRAY_CMD_OCR => Some(TrayMenuAction::Ocr),
-        TRAY_CMD_TRANSLATE_CLIPBOARD => Some(TrayMenuAction::TranslateClipboard),
-        TRAY_CMD_SETTINGS => Some(TrayMenuAction::Settings),
-        TRAY_CMD_UPDATE => Some(TrayMenuAction::CheckUpdate),
-        TRAY_CMD_TOGGLE_MINIMAL => Some(TrayMenuAction::ToggleMinimal),
-        TRAY_CMD_LOCAL_ONLY => Some(TrayMenuAction::ToggleLocalOnly),
-        TRAY_CMD_TOGGLE_PAUSE_SELECTION => Some(TrayMenuAction::TogglePauseSelection),
-        TRAY_CMD_TOGGLE_PIN_FOLLOW => Some(TrayMenuAction::TogglePinFollow),
-        TRAY_CMD_QUIT => Some(TrayMenuAction::Quit),
-        _ => None,
+    fn items(&self) -> Vec<(TrayMenuAction, String)> {
+        use TrayMenuAction::*;
+        let shortcut = |label: &str, key: &str| {
+            if key.trim().is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}\t{key}")
+            }
+        };
+        let (selection, snip, clipboard) = if self.local_only {
+            ("划词查词", "截图查词", "剪贴板查词")
+        } else {
+            ("划词翻译", "截图翻译", "翻译剪贴板")
+        };
+        let pause = if self.selection_paused {
+            "恢复自动划词"
+        } else {
+            "暂停自动划词"
+        };
+        let local = if self.local_only {
+            "结束仅本机并清空本次内容"
+        } else if self.local_blocked {
+            "本次仅本机（请先完成当前操作）"
+        } else {
+            "本次仅本机"
+        };
+        let mut items = vec![
+            (Selection, shortcut(selection, &self.selection_hotkey)),
+            (Ocr, shortcut(snip, &self.ocr_hotkey)),
+            (TranslateClipboard, clipboard.into()),
+            (TogglePauseSelection, pause.into()),
+            (ToggleLocalOnly, local.into()),
+        ];
+        if let Some(label) = self.update_action() {
+            items.push((CheckUpdate, label.into()));
+        }
+        items.push(if self.warning.is_some() {
+            (HotkeySettings, "偏好设置…（快捷键冲突）".into())
+        } else {
+            (Settings, "偏好设置…".into())
+        });
+        items.push((Quit, "退出 Glosyn".into()));
+        items
     }
 }
 
@@ -2682,144 +2702,27 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
     }
     let hwnd = HWND(host_hwnd as *mut core::ffi::c_void);
     let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let with_hk = |label: &str, hk: &str| -> Vec<u16> {
-        if hk.trim().is_empty() {
-            to_wide(label)
-        } else {
-            to_wide(&format!("{label}\t{hk}"))
-        }
-    };
-
+    let items = state.items();
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let open_text = with_hk("打开翻译面板", &state.panel_hotkey);
-        let sel_text = with_hk("划词翻译", &state.selection_hotkey);
-        let ocr_text = with_hk("截图翻译", &state.ocr_hotkey);
-        let clipboard_text = to_wide("翻译剪贴板");
-        let local_text = to_wide(if state.local_only {
-            "结束仅本机并清空本次内容"
-        } else if state.local_blocked {
-            "本次仅本机（请先完成当前操作）"
-        } else {
-            "本次仅本机（下次查词或截图）"
-        });
-        let settings_text = to_wide("偏好设置…");
-        let update_text = to_wide(if state.local_only {
-            "更新已暂停（仅本机）"
-        } else {
-            state.update_label.as_deref().unwrap_or("检查更新…")
-        });
-        let minimal_text = with_hk("默认极简浮窗", &state.minimal_hotkey);
-        let pause_text = to_wide(if state.selection_paused {
-            "恢复自动划词"
-        } else {
-            "暂停自动划词"
-        });
-        let pin_follow_label = if state.pin_follow_selection && state.selection_paused {
-            "固定窗口跟随划词（已暂停）"
-        } else {
-            "固定窗口跟随划词"
-        };
-        let pin_follow_text = to_wide(pin_follow_label);
-        let quit_text = to_wide("退出 Glosyn");
-
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_OPEN as usize,
-            PCWSTR(open_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_SELECTION as usize,
-            PCWSTR(sel_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_OCR as usize,
-            PCWSTR(ocr_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_TRANSLATE_CLIPBOARD as usize,
-            PCWSTR(clipboard_text.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let minimal_flags = if state.minimal_default {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            minimal_flags,
-            TRAY_CMD_TOGGLE_MINIMAL as usize,
-            PCWSTR(minimal_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            if state.selection_paused {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            TRAY_CMD_TOGGLE_PAUSE_SELECTION as usize,
-            PCWSTR(pause_text.as_ptr()),
-        );
-        let pin_follow_flags = if state.pin_follow_selection {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            pin_follow_flags,
-            TRAY_CMD_TOGGLE_PIN_FOLLOW as usize,
-            PCWSTR(pin_follow_text.as_ptr()),
-        );
-        let local_flags = if state.local_only {
-            MF_STRING | MF_CHECKED
-        } else if state.local_blocked {
-            MF_STRING | MF_GRAYED
-        } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            local_flags,
-            TRAY_CMD_LOCAL_ONLY as usize,
-            PCWSTR(local_text.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_SETTINGS as usize,
-            PCWSTR(settings_text.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            if state.local_only {
-                MF_STRING | MF_GRAYED
-            } else {
-                MF_STRING
-            },
-            TRAY_CMD_UPDATE as usize,
-            PCWSTR(update_text.as_ptr()),
-        );
-        if let Some(warning) = state.warning.as_deref() {
-            let warn_text = to_wide(&format!("快捷键：{warning}"));
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(warn_text.as_ptr()));
+        for (index, (action, label)) in items.iter().enumerate() {
+            let flags = match action {
+                TrayMenuAction::TogglePauseSelection if state.selection_paused => MF_CHECKED,
+                TrayMenuAction::ToggleLocalOnly if state.local_only => MF_CHECKED,
+                TrayMenuAction::ToggleLocalOnly if state.local_blocked => MF_GRAYED,
+                _ => MF_STRING,
+            };
+            let text = to_wide(label);
+            if AppendMenuW(menu, MF_STRING | flags, index + 1, PCWSTR(text.as_ptr())).is_err()
+                || (matches!(
+                    action,
+                    TrayMenuAction::TranslateClipboard | TrayMenuAction::ToggleLocalOnly
+                ) && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_err())
+            {
+                let _ = DestroyMenu(menu);
+                return None;
+            }
         }
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_CMD_QUIT as usize,
-            PCWSTR(quit_text.as_ptr()),
-        );
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -2836,7 +2739,8 @@ pub fn show_tray_menu(host_hwnd: isize, state: &TrayMenuState) -> Option<TrayMen
         // Official Win32 requirement (KB135788) so clicking outside dismisses cleanly.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        tray_action_from_cmd(selected.0)
+        let index = (selected.0 as usize).checked_sub(1)?;
+        items.get(index).map(|(action, _)| *action)
     }
 }
 
@@ -3138,48 +3042,51 @@ mod tests {
     }
 
     #[test]
-    fn maps_tray_command_ids() {
-        assert_eq!(tray_action_from_cmd(0), None);
+    fn tray_menu_keeps_daily_actions_and_only_inserts_actionable_updates() {
+        use TrayMenuAction::*;
+        let mut state = TrayMenuState {
+            selection_hotkey: "Ctrl+Alt+D".into(),
+            ..Default::default()
+        };
+        let daily = state.items();
         assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_OPEN as i32),
-            Some(TrayMenuAction::Open)
+            daily.iter().map(|(action, _)| *action).collect::<Vec<_>>(),
+            [
+                Selection,
+                Ocr,
+                TranslateClipboard,
+                TogglePauseSelection,
+                ToggleLocalOnly,
+                Settings,
+                Quit
+            ]
         );
+        assert_eq!(daily[0].1, "划词翻译\tCtrl+Alt+D");
+        assert_eq!(daily[1].1, "截图翻译");
+        state.update_label = Some("正在下载…".into());
+        assert_eq!(state.items(), daily);
+        state.update_label = Some("重启更新".into());
+        state.update_actionable = true;
+        state.warning = Some("热键冲突".into());
+        state.local_blocked = true;
+        let available = state.items();
+        assert!(available[4].1.contains("请先完成"));
         assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_SELECTION as i32),
-            Some(TrayMenuAction::Selection)
+            available[5..],
+            [
+                (CheckUpdate, "重启更新".into()),
+                (HotkeySettings, "偏好设置…（快捷键冲突）".into()),
+                (Quit, "退出 Glosyn".into()),
+            ]
         );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_OCR as i32),
-            Some(TrayMenuAction::Ocr)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_SETTINGS as i32),
-            Some(TrayMenuAction::Settings)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_TRANSLATE_CLIPBOARD as i32),
-            Some(TrayMenuAction::TranslateClipboard)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_TOGGLE_MINIMAL as i32),
-            Some(TrayMenuAction::ToggleMinimal)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_TOGGLE_PAUSE_SELECTION as i32),
-            Some(TrayMenuAction::TogglePauseSelection)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_TOGGLE_PIN_FOLLOW as i32),
-            Some(TrayMenuAction::TogglePinFollow)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_UPDATE as i32),
-            Some(TrayMenuAction::CheckUpdate)
-        );
-        assert_eq!(
-            tray_action_from_cmd(TRAY_CMD_QUIT as i32),
-            Some(TrayMenuAction::Quit)
-        );
+        state.local_only = true;
+        state.selection_paused = true;
+        let local = state.items();
+        assert_eq!(local.len(), 7);
+        assert!(local[..3].iter().all(|(_, label)| label.contains("查词")));
+        assert_eq!(local[3].1, "恢复自动划词");
+        assert!(local[4].1.contains("清空"));
+        assert_eq!(local.last().unwrap().0, Quit);
     }
 
     #[test]

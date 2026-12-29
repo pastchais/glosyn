@@ -213,7 +213,6 @@ pub fn run(
     let mut hotkeys = app::build_hotkeys(&settings).ok_or("无法初始化全局快捷键。")?;
     let mut autostart_error = platform::check_autostart(settings.login_mode).err();
     let mut tray_dark = platform::system_dark_snapshot();
-    let mut tray_icon = app::tray::Tray::new(&hotkeys.errors, tray_dark);
     let mut input = ResidentInput::default();
     audio::set_local_only(input.local_session.is_some());
     let update_tx = event_tx.clone();
@@ -221,12 +220,9 @@ pub fn run(
         update_tx.send(Event::Update(Box::new(event)));
     });
     let mut update_state = updates.initial_state();
-    let tray_state = Arc::new(Mutex::new(build_tray_state(
-        &settings,
-        &hotkeys,
-        app::tray_update_label(&update_state),
-        input,
-    )));
+    let initial_menu = build_tray_state(&hotkeys, &update_state, input);
+    let mut tray_icon = app::tray::Tray::new(&initial_menu, tray_dark);
+    let tray_state = Arc::new(Mutex::new(initial_menu));
     let tray_popup = platform::create_tray_popup_host();
     let tray_ready = tray_icon.is_some() && tray_popup != 0;
     if !tray_ready {
@@ -325,17 +321,16 @@ pub fn run(
                     enqueue_ui_command(&mut ui_host, &job, &event_tx, command)?;
                 }
                 Ok(Event::Tray(TrayAction::Command(action))) => match action {
-                    TrayMenuAction::Open => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenPanel)?,
                     TrayMenuAction::Selection => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::CaptureSelection(None))?,
                     TrayMenuAction::Ocr => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::StartSnip)?,
                     TrayMenuAction::TranslateClipboard => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TranslateClipboard)?,
                     TrayMenuAction::Settings => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettings)?,
+                    TrayMenuAction::HotkeySettings => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenHotkeySettings)?,
                     TrayMenuAction::CheckUpdate => {
                         if input.local_session.is_none() {
                             enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::OpenSettingsAbout)?;
                         }
                     }
-                    TrayMenuAction::ToggleMinimal => enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::ToggleMinimal)?,
                     TrayMenuAction::ToggleLocalOnly => {
                         input.local_session = input.local_session.is_none().then(uuid::Uuid::new_v4);
                         audio::set_local_only(input.local_session.is_some());
@@ -343,17 +338,6 @@ pub fn run(
                     TrayMenuAction::TogglePauseSelection => {
                         input.selection_paused = !input.selection_paused;
                         send_ui(&ui_host, ResidentToUi::SelectionPaused(input.selection_paused))?;
-                    }
-                    TrayMenuAction::TogglePinFollow if ui_host.is_some() => {
-                        enqueue_ui_command(&mut ui_host, &job, &event_tx, ResidentToUi::TogglePinFollow)?;
-                    }
-                    TrayMenuAction::TogglePinFollow => {
-                        let mut next = settings.clone();
-                        next.pin_follow_selection = !next.pin_follow_selection;
-                        match config::save(&next) {
-                            Ok(()) => settings = next,
-                            Err(error) => platform::show_error(&error),
-                        }
                     }
                     TrayMenuAction::Quit => {
                         if selection::has_backup() && let Err(error) =
@@ -454,12 +438,11 @@ pub fn run(
                         input.end_local_session(id);
                         audio::set_local_only(input.local_session.is_some());
                     }
-                    UiToResident::TraySync { pinned, pin_follow, minimal, dark, local_blocked, badge_blocked } => {
+                    UiToResident::TraySync { pinned, pin_follow, dark, local_blocked, badge_blocked } => {
                         input.local_blocked = local_blocked;
                         input.badge_blocked = badge_blocked;
                         input.pinned = pinned && ui_host.as_ref().is_some_and(|host| host.ready && !host.expected_exit);
                         settings.pin_follow_selection = pin_follow;
-                        settings.minimal_translation = minimal;
                         tray_sync = true;
                         tray_dark = dark;
                     }
@@ -637,14 +620,9 @@ pub fn run(
             tray_sync = true;
         }
         if tray_sync {
-            let next = build_tray_state(
-                &settings,
-                &hotkeys,
-                app::tray_update_label(&update_state),
-                input,
-            );
+            let next = build_tray_state(&hotkeys, &update_state, input);
             if let Some(tray) = &mut tray_icon {
-                tray.sync(tray_dark, &next, &update_state);
+                tray.sync(tray_dark, &next);
             }
             if let Ok(mut shared) = tray_state.lock() {
                 *shared = next;
@@ -854,7 +832,9 @@ fn flush_pending(host: &mut UiHost) -> Result<(), String> {
 fn host_start_flag(command: &ResidentToUi, prewarm: bool) -> Option<&'static str> {
     match command {
         ResidentToUi::OpenPanel => None,
-        ResidentToUi::OpenSettings | ResidentToUi::OpenSettingsAbout => Some("--settings"),
+        ResidentToUi::OpenSettings
+        | ResidentToUi::OpenHotkeySettings
+        | ResidentToUi::OpenSettingsAbout => Some("--settings"),
         ResidentToUi::DismissBadge if prewarm => Some("--hidden-prewarm"),
         _ => Some("--hidden"),
     }
@@ -928,30 +908,18 @@ fn initial_ui_command(hidden: bool, open_settings: bool) -> Option<ResidentToUi>
 }
 
 fn build_tray_state(
-    settings: &Settings,
     hotkeys: &Hotkeys,
-    update_label: Option<String>,
+    update_state: &UpdateState,
     input: ResidentInput,
 ) -> TrayMenuState {
-    let effective = |action| {
-        if input.recording {
-            return String::new();
-        }
-        hotkeys.effective.get(&action).cloned().unwrap_or_default()
-    };
-    TrayMenuState {
-        panel_hotkey: effective(HotkeyAction::Panel),
-        selection_hotkey: effective(HotkeyAction::Selection),
-        ocr_hotkey: effective(HotkeyAction::Ocr),
-        minimal_hotkey: effective(HotkeyAction::Minimal),
-        update_label,
-        warning: hotkeys.errors.first().cloned(),
-        minimal_default: settings.minimal_translation,
-        local_only: input.local_session.is_some(),
-        local_blocked: input.local_blocked,
-        selection_paused: input.selection_paused,
-        pin_follow_selection: settings.pin_follow_selection,
-    }
+    app::build_tray_menu_state(
+        (!input.recording).then_some(hotkeys),
+        &hotkeys.errors,
+        update_state,
+        input.selection_paused,
+        input.local_session.is_some(),
+        input.local_blocked,
+    )
 }
 
 fn install_tray_events(tray_tx: EventSender, state: Arc<Mutex<TrayMenuState>>, popup_hwnd: isize) {

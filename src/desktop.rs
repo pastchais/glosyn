@@ -9,7 +9,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{draw_hidden_panel, press_hidden_key, run_hidden_panel};
+pub(crate) use tests::{activate_action, draw_hidden_panel, press_hidden_key, run_hidden_panel};
 
 use crate::{
     app::{GlosynApp, Mode, position_bubble},
@@ -246,6 +246,10 @@ fn drive_with_ready(
                 if quit {
                     if !model.update(cx, |m, _| m.finish_history_on_exit()) { continue; }
                     cx.update(|cx| crate::ui::pin_image::close_all(&model, cx));
+                    if let Some((_, handle)) = active.take() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        platform::set_main_window(0);
+                    }
                     model.update(cx, |m, _| m.notify_ui_host_exit(idle_exit));
                     cx.update(|cx| cx.quit());
                     break;

@@ -55,6 +55,9 @@ pub struct Panel {
     replacement_editor: Option<ReplacementEditor>,
     term_editor: Option<bubble::TermEditor>,
     compare_run: Option<u64>,
+    expanded_dock: Option<(u64, crate::translate::Service, bubble::DockPage)>,
+    #[cfg(test)]
+    pub(crate) dock_copy_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     fields: HashMap<String, (Entity<InputState>, Subscription, bool)>,
     textareas: HashMap<String, (Entity<TextareaState>, Subscription)>,
     expanded_senses: HashSet<String>,
@@ -263,6 +266,7 @@ impl Panel {
             cx.observe_in(&model, window, |this, _, win, cx| {
                 let m = this.model.read(cx);
                 if m.mode != this.mode {
+                    this.expanded_dock = None;
                     if let Some(photo) = this.screenshot.take() {
                         let _ = win.drop_image(photo);
                     }
@@ -413,6 +417,9 @@ impl Panel {
             replacement_editor: None,
             term_editor: None,
             compare_run: None,
+            expanded_dock: None,
+            #[cfg(test)]
+            dock_copy_bounds: Default::default(),
             fields: HashMap::new(),
             textareas: HashMap::new(),
             expanded_senses: HashSet::new(),
@@ -690,6 +697,7 @@ impl Panel {
                 cx.notify();
             }
         });
+        self.expanded_dock = None;
         self.replacement_editor = Some(ReplacementEditor {
             key,
             input,
@@ -1258,6 +1266,13 @@ impl Panel {
             return;
         }
         if key.key == "escape" && cx.stop_active_drag(window) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if key.key == "escape" && self.expanded_dock.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
             window.prevent_default();
             cx.stop_propagation();
             return;

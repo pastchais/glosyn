@@ -88,6 +88,15 @@ fn press(key: &'static str, cx: &mut AsyncApp) {
     });
 }
 
+fn activate_panel_action(label: &str, cx: &mut AsyncApp) {
+    enable_accessibility(platform::main_window());
+    cx.update(|app| {
+        app.windows()[0]
+            .update(app, |_, window, app| activate_action(label, window, app))
+            .unwrap();
+    });
+}
+
 fn wheel(x: f32, y: f32, notches: i16) {
     let (l, t, _, _) = platform::window_rect(platform::main_window()).unwrap();
     let (x, y) = client_point(x, y);
@@ -674,6 +683,8 @@ fn native_replacement_preview_and_direct_mode() {
         let model = cx.new(|_| {
             let mut m = GlosynApp::for_test();
             m.wake = wake;
+            m.dark = false;
+            m.settings.dark_mode = Some(false);
             m.settings.history_enabled = false;
             m.settings.update.auto_check = false;
             m.settings.services.enabled.clear();
@@ -715,15 +726,17 @@ fn native_replacement_preview_and_direct_mode() {
             wait_for(cx, "short word requires preview", |cx| model.read(cx).can_replace()).await;
             check_window(&model, Mode::Minimal, "replacement-preview", cx).await;
             assert!(model.read_with(cx, |app, _| app.replacement_destination().contains("原选区")));
-            click(375., 26.);
+            activate_panel_action("更多操作", cx);
+            check_window(&model, Mode::Minimal, "replacement-tools", cx).await;
+            activate_panel_action("语气与双语", cx);
             check_window(&model, Mode::Minimal, "replacement-options", cx).await;
-            click(63., 79.);
+            activate_panel_action("商务邮件", cx);
             wait_for(cx, "business tone preview", |cx| model.read(cx).replacement_text() == Some("您好")).await;
-            click(380., 79.);
+            activate_panel_action("双语写回", cx);
             wait_for(cx, "bilingual write enabled", |cx| model.read(cx).replacement_bilingual()).await;
             check_window(&model, Mode::Minimal, "replacement-bilingual", cx).await;
             assert_eq!(editor.text(), SAMPLE);
-            press("enter", cx);
+            activate_panel_action("替换双语", cx);
             wait_for(cx, "bilingual write complete", |cx| {
                 let state = model.read(cx);
                 state.mode == Mode::Hidden && !state.replacing() && editor.focused()
@@ -741,9 +754,7 @@ fn native_replacement_preview_and_direct_mode() {
             model.update(cx, |m, _| m.set_target_language("fr"));
             wait_for(cx, "new direction", |cx| model.read(cx).primary_text() == Some("Bonjour")).await;
             check_window(&model, Mode::Minimal, "replacement-french", cx).await;
-            let (l, t, _, b) = platform::window_rect(platform::main_window()).unwrap();
-            let scale = crate::screen::monitor_at_point(l, t).unwrap().scale;
-            click(63., (b - t) as f32 / scale - 22.);
+            activate_panel_action("编辑译文", cx);
             let win = cx.update(|cx| cx.windows()[0]);
             let panel = win.update(cx, |_, w, cx| {
                 w.root::<gpui_kit::base::Root>().flatten().unwrap()
@@ -844,6 +855,58 @@ fn configure_local_replies(
     });
     app.runtime = Some(runtime);
     requests
+}
+
+#[test]
+#[ignore = "opens the compact translation panel and verifies clipboard formats and shutdown"]
+fn native_compact_copy_formats_and_shutdown() {
+    let _desktop = DESKTOP.lock().unwrap();
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    application().run(move |cx| {
+        gpui_kit::init(cx);
+        let (wake, receiver) = Wake::channel();
+        let mut app = GlosynApp::for_test();
+        app.wake = wake;
+        let requests = configure_local_replies(&mut app, &["使用 **Cargo** 构建项目。"]);
+        app.open_with_text("Build the project with Cargo.".into(), true);
+        let model = cx.new(|_| app);
+        drive(model.clone(), receiver, cx);
+        cx.spawn(async move |cx| {
+            wait_for(cx, "Markdown translation", |cx| {
+                model.read(cx).primary_text() == Some("使用 **Cargo** 构建项目。")
+            })
+            .await;
+            let reading = check_window(&model, Mode::Minimal, "compact-plain", cx).await;
+            let verify = crate::selection::verify_clipboard_copy("使用 Cargo 构建项目。".into());
+            press("enter", cx);
+            wait_for(cx, "plain copy", |cx| {
+                model.read(cx).copy_feedback_active("minimal-copy")
+            })
+            .await;
+            verify();
+            activate_panel_action("选择复制格式", cx);
+            let formats = check_window(&model, Mode::Minimal, "compact-formats", cx).await;
+            assert_eq!(formats.dimensions(), reading.dimensions());
+            let verify =
+                crate::selection::verify_clipboard_copy("使用 **Cargo** 构建项目。".into());
+            activate_panel_action("复制 Markdown", cx);
+            wait_for(cx, "Markdown copy", |cx| {
+                model.read(cx).copy_feedback_active("minimal-copy-markdown")
+            })
+            .await;
+            verify();
+            assert_eq!(requests.try_iter().count(), 1);
+            model.update(cx, |app, _| {
+                app.quitting = true;
+                app.request_ui_refresh();
+            });
+            result.set(true);
+        })
+        .detach();
+    });
+    assert!(passed.get());
+    assert_eq!(platform::main_window(), 0);
 }
 
 #[test]
@@ -1073,11 +1136,8 @@ fn native_snip_pin_and_overlay() {
                 model.read(cx).snip_overlay_image().is_some()
             })
             .await;
-            let overlay = check_window(&model, Mode::Bubble, "snip-overlay", cx).await;
-            let scale = monitor.scale;
-            let width = overlay.width() as f32 / scale;
-            let toolbar = overlay.height() as f32 / scale - 20.;
-            click(width - 56., toolbar);
+            check_window(&model, Mode::Bubble, "snip-overlay", cx).await;
+            activate_panel_action("复制叠字图片", cx);
             wait_for(cx, "copy overlay", |cx| {
                 model.read(cx).copy_feedback_active("snip-copy-overlay")
             })
@@ -1085,7 +1145,7 @@ fn native_snip_pin_and_overlay() {
             let translated = crate::selection::read_clipboard_image().unwrap().unwrap();
             assert_eq!(translated.dimensions(), copy.dimensions());
             assert!(translated != copy);
-            click(48., toolbar);
+            activate_panel_action("文本", cx);
             wait_for(cx, "back to original translation", |cx| {
                 let app = model.read(cx);
                 app.snip_overlay_image().is_none() && app.primary_text() == Some("打开此文件")
@@ -2881,15 +2941,23 @@ fn resize_hidden_panel(
     hwnd
 }
 
-pub(crate) fn draw_hidden_panel(
-    handle: gpui_kit::AnyWindowHandle,
-    width: f32,
-    height: f32,
-    cx: &mut gpui_kit::App,
-) -> String {
+pub(crate) fn activate_action(label: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    for _ in 0..24 {
+        press_hidden_key("shift-tab", window, cx);
+        let tree: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+        let focus = tree["gpui_focus"].as_str().unwrap_or_default();
+        if tree["nodes"][focus]["aria"]["label"] == label {
+            press_hidden_key("enter", window, cx);
+            return;
+        }
+    }
+    panic!("not keyboard accessible: {label}");
+}
+
+fn enable_accessibility(hwnd: isize) {
     use windows::Win32::UI::{Accessibility::UiaRootObjectId, WindowsAndMessaging::WM_GETOBJECT};
 
-    let hwnd = resize_hidden_panel(handle, width, height, cx);
     unsafe {
         SendMessageW(
             HWND(hwnd as *mut _),
@@ -2898,6 +2966,16 @@ pub(crate) fn draw_hidden_panel(
             Some(LPARAM(UiaRootObjectId as isize)),
         );
     }
+}
+
+pub(crate) fn draw_hidden_panel(
+    handle: gpui_kit::AnyWindowHandle,
+    width: f32,
+    height: f32,
+    cx: &mut gpui_kit::App,
+) -> String {
+    let hwnd = resize_hidden_panel(handle, width, height, cx);
+    enable_accessibility(hwnd);
     handle
         .update(cx, |_, window, app| {
             window.refresh();

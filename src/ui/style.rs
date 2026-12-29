@@ -15,6 +15,10 @@ gpui_kit::assets::icon_assets!(
         Pin,
         X,
         ArrowLeftRight,
+        ArrowLeft,
+        ChevronUp,
+        Ellipsis,
+        Pencil,
         SlidersHorizontal,
         Star,
         Volume2,
@@ -344,9 +348,17 @@ mod tests {
     };
 
     #[test]
-    fn snip_copy_icons_load_from_the_application_assets() {
+    fn compact_panel_icons_load_from_the_application_assets() {
         use gpui_kit::AssetSource;
-        for icon in ["copy", "image", "check"] {
+        for icon in [
+            "copy",
+            "image",
+            "check",
+            "pencil",
+            "ellipsis",
+            "arrow-left",
+            "chevron-up",
+        ] {
             let path = format!("icons/{icon}.svg");
             let svg = super::Assets.load(&path).unwrap().unwrap();
             assert!(
